@@ -187,7 +187,12 @@ static NSDictionary *cookie_as_json(NSHTTPCookie *c) {
     NSDictionary *frame = @{ @"frame": @{ @"id": @"main", @"url": view.URL.absoluteString ?: @"" } };
     push_event(&g_events, EV_PROTOCOL, self.index, 0, @"Page.frameNavigated", encode(frame));
 }
-- (void)webView:(WKWebView *)view didFinishNavigation:(WKNavigation *)navigation { (void)view; (void)navigation; [self loaded]; }
+- (void)webView:(WKWebView *)view didFinishNavigation:(WKNavigation *)navigation {
+    (void)navigation;
+    // A sign-in may just have ended here, and the program may end soon.
+    write_cookies(view.configuration.websiteDataStore, ^{});
+    [self loaded];
+}
 - (void)webView:(WKWebView *)view didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error { (void)view; (void)navigation; (void)error; [self loaded]; }
 - (void)webView:(WKWebView *)view didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
     (void)view; (void)navigation;
@@ -310,7 +315,8 @@ static NSDictionary *cookie_as_json(NSHTTPCookie *c) {
         if (cookie.expiresDate != nil && cookie.expiresDate.timeIntervalSinceNow <= 0) [store deleteCookie:cookie completionHandler:^{ dispatch_group_leave(all); }];
         else [store setCookie:cookie completionHandler:^{ dispatch_group_leave(all); }];
     }
-    dispatch_group_notify(all, dispatch_get_main_queue(), ^{ [self answer:id with:@{}]; });
+    WKWebsiteDataStore *profile = self.view.configuration.websiteDataStore;
+    dispatch_group_notify(all, dispatch_get_main_queue(), ^{ write_cookies(profile, ^{ [self answer:id with:@{}]; }); });
 }
 
 - (void)add_binding:(uint64_t)id name:(NSString *)name {

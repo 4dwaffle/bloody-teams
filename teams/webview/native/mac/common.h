@@ -36,6 +36,8 @@ void turn_main_loop(double seconds);
 WKWebsiteDataStore *store_of(NSString *folder);
 // Removes what is left of profiles that are gone, then gives `done` the store of this one.
 void open_store(NSString *folder, void (^done)(WKWebsiteDataStore *store));
+// Writes the cookies now, so they are there when the program ends at once.
+void write_cookies(WKWebsiteDataStore *store, void (^done)(void));
 WKWebViewConfiguration *configuration_for(WKWebsiteDataStore *store);
 NSColor *color_of(uint32_t rgb);
 void set_page_background(WKWebView *view, uint32_t rgb);

@@ -38,6 +38,7 @@ static void close_views(void) {
     g_generation++;
     for (Tab *tab in g_tabs) [tab drop];
     close_popups();
+    if (g_store != nil) write_cookies(g_store, ^{});
     g_store = nil;
 }
 

@@ -68,7 +68,7 @@ static void switch_off(id object, NSString *setter) {
 // file in the profile. A store whose UUID stands in no profile any more is removed at the next start, before a page loads.
 // The settings of the program list which folder a store was made for, because accounts can have folders anywhere.
 
-static NSString *const STORES = @"WebViewStores";
+static NSString *key_of(NSUUID *id) { return [@"WebViewStore." stringByAppendingString:id.UUIDString]; }
 
 static NSString *id_file(NSString *folder) { return [folder stringByAppendingPathComponent:@"webkit-store"]; }
 
@@ -77,10 +77,19 @@ static NSUUID *id_in(NSString *folder) {
     return text != nil ? [[NSUUID alloc] initWithUUIDString:[text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]] : nil;
 }
 
+// Each store has a setting of its own: two copies of the program that change one list at once would lose an entry, and with
+// it a session.
 static void list_store(NSUUID *id, NSString *folder) {
-    NSMutableDictionary *stores = [([NSUserDefaults.standardUserDefaults dictionaryForKey:STORES] ?: @{}) mutableCopy];
-    stores[id.UUIDString] = folder;
-    [NSUserDefaults.standardUserDefaults setObject:stores forKey:STORES];
+    if (folder != nil) [NSUserDefaults.standardUserDefaults setObject:folder forKey:key_of(id)];
+    else [NSUserDefaults.standardUserDefaults removeObjectForKey:key_of(id)];
+    [NSUserDefaults.standardUserDefaults synchronize];
+}
+
+void write_cookies(WKWebsiteDataStore *store, void (^done)(void)) {
+    SEL flush = NSSelectorFromString(@"_flushCookiesToDiskWithCompletionHandler:");
+    WKHTTPCookieStore *cookies = store.httpCookieStore;
+    if (store.isPersistent && [cookies respondsToSelector:flush]) ((void (*)(id, SEL, void (^)(void)))[cookies methodForSelector:flush])(cookies, flush, done);
+    else done();
 }
 
 // Gives the folder a new UUID. nil when it cannot be written down: nothing would ever remove such a store.
@@ -97,7 +106,11 @@ static NSUUID *make_id(NSString *folder) {
 WKWebsiteDataStore *store_of(NSString *folder) {
     NSUUID *id = id_in(folder);
     if (id == nil) return [WKWebsiteDataStore nonPersistentDataStore];
-    WKWebsiteDataStore *store = [WKWebsiteDataStore dataStoreForIdentifier:id];
+    // Kept while the views are closed: WebKit writes cookies when it likes, and forgets the newest ones with the store.
+    static NSMutableDictionary<NSUUID *, WKWebsiteDataStore *> *open;
+    if (open == nil) open = [NSMutableDictionary dictionary];
+    if (open[id] != nil) return open[id];
+    WKWebsiteDataStore *store = open[id] = [WKWebsiteDataStore dataStoreForIdentifier:id];
     // Teams renews its tokens in a hidden frame of login.microsoftonline.com. The tracking protection of WebKit takes the
     // cookies of that frame away, and the user would have to sign in every day.
     switch_off(store, @"_setResourceLoadStatisticsEnabled:");
@@ -109,10 +122,11 @@ static void remove_leftovers(void (^done)(void)) {
     // Asked before anything else, WebKit is not set up yet and crashes.
     (void)[WKWebsiteDataStore nonPersistentDataStore];
     [WKWebsiteDataStore fetchAllDataStoreIdentifiers:^(NSArray<NSUUID *> *all) {
-        NSDictionary<NSString *, NSString *> *stores = [NSUserDefaults.standardUserDefaults dictionaryForKey:STORES] ?: @{};
+        // Read after the stores were counted: whoever made one has listed it before.
+        [NSUserDefaults.standardUserDefaults synchronize];
         dispatch_group_t going = dispatch_group_create();
         for (NSUUID *id in all) {
-            NSString *folder = stores[id.UUIDString];
+            NSString *folder = [NSUserDefaults.standardUserDefaults stringForKey:key_of(id)];
             if (folder != nil && [id_in(folder) isEqual:id]) continue;
             dispatch_group_enter(going);
             [WKWebsiteDataStore removeDataStoreForIdentifier:id completionHandler:^(NSError *error) {

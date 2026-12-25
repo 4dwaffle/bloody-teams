@@ -33,6 +33,8 @@ cp "$repo/teams/ui_kit/native/icon/bloody-teams-256.png" "$work/$name.png"
 
 step "licences"
 licences "$work/licences" $calls
+part "wgpu-native, and the Rust libraries in it (https://github.com/gfx-rs/wgpu-native)" "MIT or Apache-2.0, and others" licenses/Apache-2.0.txt
+part "minimp3 (teams/desktop/native/linux/minimp3.h of this repository)" "CC0-1.0"
 
 cat > "$work/install.sh" <<'INSTALL'
 #!/bin/sh

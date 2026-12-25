@@ -15,9 +15,10 @@ version="$number+$(git -C "$repo" rev-parse --short HEAD)"
 # The folder to make: one that this script made before is replaced, any other must be empty.
 check_out() { [ ! -e "$1" ] || [ -f "$1/$marker" ] || [ -z "$(ls -A "$1")" ] || die "$1 is not empty and was not made by this script"; }
 
-# licences <folder> <with calls: 1 or 0>: what is in the package, its licence, and the files with the notices.
+# licences <folder> <with calls: 1 or 0>: what is in the package, its licence, and the files with the notices. A script
+# adds what only its system has with `part <what> <licence> <files>`.
 licences() {
-  local to="$1" table; mkdir -p "$to"; table="$to/README.txt"
+  to="$1"; mkdir -p "$to"; table="$to/README.txt"
   printf 'What is in this folder and its licences.\n\n' > "$table"
   part() {
     local what="$1" licence="$2"; shift 2

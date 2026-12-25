@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Bloody Teams: a native Microsoft Teams client in Blood, Windows only. It must behave like the Teams web client.
+Bloody Teams: a native Microsoft Teams client in Blood for Windows, macOS (Apple silicon) and Linux (x64). It must behave like the Teams web client.
 
 ## Commands
 
@@ -12,12 +12,13 @@ Run from the top folder. `tools/blood-slot.sh <verb> ..` runs `blood` with the r
 | Test one package | `tools/blood-slot.sh test teams/<package>` |
 | Build | `tools/blood-slot.sh build teams.app.main -o app.exe`, then `app.exe --demo` |
 | Measure | `tools/bench.sh --pace 150` ([docs/performance.md](docs/performance.md)) |
-| Package | `pwsh -File tools/package-windows.ps1` |
+| Package | `pwsh -File tools/package-windows.ps1`, `tools/package-macos.sh`, `tools/package-linux.sh` |
 
 - Blood 0.0.23. Look things up with `blood guide`, `blood map --sig 'std.text.*'` and `blood show --docs`. Do not guess an API.
 - One `blood` command at a time in a checkout: a second one ends the first.
 - Set `SOURCE_DATE_EPOCH=1767225600`, or all C files compile again (anomalyco/blood#2071, fixed after 0.0.23). The script does it.
-- `teams.media` needs its library once in each checkout: `pwsh -File teams/media/native/webrtc/build.ps1`.
+- `teams.media` needs its library once in each checkout: `pwsh -File teams/media/native/webrtc/build.ps1`, or `build.sh` on macOS and Linux.
+- Linux needs wgpu-native once in each checkout: `tools/fetch-linux-deps.sh`.
 - `blood check` accepts things `blood build` refuses, so build the app before you hand over: code that uses something from a `*_tests.blood` file, and a
   `race`, `all` or `with_timeout` that captures too much (`UseUninit`, anomalyco/blood#581). So layers under the calls keep no state of their own.
 
@@ -31,9 +32,11 @@ Run from the top folder. `tools/blood-slot.sh <verb> ..` runs `blood` with the r
 ## Rules
 
 - No real account in tests, logs or pictures: no names, ids or tokens, and no connection to Teams. Use `--demo`, `teams.core.scripted` and 127.0.0.1.
-- `%LOCALAPPDATA%\bloody-teams` holds the user's session. Tests never touch it; a trial sets `BLOODY_TEAMS_HOME` to an empty folder.
+- `%LOCALAPPDATA%\bloody-teams` (`~/Library/Application Support/bloody-teams`, `~/.local/share/bloody-teams`) holds the user's session. Tests never touch it; a trial sets `BLOODY_TEAMS_HOME` to an empty folder.
 - Network goes through `teams.net`, never through Blood's own TLS or crypto packages, which are unaudited.
-- Native code is a small C shim in the package that needs it; its symbols start with `rt_<package>_`.
+- Native code is a small C shim in the package that needs it; its symbols start with `rt_<package>_`. Every system has all symbols of a service:
+  what is the same lies once, the rest in `win`, `mac`, `linux`, or `posix` for the last two. `check` does not link, so build on each system you changed.
+- In Blood, ask `std.os.target()` only where the systems really differ, and keep the answer in one place.
 - Whatever depends on `teams.net` says `allow_ffi: true`, or the whole workspace is refused.
 - IO, clock and network are services with a `Live` layer and one for tests.
 - Control characters in strings are escapes: Git changes real line endings.

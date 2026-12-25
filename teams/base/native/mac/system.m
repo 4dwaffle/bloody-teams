@@ -28,6 +28,8 @@ uint64_t rt_base_locale_info(const uint8_t *name, size_t name_len, int32_t kind,
         NSString *wanted = name_len ? text_of(name, name_len) : nil;
         if (name_len && !wanted) return 0;
         NSLocale *locale = wanted ? [NSLocale localeWithLocaleIdentifier:wanted] : NSLocale.autoupdatingCurrentLocale;
+        // Any text makes a locale; one that is no name of a region has none.
+        if (wanted && !locale.countryCode.length) return 0;
         if (kind == 0) {
             NSCalendar *calendar = NSCalendar.autoupdatingCurrentCalendar;
             if (wanted) {

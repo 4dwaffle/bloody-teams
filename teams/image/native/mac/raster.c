@@ -21,19 +21,20 @@ static CFDictionaryRef one_number(CFStringRef key, double value) {
     return out;
 }
 
-// The pixels as they are in the file, when it has 8 bits straight RGB in sRGB. Drawing would multiply the alpha in and lose bits.
+// The pixels as they are in the file, when it has 8 bits of sRGB or of plain gray. Drawing would multiply the alpha in and lose bits, and turn
+// gray by its curve, which no browser does.
 static bool copy_straight(CGImageRef image, uint8_t *out, size_t w, size_t h) {
     size_t depth = CGImageGetBitsPerPixel(image) / 8, stride = CGImageGetBytesPerRow(image);
     CGBitmapInfo info = CGImageGetBitmapInfo(image);
     CGImageAlphaInfo alpha = info & kCGBitmapAlphaInfoMask;
     CGColorSpaceRef space = CGImageGetColorSpace(image);
-    if (CGImageGetBitsPerComponent(image) != 8 || (depth != 3 && depth != 4) || (info & kCGBitmapByteOrderMask & ~kCGBitmapByteOrder32Big)) return false;
-    if (alpha != kCGImageAlphaLast && alpha != kCGImageAlphaNoneSkipLast && !(alpha == kCGImageAlphaNone && depth == 3)) return false;
-    if (!space || CGColorSpaceGetModel(space) != kCGColorSpaceModelRGB) return false;
-    CFStringRef name = CGColorSpaceCopyName(space);
-    bool plain = name && CFEqual(name, kCGColorSpaceSRGB);
+    CFStringRef name = space ? CGColorSpaceCopyName(space) : NULL;
+    bool gray = name && CFEqual(name, kCGColorSpaceGenericGrayGamma2_2), color = name && CFEqual(name, kCGColorSpaceSRGB);
     if (name) CFRelease(name);
-    if (!plain) return false;
+    size_t colors = gray ? 1 : 3;
+    if ((!gray && !color) || CGImageGetBitsPerComponent(image) != 8 || (depth != colors && depth != colors + 1)) return false;
+    if (info & kCGBitmapByteOrderMask & ~kCGBitmapByteOrder32Big) return false;
+    if (depth == colors ? alpha != kCGImageAlphaNone : alpha != kCGImageAlphaLast && alpha != kCGImageAlphaNoneSkipLast) return false;
     CFDataRef data = CGDataProviderCopyData(CGImageGetDataProvider(image));
     bool whole = data && (size_t)CFDataGetLength(data) >= stride * (h - 1) + w * depth;
     if (whole) {
@@ -42,8 +43,8 @@ static bool copy_straight(CGImageRef image, uint8_t *out, size_t w, size_t h) {
             for (size_t x = 0; x < w; x++) {
                 const uint8_t *p = from + y * stride + x * depth;
                 uint8_t *to = out + (y * w + x) * 4;
-                memcpy(to, p, 3);
-                to[3] = alpha == kCGImageAlphaLast ? p[3] : 255;
+                for (size_t c = 0; c < 3; c++) to[c] = p[gray ? 0 : c];
+                to[3] = alpha == kCGImageAlphaLast ? p[colors] : 255;
             }
         }
     }

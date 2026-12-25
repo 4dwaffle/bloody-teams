@@ -107,5 +107,10 @@ int32_t rt_media_shareable_window(uint64_t id) {
     (void)id;
     return 1;
 }
+// Wayland shows the screen to nobody without its dialog. The rule is the one libwebrtc chooses its capturer by.
+int32_t rt_media_screen_picks(void) {
+    const char *session = getenv("XDG_SESSION_TYPE"), *display = getenv("WAYLAND_DISPLAY");
+    return session && !strncmp(session, "wayland", 7) && display && display[0];
+}
 // Nothing waits for a thread here.
 void rt_media_screen_turn(void) {}

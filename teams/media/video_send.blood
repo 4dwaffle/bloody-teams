@@ -73,7 +73,8 @@ pub struct CameraOrder {
     choice: teams.media.devices.DeviceChoice
     quality: teams.media.video_quality.VideoQuality
 }
-pub struct ShareOrder { run: u64, pattern: bool, source: teams.media.webrtc.NativeVideoSource, wanted: teams.media.screen.ShareSource }
+/// `picks`: the user picks a source of this kind in the dialog of the system.
+pub struct ShareOrder { run: u64, pattern: bool, source: teams.media.webrtc.NativeVideoSource, wanted: teams.media.screen.ShareSource, picks: bool = false }
 
 /// What the call and its captures share: the orders, the news, and the state both look at. Only
 /// views, so each side makes its own.
@@ -167,12 +168,46 @@ pub fn run_share_desk(shared: VideoShared) needs { teams.media.screen.Native, te
             run_pattern(.Screen, shared.share_runs, order.run) { frame => sink.push(frame.clone(), shared.hub, shared.updates, shared.settings) }
             continue
         }
+        if order.picks {
+            run_pick(order, sink, shared)
+            continue
+        }
         let ended = teams.media.screen.run_screen_capture(order.wanted, shared.share_fps, shared.share_runs, order.run) { frame => sink.push(frame.clone(), shared.hub, shared.updates, shared.settings) }
         if ended is .Some(reason) && teams.media.capture.is_current(shared.share_runs, order.run) { let _ = shared.updates.send(.CaptureStopped { source: .Screen, reason: reason.clone() }) }
     }
 }
 
+/// The dialog and what comes out of it. The first picture says that the user picked something.
+priv fn run_pick(order: ShareOrder, move given: LocalSink, shared: VideoShared) needs { teams.media.screen.Native, teams.media.webrtc.Native, std.sys.Clock } {
+    let sink = move given
+    let picked = false
+    let end = teams.media.screen.run_picked_capture(order.wanted.kind, shared.share_fps, shared.share_runs, order.run) { frame =>
+        if !picked {
+            picked = true
+            let _ = shared.updates.send(.SharePicked { run: order.run, source: .Some(order.wanted.clone()), notice: "" })
+        }
+        sink.push(frame.clone(), shared.hub, shared.updates, shared.settings)
+    }
+    if !teams.media.capture.is_current(shared.share_runs, order.run) { return }
+    if !picked {
+        let _ = shared.updates.send(.SharePicked { run: order.run, source: .None, notice: if end == .Stopped { "" } else { teams.calling.PORTAL_UNAVAILABLE_NOTICE } })
+        return
+    }
+    let reason = match end { .Gone => teams.media.screen.SOURCE_GONE, .Failed => teams.media.screen.SYSTEM_STOPPED, .Stopped | .Replaced => "" }
+    let _ = shared.updates.send(.CaptureStopped { source: .Screen, reason })
+}
+
 // ---- the local video of a call ----
+
+/// Where a share from the dialog of the system stands. `run` is the number of its capture.
+@derive(Copy, Eq) enum Pick {
+    None
+    /// The dialog is open.
+    Open { run: u64 }
+    /// The user picked; the call has not put it on a line yet.
+    Waiting
+    OnLine
+}
 
 struct RequestedLimits { limits: Vec<teams.media.send_control.SendLimit>, applied_for: Option<(u32, u32)> }
 
@@ -197,6 +232,7 @@ pub struct LocalVideo {
     /// back until the next offer is set. They are applied after that answer.
     priv share_parameters_pending: bool
     priv camera_bitrate_cap: Option<u64>
+    priv pick: Pick
 }
 
 priv fn refuse<T>(message: str) -> T fails { teams.media.webrtc.RtcError } { fail teams.media.webrtc.RtcError { error_type: .InvalidState, message: message.clone() } }
@@ -206,7 +242,7 @@ pub fn LocalVideo.new(factory: teams.media.webrtc.PeerConnectionFactory, mode: V
     let screen = outgoing(factory, SCREEN_LABEL, .Screen, true)?
     LocalVideo {
         mode, camera, screen
-        lines: .None, camera_preview: false, preview_binding: .None, quality: .Auto, share_parameters_pending: false, camera_bitrate_cap: .None
+        lines: .None, camera_preview: false, preview_binding: .None, quality: .Auto, share_parameters_pending: false, camera_bitrate_cap: .None, pick: .None
     }
 }
 
@@ -232,7 +268,12 @@ pub fn LocalVideo.camera_on(v: LocalVideo) -> bool { v.camera.capturing && !v.ca
 pub fn LocalVideo.camera_previewing(v: LocalVideo) -> bool { v.camera.capturing && v.camera_preview }
 pub fn LocalVideo.sharing(v: LocalVideo) -> bool { v.screen.capturing }
 /// A share the far side may be told about in offers and answers.
-pub fn LocalVideo.share_live(v: LocalVideo) -> bool { v.screen.capturing }
+pub fn LocalVideo.share_live(v: LocalVideo) -> bool { v.screen.capturing && !v.pick_unstarted() }
+/// The dialog of the system is open, or its pick is on no line yet.
+pub fn LocalVideo.pick_unstarted(v: LocalVideo) -> bool { v.pick is .Open { .. } || v.pick == .Waiting }
+pub fn LocalVideo.pick_waiting(v: LocalVideo) -> bool { v.pick == .Waiting }
+/// The number of the open dialog.
+pub fn LocalVideo.open_pick(v: LocalVideo) -> Option<u64> { if v.pick is .Open { run } { .Some(run) } else { .None } }
 pub fn LocalVideo.camera_size(v: LocalVideo, shared: VideoShared) -> Option<(u32, u32)> { if v.camera_on() { shared.hub.camera_size() } else { .None } }
 pub fn LocalVideo.blur_average_ms(v: LocalVideo, shared: VideoShared) -> Option<f64> { if v.camera_on() && shared.settings.active() { .Some(shared.settings.average_ms()) } else { .None } }
 pub fn LocalVideo.blur_model(v: LocalVideo, shared: VideoShared) -> Option<str> {
@@ -608,22 +649,44 @@ pub fn LocalVideo.start_share(mut v: LocalVideo, source: teams.media.screen.Shar
     let .Some(lines) = v.lines else { return refuse<()>("no video line negotiated")? }
     let .Some(share) = lines.share else { return refuse<()>("sharing needs a meeting")? }
     if !v.is_available() { refuse<()>("video is switched off")? }
-    let run = teams.media.capture.begin(shared.share_runs)
-    v.screen.capturing = true
-    let _ = shared.shares.send(ShareOrder { run, pattern: v.mode == .Pattern, source: v.screen.source, wanted: source.clone() })
+    // What the user picked in the dialog of the system runs already.
+    let runs = v.pick == .Waiting || v.pick == .OnLine
+    if !runs {
+        let run = teams.media.capture.begin(shared.share_runs)
+        v.pick = .None
+        v.screen.capturing = true
+        let _ = shared.shares.send(ShareOrder { run, pattern: v.mode == .Pattern, source: v.screen.source, wanted: source.clone() })
+    }
     let result = try begin_share_on(share, v.screen.track, v.effective_share_fps_limit(shared))
     match result {
         .Ok(configured) => v.share_parameters_pending = !configured
         .Err(e) => {
             // The capture has no Stop button yet. Stop it so a
-            // later offer cannot send it.
-            v.stop_share(shared)
+            // later offer cannot send it. A pick stays for the caller.
+            if !runs { v.stop_share(shared) }
             fail e
         }
     }
+    if runs { v.pick = .OnLine }
     v.record_refreshed_send_limits(shared)
 }
+/// Opens the dialog of the system. The number names it in [[teams.media.video_frame.VideoUpdate]].
+pub fn LocalVideo.open_picker(mut v: LocalVideo, kind: teams.media.screen.ShareKind, shared: VideoShared) -> u64 fails { teams.media.webrtc.RtcError } {
+    if !v.is_available() { refuse<()>("video is switched off")? }
+    let run = teams.media.capture.begin(shared.share_runs)
+    v.screen.capturing = true
+    v.pick = .Open { run }
+    let _ = shared.shares.send(ShareOrder { run, pattern: false, source: v.screen.source, wanted: teams.media.screen.ShareSource { id: 0, kind, title: "" }, picks: true })
+    run
+}
+/// False for a pick of a dialog that is not the open one.
+pub fn LocalVideo.accept_pick(mut v: LocalVideo, run: u64) -> bool {
+    if v.open_pick() != .Some(run) { return false }
+    v.pick = .Waiting
+    true
+}
 pub fn LocalVideo.stop_share(mut v: LocalVideo, shared: VideoShared) needs { teams.media.webrtc.Native } {
+    v.pick = .None
     teams.media.capture.stop(shared.share_runs)
     v.screen.capturing = false
     shared.hub.forget(.LocalScreen)

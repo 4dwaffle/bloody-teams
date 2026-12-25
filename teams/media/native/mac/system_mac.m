@@ -21,6 +21,9 @@ int32_t rt_media_shareable_window(uint64_t id) {
     return 1;
 }
 
+// The dialog of the system also gives the permission; a list of our own would ask for all of the screen.
+int32_t rt_media_screen_picks(void) { return 1; }
+
 void rt_media_screen_turn(void) {
     @autoreleasepool {
         while (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, true) == kCFRunLoopRunHandledSource) {}

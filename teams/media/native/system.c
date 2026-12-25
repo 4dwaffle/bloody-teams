@@ -61,6 +61,9 @@ void rt_media_awake_release(uint64_t handle) {
 int32_t rt_media_shareable_style(uint32_t style);
 int32_t rt_media_shareable_window(uint64_t id) { return rt_media_shareable_style((uint32_t)GetWindowLongPtrW((HWND)(uintptr_t)id, GWL_EXSTYLE)); }
 
+// Windows has no dialog of its own for a share.
+int32_t rt_media_screen_picks(void) { return 0; }
+
 void rt_media_screen_turn(void) {
     MSG message;
     while (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) {

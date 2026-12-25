@@ -11,13 +11,16 @@ RT_MEDIA_FUNCTIONS(X)
 
 #define SOURCE_GONE_AFTER_NS 3000000000ull
 #define KIND_WINDOW 1
+// The dialog of the system picks the source; it opens with the capture.
+#define KIND_PICK_SCREEN 2
+#define KIND_PICK_WINDOW 3
 #define KIND_SYNTHETIC 100
 
 void rt_media_sleep_precise(uint64_t nanoseconds);
 // Lets the system deliver what waits for the calling thread.
 void rt_media_screen_turn(void);
 
-enum { SCREEN_RUNS = 0, SCREEN_GONE = -1, SCREEN_UNAVAILABLE = -2 };
+enum { SCREEN_RUNS = 0, SCREEN_GONE = -1, SCREEN_UNAVAILABLE = -2, SCREEN_STOPPED = -3, SCREEN_FAILED = -4 };
 
 typedef struct {
     int32_t refs;
@@ -75,12 +78,14 @@ static int32_t synthetic_frame(const screen *s, int n, uint64_t *frame, RtFrameI
 static void screen_thread(void *argument) {
     screen *s = argument;
     int synthetic = s->kind == KIND_SYNTHETIC;
-    uint64_t capturer = synthetic ? 0 : rt_media_desktop_new(s->kind == KIND_WINDOW, 1);
+    const int picks = s->kind == KIND_PICK_SCREEN || s->kind == KIND_PICK_WINDOW;
+    uint64_t capturer = synthetic ? 0 : rt_media_desktop_new(s->kind == KIND_WINDOW || s->kind == KIND_PICK_WINDOW, 1);
+    int32_t limit = s->fps;
     int32_t state = SCREEN_RUNS;
     if (!synthetic) {
         if (!capturer) state = SCREEN_UNAVAILABLE;
-        else if (rt_media_desktop_select(capturer, s->source) != RT_OK) state = SCREEN_GONE;
-        else if (rt_media_desktop_start(capturer, (uint32_t)s->fps) != RT_OK) state = SCREEN_UNAVAILABLE;
+        else if (!picks && rt_media_desktop_select(capturer, s->source) != RT_OK) state = SCREEN_GONE;
+        else if (rt_media_desktop_start(capturer, (uint32_t)limit) != RT_OK) state = SCREEN_UNAVAILABLE;
     }
     uint64_t gone_since = 0;
     for (int n = 0; state == SCREEN_RUNS && !pf_get(&s->stop); n++) {
@@ -95,9 +100,12 @@ static void screen_thread(void *argument) {
         } else if (result == RT_CAPTURE_PERMANENT) {
             if (!gone_since) gone_since = started;
             if (started - gone_since >= SOURCE_GONE_AFTER_NS) state = SCREEN_GONE;
+        } else if (result == RT_CAPTURE_STOPPED || result == RT_CAPTURE_FAILED) {
+            state = result == RT_CAPTURE_STOPPED ? SCREEN_STOPPED : SCREEN_FAILED;
         }
         const uint64_t spent = pf_now_ns() - started;
         const int32_t fps = pf_get(&s->fps);
+        if (picks && fps != limit && fps > 0) rt_media_desktop_start(capturer, (uint32_t)(limit = fps));
         const uint64_t period = 1000000000ull / (uint64_t)(fps > 0 ? fps : 1);
         if (spent < period) rt_media_sleep_precise(period - spent);
     }
@@ -131,7 +139,8 @@ void rt_media_screen_set_fps(uint64_t handle, uint32_t fps) {
     if (s) pf_set(&s->fps, (int32_t)fps);
 }
 // 1 with a frame the caller releases, 0 when none came in time, -1 when the source is gone, -2
-// when there is no capture on this computer.
+// when there is no capture on this computer, -3 when the user closed the dialog of the system or
+// stopped the share there, -4 when the system failed.
 int32_t rt_media_screen_next(uint64_t handle, uint32_t wait_ms, uint64_t *frame, RtFrameInfo *info) {
     screen *s = (screen *)(uintptr_t)handle;
     *frame = 0;

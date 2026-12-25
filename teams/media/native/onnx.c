@@ -7,7 +7,7 @@
 #include "third_party/onnxruntime_c_api.h"
 
 typedef const OrtApiBase *(ORT_API_CALL *BaseFn)(void);
-// Runs a session on the GPU.
+// Lets a session run on the GPU.
 typedef OrtStatus *(ORT_API_CALL *GpuFn)(OrtSessionOptions *options, int device);
 
 static pf_lock g_lock = PF_LOCK_INIT;
@@ -45,7 +45,9 @@ static library find_library(void) {
   snprintf(path, sizeof path, "%s/%s", folder, LIBRARY_FILE("onnxruntime"));
   return library_open(path);
 }
-#define GPU_FUNCTION "OrtSessionOptionsAppendExecutionProvider_CoreML"
+// No model on the GPU: with Core ML a frame of these small models takes as long as on two threads and three times the
+// processor time.
+#define GPU_FUNCTION ""
 #endif
 
 static void load_library(void) {
@@ -60,7 +62,7 @@ static void load_library(void) {
     api->ReleaseStatus(status);
     return;
   }
-  g_gpu = (GpuFn)library_symbol(module, GPU_FUNCTION);
+  if (GPU_FUNCTION[0]) g_gpu = (GpuFn)library_symbol(module, GPU_FUNCTION);
   g_api = api;
 }
 static const OrtApi *runtime(void) {
@@ -111,7 +113,7 @@ static int copy_name(OrtStatus *status, char *from, OrtAllocator *allocator, cha
   return *to != NULL;
 }
 
-// `threads` 0 runs the model on the GPU: with DirectML on Windows, with Core ML on macOS. Returns 0 and a message on failure.
+// `threads` 0 runs the model on the GPU, with DirectML. Returns 0 and a message on failure.
 uint64_t rt_media_onnx_open(const uint8_t *model, size_t model_len, uint32_t threads, uint32_t width, uint32_t height,
                             uint8_t *message, size_t cap) {
   if (cap) message[0] = 0;

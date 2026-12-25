@@ -30,6 +30,10 @@
 #include "rtc_base/event.h"
 #include "rtc_base/logging.h"
 #include "rtc_base/ssl_adapter.h"
+#ifdef WEBRTC_MAC
+#include <CoreAudio/CoreAudio.h>
+#include <CoreFoundation/CoreFoundation.h>
+#endif
 
 namespace rt {
 namespace {
@@ -391,12 +395,30 @@ struct Log final : EventQueue, webrtc::LogSink {
   std::atomic<bool> attached{true};
 };
 
+#ifdef WEBRTC_MAC
+std::string DeviceUid(AudioObjectID device) {
+  const AudioObjectPropertyAddress address = {kAudioDevicePropertyDeviceUID, kAudioObjectPropertyScopeGlobal,
+                                              kAudioObjectPropertyElementMain};
+  CFStringRef uid = nullptr;
+  UInt32 size = sizeof(uid);
+  char text[512] = {0};
+  if (AudioObjectGetPropertyData(device, &address, 0, nullptr, &size, &uid) != noErr || !uid) return text;
+  if (!CFStringGetCString(uid, text, sizeof(text), kCFStringEncodingUTF8)) text[0] = 0;
+  CFRelease(uid);
+  return text;
+}
+#endif
+
 bool DeviceName(livekit_ffi::AdmProxy& adm, bool recording, uint16_t index, std::string* name, std::string* guid) {
   char n[webrtc::kAdmMaxDeviceNameSize] = {0};
   char g[webrtc::kAdmMaxGuidSize] = {0};
   const int32_t result = recording ? adm.RecordingDeviceName(index, n, g) : adm.PlayoutDeviceName(index, n, g);
   *name = n;
   *guid = g;
+#ifdef WEBRTC_MAC
+  // The guid here is the number of the device, which another one can have after a restart.
+  if (const AudioObjectID device = static_cast<AudioObjectID>(std::strtoul(g, nullptr, 10))) *guid = DeviceUid(device);
+#endif
   return result == 0;
 }
 

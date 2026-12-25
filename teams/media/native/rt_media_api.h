@@ -1,7 +1,7 @@
-// The C surface of rt_media_webrtc.dll. One list, used three times: the DLL fills a table with it,
+// The C surface of the libwebrtc library. One list, used three times: the library fills a table with it,
 // loader.c forwards every entry to that table, and teams.media declares the same names.
 //
-// Handles are ids in a table inside the DLL, never pointers: a stale or wrong one gives
+// Handles are ids in a table inside the library, never pointers: a stale or wrong one gives
 // RT_BAD_HANDLE instead of a crash. Releasing a peer releases what was reached through it, and
 // releasing a factory releases everything it made.
 #pragma once
@@ -90,6 +90,8 @@
 #define RT_CAPTURE_TEMPORARY 1
 #define RT_CAPTURE_PERMANENT 2
 #define RT_CAPTURE_NOTHING 3  // no result yet, try again
+#define RT_CAPTURE_STOPPED 4  // the user closed the picker of the system, or stopped the share outside the program
+#define RT_CAPTURE_FAILED 5   // the system has no picker, or ended the capture
 
 typedef struct RtEvent {
   int32_t kind;

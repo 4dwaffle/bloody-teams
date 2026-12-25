@@ -4,6 +4,7 @@
 // rtp_*.cpp and webrtc.cpp in the src folder of LiveKit's webrtc-sys. Their work on libwebrtc is
 // unchanged; callbacks became events the caller polls, and the asynchronous SDP calls wait for their result.
 #include <algorithm>
+#include <csignal>
 #include <map>
 #include <optional>
 
@@ -409,8 +410,14 @@ Runtime::Runtime() {
       webrtc::LogMessage::SetLogToStderr(false);
       webrtc::LogMessage::LogToDebug(webrtc::LS_NONE);
       RTC_CHECK(webrtc::InitializeSSL()) << "Failed to InitializeSSL()";
+#ifdef _WIN32
       WSADATA data;
       WSAStartup(MAKEWORD(1, 0), &data);
+#else
+      // A peer that closes its socket must not end the program.
+      struct sigaction pipe;
+      if (sigaction(SIGPIPE, nullptr, &pipe) == 0 && pipe.sa_handler == SIG_DFL) signal(SIGPIPE, SIG_IGN);
+#endif
     }
   }
   network = webrtc::Thread::CreateWithSocketServer();
@@ -431,7 +438,9 @@ Runtime::~Runtime() {
   std::lock_guard lock(g_ssl_mutex);
   if (--g_ssl_users == 0) {
     RTC_CHECK(webrtc::CleanupSSL()) << "Failed to CleanupSSL()";
+#ifdef _WIN32
     WSACleanup();
+#endif
   }
 }
 

@@ -11,11 +11,11 @@ git diff 9522dbc1:vendor HEAD:vendor
 
 To move to a new Blood version: copy the new sources over a branch at that commit, then merge.
 
-Patches are for Windows. The macOS, Linux, iOS, Android and web sources are not in this copy.
+Patches are for Windows, macOS and Linux. The iOS, Android and web sources are not in this copy.
 
 ## What was left out of the copy
 
-- Native sources of other systems, the terminal host, examples, `win/smoke_*.c`, `build-dxil.sh`, `AGENTS.md`.
+- Native sources of iOS, Android and the web, the terminal host, examples, `win/smoke_*.c`, `build-dxil.sh`, `AGENTS.md`.
 - Tests that compile or read those files: the Android, Linux shell and macOS tests, `win_shell_tests.blood`,
   `app/guide_tests.blood`, and about 22 single tests in other files.
 - Two tests of `rounded_clip_tests.blood` for shader scripts that are not here.
@@ -23,7 +23,7 @@ Patches are for Windows. The macOS, Linux, iOS, Android and web sources are not 
 
 ## Package files
 
-Batch and test paths say `vendor/` instead of `pkg/`. `ui` also compiles `win/icon_win.c` and links `shell32`.
+Batch and test paths say `vendor/` instead of `pkg/`. `ui` also compiles `win/icon_win.c` and `mac/icon_mac.c` and links `shell32`.
 `ui.app` declares the `blood_ui_*` symbols its tests reach.
 
 ## Windows host (`ui/win`)
@@ -40,7 +40,7 @@ Batch and test paths say `vendor/` instead of `pkg/`. `ui` also compiles `win/ic
 | `ui.Waker.warm_up`: a thread opens the graphics device while the program loads, so the first window does not wait for it | `d3d12_win.c` (`warm_up_main`), `host/abi.blood` |
 | `set_ui_scale` from 0.5 to 4 zooms like a browser: the window keeps its size | `shell_win.c` |
 | Color emoji, bidi shaping and order, fonts from memory (`register_font`, `"mem:name"`), caret stops from the shaped line | `text_win.c`, `dwrite_c.h` |
-| SVG icons drawn as glyphs (`register_icon`) | `icon_win.c` (new), `text_win.c` |
+| SVG icons drawn as glyphs (`register_icon`) | `icon_svg.h` (new, for every host), `icon_win.c` (new), `text_win.c` |
 | 1024 images per window instead of 256 | `d3d12_win.c` |
 | The app goes on while Windows moves or resizes the window, or shows its menu: messages are pumped on a fiber, which goes back to the app from inside Windows' own loop | `shell_win.c` (`pump_yield`) |
 | Punctuation keys go by the place of the key, not by the layout; F11 is a key like any other | `shell_win.c` (`us_key_char`) |
@@ -56,12 +56,40 @@ Batch and test paths say `vendor/` instead of `pkg/`. `ui` also compiles `win/ic
 | `Runner.take_waited_ns`: how long the loop waited, so the app knows how long its turns are | `app/runner.blood` |
 | `BLOOD_UI_NO_VSYNC` in the environment: a frame does not wait for the screen, to measure frames | `d3d12_win.c` |
 
+## macOS host (`ui/mac`)
+
+What the Windows table asks for is there too, unless this says otherwise. `shaders.metallib` is built from `shaders.metal.inc` by
+`build-metallib.sh`, which needs Xcode's Metal toolchain; without a fitting library the program compiles the shaders at its start.
+
+| Patch | Where |
+|---|---|
+| Right and middle button. A press with Control is one of the right button, as in a browser | `shell_mac.m` (`push_button`) |
+| The pointer leaving the window clears hover, but not while a button is held. The wheel already went to what is under the pointer, 40 points for each step as in Chromium; trackpads stay native | `shell_mac.m` |
+| `borderless: true`: the content covers the title bar and the traffic lights stay, centered in the topmost `Style.window_area: .Drag`. They end 67 points from the left; the app leaves that room. The strip moves the window, a double click does what the system settings say, controls in it get their clicks | `shell_mac.m` (`title_bar_press`, `place_traffic_lights`) |
+| `Style.window_area: .Drag` moves a `FloatingPanel` | `shell_mac.m` |
+| Files dragged in | `shell_mac.m` (window delegate) |
+| Window state, operations and placement. `.Flash` lets the icon in the Dock jump once. `WindowPlacement` counts in pixels of the window's screen from the top left of the first screen | `shell_mac.m` |
+| Origins of panels and `DisplayMetrics` count from the top left, not from the bottom left | `shell_mac.m` (`top_left`) |
+| `Window.native_window`: the CGWindowID. `[NSApp windowWithWindowNumber:]` finds the window, and a shared window of another program has a number of the same kind | `shell_mac.m` |
+| `ui.Waker` and `warm_up`: any thread wakes the loop; a thread opens the device and all pipelines, which every window then shares | `shell_mac.m`, `metal_mac.m` |
+| Zoom from 0.5 to 4 | `shell_mac.m` |
+| Punctuation and digits go by the place of the key; letters by their label, and by their place where the label is not Latin | `shell_mac.m` (`key_base_char`) |
+| Fonts from memory; `FONT_OBLIQUE` takes the italic face of the family, or slants the letters | `metal_mac.m` |
+| SVG icons, in the icon atlas, up to 256 pixels sharp | `icon_mac.c` (new), `metal_mac.m` |
+| 1024 images. New pixels for one already went into a free texture of its own | `metal_mac.m` |
+| Colors mix as sRGB values; letters mix by their coverage alone, as CoreGraphics does | `shaders.metal.inc` (`to_target`), `metal_mac.m` |
+| `BLOOD_UI_NO_VSYNC` | `metal_mac.m` |
+| A panel that takes no keyboard stays when the app is hidden. macOS does not restore windows by itself. A click on the icon in the Dock brings back a window the app has hidden | `shell_mac.m` |
+
+Already there in Blood: color emoji, text in both directions, caret stops, cursors, key releases, screenshots (the first call saves one).
+Not there: the app stands still while a menu of the menu bar is open; while the window is resized only drawing goes on.
+
 ## Desktop (`ui/desktop`)
 
 | Patch | Where |
 |---|---|
 | `Host` and `DesktopSys` are `shareable`, so a job on a worker can show a dialog while the window goes on drawing | `desktop.blood`, `system.blood` |
-| A file dialog belongs to the topmost window of the program, which takes no input until the answer; without an owner it opened behind it | `win/desktop_win.c` |
+| A file dialog belongs to the topmost window of the program, which takes no input until the answer; without an owner it opened behind it. On macOS it is a sheet when a worker asks, so the window goes on drawing | `win/desktop_win.c`, `mac/desktop_mac.m` (`desktop_ask`) |
 
 ## Toolkit
 
@@ -95,5 +123,5 @@ Five tests of `input_handler_tests.blood` for moves sent to every container are 
 ## Known gaps
 
 - One shadow per node. A flyout should have two (a soft ambient one and the key shadow); only the key shadow is there.
-- A color emoji without a picture in `teams.ui_kit` is drawn by Segoe UI Emoji, not by a Noto font.
+- A color emoji without a picture in `teams.ui_kit` is drawn by the font of the system, not by a Noto font.
 - Touch: a finger scrolls (`Input.Pan`), but a long press is no right click.

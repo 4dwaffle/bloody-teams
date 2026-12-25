@@ -1,0 +1,125 @@
+/// Deterministic unit tests for `ui.inbox` (`TicketTable` and `Inbox.Memory`).
+namespace ui.inbox
+
+test "reserve, finish, duplicate, and partial FIFO drain" {
+    let t = TicketTable.new(2u32, 3u32)
+    assert t.capacity() == 3u32 && t.active_count() == 0u32 && t.pending_count() == 0u32
+    let .Some(ep) = t.open_endpoint() else { assert false; return }
+    assert t.is_endpoint_open(ep) && t.endpoint_count() == 1u32
+
+    let .Ok(t0) = t.reserve(ep) else { assert false; return }
+    let .Ok(t1) = t.reserve(ep) else { assert false; return }
+    let .Ok(t2) = t.reserve(ep) else { assert false; return }
+    assert t.reserve(ep) is .Err(ReserveError.Full)
+    assert t.active_count() == 3u32
+
+    assert t.finish(t1, Outcome.Ready { tag: 1u32, payload_id: 101u64 }) is FinishStatus.Accepted
+    assert t.finish(t1, Outcome.Failed { code: 9u32 }) is FinishStatus.Duplicate
+    assert t.finish(t0, Outcome.Failed { code: 7u32 }) is FinishStatus.Accepted
+    assert t.pending_count() == 2u32
+
+    let out: Vec<Completed> = []
+    assert t.drain(mut out, 1u32) == 1u32
+    assert out.len() == 1u64 && out[0].ticket == t1 && out[0].outcome is Outcome.Ready { tag: 1u32, payload_id: 101u64 }
+    assert t.active_count() == 2u32 && t.pending_count() == 1u32
+
+    // Stale ticket t1 after drain is rejected even before reuse.
+    assert t.finish(t1, Outcome.Cancelled) is FinishStatus.Stale
+    assert t.finish(Ticket.from_raw(0u64), Outcome.Cancelled) is FinishStatus.Stale
+    assert t.finish(Ticket.from_raw((1u64 << 32u64) | 99u64), Outcome.Cancelled) is FinishStatus.Stale
+
+    // Reusing freed slot bumps generation so old t1 remains stale.
+    let .Ok(t1_reused) = t.reserve(ep) else { assert false; return }
+    assert t1_reused != t1
+    assert t.finish(t1, Outcome.Cancelled) is FinishStatus.Stale
+    assert t.finish(Ticket.from_raw(t1_reused.raw()), Outcome.Ready { tag: 2u32, payload_id: 202u64 }) is FinishStatus.Accepted
+
+    assert t.drain(mut out, 0u32) == 0u32
+    assert t.drain(mut out, 10u32) == 2u32
+    assert out.len() == 3u64
+    assert out[1].ticket == t0 && out[1].outcome is Outcome.Failed { code: 7u32 }
+    assert out[2].ticket == t1_reused && out[2].outcome is Outcome.Ready { tag: 2u32, payload_id: 202u64 }
+    assert t.active_count() == 1u32 && t.pending_count() == 0u32
+    let _ = t2
+}
+
+test "cancel holds slot until producer finish quiesces and rejects double cancel" {
+    let t = TicketTable.new(1u32, 1u32)
+    let .Some(ep) = t.open_endpoint() else { assert false; return }
+    assert t.open_endpoint() is .None
+
+    let .Ok(tk) = t.reserve(ep) else { assert false; return }
+    assert t.cancel(tk)
+    assert !t.cancel(tk)
+    // Slot stays occupied until finish confirms producer quiescence.
+    assert t.active_count() == 1u32
+    assert t.reserve(ep) is .Err(ReserveError.Full)
+    assert t.finish(tk, Outcome.Ready { tag: 5u32, payload_id: 55u64 }) is FinishStatus.Cancelled
+    assert t.active_count() == 0u32 && t.pending_count() == 0u32
+
+    // Slot can now be reused with a fresh generation; old ticket stays stale.
+    let .Ok(tk2) = t.reserve(ep) else { assert false; return }
+    assert tk2 != tk
+    assert !t.cancel(tk)
+    assert t.finish(tk, Outcome.Cancelled) is FinishStatus.Stale
+    assert t.finish(tk2, Outcome.Ready { tag: 6u32, payload_id: 66u64 }) is FinishStatus.Accepted
+    assert !t.cancel(tk2)
+}
+
+test "close_endpoint flushes undrained completions into dropped, preserves sibling endpoints, and bumps gen" {
+    let t = TicketTable.new(2u32, 4u32)
+    let .Some(ep_a) = t.open_endpoint() else { assert false; return }
+    let .Some(ep_b) = t.open_endpoint() else { assert false; return }
+
+    let .Ok(a_done) = t.reserve(ep_a) else { assert false; return }
+    let .Ok(b_done) = t.reserve(ep_b) else { assert false; return }
+    let .Ok(a_live) = t.reserve(ep_a) else { assert false; return }
+    assert t.finish(a_done, Outcome.Ready { tag: 1u32, payload_id: 10u64 }) is FinishStatus.Accepted
+    assert t.finish(b_done, Outcome.Ready { tag: 2u32, payload_id: 20u64 }) is FinishStatus.Accepted
+
+    let dropped: Vec<Completed> = []
+    assert t.close_endpoint(ep_a, mut dropped) == 2u32
+    assert t.close_endpoint(ep_a, mut dropped) == 0u32
+    assert !t.is_endpoint_open(ep_a) && t.is_endpoint_open(ep_b)
+    assert t.reserve(ep_a) is .Err(ReserveError.StaleEndpoint)
+    assert dropped.len() == 1u64 && dropped[0].ticket == a_done && dropped[0].outcome is Outcome.Ready { tag: 1u32, payload_id: 10u64 }
+
+    // Late completion for a_live returns Cancelled and reclaims its slot.
+    assert t.finish(a_live, Outcome.Ready { tag: 3u32, payload_id: 30u64 }) is FinishStatus.Cancelled
+    // Drain sees only ep_b's completion (not a_done).
+    let out: Vec<Completed> = []
+    assert t.drain(mut out, 8u32) == 1u32
+    assert out.len() == 1u64 && out[0].endpoint == ep_b && out[0].ticket == b_done
+    assert t.active_count() == 0u32 && t.pending_count() == 0u32
+
+    // Reopening ep_a's slot produces a distinct generation.
+    let .Some(ep_a2) = t.open_endpoint() else { assert false; return }
+    assert ep_a2 != ep_a && ep_a2.raw() != ep_a.raw()
+    assert t.reserve(ep_a) is .Err(ReserveError.StaleEndpoint)
+    assert t.reserve(ep_a2) is .Ok(_)
+}
+
+test "next_gen skips zero on wraparound" {
+    assert next_gen(1u32) == 2u32
+    assert next_gen(0xFFFF_FFFEu32) == 0xFFFF_FFFFu32
+    assert next_gen(0xFFFF_FFFFu32) == 1u32
+}
+
+test "Inbox.Memory layer provides pure isolated service and reset" {
+    provide { Inbox.Memory } {
+        MemoryInboxCtrl.reset(2u32, 2u32)
+        assert MemoryInboxCtrl.capacity() == 2u32 && MemoryInboxCtrl.endpoint_count() == 0u32
+        let .Some(ep) = Inbox.open_endpoint() else { assert false; return }
+        assert Inbox.is_endpoint_open(ep)
+        let .Ok(tk) = Inbox.reserve(ep) else { assert false; return }
+        assert Inbox.active_count() == 1u32
+        assert Inbox.finish(tk, Outcome.Ready { tag: 9u32, payload_id: 900u64 }) is FinishStatus.Accepted
+        assert Inbox.pending_count() == 1u32
+        let out: Vec<Completed> = []
+        assert Inbox.drain(mut out, 4u32) == 1u32
+        assert out.len() == 1u64 && out[0].outcome is Outcome.Ready { tag: 9u32, payload_id: 900u64 }
+        let dropped: Vec<Completed> = []
+        assert Inbox.close_endpoint(ep, mut dropped) == 0u32
+        assert !Inbox.is_endpoint_open(ep) && dropped.len() == 0u64
+    }
+}

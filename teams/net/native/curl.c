@@ -938,9 +938,11 @@ static void set_common(Conn *c, uint32_t flags, const char *origin) {
 
 static void set_request(Conn *c, uint32_t flags, const char *method) {
     CURL *e = c->easy;
-    curl_easy_setopt(e, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_2TLS);
-    // Several requests share one connection instead of opening one each.
-    curl_easy_setopt(e, CURLOPT_PIPEWAIT, 1L);
+    bool secure = flags & 1;
+    curl_easy_setopt(e, CURLOPT_HTTP_VERSION, (long)(secure ? CURL_HTTP_VERSION_2TLS : CURL_HTTP_VERSION_1_1));
+    // Several requests share one connection of HTTP/2 instead of opening one each. Without TLS there is no HTTP/2, and the libcurl of
+    // macOS would still let them wait for the end of the first.
+    if (secure) curl_easy_setopt(e, CURLOPT_PIPEWAIT, 1L);
     curl_easy_setopt(e, CURLOPT_HTTPHEADER, c->lines);
     curl_easy_setopt(e, CURLOPT_PREREQFUNCTION, on_ready);
     curl_easy_setopt(e, CURLOPT_PREREQDATA, c);

@@ -288,7 +288,10 @@ static bool play_on(const playback_t *playback, const pcm_t *pcm, CFStringRef de
         started = AudioQueueEnqueueBuffer(queue, buffer, 0, NULL) == noErr;
     }
     started = started && AudioQueueStart(queue, NULL) == noErr;
-    while (started && !atomic_load(&playback->sound->stopped) && atomic_load(&player.queued) > 0) usleep(POLL_US);
+    // A device that sleeps, as behind a closed lid, takes no sound and says nothing. A sound that does not repeat ends by the clock then.
+    double seconds = (double)pcm->len / (pcm->format.mSampleRate * pcm->format.mBytesPerFrame) + 3.0;
+    uint64_t until = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (uint64_t)(seconds * 1e9);
+    while (started && !atomic_load(&playback->sound->stopped) && atomic_load(&player.queued) > 0 && (player.looped || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < until)) usleep(POLL_US);
     // The last buffer is given back when it was read, which is a moment before it was heard.
     if (started && !atomic_load(&playback->sound->stopped)) usleep(BUFFER_MS * 1000);
     AudioQueueDispose(queue, true);

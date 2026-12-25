@@ -75,15 +75,19 @@ typedef struct {
 } Watch;
 
 static void on_change(ConstFSEventStreamRef stream, void *context, size_t count, void *paths, const FSEventStreamEventFlags flags[], const FSEventStreamEventId ids[]) {
-    (void)stream, (void)flags, (void)ids;
+    (void)stream, (void)ids;
     Watch *w = context;
     bool ours = false;
     @autoreleasepool {
         // The stream tells about everything below a folder too.
-        for (NSString *path in (__bridge NSArray *)paths)
-            ours |= [(__bridge NSArray *)w->folders containsObject:path] || [(__bridge NSArray *)w->folders containsObject:path.stringByDeletingLastPathComponent];
+        NSArray<NSString *> *folders = (__bridge NSArray *)w->folders, *changed = (__bridge NSArray *)paths;
+        const FSEventStreamEventFlags gone = kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemRenamed;
+        for (size_t i = 0; i < count; i++) {
+            // That a folder was made may come late, after the watch over it began.
+            if ([folders containsObject:changed[i]]) ours |= (flags[i] & kFSEventStreamEventFlagItemCreated) == 0 || (flags[i] & gone) != 0;
+            else ours |= [folders containsObject:changed[i].stringByDeletingLastPathComponent];
+        }
     }
-    (void)count;
     if (!ours) return;
     pthread_mutex_lock(&w->lock);
     w->changed = true;

@@ -1,6 +1,12 @@
 // libmpv, loaded when the first video is opened. The app does not ship it: without it every call says so and the viewer
 // offers to open the video in another app. Constants are from mpv's client.h and render.h, which are a stable ABI.
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <dlfcn.h>
+#include <locale.h>
+#include "../../store/native/posix/win_sync.h"
+#endif
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -45,15 +51,26 @@ static struct {
     void (*render_free)(mpv_render_context *);
 } api;
 
-static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+#ifdef _WIN32
+typedef HMODULE library;
+// Not from the current folder.
+static library open_library(const char *name) { return LoadLibraryExA(name, NULL, LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS); }
+static void *symbol(library lib, const char *name) { return (void *)GetProcAddress(lib, name); }
+static void close_library(library lib) { FreeLibrary(lib); }
+#else
+typedef void *library;
+static library open_library(const char *name) { return dlopen(name, RTLD_NOW | RTLD_LOCAL); }
+static void *symbol(library lib, const char *name) { return dlsym(lib, name); }
+static void close_library(library lib) { dlclose(lib); }
+#endif
+
 static int loaded;
 
-static int load_from(const wchar_t *name) {
-    // Not from the current folder.
-    HMODULE lib = LoadLibraryExW(name, NULL, LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+static int load_from(const char *name) {
+    library lib = open_library(name);
     if (!lib) return 0;
-    unsigned long (*version)(void) = (unsigned long (*)(void))(void *)GetProcAddress(lib, "mpv_client_api_version");
-    if (!version || version() < MIN_API) { FreeLibrary(lib); return 0; }
+    unsigned long (*version)(void) = (unsigned long (*)(void))symbol(lib, "mpv_client_api_version");
+    if (!version || version() < MIN_API) { close_library(lib); return 0; }
     static const char *const names[] = {
         "mpv_create", "mpv_initialize", "mpv_terminate_destroy", "mpv_free", "mpv_set_option_string", "mpv_command",
         "mpv_set_property", "mpv_set_property_string", "mpv_get_property", "mpv_get_property_string", "mpv_observe_property",
@@ -62,33 +79,79 @@ static int load_from(const wchar_t *name) {
         "mpv_render_context_render", "mpv_render_context_report_swap", "mpv_render_context_free",
     };
     _Static_assert(sizeof api == sizeof names / sizeof names[0] * sizeof(void *), "one name per function");
-    FARPROC found[sizeof names / sizeof names[0]];
+    void *found[sizeof names / sizeof names[0]];
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
-        found[i] = GetProcAddress(lib, names[i]);
-        if (!found[i]) { FreeLibrary(lib); return 0; }
+        found[i] = symbol(lib, names[i]);
+        if (!found[i]) { close_library(lib); return 0; }
     }
     memcpy(&api, found, sizeof api);
     return 1;
 }
 
+#ifdef _WIN32
+static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
 static BOOL CALLBACK load_once(PINIT_ONCE o, void *p, void **c) {
     (void)o; (void)p; (void)c;
-    loaded = load_from(L"libmpv-2.dll") || load_from(L"mpv-2.dll");
+    loaded = load_from("libmpv-2.dll") || load_from("mpv-2.dll");
     return TRUE;
 }
+#else
+static pthread_once_t once = PTHREAD_ONCE_INIT;
+static void load_once(void) {
+#ifdef __APPLE__
+    // An app that the Finder starts does not look into the folders of Homebrew by itself.
+    static const char *const names[] = {"libmpv.2.dylib", "/opt/homebrew/lib/libmpv.2.dylib", "/usr/local/lib/libmpv.2.dylib"};
+#else
+    static const char *const names[] = {"libmpv.so.2"};
+#endif
+    for (size_t i = 0; i < sizeof names / sizeof names[0] && !loaded; i++) loaded = load_from(names[i]);
+}
+#endif
 
 // Slow the first time: call it from a job.
 uint32_t rt_viewers_mpv_available(void) {
+#ifdef _WIN32
     InitOnceExecuteOnce(&once, load_once, NULL, NULL);
+#else
+    pthread_once(&once, load_once);
+#endif
     return (uint32_t)loaded;
 }
+
+// Set once and taken by one waiter.
+#ifdef _WIN32
+typedef HANDLE event;
+static int event_open(event *e) { return (*e = CreateEventW(NULL, FALSE, FALSE, NULL)) != NULL; }
+static void event_set(event *e) { SetEvent(*e); }
+static void event_wait(event *e) { WaitForSingleObject(*e, INFINITE); }
+static void event_close(event *e) { CloseHandle(*e); }
+#else
+typedef struct { pthread_mutex_t lock; pthread_cond_t changed; int set; } event;
+static int event_open(event *e) { return pthread_mutex_init(&e->lock, NULL) == 0 && pthread_cond_init(&e->changed, NULL) == 0; }
+static void event_set(event *e) {
+    pthread_mutex_lock(&e->lock);
+    e->set = 1;
+    pthread_cond_signal(&e->changed);
+    pthread_mutex_unlock(&e->lock);
+}
+static void event_wait(event *e) {
+    pthread_mutex_lock(&e->lock);
+    while (!e->set) pthread_cond_wait(&e->changed, &e->lock);
+    e->set = 0;
+    pthread_mutex_unlock(&e->lock);
+}
+static void event_close(event *e) {
+    pthread_cond_destroy(&e->changed);
+    pthread_mutex_destroy(&e->lock);
+}
+#endif
 
 // What the window and the player share: the commands for the player and the event it sleeps on. Two holders; the last
 // one to let go frees it.
 typedef struct { int64_t kind; double value; } order;
 typedef struct {
     SRWLOCK lock;
-    HANDLE wake;
+    event wake;
     order *orders;
     size_t count, room;
     int holders;
@@ -99,9 +162,8 @@ uint64_t rt_viewers_mailbox_open(void) {
     mailbox *m = calloc(1, sizeof *m);
     if (!m) return 0;
     InitializeSRWLock(&m->lock);
-    m->wake = CreateEventW(NULL, FALSE, FALSE, NULL);
     m->holders = 2;
-    if (!m->wake) { free(m); return 0; }
+    if (!event_open(&m->wake)) { free(m); return 0; }
     return (uint64_t)(uintptr_t)m;
 }
 
@@ -112,7 +174,7 @@ void rt_viewers_mailbox_release(uint64_t box) {
     int left = --m->holders;
     ReleaseSRWLockExclusive(&m->lock);
     if (left) return;
-    CloseHandle(m->wake);
+    event_close(&m->wake);
     free(m->orders);
     free(m);
 }
@@ -128,7 +190,7 @@ void rt_viewers_mailbox_post(uint64_t box, int64_t kind, double value) {
     }
     if (m->count < m->room) m->orders[m->count++] = (order){kind, value};
     ReleaseSRWLockExclusive(&m->lock);
-    SetEvent(m->wake);
+    event_set(&m->wake);
 }
 
 // The next order, 0 when there is none. `value` gets its number.
@@ -149,17 +211,17 @@ int64_t rt_viewers_mailbox_take(uint64_t box, double *value, size_t value_len) {
 // Sleeps until an order, an event of libmpv or a new frame is there.
 void rt_viewers_mailbox_wait(uint64_t box) {
     mailbox *m = (mailbox *)(uintptr_t)box;
-    if (m) WaitForSingleObject(m->wake, INFINITE);
+    if (m) event_wait(&m->wake);
 }
 
 typedef struct { mpv_handle *mpv; mpv_render_context *render; mailbox *box; } player;
 
-static void on_event(void *data) { SetEvent(((mailbox *)data)->wake); }
+static void on_event(void *data) { event_set(&((mailbox *)data)->wake); }
 
 static void on_frame(void *data) {
     mailbox *m = data;
     atomic_store(&m->frame_due, 1);
-    SetEvent(m->wake);
+    event_set(&m->wake);
 }
 
 uint64_t rt_viewers_mpv_create(uint64_t box) {
@@ -167,6 +229,10 @@ uint64_t rt_viewers_mpv_create(uint64_t box) {
     player *p = calloc(1, sizeof *p);
     if (!p) return 0;
     p->box = (mailbox *)(uintptr_t)box;
+#ifndef _WIN32
+    // libmpv refuses to run when a library such as GTK has set how numbers are written.
+    setlocale(LC_NUMERIC, "C");
+#endif
     p->mpv = api.create();
     if (!p->mpv) { free(p); return 0; }
     return (uint64_t)(uintptr_t)p;
@@ -330,7 +396,11 @@ int32_t rt_viewers_mpv_render(uint64_t player_, uint32_t width, uint32_t height,
     size_t stride = (size_t)width * 4, bytes = stride * height;
     if (!p->render || !bytes || out_len < bytes) return -4;
     // libmpv wants the buffer aligned.
+#ifdef _WIN32
     uint8_t *frame = _aligned_malloc(bytes, 64);
+#else
+    uint8_t *frame = aligned_alloc(64, (bytes + 63) / 64 * 64);
+#endif
     if (!frame) return -2;
     int size[2] = {(int)width, (int)height};
     mpv_render_param params[] = {{17, size}, {18, "bgra"}, {19, &stride}, {20, frame}, {0, NULL}};
@@ -344,6 +414,10 @@ int32_t rt_viewers_mpv_render(uint64_t player_, uint32_t width, uint32_t height,
             out[i + 3] = 255;
         }
     }
+#ifdef _WIN32
     _aligned_free(frame);
+#else
+    free(frame);
+#endif
     return code;
 }

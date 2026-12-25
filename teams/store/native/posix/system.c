@@ -96,7 +96,8 @@ int32_t rt_store_touch(const uint8_t *path, size_t len, int64_t ns) {
 // ---- Credentials ----
 
 #define MAX_NAME 512
-#define MAX_SECRET 65536
+// The limit of Windows, 2560 bytes of UTF-16, so that what is stored here can be stored there.
+#define MAX_UNITS 1280
 
 // The credentials of a test program: in memory, never in the store of the user.
 typedef struct TestCredential {
@@ -126,6 +127,12 @@ static bool to_name(const uint8_t *text, size_t len, char out[MAX_NAME]) {
     return true;
 }
 
+static bool fits_limit(const uint8_t *text, size_t len) {
+    size_t units = 0;
+    for (size_t i = 0; i < len; i++) units += (text[i] & 0xC0) != 0x80 ? text[i] >= 0xF0 ? 2 : 1 : 0;
+    return units <= MAX_UNITS;
+}
+
 int32_t rt_store_cred_delete(const uint8_t *target, size_t target_len) {
     char name[MAX_NAME];
     if (!to_name(target, target_len, name)) return RT_CRED_FAILED;
@@ -142,7 +149,7 @@ int32_t rt_store_cred_delete(const uint8_t *target, size_t target_len) {
 
 int32_t rt_store_cred_set(const uint8_t *target, size_t target_len, const uint8_t *user, size_t user_len, const uint8_t *secret, size_t secret_len) {
     char name[MAX_NAME], who[MAX_NAME];
-    if (target_len == 0 || secret_len > MAX_SECRET || !to_name(target, target_len, name) || !to_name(user, user_len, who)) return RT_CRED_FAILED;
+    if (target_len == 0 || !fits_limit(secret, secret_len) || !to_name(target, target_len, name) || !to_name(user, user_len, who)) return RT_CRED_FAILED;
     if (!*rt_store_test_folder()) return rt_store_system_cred_set(name, who, secret, secret_len);
     TestCredential *added = calloc(1, sizeof *added + secret_len);
     if (added) added->target = strdup(name);

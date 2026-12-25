@@ -582,6 +582,47 @@ void blood_ui_desktop_result_free(uint64_t token) {
 
 /* ---- File dialogs ---- */
 
+/* The topmost window of the program that has no dialog yet (bloody-teams patch). */
+static NSWindow *desktop_owner_window(void) {
+    for (NSWindow *w in NSApp.orderedWindows) {
+        if (w.isVisible && !w.isMiniaturized && w.canBecomeMainWindow && w.attachedSheet == nil) return w;
+    }
+    return nil;
+}
+
+/* Shows the panel `make` gives and hands its answer to `finish`, both on the main thread. A worker waits here while the
+ * main thread goes on drawing: the panel is a sheet of the topmost window, which takes no input until the answer. */
+static void desktop_ask(NSSavePanel *(^make)(void), void (^finish)(NSSavePanel *panel, NSModalResponse resp)) {
+    if ([NSThread isMainThread]) {
+        NSSavePanel *panel = make();
+        if (panel != nil) finish(panel, [panel runModal]);
+        return;
+    }
+    dispatch_semaphore_t answered = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            NSSavePanel *panel = make();
+            if (panel == nil) {
+                dispatch_semaphore_signal(answered);
+                return;
+            }
+            void (^end)(NSModalResponse) = ^(NSModalResponse resp) {
+                finish(panel, resp);
+                dispatch_semaphore_signal(answered);
+            };
+            NSWindow *owner = desktop_owner_window();
+            if (owner != nil) {
+                /* A sheet has no title bar. */
+                if (panel.title.length > 0) panel.message = panel.title;
+                [panel beginSheetModalForWindow:owner completionHandler:end];
+            } else {
+                [panel beginWithCompletionHandler:end];
+            }
+        }
+    });
+    dispatch_semaphore_wait(answered, DISPATCH_TIME_FOREVER);
+}
+
 int32_t blood_ui_desktop_open_files(
     const uint8_t *title_ptr, uint64_t title_len,
     const uint8_t *prompt_ptr, uint64_t prompt_len,
@@ -614,38 +655,37 @@ int32_t blood_ui_desktop_open_files(
         /* Guard before allocating the block or synchronizing with the main queue so headless
          * callers fail fast and never deadlock waiting on an unpumped main queue. */
         if (NSApp == nil) return BLOOD_DESKTOP_ERR_NO_APP;
-        BOOL is_main = [NSThread isMainThread];
 
         __block int32_t status = BLOOD_DESKTOP_ERR_FAILED;
         __block uint64_t tok = 0;
         __block uint64_t total_len = 0;
-        dispatch_block_t blk = ^{
+        desktop_ask(^NSSavePanel *{
+            if (NSApp == nil) {
+                status = BLOOD_DESKTOP_ERR_NO_APP;
+                return nil;
+            }
+            NSOpenPanel *panel = [NSOpenPanel openPanel];
+            if (panel == nil) {
+                status = BLOOD_DESKTOP_ERR_FAILED;
+                return nil;
+            }
+            panel.canChooseFiles = (flags & BLOOD_DESKTOP_OPEN_FILES) != 0u ? YES : NO;
+            panel.canChooseDirectories = (flags & BLOOD_DESKTOP_OPEN_DIRS) != 0u ? YES : NO;
+            panel.allowsMultipleSelection = (flags & BLOOD_DESKTOP_OPEN_MULTI) != 0u ? YES : NO;
+            panel.resolvesAliases = YES;
+            if (title != nil) panel.title = title;
+            if (prompt != nil) panel.prompt = prompt;
+            if (dir != nil) panel.directoryURL = [NSURL fileURLWithPath:dir isDirectory:YES];
+            if (types != nil && types.count > 0) panel.allowedContentTypes = types;
+            return panel;
+        }, ^(NSSavePanel *panel, NSModalResponse resp) {
             @autoreleasepool {
-                if (NSApp == nil) {
-                    status = BLOOD_DESKTOP_ERR_NO_APP;
-                    return;
-                }
-                NSOpenPanel *panel = [NSOpenPanel openPanel];
-                if (panel == nil) {
-                    status = BLOOD_DESKTOP_ERR_FAILED;
-                    return;
-                }
-                panel.canChooseFiles = (flags & BLOOD_DESKTOP_OPEN_FILES) != 0u ? YES : NO;
-                panel.canChooseDirectories = (flags & BLOOD_DESKTOP_OPEN_DIRS) != 0u ? YES : NO;
-                panel.allowsMultipleSelection = (flags & BLOOD_DESKTOP_OPEN_MULTI) != 0u ? YES : NO;
-                panel.resolvesAliases = YES;
-                if (title != nil) panel.title = title;
-                if (prompt != nil) panel.prompt = prompt;
-                if (dir != nil) panel.directoryURL = [NSURL fileURLWithPath:dir isDirectory:YES];
-                if (types != nil && types.count > 0) panel.allowedContentTypes = types;
-
-                NSModalResponse resp = [panel runModal];
                 if (resp != NSModalResponseOK) {
                     status = BLOOD_DESKTOP_CANCELLED;
                     return;
                 }
                 NSMutableData *encoded = [NSMutableData data];
-                for (NSURL *u in panel.URLs) {
+                for (NSURL *u in ((NSOpenPanel *)panel).URLs) {
                     if (!desktop_append_file_url_path(encoded, u)) {
                         status = BLOOD_DESKTOP_ERR_FAILED;
                         return;
@@ -657,12 +697,7 @@ int32_t blood_ui_desktop_open_files(
                 }
                 status = BLOOD_DESKTOP_OK;
             }
-        };
-        if (is_main) {
-            blk();
-        } else {
-            dispatch_sync(dispatch_get_main_queue(), blk);
-        }
+        });
         *out_token = tok;
         *out_len = total_len;
         return status;
@@ -697,30 +732,29 @@ int32_t blood_ui_desktop_save_file(
         /* Guard before allocating the block or synchronizing with the main queue so headless
          * callers fail fast and never deadlock waiting on an unpumped main queue. */
         if (NSApp == nil) return BLOOD_DESKTOP_ERR_NO_APP;
-        BOOL is_main = [NSThread isMainThread];
 
         __block int32_t status = BLOOD_DESKTOP_ERR_FAILED;
         __block uint64_t tok = 0;
         __block uint64_t total_len = 0;
-        dispatch_block_t blk = ^{
+        desktop_ask(^NSSavePanel *{
+            if (NSApp == nil) {
+                status = BLOOD_DESKTOP_ERR_NO_APP;
+                return nil;
+            }
+            NSSavePanel *panel = [NSSavePanel savePanel];
+            if (panel == nil) {
+                status = BLOOD_DESKTOP_ERR_FAILED;
+                return nil;
+            }
+            panel.canCreateDirectories = YES;
+            if (title != nil) panel.title = title;
+            if (prompt != nil) panel.prompt = prompt;
+            if (dir != nil) panel.directoryURL = [NSURL fileURLWithPath:dir isDirectory:YES];
+            if (defaultName != nil) panel.nameFieldStringValue = defaultName;
+            if (types != nil && types.count > 0) panel.allowedContentTypes = types;
+            return panel;
+        }, ^(NSSavePanel *panel, NSModalResponse resp) {
             @autoreleasepool {
-                if (NSApp == nil) {
-                    status = BLOOD_DESKTOP_ERR_NO_APP;
-                    return;
-                }
-                NSSavePanel *panel = [NSSavePanel savePanel];
-                if (panel == nil) {
-                    status = BLOOD_DESKTOP_ERR_FAILED;
-                    return;
-                }
-                panel.canCreateDirectories = YES;
-                if (title != nil) panel.title = title;
-                if (prompt != nil) panel.prompt = prompt;
-                if (dir != nil) panel.directoryURL = [NSURL fileURLWithPath:dir isDirectory:YES];
-                if (defaultName != nil) panel.nameFieldStringValue = defaultName;
-                if (types != nil && types.count > 0) panel.allowedContentTypes = types;
-
-                NSModalResponse resp = [panel runModal];
                 if (resp != NSModalResponseOK) {
                     status = BLOOD_DESKTOP_CANCELLED;
                     return;
@@ -746,12 +780,7 @@ int32_t blood_ui_desktop_save_file(
                 }
                 status = BLOOD_DESKTOP_OK;
             }
-        };
-        if (is_main) {
-            blk();
-        } else {
-            dispatch_sync(dispatch_get_main_queue(), blk);
-        }
+        });
         *out_token = tok;
         *out_len = total_len;
         return status;

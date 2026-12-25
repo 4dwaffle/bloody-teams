@@ -1,0 +1,190 @@
+/// The format and the sizes of a picture from its headers, before anything is decoded or allocated.
+namespace teams.image
+
+@derive(Copy, Eq, Show)
+pub enum Format { Png, Jpeg, Gif, Webp, Bmp }
+
+pub fn Format.mime(f: Format) -> str {
+    match f {
+        .Png => "image/png",
+        .Jpeg => "image/jpeg",
+        .Gif => "image/gif",
+        .Webp => "image/webp",
+        .Bmp => "image/bmp",
+    }
+}
+
+fn has(bytes: [u8], at: u64, text: [u8]) -> bool {
+    if bytes.len < at + text.len { return false }
+    for i in 0..text.len {
+        if bytes[at + i] != text[i] { return false }
+    }
+    true
+}
+
+/// The format by the first bytes. The name of a file says nothing: a JPEG saved as `.png` is common.
+pub fn guess_format(bytes: [u8]) -> Option<Format> {
+    if bytes.len >= 4 && bytes[0] == 0x89 && has(bytes, 1, "PNG") { return .Some(.Png) }
+    if bytes.len >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff { return .Some(.Jpeg) }
+    if has(bytes, 0, "GIF8") { return .Some(.Gif) }
+    if has(bytes, 0, "RIFF") && has(bytes, 8, "WEBP") { return .Some(.Webp) }
+    if has(bytes, 0, "BM") { return .Some(.Bmp) }
+    .None
+}
+
+/// The number in `count` bytes from `at`, or 0 past the end. The callers refuse a size of 0.
+fn big(bytes: [u8], at: u64, count: u64) -> u32 {
+    if bytes.len < at + count { return 0 }
+    let out = 0u32
+    for i in 0..count { out = (out << 8) | bytes[at + i].to_u32() }
+    out
+}
+
+fn little(bytes: [u8], at: u64, count: u64) -> u32 {
+    if bytes.len < at + count { return 0 }
+    let out = 0u32
+    for i in 0..count { out = (out << 8) | bytes[at + count - 1 - i].to_u32() }
+    out
+}
+
+fn sized(width: u32, height: u32) -> Option<(u32, u32)> { if width == 0 || height == 0 { .None } else { .Some((width, height)) } }
+
+/// Width and height by the header; for a GIF those of the whole canvas.
+pub fn dimensions(bytes: [u8]) -> Option<(u32, u32)> {
+    let format = guess_format(bytes)?
+    match format {
+        .Png => if has(bytes, 12, "IHDR") { sized(big(bytes, 16, 4), big(bytes, 20, 4)) } else { .None },
+        .Gif => sized(little(bytes, 6, 2), little(bytes, 8, 2)),
+        .Jpeg => jpeg_dimensions(bytes),
+        .Webp => webp_dimensions(bytes),
+        .Bmp => bmp_dimensions(bytes),
+    }
+}
+
+/// Walks the segments to the frame header.
+fn jpeg_dimensions(bytes: [u8]) -> Option<(u32, u32)> {
+    let at = 2u64
+    while at + 4 <= bytes.len {
+        if bytes[at] != 0xff { return .None }
+        let marker = bytes[at + 1]
+        if marker == 0xff {
+            // Fill byte.
+            at += 1
+            continue
+        }
+        if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) {
+            at += 2
+            continue
+        }
+        // The picture data or the end came before a frame header.
+        if marker == 0xda || marker == 0xd9 { return .None }
+        let is_frame = marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc
+        if is_frame { return sized(big(bytes, at + 7, 2), big(bytes, at + 5, 2)) }
+        let len = big(bytes, at + 2, 2)
+        if len < 2 { return .None }
+        at += 2 + len.to_u64()
+    }
+    .None
+}
+
+fn webp_dimensions(bytes: [u8]) -> Option<(u32, u32)> {
+    if has(bytes, 12, "VP8X") {
+        return if bytes.len >= 30 { .Some((little(bytes, 24, 3) + 1, little(bytes, 27, 3) + 1)) } else { .None }
+    }
+    if has(bytes, 12, "VP8L") {
+        if bytes.len < 25 || bytes[20] != 0x2f { return .None }
+        let bits = little(bytes, 21, 4)
+        return .Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1))
+    }
+    if has(bytes, 12, "VP8 ") {
+        if bytes.len < 30 || bytes[23] != 0x9d || bytes[24] != 0x01 || bytes[25] != 0x2a { return .None }
+        return sized(little(bytes, 26, 2) & 0x3fff, little(bytes, 28, 2) & 0x3fff)
+    }
+    .None
+}
+
+fn bmp_dimensions(bytes: [u8]) -> Option<(u32, u32)> {
+    let header = little(bytes, 14, 4)
+    if header == 12 { return sized(little(bytes, 18, 2), little(bytes, 20, 2)) }
+    if header < 40 || bytes.len < 26 { return .None }
+    let width = little(bytes, 18, 4)
+    let height = little(bytes, 22, 4)
+    // A negative height is a picture stored from the top.
+    let rows = if height > 0x7fff_ffff { (0xffff_ffff - height).to_u64() + 1 } else { height.to_u64() }
+    if width > 0x7fff_ffff || rows > 0x7fff_ffff { return .None }
+    sized(width, rows.to_u32())
+}
+
+/// What a GIF does with a frame before it draws the next one.
+@derive(Copy, Eq, Show)
+enum Disposal { Keep, Background, Previous }
+
+/// One frame as the file describes it.
+@derive(Copy, Eq, Show)
+struct GifFrame { left: u32, top: u32, width: u32, height: u32, delay_ms: u32, disposal: Disposal }
+
+struct GifHeader {
+    width: u32,
+    height: u32,
+    frames: Vec<GifFrame> = [],
+    /// How often it plays; 0 is for ever, and none says once.
+    loop_count: Option<u32> = .None,
+    /// The file ends as it should.
+    complete: bool = false,
+}
+
+/// The end of the data blocks that start at `at`, or none when the file ends before.
+fn after_blocks(bytes: [u8], start: u64) -> Option<u64> {
+    let at = start
+    while at < bytes.len {
+        let len = bytes[at].to_u64()
+        at += 1 + len
+        if len == 0 { return .Some(at) }
+    }
+    .None
+}
+
+/// Walks the blocks of a GIF. Stops after `max_frames` frames, and at the first block that is broken.
+fn gif_header(bytes: [u8], max_frames: u64) -> Option<GifHeader> {
+    let (width, height) = dimensions(bytes)?
+    if bytes.len < 13 { return .None }
+    let out = GifHeader { width, height }
+    let at = 13 + color_table(bytes[10])
+    let delay_ms = 0u32
+    let disposal = Disposal.Keep
+    while at < bytes.len {
+        let kind = bytes[at]
+        if kind == 0x3b {
+            out.complete = true
+            break
+        }
+        if kind == 0x21 {
+            if at + 2 >= bytes.len { break }
+            if bytes[at + 1] == 0xf9 && at + 7 < bytes.len && bytes[at + 2] == 4 {
+                delay_ms = little(bytes, at + 4, 2) * 10
+                let method = (bytes[at + 3] >> 2) & 7
+                disposal = if method == 2 { .Background } else if method == 3 { .Previous } else { .Keep }
+            } else if bytes[at + 1] == 0xff && has(bytes, at + 3, "NETSCAPE2.0") && at + 18 < bytes.len && bytes[at + 14] == 3 && bytes[at + 15] == 1 {
+                out.loop_count = .Some(little(bytes, at + 16, 2))
+            }
+            at = after_blocks(bytes, at + 2) ?? break
+            continue
+        }
+        if kind != 0x2c || at + 10 >= bytes.len { break }
+        let frame = GifFrame {
+            left: little(bytes, at + 1, 2), top: little(bytes, at + 3, 2), width: little(bytes, at + 5, 2), height: little(bytes, at + 7, 2),
+            delay_ms, disposal,
+        }
+        if frame.width == 0 || frame.height == 0 || out.frames.len() >= max_frames { break }
+        // The frame counts even when its data ends early: the decoder says whether it can be used.
+        out.frames.push(frame)
+        delay_ms = 0
+        disposal = .Keep
+        // The code size stands before the data blocks.
+        at = after_blocks(bytes, at + 10 + color_table(bytes[at + 9]) + 1) ?? break
+    }
+    .Some(out)
+}
+
+/// The bytes of the color table the flags announce.
+fn color_table(flags: u8) -> u64 { if (flags & 0x80) == 0 { 0 } else { 3 * (2u64 << (flags & 7).to_u64()) } }

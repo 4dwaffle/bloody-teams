@@ -1,0 +1,313 @@
+namespace teams.calling
+
+/// Answers every request with one status and body, and keeps nothing.
+layer SessionWire.Answers(status: u32, body: str): SessionWire {
+    fn batch(lane: SessionLane, request: SessionRequest, scope: SessionScope, trace: Option<str>) -> ApiResponse fails { WireError } {
+        if status == 1 { fail .WriteInterrupted("connection lost") }
+        if status == 2 { fail .Other("websocket connect failed") }
+        ApiResponse { status, body: jp(body) }
+    }
+    fn run_with_token(scope: SessionScope, script: str, arguments: std.json.Value) -> std.json.Value fails { WireError } { jp(body) }
+}
+
+priv fn test_from() -> Participant { Participant { mri: "8:orgid:00000000-0000-0000-0000-000000000001", display_name: "Test", endpoint_id: "e", participant_id: "p", language_id: "en-gb" } }
+
+priv fn invite(target: InviteTarget, modalities: Vec<str>, direct: bool) -> std.json.Value needs { std.sys.Random } {
+    epconv_body(Invitation { from: test_from(), offer_sdp: "v=0\r\n", media_leg_id: "AB", callbacks: test_callbacks(), target: target.clone(), modalities: modalities.clone(), direct })
+}
+
+priv fn people(names: Vec<str>, thread_id: str) -> InviteTarget {
+    .People { callees: [Callee { mri: "8:orgid:$name", display_name: name.clone() } for name in names], thread_id: thread_id.clone() }
+}
+
+
+test "interrupted meeting offers wait for a callback but rejections do not" {
+    for status in [0u32, 408, 502, 504] { assert delivery_uncertain(status) }
+    for status in [200u32, 400, 403, 409] { assert !delivery_uncertain(status) }
+    // 1 is a connection lost after the request, 2 one lost before it.
+    for case in [(1u32, true), (2u32, false), (504u32, true), (201u32, true), (409u32, false)] {
+        provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, Timeline.Live(0), SessionWire.Answers(case.0, "null") } {
+            let signaling = Signaling.new(TenantRouting.default())
+            assert (try signaling.post_meeting_offer("https://teams.microsoft.com/x", jo([]))).is_ok() == case.1
+        }
+    }
+}
+
+test "only an untraced success writes a plain status line" {
+    assert holds(success_line(201, false), "HTTP 201")
+    assert success_line(201, true) == .None
+}
+
+test "raising publishes a raise hands state and lowering names the state" {
+    let raised = raise_hand_body(jp(r#"{"id": "8:orgid:me"}"#), 4)
+    assert json_text(raised, "publishedState/stateType") == "raiseHands" && json_text(raised, "publishedState/level") == "user"
+    assert json_i64(raised, "publishedState/sequenceNumber") == .Some(4)
+    let lowered = remove_states_body(jp(r#"{"id": "8:orgid:me"}"#), 5, ["s-1"])
+    assert json_text(lowered, "scope") == "specified" && json_text(lowered, "stateIds/0") == "s-1"
+    let all = remove_all_hands_body(jp(r#"{"id": "8:orgid:me"}"#), 6)
+    assert json_text(all, "scope") == "all" && json_text(all, "stateType") == "raiseHands"
+}
+
+test "a raised hand reads state id and rank from the publish response" {
+    assert hand_receipt_from(jp(r#"{"publishStateResponse": {"stateId": "s-9", "typeRank": 3}}"#)) == HandReceipt { state_id: .Some("s-9"), rank: 3 }
+    assert hand_receipt_from(jo([])) == HandReceipt { state_id: .None, rank: 0xffff_ffff_ffff_ffff }
+}
+
+test "the meeting chat thread comes from the group chat modality" {
+    assert holds(chat_thread_id(jp(r#"{"activeModalities": {"groupChat": {"threadId": "19:meeting_abc@thread.v2"}}}"#)), "19:meeting_abc@thread.v2")
+    assert chat_thread_id(jp(r#"{"activeModalities": {}}"#)) == .None
+}
+
+test "only teams hosts get the bearer" {
+    assert (try ensure_teams_url("https://api.flightproxy.teams.microsoft.com/api/v2/ep/conv-x/conv/1/leave?i=1")).is_ok()
+    assert (try ensure_teams_url(EPCONV_URL)).is_ok()
+    assert (try ensure_teams_url("https://api-amer.flightproxy.teams.microsoft.com/api/v2/epconv")).is_ok()
+    assert trusted_epconv_url("https://api-amer.flightproxy.teams.microsoft.com/api/v2/epconv/") == "https://api-amer.flightproxy.teams.microsoft.com/api/v2/epconv"
+    assert trusted_epconv_url("https://evil.example/api/v2/epconv") == EPCONV_URL
+    assert (try ensure_teams_url("https://teams.microsoft.com/trap/tokens")).is_ok()
+    assert (try ensure_teams_url("https://conv-euno-06-prod-aks.conv.skype.com/conv/1")).is_err()
+    assert (try ensure_teams_url("https://evil.example/?x=.teams.microsoft.com")).is_err()
+    assert (try ensure_teams_url("http://api.flightproxy.teams.microsoft.com/x")).is_err()
+    for bypass in ["https://evil.example\\.teams.microsoft.com/x", "https://evil.example#.teams.microsoft.com/x", "https://a.teams.microsoft.com:x@evil.example/"] {
+        assert (try ensure_teams_url(bypass)).is_err()
+        assert (try routed_url(bypass)).is_err()
+    }
+}
+
+test "backend links go through flightproxy" {
+    assert routed_url("https://cc-euno-06-prod-aks.cc.skype.com/cc/v1/active/1/attach?i=2")? == "https://api.flightproxy.teams.microsoft.com/api/v2/ep/cc-euno-06-prod-aks.cc.skype.com/cc/v1/active/1/attach?i=2"
+    assert routed_url("https://api.flightproxy.teams.microsoft.com/api/v2/ep/x/y")? == "https://api.flightproxy.teams.microsoft.com/api/v2/ep/x/y"
+    assert routed_url("https://CC.skype.com/x")? == "$FLIGHTPROXY_EP/cc.skype.com/x"
+    for refused in ["https://evil.skype.com.example/x", "https://cc.skype.com:x@evil.example/x", "https://evil.example\\.cc.skype.com/x", "https://user@cc.skype.com/x", "http://cc.skype.com/x", "https://.skype.com/x"] {
+        assert (try routed_url(refused)).is_err()
+    }
+}
+
+test "signaling failure detail keeps status and a short body" {
+    let detail = signaling_failure_detail(400, std.text.repeat("x", 300))
+    assert detail.starts_with("HTTP 400 ")
+    assert detail.len() == "HTTP 400 ".len() + FAILURE_BODY_CHARS
+}
+
+test "echo bot add body carries the group chat thread" {
+    provide { std.sys.Random.Fixed } {
+        let body = echo_bot_add_body(test_from(), .Some("19:me_bot@unq.gbl.spaces"), test_callbacks())
+        assert at_is(body, "groupChat", r#"{"threadId": "19:me_bot@unq.gbl.spaces", "messageId": null}"#)
+        assert json_text(body, "participants/to/0/id") == ECHO_BOT_MRI
+        assert at_is(echo_bot_add_body(test_from(), .None, test_callbacks()), "groupChat", "null")
+    }
+}
+
+test "echo body matches the captured test call shape" {
+    provide { std.sys.Random.Fixed } {
+        let body = invite(.Echo, ["Audio"], true)
+        assert json_text(body, "conversationRequest/scenario") == "UserInitiatedTestCall"
+        assert at_is(body, "participants/to", "[]") && at_is(body, "groupChat", "null")
+        assert at_is(body, "callInvitation/callModalities", r#"["Audio"]"#)
+        assert json_text(body, "callInvitation/mediaContent/contentType") == SDP_CONTENT_TYPE
+        assert json_text(body, "callInvitation/links/acceptance").ends_with("/call/acceptance/")
+        assert json_members(body, "conversationRequest/links").len() == 11
+    }
+}
+
+test "one to one body names the callee without a chat thread" {
+    provide { std.sys.Random.Fixed } {
+        let body = invite(people(["b"], "19:a_b@unq.gbl.spaces"), ["Audio"], true)
+        assert at_is(body, "participants/to", r#"[{"id": "8:orgid:b", "displayName": "b"}]"#)
+        assert at_is(body, "groupChat", "null")
+        assert json_text(body, "callInvitation/mediaContent/requiredFeatures") == "nonByPass"
+        assert json_at(body, "callInvitation/mediaContent/mediaDescriptions").is_none()
+        assert json_at(body, "conversationRequest/scenario").is_none()
+        assert at_is(body, "meetingInfo", "null") && at_is(body, "callInvitation/callModalities", r#"["Audio"]"#)
+    }
+}
+
+test "a one to one call that may not go direct keeps the chat thread" {
+    provide { std.sys.Random.Fixed } {
+        let body = invite(people(["b"], "19:a_b@unq.gbl.spaces"), ["Audio"], false)
+        assert json_text(body, "groupChat/threadId") == "19:a_b@unq.gbl.spaces"
+        assert json_object(body, "callInvitation/mediaContent/mediaDescriptions").is_some()
+    }
+}
+
+test "group body invites every callee on the group thread" {
+    provide { std.sys.Random.Fixed } {
+        let body = invite(people(["b", "c", "d"], "19:group@thread.v2"), ["Audio"], true)
+        assert json_items(body, "participants/to").len() == 3 && json_text(body, "participants/to/2/id") == "8:orgid:d"
+        assert at_is(body, "groupChat", r#"{"threadId": "19:group@thread.v2", "messageId": null}"#)
+        assert json_at(body, "callInvitation/mediaContent/requiredFeatures").is_none()
+        assert json_object(body, "callInvitation/mediaContent/mediaDescriptions").is_some()
+    }
+}
+
+priv fn test_meeting(data: Option<std.json.Value>) -> MeetingTarget {
+    MeetingTarget { thread_id: "19:meeting_x@thread.v2", message_id: .None, tenant_id: "tenant", organizer_id: "organizer", meeting_data: data.clone() }
+}
+
+test "meeting join body carries thread and meeting info" {
+    provide { std.sys.Random.Fixed } {
+        let body = invite(.Meeting(test_meeting(.Some(jp(r#"{"meetingCode": "123"}"#)))), ["Audio"], true)
+        assert at_is(body, "groupChat", r#"{"threadId": "19:meeting_x@thread.v2", "messageId": "0"}"#)
+        assert at_is(body, "meetingInfo", r#"{"tenantId": "tenant", "organizerId": "organizer"}"#)
+        assert json_text(body, "meetingData/meetingCode") == "123"
+        assert at_is(body, "participants/to", "[]")
+        assert json_at(body, "conversationRequest/scenario").is_none()
+        assert json_at(body, "endpointState/endpointProperties/preheatProperties").is_none()
+    }
+}
+
+test "reconnect readdresses roster call and media callbacks on the same route" {
+    provide { std.sys.Random.Fixed } {
+        let new = CallbackLinks.new("https://example.test/new", test_callbacks().call_id())
+        let conversation = notification_links_body(test_from(), new)
+        let call = call_links_body(new)
+        for path in ["roster/rosterUpdate", "links/conversationEnd"] { assert json_text(conversation, path).starts_with("https://example.test/new/callAgent/call-1/") }
+        for path in ["links/mediaRenegotiation", "links/end", "clientContentForMediaController/controlVideoStreaming", "clientContentForMediaController/csrcInfo"] {
+            assert json_text(call, "callParticipantUpdate/$path").starts_with("https://example.test/new/callAgent/call-1/")
+        }
+        assert json_eq(json_object(conversation, "participants/from") ?? jnull(), test_from().wire())
+    }
+}
+
+test "meeting subscribe is roster only" {
+    provide { std.sys.Random.Fixed } {
+        let body = subscribe_body(test_from(), test_callbacks(), test_meeting(.None))
+        assert body.get_view("callInvitation").is_none() && json_at(body, "participants/to").is_none()
+        assert json_members(body, "conversationRequest/links").len() == 6
+        assert json_text(body, "groupChat/messageId") == "0" && json_text(body, "meetingInfo/organizerId") == "organizer"
+    }
+}
+
+test "leave bodies differ by reason" {
+    assert json_i64(leave_body(test_from(), .Hangup), "callTransactionEnd/code") == .Some(0)
+    let cancel = leave_body(test_from(), .Cancel)
+    assert json_i64(cancel, "callTransactionEnd/code") == .Some(487)
+    assert json_text(cancel, "callTransactionEnd/phrase") == "CallEndReasonLocalUserInitiated"
+    assert json_text(cancel, "conversationTransactionEnd/phrase") == "ConversationEndNoModalityConnected"
+    assert json_text(end_for_all_body(test_from()), "conversationTransactionEnd/phrase") == "ConversationEndForAllInitiated"
+}
+
+test "decline uses 603" { assert json_i64(decline_body(), "callEnd/code") == .Some(603) && at_is(decline_body(), "callEnd/resultCategories", r#"["Success"]"#) }
+
+test "hangup call leg uses success end" { assert json_i64(hangup_call_leg_body(), "callEnd/code") == .Some(0) && json_text(hangup_call_leg_body(), "callEnd/phrase") == "CallEndReasonLocalUserInitiated" }
+
+test "attach asks for media and joins the conversation" {
+    provide { std.sys.Random.Fixed } {
+        let body = attach_body(AttachRequest { from: test_from(), callbacks: test_callbacks(), controller: .Some("https://conv/controller"), needs_media: true })
+        assert json_bool(body, "attach/requireMediaContent") == .Some(true) && json_text(body, "attach/links/end").ends_with("/call/end/")
+        assert json_text(body, "additionalActions/0/name") == "join" && json_text(body, "additionalActions/0/url") == "https://conv/controller"
+        assert json_bool(body, "additionalActions/0/waitForResponse") == .Some(true)
+        assert json_members(body, "additionalActions/0/input/conversationRequest/links").len() == 6
+        let without = attach_body(AttachRequest { from: test_from(), callbacks: test_callbacks(), controller: .None, needs_media: false })
+        assert without.get_view("additionalActions").is_none() && json_bool(without, "attach/requireMediaContent") == .Some(false)
+    }
+}
+
+test "attach answer yields offer links and conversation" {
+    let attached = attached_from(jp(r#"{"callInvitation": {"links": {"acceptance": "https://cc/accept", "callLeg": "https://cc/leg", "progress": "https://cc/progress"}, "mediaContent": {"blob": "v=0\r\n"}, "callModalities": ["Audio"]},
+        "additionalActionResponses": [{"output": {"conversationController": "https://conv/c", "links": {"leave": "https://conv/leave"}}}]}"#))?
+    assert holds(attached.offer_sdp, "v=0\r\n") && holds(attached.links.get_cloned("callLeg"), "https://cc/leg")
+    assert attached.modalities == ["Audio"]
+    let conversation = attached.conversation.clone().get()?
+    assert conversation.controller == "https://conv/c" && conversation.link("leave")? == "https://conv/leave"
+    assert (try attached_from(jo([]))).is_err()
+}
+
+test "a running meeting answers from its owning conversation with the roster" {
+    let subscribed = conversation_from(jp(r#"{"conversationController": "https://conv/subscribed", "links": {"leave": "https://conv/subscribed/leave", "mute": "https://conv/subscribed/mute"}}"#))?
+    assert subscribed.roster == .None
+    let joined = joined_conversation(subscribed, jp(MEETING_JOIN_ANSWER))
+    assert joined.controller == "https://conv.example/conv/joined"
+    assert joined.link("leave")? == "https://conv.example/conv/joined/leave"
+    assert joined.link("mute")? == "https://conv/subscribed/mute"
+    assert json_members(joined.roster ?? jnull(), "participants").len() == 4
+    assert joined_conversation(subscribed, jo([])).controller == "https://conv/subscribed"
+}
+
+test "a meeting answer keeps the meeting state that is active at join" {
+    let consent = r#"{"recordingConsentDetails": {"explicitRecordingConsentEnabled": true, "consentActivelyRequired": true}}"#
+    let states = r#"{"transcription": {"value": {"State": "Active"}, "sequenceNumber": 4}}"#
+    let subscribed = conversation_from(jp(r#"{"conversationController": "https://conv/subscribed", "links": {}, "meetingDetails": {"title": "Standup"}}"#))?
+    assert json_eq(subscribed.meeting_state ?? jnull(), jp(r#"{"meetingDetails": {"title": "Standup"}}"#))
+    let answer = jo([("conversationController", js("https://conv/joined")), ("links", jo([])), ("meetingDetails", jp(consent)), ("meetingStates", jp(states))])
+    let both = jo([("meetingDetails", jp(consent)), ("meetingStates", jp(states))])
+    let joined = joined_conversation(subscribed, answer).meeting_state ?? jnull()
+    assert json_eq(joined, both)
+    let status = RecordingStatus {}
+    let change = status.apply(joined)
+    assert change.consent_required == .Some(true) && change.transcription == .Some(true)
+    let with_states = conversation_from(jo([("conversationController", js("https://conv/subscribed")), ("meetingStates", jp(states))]))?
+    let details_only = joined_conversation(with_states, jo([("conversationController", js("https://conv/joined")), ("meetingDetails", jp(consent))]))
+    assert json_eq(details_only.meeting_state ?? jnull(), both)
+    assert joined_conversation(subscribed, jp(r#"{"conversationController": "https://conv/joined", "links": {}}"#)).meeting_state == subscribed.meeting_state
+    assert conversation_from(jp(r#"{"conversationController": "https://conv/c"}"#))?.meeting_state == .None
+    assert conversation_from(jp(r#"{"conversationController": "https://conv/c", "meetingDetails": null}"#))?.meeting_state == .None
+}
+
+test "acceptance carries the answer and callback links" {
+    provide { std.sys.Random.Fixed } {
+        let body = acceptance_body(CallAnswer { from: test_from(), answer_sdp: "v=0\r\n", media_leg_id: "AB", callbacks: test_callbacks(), modalities: ["Audio"] })
+        assert json_text(body, "callAcceptance/acceptedBy/id") == test_from().mri
+        assert at_is(body, "callAcceptance/acceptedCallModalities", r#"["Audio"]"#)
+        assert json_text(body, "callAcceptance/mediaContent/blob") == "v=0\r\n"
+        assert json_members(body, "callAcceptance/links").len() == 7
+        assert json_text(body, "callAcceptance/links/mediaRenegotiation").ends_with("/call/mediaRenegotiation/")
+        assert at_is(body, "callAcceptance/callKeepAliveInterval", "null")
+    }
+}
+
+test "the one to one chat sorts both ids" {
+    assert holds(one_to_one_thread("f74e", "8:orgid:a1b2"), "19:a1b2_f74e@unq.gbl.spaces")
+    assert holds(one_to_one_thread("a1b2", "8:orgid:f74e"), "19:a1b2_f74e@unq.gbl.spaces")
+    assert one_to_one_thread("a1b2", "28:bot") == .None
+}
+
+test "only an escalation in progress refusal may be sent again" {
+    assert escalation_in_progress(jp(r#"{"operationFailure": {"reason": "clientError", "code": 491, "subCode": 10027, "phrase": "Escalation in progress."}}"#))
+    assert !escalation_in_progress(jp(r#"{"operationFailure": {"reason": "clientError", "code": 415}}"#))
+    assert !escalation_in_progress(jp(r#"{"mediaNegotiationFailure": {"code": 491}}"#))
+    assert !escalation_in_progress(jnull())
+}
+
+test "a refused offer says why" {
+    let body = negotiation_failure_body(test_from(), "call-1", .InProgress)
+    assert json_i64(body, "mediaNegotiationFailure/code") == .Some(491) && json_i64(body, "mediaNegotiationFailure/subCode") == .Some(3118)
+    assert json_text(body, "mediaNegotiationFailure/phrase") == "NegotiationIsInProgress" && json_text(body, "debugContent/callId") == "call-1"
+    assert json_i64(negotiation_failure_body(test_from(), "c", .AnswerError), "mediaNegotiationFailure/code") == .Some(488)
+}
+
+test "renegotiation messages name their reply links" {
+    provide { std.sys.Random.Fixed } {
+        let offer = renegotiation_body(test_from(), test_callbacks(), "v=0\r\n", "AB", ["Audio"], true, false)
+        assert json_bool(offer, "mediaNegotiation/mediaContent/newOffer") == .Some(true) && at_is(offer, "mediaNegotiation/callModalities", r#"["Audio"]"#)
+        assert json_object(offer, "mediaNegotiation/mediaContent/mediaDescriptions").is_some()
+        assert json_text(offer, "mediaNegotiation/links/mediaAnswer").ends_with("/call/mediaAnswer/")
+        assert json_text(offer, "mediaNegotiation/links/rejection").ends_with("/call/rejection/")
+        let same_peer = renegotiation_body(test_from(), test_callbacks(), "v=0\r\n", "AB", ["Audio", "Video"], false, true)
+        assert json_bool(same_peer, "mediaNegotiation/mediaContent/newOffer") == .Some(false)
+        assert json_text(same_peer, "mediaNegotiation/mediaContent/requiredFeatures") == "nonByPass"
+        assert json_at(same_peer, "mediaNegotiation/mediaContent/mediaDescriptions").is_none()
+        assert at_is(same_peer, "mediaNegotiation/callModalities", r#"["Audio", "Video"]"#)
+        let active = "v=0\r\nm=audio 9 RTP/SAVP 111\r\na=sendrecv\r\n"
+        let answer = escalation_answer_body(test_from(), test_callbacks(), active, "AB", false)
+        assert at_is(answer, "mediaAnswer/callModalities", r#"["Audio", "ScreenViewer"]"#)
+        assert json_text(answer, "mediaAnswer/links/mediaAcknowledgement").ends_with("/call/mediaAcknowledgement/")
+        assert at_is(escalation_answer_body(test_from(), test_callbacks(), all_inactive(active), "AB", false), "mediaAnswer/callModalities", "[]")
+    }
+}
+
+test "a video call invites with audio and video" {
+    provide { std.sys.Random.Fixed } { assert at_is(invite(people(["b"], "19:a_b@unq.gbl.spaces"), ["Audio", "Video"], true), "callInvitation/callModalities", r#"["Audio", "Video"]"#) }
+}
+
+test "people calls dial out and echo does not" {
+    provide { std.sys.Random.Fixed } {
+        assert json_bool(invite(people(["b"], "19:a_b@unq.gbl.spaces"), ["Audio"], true), "conversationRequest/suppressDialout") == .Some(false)
+        assert json_bool(invite(.Echo, ["Audio"], true), "conversationRequest/suppressDialout") == .Some(true)
+    }
+}
+
+test "ringing progress names the sender" {
+    assert json_text(ringing_body(test_from()), "callProgress/status") == "ringing"
+    assert json_text(ringing_body(test_from()), "callProgress/sender/id") == test_from().mri
+}

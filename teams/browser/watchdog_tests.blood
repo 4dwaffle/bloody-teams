@@ -1,0 +1,224 @@
+namespace teams.browser
+
+test "backoff doubles up to the cap" {
+    let max = std.time.seconds(60)
+    let value = std.time.seconds(2)
+    let seen: Vec<i64> = []
+    for _ in 0..7u64 {
+        seen.push(value.ns / 1_000_000_000)
+        value = next_backoff(value, max)
+    }
+    assert seen == [2, 4, 8, 16, 32, 60, 60]
+}
+
+priv fn fast_watchdog() -> WatchdogConfig {
+    WatchdogConfig {
+        poll_interval: std.time.millis(50)
+        initial_backoff: std.time.millis(50)
+        max_backoff: std.time.millis(200)
+        died_wait: std.time.millis(30)
+        probe_interval: std.time.millis(50)
+        probe_failures: 2
+        login_grace: std.time.millis(0)
+    }
+}
+
+/// The next event within 30 seconds of the virtual clock.
+priv fn next_watch_event(events: std.sync.Channel<BrowserEvent>) -> Option<BrowserEvent> needs { std.sys.Clock } {
+    for _ in 0..6000u64 {
+        if events.try_recv() is .Ok(event) { return .Some(event) }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    .None
+}
+
+priv fn wait_ms(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+/// Runs the watchdog and gives what `body` found.
+priv fn while_watched(browser: Browser, config: WatchdogConfig, body: |std.sync.Channel<BrowserEvent>| -> str) -> str needs { BrowserIo } {
+    let events = std.sync.Channel.new<BrowserEvent>(0)
+    defer std.sync.Channel.release(move events)
+    let sink = events.sink()
+    defer std.sync.Sink.release(move sink)
+    scope {
+        let watching = fork { browser.watch(config, sink) }
+        let found = if next_watch_event(events) == .Some(BrowserEvent.Started) { body(events) } else { "not started" }
+        std.tasks.Task.cancel(move watching)
+        found
+    }
+}
+
+/// The next `count` events as words.
+priv fn next_events(events: std.sync.Channel<BrowserEvent>, count: u64) -> str needs { std.sys.Clock } {
+    let words: Vec<str> = []
+    for _ in 0..count { words.push(if next_watch_event(events) is .Some(event) { "$event" } else { "nothing" }) }
+    std.text.join(words, " ")
+}
+
+priv fn is_quiet(events: std.sync.Channel<BrowserEvent>) -> bool { events.try_recv() is .Err(_) }
+
+test "watchdog ignores brief login redirect within grace" {
+    provide { MockBrowser } {
+        let browser = mock_browser("/home")?
+        start([TEAMS, FOREIGN])
+        let config = WatchdogConfig { login_grace: std.time.millis(250), ..fast_watchdog() }
+        let seen = while_watched(browser, config) { events =>
+            // A brief silent SSO redirect clears before the grace elapses.
+            set_urls([TEAMS, LOGIN])
+            wait_ms(120)
+            set_urls([TEAMS, FOREIGN])
+            wait_ms(200)
+            let quiet = is_quiet(events)
+            // A login page that stays past the grace is told.
+            set_urls([LOGIN])
+            "$quiet ${next_events(events, 1)}"
+        }
+        assert seen == "true BrowserEvent.LoginRequired"
+    }
+}
+
+test "watchdog leaves a sleeping browser down until it is woken" {
+    provide { MockBrowser } {
+        let browser = mock_browser("/home")?
+        browser.ensure_running()?
+        let seen = while_watched(browser, fast_watchdog()) { _events =>
+            let steps: Vec<bool> = [(try browser.fall_asleep()).is_ok(), browser.is_asleep(), !browser.is_running()]
+            wait_ms(200)
+            steps.push(!browser.is_running())
+            steps.push((try browser.wake_from_sleep(true)).is_ok())
+            steps.push(!browser.is_asleep() && browser.is_running())
+            steps.push((try browser.fall_asleep()).is_ok())
+            steps.push((try browser.wake_from_sleep(false)).is_ok())
+            "${steps.all({ step => step })}"
+        }
+        assert seen == "true"
+        assert launches() == ["headless $TEAMS", "headless $PARKED_TEAMS", "headless $TEAMS"]
+    }
+}
+
+test "watchdog reports start death and restart" {
+    provide { MockBrowser } {
+        let browser = mock_browser("/home")?
+        browser.ensure_running()?
+        let seen = while_watched(browser, fast_watchdog()) { events =>
+            kill()
+            next_events(events, 2)
+        }
+        assert seen == "BrowserEvent.Died BrowserEvent.Restarted"
+        assert browser.is_running() && launches() == ["headless $TEAMS", "headless $TEAMS"]
+    }
+}
+
+test "watchdog retries with backoff until launch works" {
+    provide { MockBrowser } {
+        let browser = mock_browser("/home")?
+        browser.ensure_running()?
+        let seen = while_watched(browser, fast_watchdog()) { events =>
+            Mock.with { mut c => c.fail_launch = true }
+            kill()
+            let died = next_events(events, 1)
+            for _ in 0..6000u64 { if launches().len() < 3 { wait_ms(10) } }
+            Mock.with { mut c => c.fail_launch = false }
+            "$died ${next_events(events, 1)}"
+        }
+        assert seen == "BrowserEvent.Died BrowserEvent.Restarted" && launches().len() >= 3
+    }
+}
+
+test "watchdog announces login once per occurrence" {
+    provide { MockBrowser } {
+        let browser = mock_browser("/home")?
+        start([TEAMS, FOREIGN])
+        let seen = while_watched(browser, fast_watchdog()) { events =>
+            set_urls([LOGIN, FOREIGN])
+            let first = next_events(events, 1)
+            wait_ms(300)
+            let quiet = is_quiet(events)
+            set_urls([TEAMS, FOREIGN])
+            wait_ms(200)
+            set_urls([LOGIN])
+            "$first $quiet ${next_events(events, 1)}"
+        }
+        assert seen == "BrowserEvent.LoginRequired true BrowserEvent.LoginRequired"
+    }
+}
+
+test "watchdog does not restart after an explicit stop" {
+    provide { MockBrowser } {
+        let browser = mock_browser("/home")?
+        browser.ensure_running()?
+        let seen = while_watched(browser, fast_watchdog()) { events =>
+            let stopped = (try browser.stop()).is_ok()
+            wait_ms(500)
+            "$stopped ${is_quiet(events)}"
+        }
+        assert seen == "true true" && launches().len() == 1
+    }
+}
+
+test "watchdog ignores the gap during a login window restart" {
+    provide { MockBrowser } {
+        let browser = mock_browser("/home")?
+        browser.ensure_running()?
+        let seen = while_watched(browser, fast_watchdog()) { events =>
+            let opened = (try browser.login_window()).is_ok()
+            wait_ms(300)
+            let died = false
+            for _ in 0..10u64 { if events.try_recv() is .Ok(event) && event == .Died { died = true } }
+            "$opened $died"
+        }
+        assert seen == "true false" && launches() == ["headless $TEAMS", "visible $TEAMS"]
+    }
+}
+
+test "watchdog waits after died and adopts a chrome that came up meanwhile" {
+    provide { MockBrowser } {
+        let browser = mock_browser("/home")?
+        browser.ensure_running()?
+        let seen = while_watched(browser, WatchdogConfig { died_wait: std.time.millis(400), ..fast_watchdog() }) { events =>
+            kill()
+            let died = next_events(events, 1)
+            start([TEAMS, FOREIGN])
+            "$died ${next_events(events, 1)}"
+        }
+        assert seen == "BrowserEvent.Died BrowserEvent.Restarted" && launches().len() == 1
+    }
+}
+
+test "watchdog leaves a responsive renderer alone" {
+    provide { MockBrowser } {
+        let browser = mock_browser("/home")?
+        browser.ensure_running()?
+        let seen = while_watched(browser, fast_watchdog()) { events =>
+            wait_ms(500)
+            "${is_quiet(events)}"
+        }
+        assert seen == "true" && launches().len() == 1
+    }
+}
+
+test "watchdog restarts a hung renderer with a graceful close" {
+    provide { MockBrowser } {
+        let browser = mock_browser("/home")?
+        browser.ensure_running()?
+        let seen = while_watched(browser, fast_watchdog()) { events =>
+            stop_answering(false)
+            next_events(events, 2)
+        }
+        assert seen == "BrowserEvent.Hung BrowserEvent.Restarted"
+        assert launches().len() == 2 && kills() == 0 && browser.probe_renderer() == .Ok
+    }
+}
+
+test "hung stop falls back to kill when close is ignored" {
+    provide { MockBrowser } {
+        let browser = mock_browser("/home")?
+        browser.ensure_running()?
+        let seen = while_watched(browser, fast_watchdog()) { events =>
+            stop_answering(true)
+            next_events(events, 2)
+        }
+        assert seen == "BrowserEvent.Hung BrowserEvent.Restarted"
+        assert kills() == 1 && launches().len() == 2
+    }
+}

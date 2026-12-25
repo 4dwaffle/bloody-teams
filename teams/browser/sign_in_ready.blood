@@ -1,0 +1,187 @@
+/// Decides that Teams sign-in is finished only when the page holds a fresh access token for
+/// the chat service (IC3).
+///
+/// Local storage key names that contain `accesstoken` or `refreshtoken` are not enough: a wiped
+/// cache still has those names, and treating them as success restarts Chromium and drops the
+/// encryption cookie. Merely decrypting sealed entries is not enough either once the encryption
+/// cookie persists across restarts, because an expired session still unseals its old entries.
+/// Any fresh token is not enough either: one old service token still valid made the check
+/// pass before Teams had its own tokens after a new sign-in.
+namespace teams.browser
+
+/// Page script. Returns `{opened, freshResources, asksForSignIn, hasOlder}`. `opened` counts sealed
+/// entries decrypted with the `msal.cache.encryption` cookie. `freshResources` lists the origins (never the
+/// tokens) of bearer access tokens whose `expiresOn` is still in the future, in the clear or opened.
+/// `asksForSignIn` is Teams web's own state after a failed renewal of the active account: an access
+/// token issued before it can still be valid for hours while the page already shows "We need you to
+/// sign in again". The record of an org whose tenant login fails (a guest org that asks for MFA)
+/// does not count, else the sign-in window never closes for a user with such an org.
+/// `hasOlder` says there are valid ones from before `since_ms`, the moment the sign-in window
+/// opened (0 when it did not). Those are no proof of the new sign-in: an hour old IC3 token hid
+/// the window before Teams had stored the new login.
+priv fn page_expression(since_ms: u64) -> str {
+    PAGE_TEMPLATE.replace("__UNSEAL__", teams.session.UNSEAL_SCRIPT).replace("__ASKS_FOR_SIGN_IN__", teams.session.ASKS_FOR_SIGN_IN_SCRIPT).replace("__SINCE__", "$since_ms")
+}
+
+priv const PAGE_TEMPLATE: str = r##"(async () => {
+  const sealed = [];
+  const plain = [];
+  const asksForSignIn = (__ASKS_FOR_SIGN_IN__)();
+  for (let index = 0; index < localStorage.length; index++) {
+    const key = localStorage.key(index);
+    let entry;
+    try { entry = JSON.parse(localStorage.getItem(key)); } catch (error) { continue; }
+    if (!entry || typeof entry !== 'object') continue;
+    if (entry.id && entry.nonce && entry.data) sealed.push([key, entry]);
+    else plain.push(entry);
+  }
+  const unsealEntries = __UNSEAL__;
+  const openedEntries = (await unsealEntries(sealed, new Map())).map(([key, entry]) => entry);
+  const now = Date.now();
+  const fresh = (entry) => entry && entry.credentialType === 'AccessToken' && (!entry.tokenType || entry.tokenType === 'Bearer') && Number(entry.expiresOn) * 1000 > now && typeof entry.secret === 'string' && entry.secret.length > 0;
+  const origin = (scope) => { try { return new URL(scope).origin; } catch (error) { return null; } };
+  const since = __SINCE__;
+  const valid = plain.concat(openedEntries).filter(fresh);
+  const recent = valid.filter((entry) => since === 0 || Number(entry.cachedAt) * 1000 >= since);
+  const freshResources = [...new Set(recent
+    .flatMap((entry) => String(entry.target || '').split(' ').map(origin).filter(Boolean)))];
+  return {opened: openedEntries.length, freshResources, asksForSignIn, hasOlder: recent.length < valid.length};
+})()"##
+
+/// Without an IC3 token after this long, other fresh tokens are enough. Normally Teams has it
+/// within a minute; a cloud with another chat host would else never finish sign-in.
+priv const IC3_GRACE_NS: u64 = 180_000_000_000
+
+@derive(Copy, Eq, Show)
+enum PageTokens {
+    /// A fresh IC3 token: Teams is signed in.
+    Ic3
+    /// Fresh tokens, but none for IC3 (yet), or only ones from before the sign-in window.
+    OnlyOther
+    None
+}
+
+/// What the page report holds. Key names, expired entries and a malformed report count as none,
+/// and so does every token while Teams web itself asks to sign in again.
+priv fn page_tokens(value: std.json.Value) -> PageTokens {
+    if member(value, "asksForSignIn").as_bool() == .Some(true) { return .None }
+    let listed = member(value, "freshResources")
+    let resources: Vec<str> = []
+    if listed.is_array() { for i in 0..listed.len() { if (listed.at(i) ?? std.json.Value.Null).as_str() is .Some(resource) { resources.push(resource.clone()) } } }
+    if resources.contains(teams.session.IC3) { return .Ic3 }
+    if resources.is_empty() && member(value, "hasOlder").as_bool() != .Some(true) { .None } else { .OnlyOther }
+}
+
+/// Longest pause between two checks that still counts as one wait. The caller checks every
+/// half second while it waits, a longer pause means it stopped checking (the login page was
+/// open), so the grace starts over. Else a slow MFA sign-in uses up the grace in advance.
+/// Well above the 5s probe timeout, so a slow browser does not restart the wait each check.
+priv const MAX_CHECK_GAP_NS: u64 = 20_000_000_000
+
+/// How long only other tokens are seen, over checks that follow each other. Times of the monotonic clock.
+@derive(Copy, Eq, Show)
+struct OtherWait { since: u64, last: u64 }
+
+/// Ready on an IC3 token, or on other fresh tokens once they are there for `IC3_GRACE_NS`
+/// without a pause longer than `MAX_CHECK_GAP_NS`. `wait` is kept by the caller.
+priv fn sign_in_ready(tokens: PageTokens, mut wait: Option<OtherWait>, now: u64) -> bool {
+    match tokens {
+        .Ic3 => { wait = .None; true }
+        .None => { wait = .None; false }
+        .OnlyOther => {
+            let since = if wait is .Some(w) && now <= w.last + MAX_CHECK_GAP_NS { w.since } else { now }
+            wait = .Some(OtherWait { since, last: now })
+            now >= since + IC3_GRACE_NS
+        }
+    }
+}
+
+/// Removes stale MSAL cache entries and Teams auth-error records from `localStorage` on
+/// `teams.cloud.microsoft` without touching Microsoft's sign-in cookies (`ESTSAUTHPERSISTENT`).
+///
+/// When every 24-hour refresh token has expired, Teams keeps rendering cached chats with an
+/// auth-error flag (`tmp.auth.v1.*.UserAuthState`) instead of redirecting to
+/// `login.microsoftonline.com`. Clearing those stale entries forces a top-level OAuth authorize
+/// on the next load, which renews silently when the sign-in cookie is still valid or shows the
+/// real Microsoft sign-in prompt when interaction (e.g. MFA) is required.
+priv const CLEAR_STALE_AUTH_EXPRESSION: str = r##"(() => {
+  let removed = 0;
+  const keys = [];
+  for (let index = 0; index < localStorage.length; index++) {
+    const key = localStorage.key(index);
+    if (key) keys.push(key);
+  }
+  for (const key of keys) {
+    if (key.startsWith('tmp.auth.v1.') || key.startsWith('msal.') || key.endsWith('active-account-filters')) {
+      localStorage.removeItem(key);
+      removed++;
+      continue;
+    }
+    let entry;
+    try { entry = JSON.parse(localStorage.getItem(key)); } catch (error) { continue; }
+    if (!entry || typeof entry !== 'object') continue;
+    const isMsal = entry.credentialType === 'AccessToken'
+      || entry.credentialType === 'RefreshToken'
+      || entry.credentialType === 'IdToken'
+      || entry.credentialType === 'Account'
+      || typeof entry.homeAccountId === 'string'
+      || (entry.id && entry.nonce && entry.data);
+    if (isMsal) {
+      localStorage.removeItem(key);
+      removed++;
+    }
+  }
+  return removed;
+})()"##
+
+/// Scope the guest-org probe asks Graph for. A leftover token for another resource does not
+/// satisfy that call, which is why a guest sign-in must not treat every fresh realm token as done.
+priv const GUEST_GRAPH_SCOPE: str = "User.ReadBasic.All"
+
+/// Page script for a guest sign-in. Returns `{guestReady}`. A fresh bearer access token of `realm`
+/// counts only when its `target` grants `GUEST_GRAPH_SCOPE`, or when `cachedAt` is at or after
+/// `since_ms` (written during this sign-in). Expired tokens, home tokens and older tokens for
+/// another scope do not count.
+priv fn guest_page_expression(realm: str, since_ms: u64) -> str {
+    GUEST_PAGE_TEMPLATE
+        .replace("__UNSEAL__", teams.session.UNSEAL_SCRIPT)
+        .replace("__REALM__", std.json.encode(std.text.ascii_lower_str(realm)))
+        .replace("__SINCE__", "$since_ms")
+        .replace("__SCOPE__", GUEST_GRAPH_SCOPE)
+}
+
+priv const GUEST_PAGE_TEMPLATE: str = r##"(async () => {
+  const sealed = [];
+  const plain = [];
+  for (let index = 0; index < localStorage.length; index++) {
+    const key = localStorage.key(index);
+    let entry;
+    try { entry = JSON.parse(localStorage.getItem(key)); } catch (error) { continue; }
+    if (!entry || typeof entry !== 'object') continue;
+    if (entry.id && entry.nonce && entry.data) sealed.push([key, entry]);
+    else plain.push(entry);
+  }
+  const unsealEntries = __UNSEAL__;
+  const openedEntries = (await unsealEntries(sealed, new Map())).map(([key, entry]) => entry);
+  const now = Date.now();
+  const realm = __REALM__;
+  const since = __SINCE__;
+  const scope = "__SCOPE__".toLowerCase();
+  const wanted = "https://graph.microsoft.com/" + scope;
+  const normalize = (value) => value.toLowerCase().replace(/\/\/+(?=[^/]*$)/, '/');
+  const covers = (value, name) => value === name || value === name + '.all';
+  const grants = (target) => String(target || '').split(' ').some((part) => {
+    const name = normalize(part);
+    return covers(name, wanted) || covers(part.toLowerCase(), scope);
+  });
+  const counts = (entry) => entry && entry.credentialType === 'AccessToken'
+    && String(entry.realm || '').toLowerCase() === realm
+    && (!entry.tokenType || entry.tokenType === 'Bearer')
+    && Number(entry.expiresOn) * 1000 > now
+    && typeof entry.secret === 'string' && entry.secret.length > 0
+    && (grants(entry.target) || (since > 0 && Number(entry.cachedAt) * 1000 >= since));
+  return {guestReady: plain.some(counts) || openedEntries.some(counts)};
+})()"##
+
+/// What the guest page report says. A missing or old-style report is not ready.
+priv fn guest_sign_in_ready(value: std.json.Value) -> bool { member(value, "guestReady").as_bool() ?? false }

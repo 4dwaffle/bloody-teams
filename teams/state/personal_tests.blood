@@ -1,0 +1,220 @@
+/// The personal account.
+namespace teams.state.personal_tests
+
+bundle World = { std.sys.Host, teams.state.testing_tests.QuietEngine, teams.base.Native, teams.base.Locale.Live, teams.core.LocalTime.Local, teams.store.Native, teams.image.Native }
+
+const PAGE: teams.state.EngineId = teams.state.EngineId { raw: 1u64 << 63 }
+
+fn picture(byte: u8) -> teams.state.OutgoingImage { .Inline { image: teams.state.InlineImage { name: "shot.png", content_type: "image/png", bytes: [byte], dimensions: .None } } }
+
+/// Two pasted images in the text "a ￼ b ￼", as a reply.
+fn reply_with_images() -> teams.state.Outgoing {
+    teams.state.Outgoing { draft: teams.core.Draft.plain("a ${teams.core.OBJECT_MARK} b ${teams.core.OBJECT_MARK}"), reply: .Some(teams.state.ReplyPreview { message_id: "1", author: "Ada", excerpt: "earlier" }), images: [picture(1), picture(2)] }
+}
+
+test "a personal reply carries images but no files" {
+    let outgoing = reply_with_images()
+    assert teams.state.personal_refusal(.Flat, outgoing).is_none() && teams.state.personal_refusal(.Thread, outgoing).is_some()
+    outgoing.files.push(teams.state.OutgoingFile { name: "plan.pdf", size: 1, kind: .Pdf, reference: teams.graph.FileReference { attachment_id: "a", content_url: "https://example.test/plan.pdf", name: "plan.pdf" }, uploaded: .None })
+    assert teams.state.personal_refusal(.Flat, outgoing) == .Some("sending files with a personal account is not supported yet")
+}
+
+fn ams(id: str) -> teams.chatsvc.AmsImage { teams.chatsvc.AmsImage { object_id: id.clone(), url: "https://ams.example/$id" } }
+
+fn first_upload(image: teams.graph.HostedImage) -> teams.chatsvc.AmsImage fails { teams.chatsvc.Error } { if image.bytes == [1u8] { ams("one") } else { fail teams.chatsvc.Error.AccessDenied } }
+
+/// The first image is up already.
+fn second_upload(image: teams.graph.HostedImage) -> teams.chatsvc.AmsImage fails { teams.chatsvc.Error } { if image.bytes == [2u8] { ams("two") } else { fail teams.chatsvc.Error.AccessDenied } }
+
+test "another attempt goes on after the images already uploaded" {
+    provide { World, teams.ui_kit.assets.Embedded } {
+        let outgoing = reply_with_images()
+        let html = outgoing.html(teams.ui_kit.emoticons.Catalog.load())
+        let uploaded: Vec<teams.chatsvc.AmsImage> = []
+        let first: Result<str, teams.chatsvc.Error> = try teams.state.personal_body_html<teams.chatsvc.Error>(outgoing, html, mut uploaded, { image => first_upload(image)? })
+        assert first.is_err() && uploaded.len() == 1
+        let second: Result<str, teams.chatsvc.Error> = try teams.state.personal_body_html<teams.chatsvc.Error>(outgoing, html, mut uploaded, { image => second_upload(image)? })
+        let body = second?
+        assert !body.contains("hostedContents")
+        assert (body.find("ams.example/one") ?? 9999) < (body.find("ams.example/two") ?? 0)
+        let quoted = teams.state.with_personal_quote(teams.store.Store.open_in_memory()?, "a", outgoing, body)
+        assert quoted.ends_with(body) && quoted.contains("earlier")
+    }
+}
+
+test "a personal session never waits for custom emoji" {
+    provide { World } {
+        let s = teams.state.app_state_tests.state()?
+        s.personal = .Some(PAGE)
+        assert s.custom_emoji_engine(teams.state.instant_now()).is_none() && !s.custom_emoji_deferred
+    }
+}
+
+test "personal presence clears the wait when only details change" {
+    provide { World } {
+        let s = teams.state.app_state_tests.state()?
+        let cx = teams.state.Cx.new()
+        s.personal = .Some(PAGE)
+        s.request_presence(["alice"], mut cx)
+        assert s.directory.presence_pending("alice")
+        let jobs = cx.take_jobs()
+        assert jobs.len() == 1 && jobs[0] is .Engine { engine, call: .RefreshPresence { .. }, then: .Presence { .. } } && engine == PAGE
+        let away = teams.chatsvc.UserPresence { user_id: "alice", availability: "Offline", activity: .Some("OffWork"), last_active_at: .Some("2026-01-01T10:00:00Z"), device_type: .None }
+        s.finish_presence(["alice"], .PersonalPresences { presences: [away] }, mut cx)
+        assert s.directory.off_work.contains("alice") && !s.directory.presence_pending("alice")
+        // Presence of an earlier connection says nothing.
+        let before = s.directory.presence_of("alice")
+        s.apply_personal_presence(teams.state.EngineId { raw: 5 }, [teams.chatsvc.PresenceUpdate { user_id: "alice", availability: "Available", activity: .None }], mut cx)
+        assert s.directory.presence_of("alice") == before
+    }
+}
+
+test "an older receipt success leaves a newer horizon pending" {
+    provide { World } {
+        let s = teams.state.app_state_tests.state()?
+        s.pending_receipts.insert("c1", "newer")
+        s.forget_pending_receipt("c1", "older")
+        assert s.pending_receipts.get_cloned("c1") == .Some("newer")
+        s.forget_pending_receipt("c1", "newer")
+        assert s.pending_receipts.is_empty()
+    }
+}
+
+test "a read during a withdrawn personal session stays pending until the next one" {
+    provide { World } {
+        let s = teams.state.app_state_tests.state()?
+        let cx = teams.state.Cx.new()
+        s.mode.context = .Personal
+        s.store.upsert_chats([teams.store.ChatRecord { id: "c1", title: "First", kind: "oneOnOne", unread: true, last_message_at: .Some(teams.state.now_utc()) }])?
+        s.mark_chat_read("c1", mut cx)
+        assert s.pending_receipts.contains("c1") && s.store.chat("c1")? is .Some(chat) && !chat.unread
+        s.apply(.PersonalSession { engine: PAGE }, mut cx)
+        assert cx.take_jobs().any({ job => job is .Engine { call: .PersonalReadHorizon { .. }, .. } })
+        s.apply(.Connection { state: .LoginRequired }, mut cx)
+        assert s.personal.is_none()
+    }
+}
+
+test "a personal account does only what its page can" {
+    provide { World } {
+        let s = teams.state.app_state_tests.state()?
+        let cx = teams.state.Cx.new()
+        assert s.request(.SearchGifs { query: "cat" }, mut cx).is_none()
+        s.personal = .Some(PAGE)
+        assert s.request(.SearchGifs { query: "cat" }, mut cx).is_none()
+        assert s.request(.SoftDelete { conversation_id: "c", message_id: "1" }, mut cx).is_some()
+        assert PAGE.is_personal() && !(teams.state.EngineId { raw: 7 }).is_personal()
+    }
+}
+
+test "the kind of a picture comes from its type or its first bytes" {
+    assert teams.state.personal_image_extension("image/JPEG; charset=x", []) == "jpg"
+    assert teams.state.personal_image_extension("", [0x47u8, 0x49, 0x46, 0x38, 0x39, 0x61]) == "gif"
+    assert teams.state.personal_image_extension("text/plain", [1u8]) == "bin"
+}
+
+/// The page of a personal account that has one file ("personal-attachment-bytes") and does not know the object "missing-object".
+layer PersonalFileTab: teams.session.Transport needs { teams.session.State } {
+    fn check() -> () {}
+    fn open(app: teams.session.App, with_events: bool) -> Option<teams.session.OpenedTab> {
+        if !(app is .Personal) { return .None }
+        let channel = teams.session.TabChannel.new(with_events)
+        .Some(teams.session.OpenedTab { control: channel.control, events: channel.events })
+    }
+    fn wake(_app: teams.session.App) -> () {}
+    fn diagnose(_apps: Vec<teams.session.App>) -> teams.session.Diagnosis { teams.session.Diagnosis {} }
+    fn pump(tab: u64, _seen: u64, _wait_ms: u64) -> bool {
+        let busy = false
+        while (teams.session.TabCommands { tab }).try_recv() is .Some(command) {
+            busy = true
+            if !command.begin_dispatch() { continue }
+            let known = !command.params.encode().contains("missing-object")
+            let answer = if known { r#"{"result":{"value":{"status":200,"body":{"base64":"cGVyc29uYWwtYXR0YWNobWVudC1ieXRlcw==","contentType":"application/pdf"}}}}"# } else { r#"{"result":{"value":{"status":404,"body":"not found"}}}"# }
+            command.clone().respond(.Ok(std.json.Value.parse(answer) ?? .Null))
+        }
+        busy
+    }
+}
+
+const AMS_FILE: str = "https://eu-api.asm.skype.com/v1/objects/0-weu-d1-abc/views/original"
+
+bundle DownloadWorld = {
+    std.sys.Host, std.tasks.PoolTasks, std.Log.Null, teams.base.Native, teams.base.Locale.Live, teams.core.LocalTime.Local, teams.store.Native, teams.image.Native, teams.session.State.Live, teams.state.testing_tests.NoServer,
+    teams.chatsvc.KnownMris.Memory, teams.state.Backends.Live,
+}
+
+/// Starts a download as the conversation does, runs its job and gives its state.
+fn downloaded(mut s: teams.state.AppState, message_id: str, url: str, source: teams.state.DownloadSource, target: str) -> Option<teams.base.downloads.DownloadState> needs { teams.state.Background } {
+    let cx = teams.state.Cx.new()
+    let key = teams.base.downloads.DownloadKey.new("19:personal@thread.v2", message_id, url)
+    let card = teams.core.FileCard { name: "report.pdf", kind: .Pdf, content_type: .Some("application/pdf"), size: .None, open_url: url.clone() }
+    let _ = s.start_download(key, card, source, teams.state.DownloadTarget { path: target.clone(), replace: false }, mut cx)
+    for job in cx.take_jobs() { if job is .Download { .. } { s.deliver(.Done { done: teams.state.run_job(job.clone()) }, mut cx) } }
+    s.downloads.list.state(key)
+}
+
+fn failed_with(reason: str) -> Option<teams.base.downloads.DownloadState> { .Some(.Failed { reason: reason.clone() }) }
+
+test "a personal account downloads an ams file instead of failing not connected" {
+    provide { DownloadWorld } {
+        provide { PersonalFileTab, teams.state.testing_tests.QuietEngine } {
+            provide { teams.state.PersonalEngines } {
+                let s = teams.state.app_state_tests.state()?
+                let session = teams.session.Session.connect_with(teams.session.SessionConfig.for_personal())?
+                let backend = teams.state.Backends.open(.None, true)
+                let store = s.store
+                teams.state.Backends.with(backend) { mut b => b.session = .Some(session.clone()); b.personal_store = .Some(store); b.personal_serial = 1 }
+                s.personal = .Some(teams.state.EngineId { raw: PAGE.raw | (backend.raw << 24) | 1 })
+                let directory = std.r#test.TempDir.with_prefix("teams-state")?
+                defer std.r#test.TempDir.close_quiet(move directory)
+                let folder = directory.path()
+                let target = teams.base.join_path(folder, "report.pdf")
+                assert downloaded(mut s, "m1", AMS_FILE, .Share, target) == .Some(.Saved { path: target.clone() })
+                assert std.sys.Fs.read(target)? == std.bytes.of_str("personal-attachment-bytes")
+
+                // Another link says why, not "not connected".
+                let other = teams.base.join_path(folder, "other.pdf")
+                assert downloaded(mut s, "m2", "https://1drv.ms/b/s!example", .Share, other) == failed_with(teams.base.ui_locale.tr("notice.personal_link_download_unavailable"))
+                let library = teams.state.LibraryFile { drive_id: "drive-1", item_id: "item-1", name: "library.pdf", size: 12, cached_url: .None }
+                assert downloaded(mut s, "m2-lib", AMS_FILE, .Library { file: library }, other) == failed_with(teams.base.ui_locale.tr("notice.personal_library_download_unavailable"))
+                assert downloaded(mut s, "m2-404", "https://eu-api.asm.skype.com/v1/objects/missing-object/views/original", .Share, other) is .Some(.Failed { .. })
+                // Nothing is left of the failed ones, no part file either.
+                assert [entry.name.clone() for entry in std.sys.Fs.list(folder)?] == ["report.pdf"]
+
+                s.personal = .None
+                assert downloaded(mut s, "m3", AMS_FILE, .Share, other) == failed_with(teams.base.ui_locale.tr("conversation.notice.not_connected"))
+            }
+        }
+    }
+}
+
+fn name_of(entry: teams.state.ProfileEntry) -> str { if entry.profile is .Some(profile) { profile.display_name.clone() ?? "" } else { "" } }
+
+fn found_person() -> teams.state.Answer {
+    .PersonalPeople { people: [teams.chatsvc.PersonalPerson { user_id: "live:grace", display_name: "Grace Example", email: .Some("grace@example.test"), aliases: ["8:live:grace"], organization: .Some("Example") }] }
+}
+
+test "the card of a personal account shows the name at once and the address when the search knows it" {
+    provide { World } {
+        let s = teams.state.app_state_tests.state()?
+        let cx = teams.state.Cx.new()
+        s.request_profile("8:live:grace", false, mut cx)
+        assert (s.profiles.get("8:live:grace") ?? teams.state.ProfileEntry {}).failed
+        s.personal = .Some(PAGE)
+        s.sidebar.chats = [teams.store.ChatRecord { id: "g", members: [teams.store.MemberRecord { user_id: .Some("8:live:grace"), display_name: "Grace Example" }] }]
+        s.request_profile("8:live:grace", false, mut cx)
+        let shown = s.profiles.get("8:live:grace") ?? teams.state.ProfileEntry {}
+        assert !shown.failed && !shown.fetching && name_of(shown) == "Grace Example"
+        assert cx.take_jobs().len() == 1
+        s.add_personal_details("8:live:grace", found_person(), mut cx)
+        let full = s.profiles.get("8:live:grace") ?? teams.state.ProfileEntry {}
+        assert full.profile is .Some(profile) && profile.email == .Some("grace@example.test") && profile.company == .Some("Example")
+    }
+}
+
+test "the switches of the demo choose its banner" {
+    assert teams.state.DemoSwitches.of(.None, .None, .None) == teams.state.DemoSwitches {}
+    assert teams.state.DemoSwitches.of(.None, .Some("1"), .Some("20")) == teams.state.DemoSwitches { banner: .Some(.Offline), profile_delay: std.time.millis(20) }
+    assert teams.state.DemoSwitches.of(.Some(""), .Some("sign-in"), .Some("x")).banner == .Some(.SignInLost)
+    assert teams.state.DemoSwitches.of(.Some("login.example.test"), .None, .None).sign_in_host == .Some("login.example.test")
+}

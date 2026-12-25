@@ -1,0 +1,302 @@
+namespace teams.chatsvc
+
+const VIEW: str = "view=msnp24Equivalent"
+/// One page of the conversation list as the chat service sends it; `next_url` lists older conversations.
+@derive(Eq) pub struct ConversationPage {
+    pub conversations: Vec<std.json.Value>
+    pub next_url: Option<str>
+}
+
+@derive(Eq) pub struct MessagePage {
+    /// Newest change first, one entry per message id (its newest version).
+    pub messages: Vec<std.json.Value>
+    /// The service's `backwardLink` to the next older page, moved onto this listing's chat service
+    /// URL; `None` at the start of the history, on a link back to this page, or when the link
+    /// is not one this listing follows (see `older_unfollowed`).
+    pub older_link: Option<str>
+    /// The service named an older page, but through a link this listing does not follow: the
+    /// history goes on, it just cannot be read from here. Not the end of the history.
+    pub older_unfollowed: bool
+    /// The oldest change in the page (`version`, else arrival). The list is ordered by last change,
+    /// so every message that arrived at or after this is in this page or a newer one.
+    pub covered_from_ms: Option<i64>
+}
+
+/// One chat with its members and meeting details, from the chat service aggregator.
+pub fn aggregator_chat(chat_id: str) -> std.json.Value needs { CsaTransport } fails { Error } {
+    let url = "https://teams.cloud.microsoft/api/csa/${DEFAULT_REGION}/api/v1/teams/users/me/chats/${encode(chat_id)}"
+    let answer = CsaTransport.send(teams.session.Request.get(url))?
+    ensure_success(answer)?
+    answer.body
+}
+
+/// Raw reads of chats, threads and messages for the native chat path.
+pub struct ChatListing {
+    region_: str
+}
+
+pub fn ChatListing.new() -> ChatListing {
+    ChatListing.with_transport(DEFAULT_REGION)
+}
+
+pub fn ChatListing.with_transport(region_: str) -> ChatListing {
+    ChatListing { region_: region_.clone() }
+}
+
+fn ChatListing.conversations_url(me: ChatListing) -> str {
+    "https://teams.cloud.microsoft/api/chatsvc/${me.region_}/v1/users/ME/conversations"
+}
+
+pub fn ChatListing.first_page_url(me: ChatListing, page_size: u64) -> str {
+    "${me.conversations_url()}?${VIEW}&pageSize=${page_size}"
+}
+
+pub fn ChatListing.page(me: ChatListing, url: str) -> ConversationPage needs { MessageTransport } fails { Error } {
+    let body = me.get(url)?
+    let listed = list_at(body, "conversations") ?? fail Error.UnexpectedAnswer("no conversations list")
+    let conversations = owned_list(listed)
+    let next_url = full_text_at(body, "_metadata/backwardLink").filter({ link => link != url && !conversations.is_empty() })
+    ConversationPage { conversations, next_url }
+}
+
+pub fn ChatListing.conversation(
+    me: ChatListing,
+    conversation_id: str,
+) -> std.json.Value needs { MessageTransport } fails { Error } {
+    let url = conversations_thread_url(me.region_, conversation_id)
+    me.get(url)?
+}
+
+/// The thread with its members; members carry ids and roles but no names.
+pub fn ChatListing.thread(
+    me: ChatListing,
+    thread_id: str,
+) -> std.json.Value needs { MessageTransport } fails { Error } {
+    let url = "https://teams.cloud.microsoft/api/chatsvc/${me.region_}/v1/threads/${encode(thread_id)}?${VIEW}"
+    me.get(url)?
+}
+
+/// A channel's thread summary may only contain the current user. Teams reads
+/// the complete roster from the paged members collection instead.
+pub fn ChatListing.channel_members(
+    me: ChatListing,
+    channel_id: str,
+) -> Vec<std.json.Value> needs { MessageTransport } fails { Error } {
+    let base = "https://teams.cloud.microsoft/api/chatsvc/${me.region_}/v1/threads/${encode(channel_id)}/members"
+    let url = "${base}?${VIEW}&selectMemberRoles=User%7CAdmin%7CGuest&pageSize=100"
+    let members: Vec<std.json.Value> = []
+    let visited: Vec<str> = []
+    while !visited.contains(url) {
+        visited.push(url.clone())
+        let page = me.get(url)?
+        members.append_move(owned_list(list_at(page, "members") ?? fail Error.UnexpectedAnswer("missing channel members")))
+        let link = full_text_at(page, "nextLink") ?? return members
+        let target = PageTarget { collection: .Members, id: channel_id.clone() }
+        let query = match page_query(target, link) { .Query { query: .Some(query) } => query.clone(), _ => "" }
+        if query.is_empty() { fail Error.UnexpectedAnswer("invalid channel roster link") }
+        url = "${base}?${query}"
+    }
+    fail Error.UnexpectedAnswer("repeated channel roster link")
+}
+
+/// The newest page of the plain message list, as the Teams web client reads a chat's history.
+pub fn ChatListing.messages(
+    me: ChatListing,
+    conversation_id: str,
+    page_size: u64,
+) -> MessagePage needs { MessageTransport, std.Log } fails { Error } {
+    let url = "${me.conversations_url()}/${encode(conversation_id)}/messages?${VIEW}&pageSize=${page_size}&startTime=1"
+    me.message_page(conversation_id, url)?
+}
+
+/// The older page behind `link`, a `MessagePage.older_link` of the same conversation.
+/// A link this listing no longer follows, or a page without a message list, is
+/// `Error.StaleLink`: asking again cannot help.
+pub fn ChatListing.messages_at(
+    me: ChatListing,
+    conversation_id: str,
+    link: str,
+) -> MessagePage needs { MessageTransport, std.Log } fails { Error } {
+    let url = me.older_page_url(conversation_id, link) ?? fail Error.StaleLink("not a link of this conversation")
+    try { me.message_page(conversation_id, url)? } catch {
+        Error.UnexpectedAnswer { value } => fail Error.StaleLink(value.clone()),
+        _ => ?,
+    }
+}
+
+fn ChatListing.message_page(
+    me: ChatListing,
+    conversation_id: str,
+    url: str,
+) -> MessagePage needs { MessageTransport, std.Log } fails { Error } {
+    let body = me.get(url)?
+    let listed = list_at(body, "messages") ?? fail Error.UnexpectedAnswer("no messages list")
+    // An empty page with a link is not the end: the service can page through a stretch that
+    // holds nothing for us (the engine bounds such runs).
+    let older_link: Option<str> = .None
+    let older_unfollowed = false
+    if full_text_at(body, "_metadata/backwardLink") is .Some(link) {
+        let older = me.older_page_url(conversation_id, link)
+        older_unfollowed = older.is_none()
+        older_link = older.filter({ older => older != url })
+    }
+    let messages = newest_versions(listed)
+    let covered_from_ms = min_of(filter_map(messages, { x => change_ms(x) }))
+    MessagePage { messages, older_link, older_unfollowed, covered_from_ms }
+}
+
+/// `link` moved onto this listing's conversations URL, when it names the message list of
+/// `conversation_id` on a chat service host: the chatsvc proxy (`/api/chatsvc/<region>/v1/…`
+/// on teams.cloud.microsoft or teams.microsoft.com) or a regional `*.msg.teams.microsoft.com`
+/// (`/v1/…`). The query stays as the service sent it; the request always goes to this
+/// listing's host, so the token never leaves it. `None` (logged without ids or query) for
+/// anything else, and for `\`, `.` or `..` anywhere in the path, also percent-encoded.
+fn ChatListing.older_page_url(me: ChatListing, conversation_id: str, link: str) -> Option<str> needs { std.Log } {
+    let query = match page_query(PageTarget { collection: .Messages, id: conversation_id.clone() }, link) {
+        .Query { query } => query.clone() ?? "",
+        .NotFollowed { shape } => {
+            std.Log.debug("chat history: older-page link not followed (${shape})")
+            return .None
+        },
+    }
+    // Older pages come in the same message shape as the newest one.
+    let query = if query.is_empty() { VIEW } else if has_view(query) { query } else { "${query}&${VIEW}" }
+    .Some("${me.conversations_url()}/${encode(conversation_id)}/messages?${query}")
+}
+
+pub fn ChatListing.message(
+    me: ChatListing,
+    conversation_id: str,
+    message_id: str,
+) -> std.json.Value needs { MessageTransport } fails { Error } {
+    let url = "${me.conversations_url()}/${encode(conversation_id)}/messages/${encode(message_id)}?${VIEW}"
+    me.get(url)?
+}
+
+fn ChatListing.get(me: ChatListing, url: str) -> std.json.Value needs { MessageTransport } fails { Error } {
+    let answer = MessageTransport.send(teams.session.Request.get(url))?
+    ensure_success(answer)?
+    answer.body
+}
+
+const REGIONAL_HOST_SUFFIXES: [str; 2] = [".msg.teams.microsoft.com", ".msg.teams.microsoft.us"]
+const CHAT_LISTING_PROXY_HOSTS: [str; 6] = [
+    "teams.cloud.microsoft",
+    "teams.cloud.microsoft.mcas.ms",
+    "teams.microsoft.com",
+    "teams.microsoft.com.mcas.ms",
+    "gov.teams.microsoft.us",
+    "dod.teams.microsoft.us",
+]
+@derive(Copy, Eq) enum PageCollection { Messages, Members }
+
+/// The collection and the conversation a page link must belong to.
+struct PageTarget { collection: PageCollection, id: str }
+
+enum PageQuery {
+    Query { query: Option<str> }
+    /// The link's host and path shape without ids, tokens or query.
+    NotFollowed { shape: str }
+}
+
+/// The query of a page link for the same collection, or, when the link is
+/// not followed, a description of its host and path shape without ids, tokens or query.
+fn page_query(target: PageTarget, link: str) -> PageQuery {
+    // The parser would read `\` as `/`, drop tabs and newlines, and resolve dot segments: judge
+    // the link as sent.
+    for c in link.chars() {
+        if c == '\\' || c < 32 || c == 127 || std.text.is_whitespace(std.text.Char(c)) { return .NotFollowed { shape: "escaping path" } }
+    }
+    if raw_path(link).split("/").any({ x => unsafe_segment(x) }) { return .NotFollowed { shape: "escaping path" } }
+    let parsed = std.url.parse(link) ?? return .NotFollowed { shape: "unparsable" }
+    let segments = parsed.path.split("/")
+    // The path starts with a slash, so the first segment is empty.
+    let _ = segments.try_remove(0)
+    let shape = link_shape(parsed.host, segments)
+    if parsed.scheme != "https" || parsed.port.is_some() || !parsed.userinfo.is_empty() { return .NotFollowed { shape } }
+    // The parser lowercases the host and drops an explicit default port.
+    let host = parsed.host.clone()
+    let skipped: u64 = if std.slice.any(CHAT_LISTING_PROXY_HOSTS, { proxy => proxy == host }) {
+        if segments.len() < 4 || segments[0] != "api" || segments[1] != "chatsvc" || segments[2].is_empty() || segments[3] != "v1" {
+            return .NotFollowed { shape }
+        }
+        4
+    } else if std.slice.any(REGIONAL_HOST_SUFFIXES, { suffix => host.ends_with(suffix) && host.len() > suffix.len() }) {
+        if segments.is_empty() || segments[0] != "v1" { return .NotFollowed { shape } }
+        1
+    } else {
+        return .NotFollowed { shape }
+    }
+    let tail = skip(segments, skipped)
+    let conversation = match target.collection {
+        .Messages => {
+            if tail.len() != 5 || tail[0] != "users" || !std.text.eq_ignore_ascii_case(tail[1], "me") || tail[2] != "conversations" || tail[4] != "messages" {
+                return .NotFollowed { shape }
+            }
+            tail[3].clone()
+        },
+        .Members => {
+            if tail.len() != 3 || tail[0] != "threads" || tail[2] != "members" { return .NotFollowed { shape } }
+            tail[1].clone()
+        },
+    }
+    if decode_percent(conversation) != .Some(target.id.clone()) { return .NotFollowed { shape } }
+    .Query { query: parsed.query.clone() }
+}
+
+fn link_shape(host: str, segments: Vec<str>) -> str {
+    let shown = segments.map { segment => match segment {
+        "api" | "chatsvc" | "v1" | "users" | "ME" | "conversations" | "messages" => segment.clone(),
+        _ => "*",
+    } }
+    "host ${host}, path /${std.text.join(shown, "/")}"
+}
+
+/// `query` names a `view` already.
+fn has_view(query: str) -> bool {
+    query.split("&").any { pair => std.text.eq_ignore_ascii_case(first(pair.split("=")) ?? "", "view") }
+}
+
+/// The path of `link` as written, between the authority and the query or fragment.
+fn raw_path(link: str) -> str {
+    let start: u64 = if link.contains("://") { (link.find("://") ?? 0) + 3 } else { 0 }
+    while start < link.len() && link.byte(start) != '/' && link.byte(start) != '?' && link.byte(start) != '#' { start += 1 }
+    let end: u64 = start
+    while end < link.len() && link.byte(end) != '?' && link.byte(end) != '#' { end += 1 }
+    link[start..end].clone()
+}
+
+/// `.`, `..` or a backslash, also percent-encoded (once or twice).
+fn unsafe_segment(segment: str) -> bool {
+    let once = decode_percent_lossy(segment)
+    let twice = decode_percent_lossy(once)
+    for form in [segment.clone(), once, twice] {
+        if form == "." || form == ".." || form.contains("\\") { return true }
+    }
+    false
+}
+
+fn arrival_ms(message: std.json.Value) -> Option<i64> { opt_i64(feed_text(message, "id") ?? return .None) }
+
+/// When the message last changed: its `version`, else its arrival.
+fn change_ms(message: std.json.Value) -> Option<i64> {
+    or_opt(opt_i64(feed_text(message, "version") ?? ""), arrival_ms(message))
+}
+
+/// One entry per message id, the newest version, in the order the ids first appear.
+fn newest_versions(listed: Vec<view std.json.Value>) -> Vec<std.json.Value> {
+    let kept: Vec<std.json.Value> = []
+    let positions: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for message in listed {
+        if feed_text(message, "id") is .Some(id) {
+            if positions.get_cloned(id) is .Some(at) {
+                if (change_ms(message) ?? -9223372036854775807) > (change_ms(kept[at]) ?? -9223372036854775807) { kept[at] = message.to_owned() }
+                continue
+            }
+            positions.insert(id, kept.len())
+        }
+        kept.push(message.to_owned())
+    }
+    kept
+}
+

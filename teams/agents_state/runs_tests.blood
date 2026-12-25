@@ -1,0 +1,692 @@
+/// The runs without processes: a test reads the jobs `cx` got and answers them itself.
+namespace teams.agents_state
+
+bundle RunsTest = {
+    std.sys.Host, std.tasks.PoolTasks, std.Log.Null, teams.store.Native, teams.mcp.CryptoSys, teams.mcp.Hubs.Live,
+    teams.base.Native, teams.base.Locale.Live, LiveWork.Live, teams.core.LocalTime.Local
+}
+
+priv const SESSION_COMMAND: str = "agent --session-id {session_id}"
+priv const INTERRUPTED: str = "Interrupted - the app was closed during the run"
+
+fn new_cx() -> AgentsCx { AgentsCx.new() }
+
+fn a_time(minute: i64) -> std.time.Timestamp { std.time.Timestamp { ns: (1_790_845_200 + minute * 60) * 1_000_000_000 } }
+
+fn finished_run(id: u64) -> AgentRun {
+    AgentRun {
+        id
+        action_id: "answer-this"
+        action_label: "Answer this"
+        agent_id: "claude"
+        agent_name: "Claude Code"
+        conversation_id: "19:chat"
+        message_id: "m$id"
+        chat_title: "Ops"
+        sender_name: "Ada"
+        session_id: "session-$id"
+        working_dir: "~"
+        state: .Done
+        current_step: "Done"
+        steps: [RunStep { after: std.time.seconds(3), text: "Read a.rs" }]
+        final_text: "ok"
+        started_at: a_time(0)
+        ended_at: .Some(a_time(1))
+        launched: true
+    }
+}
+
+priv fn running_run(id: u64) -> AgentRun { AgentRun { action_id: "ask", agent_id: "fake", state: .Running, ended_at: .None, ..finished_run(id) } }
+
+priv fn fake_settings(command: str) -> teams.agents.AgentSettings {
+    let action = teams.agents.AgentAction { id: "ask", label: "Ask", agent_id: "fake", working_dir: "C:\\work", prompt_template: "{message}" }
+    teams.agents.AgentSettings { agents: [teams.agents.AgentProfile { id: "fake", name: "Fake", command: command.clone() }], actions: [action] }
+}
+
+priv fn store_with(command: str, runs: Vec<AgentRun>) -> teams.store.Store needs { teams.store.Native } fails { teams.store.Error } {
+    let store = teams.store.Store.open_in_memory()?
+    save_settings(store, fake_settings(command))
+    save_runs(store, runs)
+    store
+}
+
+/// The runs over `store`, as after a start of the app, with a hub but no server.
+priv fn open_runs(store: teams.store.Store, mut cx: AgentsCx) -> AgentRuns needs { RunsIo } {
+    let hub = teams.mcp.AgentHub.new(store, teams.mcp.AgentPolicy { enabled: true, chats: .All, write: true })
+    AgentRuns.new(store, .None, McpLink { hub: .Some(hub) }, mut cx)
+}
+
+fn a_message() -> Option<teams.agents.MessageContext> {
+    .Some(teams.agents.MessageContext { sender: "Ada", chat: "Chat", conversation_id: "19:chat", message_id: "m1", message: "Where is the report?", thread: [] })
+}
+
+fn ask_request() -> StartRequest { StartRequest { action_id: "ask", conversation_id: "19:chat", message_id: "m1" } }
+
+priv fn ask(mut runs: AgentRuns, extra: str, options: StartOptions, mut cx: AgentsCx) -> u64 needs { RunsIo } fails { NotStarted } { runs.start_with(ask_request(), extra, options, a_message(), mut cx)? }
+
+priv fn target_of(session_id: str) -> StartOptions { StartOptions { session: .Some(SessionTarget { session_id: session_id.clone(), working_dir: "C:\\work" }) } }
+
+/// Three runs of one session: the first is new, the others are sent to it.
+priv fn send_chain(mut runs: AgentRuns, mut cx: AgentsCx) -> (u64, u64, u64, str) needs { RunsIo } fails { NotStarted } {
+    let first = ask(mut runs, "", StartOptions {}, mut cx)?
+    let session_id = state_of(runs, first).session_id.clone()
+    let second = ask(mut runs, "two", target_of(session_id), mut cx)?
+    let third = ask(mut runs, "three", target_of(session_id), mut cx)?
+    (first, second, third, session_id)
+}
+
+priv fn state_of(runs: AgentRuns, run_id: u64) -> AgentRun { runs.get(run_id) ?? AgentRun { current_step: "no such run", ..finished_run(0) } }
+
+priv fn completed(text: str) -> Option<teams.agents.RunOutcome> { .Some(teams.agents.RunOutcome { status: .Completed(text.clone()), exit_code: .Some(0) }) }
+
+priv fn end_run(mut runs: AgentRuns, run_id: u64, outcome: Option<teams.agents.RunOutcome>, mut cx: AgentsCx) needs { RunsIo } { runs.apply(.Ended { run_id, outcome: outcome.clone() }, mut cx) }
+
+priv fn lane_is(runs: AgentRuns, session_id: str, active: u64, waiting: Vec<u64>) -> bool { runs.lanes.get(session_id) == .Some(Lane { active: [active], waiting: waiting.clone() }) }
+
+/// The runs whose process or request was asked for since the last look.
+priv fn started(mut cx: AgentsCx) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for job in cx.take_jobs() { if job is .Run { run_id, .. } { ids.push(run_id) } }
+    ids
+}
+
+/// Answers every timer that is due at once.
+priv fn pass_time(mut runs: AgentRuns, mut cx: AgentsCx) needs { RunsIo } {
+    for _ in 0..4u64 { for due in cx.take_timers() { if due.delay.ns == 0 { runs.on_timer(due.timer, mut cx) } } }
+}
+
+test "the dialog shows for extra instructions or a chat agents cannot see" {
+    let quiet = teams.agents.AgentAction.answer_this("claude")
+    let asking = teams.agents.AgentAction.build_this("claude")
+    assert !needs_dialog(quiet, true)
+    assert needs_dialog(quiet, false)
+    assert needs_dialog(asking, true)
+}
+
+test "two sends to one session run strictly one after another" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let runs = open_runs(store_with(SESSION_COMMAND, [])?, mut cx)
+        let (first, second, third, session_id) = send_chain(mut runs, mut cx)?
+        assert lane_is(runs, session_id, first, [second, third])
+        assert started(mut cx) == [first]
+        let queued = state_of(runs, second)
+        assert queued.current_step == "Queued"
+        let prompt = queued.pending_prompt.clone() ?? ""
+        assert prompt.contains("write_message") && prompt.contains("m1")
+        assert prompt.ends_with("\n\ntwo")
+        assert queued.extra == "two" && queued.session_id == session_id
+        end_run(mut runs, first, completed("ok"), mut cx)
+        assert lane_is(runs, session_id, second, [third])
+        assert started(mut cx) == [second]
+        assert !state_of(runs, second).is_queued()
+        assert state_of(runs, third).is_queued()
+        end_run(mut runs, second, completed("ok"), mut cx)
+        assert lane_is(runs, session_id, third, [])
+        end_run(mut runs, third, completed("ok"), mut cx)
+        assert runs.lanes.get(session_id).is_none()
+        assert state_of(runs, second).started_at >= (state_of(runs, first).ended_at ?? a_time(99_999_999))
+    }
+}
+
+test "a reported session id moves the whole lane and its waiting runs" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let runs = open_runs(store_with(SESSION_COMMAND, [])?, mut cx)
+        let (first, second, third, session_id) = send_chain(mut runs, mut cx)?
+        runs.apply(.Update { run_id: first, update: .Event(.SessionId("adopted")) }, mut cx)
+        assert state_of(runs, first).launch_session_id == .Some(session_id.clone())
+        for run_id in [first, second, third] { assert state_of(runs, run_id).session_id == "adopted" }
+        assert runs.lanes.get(session_id).is_none()
+        assert lane_is(runs, "adopted", first, [second, third])
+        end_run(mut runs, first, completed("ok"), mut cx)
+        assert lane_is(runs, "adopted", second, [third])
+    }
+}
+
+test "stopping a waiting send only removes it from the lane" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let runs = open_runs(store_with(SESSION_COMMAND, [])?, mut cx)
+        let (first, second, third, session_id) = send_chain(mut runs, mut cx)?
+        runs.stop(second, mut cx)
+        assert state_of(runs, second).state is .Stopped
+        assert !state_of(runs, second).is_queued()
+        assert lane_is(runs, session_id, first, [third])
+        end_run(mut runs, first, completed("ok"), mut cx)
+        assert lane_is(runs, session_id, third, [])
+    }
+}
+
+test "stop and open cancels every waiting send of the lane" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let store = store_with(SESSION_COMMAND, [])?
+        let runs = open_runs(store, mut cx)
+        let (first, second, third, session_id) = send_chain(mut runs, mut cx)?
+        runs.stop_and_open_session(first, mut cx)
+        assert LiveWork.is_stopped(first)
+        assert state_of(runs, first).current_step == "Stopping..." || state_of(runs, first).is_running()
+        end_run(mut runs, first, stopped_outcome(), mut cx)
+        for run_id in [second, third] {
+            let run = state_of(runs, run_id)
+            assert run.state is .Stopped
+            assert run.current_step == "Session opened in a terminal - send cancelled"
+            assert !run.is_queued()
+        }
+        assert runs.open_after_stop.is_empty()
+        assert runs.lanes.get(session_id).is_none()
+        let stored = load_runs(store)
+        assert stored.any({ run => run.id == second && run.current_step == "Session opened in a terminal - send cancelled" })
+        assert cx.take_events().contains(.Notice { text: "Session opened in a terminal - send cancelled", review: false })
+    }
+}
+
+test "a requested open fires whatever the outcome of the run" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let runs = open_runs(store_with(SESSION_COMMAND, [])?, mut cx)
+        let (first, second, _, session_id) = send_chain(mut runs, mut cx)?
+        runs.open_after_stop.push(first)
+        end_run(mut runs, first, failed_outcome("exited with code 3"), mut cx)
+        assert state_of(runs, first).state is .Failed { .. }
+        assert state_of(runs, second).state is .Stopped
+        assert runs.open_after_stop.is_empty()
+        assert runs.lanes.get(session_id).is_none()
+    }
+}
+
+test "a run that never launched is interrupted not resumed" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let runs = open_runs(store_with(SESSION_COMMAND, [AgentRun { launched: false, ..running_run(5) }])?, mut cx)
+        assert state_of(runs, 5).is_finished()
+        assert runs.lanes.get("session-5").is_none()
+    }
+}
+
+priv fn orphan() -> AgentRun { AgentRun { session_id: "shared", process_id: .Some(1), ..running_run(5) } }
+
+priv fn queued_run(id: u64) -> AgentRun {
+    AgentRun { session_id: "shared", pending_prompt: .Some("hi"), sent_to: .Some(SessionTarget { session_id: "shared", working_dir: "C:\\work" }), launched: false, ..running_run(id) }
+}
+
+/// The session and run of the processes that have to be ended.
+priv fn kills(mut cx: AgentsCx) -> Vec<(str, Option<u64>)> {
+    let found: Vec<(str, Option<u64>)> = []
+    for job in cx.take_jobs() { if job is .Kill { session_id, run_id, .. } { found.push((session_id.clone(), run_id)) } }
+    found
+}
+
+test "stop and open waits for the orphan kill before cancelling the lane" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let runs = open_runs(store_with(SESSION_COMMAND, [orphan(), queued_run(7)])?, mut cx)
+        runs.stop_and_open_session(5, mut cx)
+        assert state_of(runs, 5).is_finished()
+        assert runs.open_deferred.contains(5)
+        assert state_of(runs, 7).is_queued()
+        assert runs.lanes.has_kills_pending("shared")
+        let asked = kills(mut cx)
+        assert asked.len() == 1 && asked[0].0 == "shared"
+        runs.apply(.Killed { session_id: "shared", run_id: .None }, mut cx)
+        assert state_of(runs, 7).state is .Stopped
+        assert runs.open_after_stop.is_empty() && runs.open_deferred.is_empty()
+    }
+}
+
+test "a send during an in flight kill waits for the resumed run" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let runs = open_runs(store_with(SESSION_COMMAND, [orphan()])?, mut cx)
+        pass_time(mut runs, mut cx)
+        let asked = kills(mut cx)
+        assert asked.len() == 1 && asked[0].1 == .Some(5)
+        let sent = ask(mut runs, "hi", target_of("shared"), mut cx)?
+        assert lane_is(runs, "shared", 5, [sent]) || runs.lanes.has_kills_pending("shared")
+        assert started(mut cx).is_empty()
+        runs.apply(.Killed { session_id: "shared", run_id: .Some(5) }, mut cx)
+        assert started(mut cx) == [5]
+        assert lane_is(runs, "shared", 5, [sent])
+        end_run(mut runs, 5, completed("ok"), mut cx)
+        assert started(mut cx) == [sent]
+    }
+}
+
+test "a queued run is launched after a restart" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let runs = open_runs(store_with(SESSION_COMMAND, [queued_run(7)])?, mut cx)
+        assert state_of(runs, 7).is_queued()
+        pass_time(mut runs, mut cx)
+        assert started(mut cx) == [7]
+        assert lane_is(runs, "shared", 7, [])
+    }
+}
+
+test "old saved runs with a chain id still load" {
+    let old = r#"[{"id":3,"action_id":"ask","action_label":"Ask","agent_id":"fake","agent_name":"Fake","conversation_id":"19:chat","message_id":"m3","chat_title":"Ops","sender_name":"Ada","session_id":"session-3","working_dir":"~","extra":"","state":"Running","current_step":"Done","steps":[[{"secs":3,"nanos":5},"Read a.rs"]],"final_text":"ok","started_at":"2026-10-01T09:00:00Z","ended_at":null,"dismissed":false,"process_id":null,"after_run_id":2,"pending_prompt":"saved"}]"#
+    let runs = runs_from_json(old)
+    assert runs.len() == 1
+    assert runs[0].is_queued() && runs[0].launched && runs[0].sent_to.is_none()
+    assert runs[0].steps == [RunStep { after: std.time.Duration { ns: 3_000_000_005 }, text: "Read a.rs" }]
+    assert runs[0].started_at == a_time(0)
+}
+
+test "stored runs keep their shape" {
+    let failed = AgentRun { state: .Failed { message: "boom", log: ["a"] }, sent_to: .Some(SessionTarget { session_id: "s", working_dir: "~" }), ..finished_run(1) }
+    assert runs_to_json([failed]) == r#"[{"id":1,"action_id":"answer-this","action_label":"Answer this","agent_id":"claude","agent_name":"Claude Code","conversation_id":"19:chat","message_id":"m1","chat_title":"Ops","sender_name":"Ada","session_id":"session-1","working_dir":"~","extra":"","state":{"Failed":{"message":"boom","log":["a"]}},"current_step":"Done","steps":[[{"secs":3,"nanos":0},"Read a.rs"]],"final_text":"ok","started_at":"2026-10-01T09:00:00Z","ended_at":"2026-10-01T09:01:00Z","dismissed":false,"process_id":null,"pending_prompt":null,"sent_to":{"session_id":"s","working_dir":"~","inbox":null},"launch_session_id":null,"launched":true}]"#
+}
+
+priv fn inbox_options() -> StartOptions {
+    let session = teams.agents.RunningSession { session_id: "live-session", name: .Some("Review"), working_dir: "/srv", socket_path: .Some("/run/s.sock"), process_id: 42 }
+    StartOptions { session: .Some(SessionTarget { session_id: "live-session", working_dir: "C:\\work", inbox: .Some(InboxTarget { session, sessions_dir: "C:\\sessions" }) }) }
+}
+
+/// The text a delivery job carries.
+priv fn delivery(mut cx: AgentsCx) -> str {
+    for job in cx.take_jobs() { if job is .Deliver { prompt, .. } { return prompt.clone() } }
+    ""
+}
+
+test "a message to a running session is delivered without a process" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let runs = open_runs(store_with(SESSION_COMMAND, [])?, mut cx)
+        let run_id = ask(mut runs, "hi", inbox_options(), mut cx)?
+        let text = delivery(mut cx)
+        assert text.contains("live-session") && text.contains("write_message") && text.contains("19:chat")
+        runs.apply(.Delivered { run_id, session_name: "Review", prompt: text, error: .None }, mut cx)
+        let run = state_of(runs, run_id)
+        assert run.state is .Done
+        assert run.current_step == "Delivered to Review"
+        assert run.session_id == "live-session" && run.process_id.is_none()
+        assert run.final_text.contains("Teams draft")
+    }
+}
+
+test "a session that ended before delivery is resumed in place" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let runs = open_runs(store_with(SESSION_COMMAND, [])?, mut cx)
+        let run_id = ask(mut runs, "hi", inbox_options(), mut cx)?
+        runs.apply(.Delivered { run_id, session_name: "Review", prompt: delivery(mut cx), error: .Some(.SessionGone) }, mut cx)
+        assert started(mut cx) == [run_id]
+        assert state_of(runs, run_id).is_running()
+        assert state_of(runs, run_id).session_id == "live-session"
+    }
+}
+
+test "a due wakeup resumes the session and survives a restart" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let store = store_with(SESSION_COMMAND, [])?
+        let runs = open_runs(store, mut cx)
+        let first = ask(mut runs, "", StartOptions {}, mut cx)?
+        runs.apply(.Update { run_id: first, update: .Started(4711) }, mut cx)
+        end_run(mut runs, first, completed("ok"), mut cx)
+        let session_id = state_of(runs, first).session_id.clone()
+        let due_at = std.time.Timestamp { ns: std.sys.Clock.wall().ns + 3_600_000_000_000 }
+        runs.schedule_wakeup(teams.mcp.Wakeup { session_id: session_id.clone(), due_at, prompt: "check CI", reason: "PR 31" }, mut cx)
+        assert state_of(runs, first).current_step.starts_with("Wakes up at ")
+        assert runs.app_sessions().contains(session_id)
+        runs.wakeups[0].due_at = std.sys.Clock.wall()
+        save_wakeups(store, runs.wakeups)
+        let after = new_cx()
+        let reloaded = open_runs(store, mut after)
+        pass_time(mut reloaded, mut after)
+        let woken = state_of(reloaded, first + 1)
+        assert woken.session_id == session_id
+        assert woken.sent_to is .Some(target) && target.session_id == session_id
+        assert woken.steps[0].text == "Woke up - PR 31"
+        assert reloaded.wakeup_of(session_id).is_none()
+        assert started(mut after) == [first + 1]
+    }
+}
+
+test "requested changes wait for the running turn" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let runs = open_runs(store_with(SESSION_COMMAND, [])?, mut cx)
+        let first = ask(mut runs, "", StartOptions {}, mut cx)?
+        runs.apply(.Update { run_id: first, update: .Started(4711) }, mut cx)
+        let session_id = state_of(runs, first).session_id.clone()
+        runs.resume_when_idle(session_id, held("c1", "p1"), mut cx)
+        runs.resume_when_idle(session_id, held("c2", "p2"), mut cx)
+        runs.resume_when_idle(session_id, held("c1", "p3"), mut cx)
+        runs.resume_when_idle("not-an-app-session", held("c3", "p4"), mut cx)
+        assert runs.held_revisions.len() == 1
+        assert runs.held_revisions[0].revisions.map({ revision => revision.proposal_id.clone() }) == ["p2", "p3"]
+        end_run(mut runs, first, completed("ok"), mut cx)
+        assert runs.held_revisions.is_empty()
+        // The hub knows of no such feedback, so nothing is resumed.
+        assert runs.get(first + 1).is_none()
+    }
+}
+
+priv fn held(conversation_id: str, proposal_id: str) -> HeldRevision { HeldRevision { conversation_id: conversation_id.clone(), proposal_id: proposal_id.clone(), prompt: "change $proposal_id", step: "Changes requested" } }
+
+test "feedback that still waits resumes the session and counts as delivered when it ends" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let runs = open_runs(store_with(SESSION_COMMAND, [])?, mut cx)
+        let hub = runs.mcp.hub ?? fail std.NotFound {}
+        let first = ask(mut runs, "", StartOptions {}, mut cx)?
+        runs.apply(.Update { run_id: first, update: .Started(4711) }, mut cx)
+        end_run(mut runs, first, completed("ok"), mut cx)
+        let session_id = state_of(runs, first).session_id.clone()
+        let proposal = hub.add_proposal(teams.mcp.NewProposal { conversation_id: "c1", text: "hi", session_id: .Some(session_id.clone()) })?
+        assert hub.request_revision(proposal.id, "shorter").is_some()
+        let _ = started(mut cx)
+        runs.resume_when_idle(session_id, held("c1", proposal.id), mut cx)
+        assert started(mut cx) == [first + 1]
+        end_run(mut runs, first + 1, completed("ok"), mut cx)
+        assert hub.revision("c1") is .Some(revision) && revision.delivered
+    }
+}
+
+test "dismissing the run cancels its wakeup" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let runs = open_runs(store_with("agent", [])?, mut cx)
+        let run_id = ask(mut runs, "", StartOptions {}, mut cx)?
+        end_run(mut runs, run_id, completed("ok"), mut cx)
+        let session_id = state_of(runs, run_id).session_id.clone()
+        runs.schedule_wakeup(teams.mcp.Wakeup { session_id: session_id.clone(), due_at: std.sys.Clock.wall(), prompt: "check CI", reason: "PR 31" }, mut cx)
+        runs.dismiss(run_id, mut cx)
+        assert runs.wakeup_of(session_id).is_none()
+    }
+}
+
+test "a failing command ends failed with its stderr" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let store = store_with("agent", [])?
+        let runs = open_runs(store, mut cx)
+        let run_id = ask(mut runs, "", StartOptions {}, mut cx)?
+        end_run(mut runs, run_id, .Some(teams.agents.RunOutcome { status: .Failed { message: "boom", stderr_tail: ["boom"] }, exit_code: .Some(3) }), mut cx)
+        let run = state_of(runs, run_id)
+        assert run.state == .Failed { message: "boom", log: ["boom"] }
+        assert run.current_step == "boom"
+        assert load_runs(store)[0].state == run.state
+        assert cx.take_events() == [AgentsEvent.Finished(run_id)]
+    }
+}
+
+test "a finished run keeps its steps and says it is done" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let store = store_with("agent", [])?
+        let runs = open_runs(store, mut cx)
+        let run_id = ask(mut runs, "", StartOptions {}, mut cx)?
+        runs.apply(.Update { run_id, update: .Event(.Step("Reading hostname")) }, mut cx)
+        end_run(mut runs, run_id, completed("The first word in `/etc/hostname` is `HOST01`."), mut cx)
+        let run = state_of(runs, run_id)
+        assert run.current_step == "Done - The first word in `/etc/hostname` is `HOST01`."
+        assert run.steps.map({ step => step.text.clone() }) == ["MCP server is off - no reply proposal possible", "Reading hostname"]
+        assert run.chat_title == "Chat" && run.sender_name == "Ada"
+        assert load_runs(store).len() == 1 && load_runs(store)[0].state is .Done
+        assert runs.running_count() == 0
+    }
+}
+
+test "a missing action is an error and starts nothing" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let runs = open_runs(store_with("agent", [])?, mut cx)
+        let ghost: Result<u64, NotStarted> = try runs.start_with(StartRequest { action_id: "ghost", ..ask_request() }, "", StartOptions {}, a_message(), mut cx)
+        assert ghost is .Err(error) && error.message == "This action no longer exists"
+        let gone: Result<u64, NotStarted> = try runs.start_with(ask_request(), "", StartOptions {}, .None, mut cx)
+        assert gone is .Err(missing) && missing.message == "The message is no longer available"
+        assert runs.running_count() == 0
+    }
+}
+
+test "dismissed runs hide and stay dismissed after reload" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let store = store_with("agent", [finished_run(7)])?
+        let runs = open_runs(store, mut cx)
+        runs.dismiss(7, mut cx)
+        assert runs.for_conversation("19:chat").is_empty()
+        assert runs.recent(10).is_empty()
+        let reloaded = open_runs(store, mut cx)
+        assert state_of(reloaded, 7).dismissed
+        assert reloaded.next_id == 8
+    }
+}
+
+priv fn reloaded_run(command: str, run: AgentRun) -> AgentRun needs { RunsIo } fails { teams.store.Error } {
+    let cx = new_cx()
+    state_of(open_runs(store_with(command, [run.clone()])?, mut cx), run.id)
+}
+
+priv fn is_interrupted(run: AgentRun) -> bool { run.state is .Failed { message, .. } && message == INTERRUPTED && run.ended_at.is_some() }
+
+test "runs loaded as running become interrupted" {
+    provide { RunsTest } {
+        let run = reloaded_run("agent", running_run(5))?
+        assert is_interrupted(run)
+        assert run.session_id == "session-5"
+    }
+}
+
+test "a running run with a session is resumed" {
+    provide { RunsTest } {
+        let run = reloaded_run(SESSION_COMMAND, running_run(5))?
+        assert run.state is .Running && run.ended_at.is_none()
+        assert run.started_at == a_time(0)
+        assert run.current_step == "Resumed after restart"
+        assert run.steps.len() == 2
+        assert run.steps[0].text == "Read a.rs" && run.steps[1].text == "Resumed after restart"
+    }
+}
+
+test "steps survive a restart while the run is running" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let store = store_with(SESSION_COMMAND, [])?
+        let runs = open_runs(store, mut cx)
+        runs.runs.push(AgentRun { steps: [], ..running_run(5) })
+        runs.apply(.Update { run_id: 5, update: .Event(.Step("Reading notes")) }, mut cx)
+        let reloaded = open_runs(store, mut cx)
+        assert state_of(reloaded, 5).steps.map({ step => step.text.clone() }) == ["Reading notes", "Resumed after restart"]
+    }
+}
+
+test "an api retry shows as the current step and a text replaces it" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let runs = open_runs(store_with(SESSION_COMMAND, [])?, mut cx)
+        runs.runs.push(running_run(5))
+        runs.apply(.Update { run_id: 5, update: .Event(.ApiRetry { message: "No response from API", retry_in: .Some(std.time.seconds(599)) }) }, mut cx)
+        assert state_of(runs, 5).current_step == "API not responding - retrying in 10 min"
+        assert state_of(runs, 5).is_running()
+        runs.apply(.Update { run_id: 5, update: .Event(.Text("Back again")) }, mut cx)
+        assert state_of(runs, 5).current_step == "Back again"
+    }
+}
+
+test "api retry text formats minutes and seconds and is localized" {
+    provide { teams.base.Native, teams.base.Locale.Live } {
+        assert api_retry_text("x", .Some(std.time.seconds(45))) == "API not responding - retrying in 45 s"
+        assert api_retry_text("x", .Some(std.time.seconds(120))) == "API not responding - retrying in 2 min"
+        teams.base.ui_locale.apply_locale("fr")
+        assert api_retry_text("timeout", .None) == "L'API ne répond pas : nouvelle tentative (timeout)"
+        assert api_retry_text("timeout", .Some(std.time.seconds(45))) == "L'API ne répond pas : nouvelle tentative dans 45 s"
+        assert api_retry_text("timeout", .Some(std.time.seconds(61))) == "L'API ne répond pas : nouvelle tentative dans 2 min"
+    }
+}
+
+priv fn four_running() -> Vec<AgentRun> { [running_run(1), running_run(2), running_run(3), running_run(4)] }
+
+test "at most three resumes run and the fourth starts when one finishes" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let runs = open_runs(store_with(SESSION_COMMAND, four_running())?, mut cx)
+        pass_time(mut runs, mut cx)
+        assert started(mut cx) == [1, 2, 3]
+        assert runs.resume_queue == [4]
+        runs.stop(1, mut cx)
+        end_run(mut runs, 1, stopped_outcome(), mut cx)
+        pass_time(mut runs, mut cx)
+        assert runs.resume_queue.is_empty()
+        assert started(mut cx) == [4]
+    }
+}
+
+test "stopping a queued resume ends it without spawning" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let runs = open_runs(store_with(SESSION_COMMAND, four_running())?, mut cx)
+        runs.stop(4, mut cx)
+        pass_time(mut runs, mut cx)
+        assert state_of(runs, 4).state is .Stopped
+        assert started(mut cx) == [1, 2, 3]
+    }
+}
+
+test "stopping during the stop wait ends the run without spawning" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let runs = open_runs(store_with(SESSION_COMMAND, [running_run(1)])?, mut cx)
+        runs.resume_queue.clear()
+        runs.begin_resume(1, mut cx)
+        runs.stop(1, mut cx)
+        pass_time(mut runs, mut cx)
+        assert state_of(runs, 1).state is .Stopped
+        assert runs.live.is_empty() && started(mut cx).is_empty()
+    }
+}
+
+test "a running run without a session is interrupted" { provide { RunsTest } { assert is_interrupted(reloaded_run(SESSION_COMMAND, AgentRun { session_id: "", ..running_run(5) })?) } }
+
+test "a profile that cannot resume is interrupted" { provide { RunsTest } { assert is_interrupted(reloaded_run("agent -p", running_run(5))?) } }
+
+test "switching resume off interrupts the run" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let store = store_with(SESSION_COMMAND, [running_run(5)])?
+        save_settings(store, teams.agents.AgentSettings { resume_interrupted_runs: false, ..fake_settings(SESSION_COMMAND) })
+        assert is_interrupted(state_of(open_runs(store, mut cx), 5))
+    }
+}
+
+test "layout key counts visible detail rows" {
+    let run = finished_run(1)
+    assert run.layout_key() == (0, false)
+    run.expanded = true
+    run.steps = []
+    for i in 0..9i64 { run.steps.push(RunStep { after: std.time.seconds(i), text: "$i" }) }
+    assert run.layout_key() == (6, false)
+    assert run.visible_steps()[0].text == "3"
+    run.state = .Running
+    assert run.layout_key() == (6, true)
+}
+
+test "elapsed reads as minutes and seconds" {
+    assert format_elapsed(std.time.seconds(42)) == "0:42"
+    assert format_elapsed(std.time.seconds(631)) == "10:31"
+    assert finished_run(1).elapsed_text(a_time(50)) == "1:00"
+}
+
+test "settings round trip and default when missing or broken" {
+    provide { teams.store.Native } {
+        let store = teams.store.Store.open_in_memory()?
+        assert load_settings(store) == teams.agents.AgentSettings.default()
+        let settings = teams.agents.AgentSettings.default()
+        settings.actions.push(teams.agents.AgentAction.build_this("copilot"))
+        settings.actions[0].label = "Ask"
+        save_settings(store, settings)
+        assert load_settings(store) == settings
+        store.set_meta(teams.agents.SETTINGS_KEY, "{not json")?
+        assert load_settings(store) == teams.agents.AgentSettings.default()
+    }
+}
+
+test "runs round trip and keep the last fifty finished" {
+    provide { teams.store.Native } {
+        let store = teams.store.Store.open_in_memory()?
+        assert load_runs(store).is_empty()
+        let runs: Vec<AgentRun> = []
+        for id in 0..60u64 { runs.push(finished_run(id)) }
+        save_runs(store, runs)
+        let loaded = load_runs(store)
+        assert loaded.len() == RUNS_HISTORY_LIMIT
+        assert loaded[0].id == 10
+        assert loaded[49] == runs[59]
+        save_runs(store, [running_run(1), finished_run(2)])
+        assert load_runs(store).len() == 2 && load_runs(store)[0].is_running()
+    }
+}
+
+test "a launched run names its agent family" {
+    assert launched_agent(AgentRun { agent_id: "copilot-host", agent_name: "Copilot CLI", ..finished_run(1) }) == .Some("copilot")
+    assert launched_agent(AgentRun { agent_id: "local-llm", agent_name: "My model", ..finished_run(1) }).is_none()
+}
+
+test "a delivery failure marks the run failed without the token" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let runs = open_runs(store_with(SESSION_COMMAND, [])?, mut cx)
+        let run_id = ask(mut runs, "hi", inbox_options(), mut cx)?
+        runs.apply(.Delivered { run_id, session_name: "Review", prompt: "", error: .Some(.Failed("the session's message key is not readable")) }, mut cx)
+        assert state_of(runs, run_id).state is .Failed { message, .. } && !message.contains("tok ")
+        assert started(mut cx).is_empty()
+    }
+}
+
+test "retrying a plain run keeps its chosen working dir without recording it" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let runs = open_runs(store_with(SESSION_COMMAND, [])?, mut cx)
+        let first = ask(mut runs, "", StartOptions { working_dir: .Some("/srv/chosen") }, mut cx)?
+        end_run(mut runs, first, completed("ok"), mut cx)
+        let retried = runs.retry(first, a_message(), mut cx)?
+        assert state_of(runs, retried).working_dir == "/srv/chosen"
+        assert runs.settings().recent_working_dirs_of("fake").is_empty()
+        assert state_of(runs, first).dismissed
+    }
+}
+
+test "retrying a session send sends to the same session again" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let runs = open_runs(store_with(SESSION_COMMAND, [])?, mut cx)
+        let sent = ask(mut runs, "again please", target_of("old-session"), mut cx)?
+        end_run(mut runs, sent, completed("ok"), mut cx)
+        let run = state_of(runs, runs.retry(sent, a_message(), mut cx)?)
+        assert run.session_id == "old-session" && run.extra == "again please"
+        assert run.sent_to is .Some(target) && target.session_id == "old-session"
+    }
+}
+
+test "a restart rebuilds the lane and never runs two processes on one session" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let runs = open_runs(store_with(SESSION_COMMAND, [AgentRun { session_id: "shared", ..running_run(5) }, AgentRun { session_id: "shared", ..running_run(6) }, queued_run(7), queued_run(8)])?, mut cx)
+        assert is_interrupted(state_of(runs, 6))
+        assert state_of(runs, 5).is_running() && state_of(runs, 7).is_queued() && state_of(runs, 8).is_queued()
+        for next in [5u64, 7, 8] {
+            pass_time(mut runs, mut cx)
+            assert started(mut cx) == [next]
+            assert runs.lanes.get("shared") is .Some(lane) && lane.active == [next]
+            end_run(mut runs, next, completed("ok"), mut cx)
+        }
+        assert runs.lanes.get("shared").is_none()
+    }
+}
+
+test "a message to an idle session resumes it and a chosen dir becomes recent" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let store = store_with(SESSION_COMMAND, [])?
+        let runs = open_runs(store, mut cx)
+        let sent = ask(mut runs, "hi", target_of("old-session"), mut cx)?
+        assert state_of(runs, sent).session_id == "old-session"
+        assert cx.take_jobs().any({ job => job is .Run { plan, .. } && plan.run.args.contains("--resume") && plan.run.args.contains("old-session") })
+        let _ = ask(mut runs, "", StartOptions { working_dir: .Some("/srv/chosen"), remember_working_dir: true }, mut cx)?
+        assert runs.settings().recent_working_dirs_of("fake") == ["/srv/chosen"]
+        assert load_settings(store).recent_working_dirs_of("fake") == ["/srv/chosen"]
+    }
+}

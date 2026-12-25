@@ -1,0 +1,188 @@
+/// Child processes: the command line of a program or batch file, and pipes to read while it runs.
+namespace teams.agents
+
+pub shareable extern service ChildSys {
+    priv fn spawn(program: [u8], command_line: [u8], cwd: [u8], changes: [u8], piped: u32) -> i64 = "rt_agents_spawn";
+    priv fn start_detached(program: [u8], command_line: [u8], cwd: [u8], changes: [u8]) -> u32 = "rt_agents_start_detached";
+    priv fn pid(handle: u64) -> u32 = "rt_agents_pid";
+    priv fn write_stdin(handle: u64, bytes: [u8]) -> () = "rt_agents_write_stdin";
+    priv fn read(handle: u64, which: u32, mut out: [u8]) -> i64 = "rt_agents_read";
+    priv fn wait(handle: u64, milliseconds: u32) -> () = "rt_agents_wait";
+    priv fn exit_code(handle: u64) -> i64 = "rt_agents_exit_code";
+    priv fn kill(handle: u64) -> () = "rt_agents_kill";
+    priv fn close(handle: u64) -> () = "rt_agents_close";
+    priv fn error_text(code: u32, mut out: [u8]) -> u64 = "rt_agents_error_text";
+}
+
+priv const PIPE_STDIN: u32 = 1
+priv const PIPE_OUTPUT: u32 = 6
+priv const STDOUT: u32 = 1
+priv const STDERR: u32 = 2
+/// The shim hands out at most this much at once.
+priv const READ_BUFFER: u64 = 65_536
+
+/// Why a program could not start.
+struct SpawnFailure { message: str }
+
+/// A running program. Closing it ends the program when it still runs.
+linear struct Child { handle: u64 }
+
+/// What one stream had: new bytes, nothing yet, or its end.
+@derive(Copy, Eq)
+enum StreamRead { Data, Empty, End }
+
+/// The parts of a start as Windows takes them.
+priv struct StartParts { file: str, command_line: str, changes: std.bytes.Bytes }
+
+priv fn start_parts(program: str, args: Vec<str>, env: Vec<EnvVar>) -> StartParts needs { std.sys.Env } fails { SpawnFailure } {
+    let is_batch = std.text.ascii_lower_str(program).ends_with(".cmd") || std.text.ascii_lower_str(program).ends_with(".bat")
+    let command_line = if is_batch { batch_command_line(program, args)? } else { program_command_line(program, args)? }
+    let file = program.clone()
+    if is_batch {
+        let root = std.sys.Env.var("SystemRoot") ?? r"C:\Windows"
+        file = join_path(join_path(root, "System32"), "cmd.exe")
+    }
+    let changes = std.bytes.Bytes.new()
+    for entry in env {
+        if entry.name.contains("\0") || entry.value.contains("\0") { fail SpawnFailure { message: "nul byte found in provided data" } }
+        changes.push_str("${entry.name}=${entry.value}\0")
+    }
+    StartParts { file, command_line, changes }
+}
+
+/// Starts a program that lives on by itself.
+fn spawn_detached(program: str, args: Vec<str>, cwd: str, env: Vec<EnvVar>) needs { ChildSys, std.sys.Env } fails { SpawnFailure } {
+    let parts = start_parts(program, args, env)?
+    let error = ChildSys.start_detached(parts.file, parts.command_line, cwd, parts.changes)
+    if error != 0 { fail SpawnFailure { message: system_error_text(error) } }
+}
+
+fn Child.spawn(program: str, args: Vec<str>, cwd: str, env: Vec<EnvVar>, piped: u32) -> Child needs { ChildSys, std.sys.Env } fails { SpawnFailure } {
+    let parts = start_parts(program, args, env)?
+    let handle = ChildSys.spawn(parts.file, parts.command_line, cwd, parts.changes, piped)
+    if handle < 0 { fail SpawnFailure { message: system_error_text((-handle).to_u32()) } }
+    Child { handle: handle.to_u64() }
+}
+
+/// The system's words for a Windows error.
+priv fn system_error_text(code: u32) -> str needs { ChildSys } {
+    let buffer = std.Vec.zeroed_u8(2048)
+    let length = ChildSys.error_text(code, mut buffer)
+    "${std.text.from_utf8_lossy(buffer.view_of()[..length])} (os error $code)"
+}
+
+fn Child.pid(c: Child) -> u32 needs { ChildSys } { ChildSys.pid(c.handle) }
+
+/// Sends `text` to stdin in the background and closes it after that.
+fn Child.write_stdin(c: Child, text: str) needs { ChildSys } { ChildSys.write_stdin(c.handle, text) }
+
+/// Appends what `stream` has now to `into`.
+fn Child.read(c: Child, stream: u32, mut buffer: Vec<u8>, mut into: std.bytes.Bytes) -> StreamRead needs { ChildSys } {
+    let count = ChildSys.read(c.handle, stream, mut buffer)
+    if count < 0 { return .End }
+    if count == 0 { return .Empty }
+    into.push_bytes(buffer.view_of()[..count.to_u64()])
+    .Data
+}
+
+/// Waits until the program wrote something, read its input or ended, at most `milliseconds`.
+fn Child.wait(c: Child, milliseconds: u32) needs { ChildSys } { ChildSys.wait(c.handle, milliseconds) }
+
+fn Child.exit_code(c: Child) -> Option<i32> needs { ChildSys } {
+    let code = ChildSys.exit_code(c.handle)
+    if code < 0 { .None } else { .Some(code.to_i32()) }
+}
+
+fn Child.kill(c: Child) needs { ChildSys } { ChildSys.kill(c.handle) }
+
+fn Child.close(move c: Child) needs { ChildSys } {
+    let Child { handle } = c
+    ChildSys.close(handle)
+}
+
+priv fn push_backslashes(mut line: str, count: u64) { for _ in 0..count { line.push("\\") } }
+
+/// One argument as `CommandLineToArgvW` reads it back.
+priv fn push_argument(mut line: str, argument: str, always_quote: bool) {
+    let quote = always_quote || argument.is_empty() || argument.contains(" ") || argument.contains("\t")
+    if quote { line.push("\"") }
+    let backslashes: u64 = 0
+    for c in argument.chars() {
+        if c == '\\' {
+            backslashes += 1
+        } else {
+            // Backslashes before a quote are doubled, and the quote gets one of its own.
+            if c == '"' { push_backslashes(mut line, backslashes + 1) }
+            backslashes = 0
+        }
+        line.push_scalar(c)
+    }
+    if quote {
+        push_backslashes(mut line, backslashes)
+        line.push("\"")
+    }
+}
+
+priv fn program_command_line(program: str, args: Vec<str>) -> str fails { SpawnFailure } {
+    let line = ""
+    push_argument(mut line, program, true)
+    for argument in args {
+        if argument.contains("\0") { fail SpawnFailure { message: "nul byte found in provided data" } }
+        line.push(" ")
+        push_argument(mut line, argument, false)
+    }
+    line
+}
+
+/// The command line that runs a batch file, safe against CVE-2024-24576:
+/// `cmd.exe` splits it differently from every other program, so an unusual argument could run a command.
+priv fn batch_command_line(script: str, args: Vec<str>) -> str fails { SpawnFailure } {
+    if script.contains("\"") || script.ends_with("\\") {
+        fail SpawnFailure { message: "Windows file names may not contain `\"` or end with `\\`" }
+    }
+    // The outer quotes close after the last argument. `/e:ON` is needed for the `%` trick below.
+    let line = "cmd.exe /e:ON /v:OFF /d /c \"\"$script\""
+    for argument in args {
+        // A line break would cut the arguments off.
+        if argument.contains("\r") || argument.contains("\n") { fail SpawnFailure { message: "Windows cannot pass a text with several lines to a .cmd or .bat file, so nothing was sent" } }
+        if argument.contains("\0") { fail SpawnFailure { message: "nul byte found in provided data" } }
+        line.push(" ")
+        push_batch_argument(mut line, argument)
+    }
+    line.push("\"")
+    line
+}
+
+priv fn needs_batch_quotes(argument: str) -> bool {
+    if argument.is_empty() || argument.ends_with("\\") { return true }
+    for c in argument.chars() {
+        if c < 128 && !std.text.is_ascii_alnum(c.to_u8()) && !r"#$*+-./:?@\_".contains(std.text.from_scalar(c)) { return true }
+        if c >= 128 && c <= 159 { return true }
+    }
+    false
+}
+
+priv fn push_batch_argument(mut line: str, argument: str) {
+    let quote = needs_batch_quotes(argument)
+    if quote { line.push("\"") }
+    let backslashes: u64 = 0
+    for c in argument.chars() {
+        if c == '\\' {
+            backslashes += 1
+        } else {
+            if c == '"' {
+                push_backslashes(mut line, backslashes)
+                line.push("\"")
+            } else if c == '%' {
+                // An empty part of the built-in variable `cd`, so `cmd.exe` expands no `%NAME%` of the argument.
+                line.push("%%cd:~,")
+            }
+            backslashes = 0
+        }
+        line.push_scalar(c)
+    }
+    if quote {
+        push_backslashes(mut line, backslashes)
+        line.push("\"")
+    }
+}

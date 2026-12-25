@@ -1,0 +1,135 @@
+namespace teams.chatsvc
+
+/// Answers a probe of client 0 as a socket would.
+fn answer_probe(proofs: Vec<bool>) -> () needs { RealtimeHub, std.sys.Clock } {
+    while !RealtimeHub.take_ask(0, .Probe) { sleep(LOOK_AGAIN) }
+    for reconnected in proofs { RealtimeHub.prove(0, reconnected) }
+}
+
+fn confirm_with(proofs: Vec<bool>) -> Confirmed needs { RealtimeHub, std.sys.Clock, std.tasks.Tasks } {
+    let liveness = Liveness { client: RealtimeHub.open(false, true) }
+    let (confirmed, _) = all { liveness.confirm(std.time.seconds(5)), answer_probe(proofs) }
+    confirmed
+}
+
+test "an answer after the question confirms the socket" {
+    provide { RealtimeHub.Memory, std.sys.Clock.Live, std.tasks.PoolTasks } { assert confirm_with([false]) == .Alive }
+}
+
+test "a new connection reports that its address changed" {
+    provide { RealtimeHub.Memory, std.sys.Clock.Live, std.tasks.PoolTasks } { assert confirm_with([true]) == .Reconnected }
+}
+
+test "a reconnect is reported even when the new socket proves itself again" {
+    provide { RealtimeHub.Memory, std.sys.Clock.Live, std.tasks.PoolTasks } { assert confirm_with([true, false]) == .Reconnected }
+}
+
+test "an old proof does not count and silence runs out" {
+    provide { RealtimeHub.Memory, std.sys.Clock.Live } {
+        let liveness = Liveness { client: RealtimeHub.open(false, true) }
+        RealtimeHub.prove(0, false)
+        assert liveness.confirm(std.time.millis(50)) == .Unconfirmed
+    }
+}
+
+test "the in page client cannot be checked" {
+    provide { RealtimeHub.Memory, std.sys.Clock.Live } {
+        let liveness = Liveness { client: RealtimeHub.open(false, false) }
+        assert liveness.confirm(std.time.seconds(5)) == .Unsupported
+    }
+}
+
+test "stop returns at deadline but retains deferred cleanup" {
+    provide { RealtimeHub.Memory, std.sys.Clock.Test } {
+        let realtime = test_realtime(RealtimeConfig.default())
+        let started = instant_now()
+        realtime.stop_within(std.time.millis(50))
+        assert elapsed(started).ns >= 50000000 && elapsed(started).ns < 2000000000
+        // The runner still sees the request and can finish its cleanup.
+        assert RealtimeHub.stop_asked(realtime.client)
+        assert !RealtimeHub.finished(realtime.client)
+    }
+}
+
+struct TabScript { queue: Vec<TabMessage>, calls: Vec<(str, str)> }
+
+shareable service TabLog { fn calls() -> Vec<(str, str)> }
+
+fn tab_script(move queue: Vec<TabMessage>) -> std.sync.Shared<std.sync.Mutex<TabScript>> {
+    std.sync.Shared.new_mutex<TabScript>(TabScript { queue, calls: [] })
+}
+
+/// A tab that reports `queue` and then nothing more; client 0 is stopped at its end.
+layer FakeTab(move queue: Vec<TabMessage>): RealtimeTab, TabLog needs { RealtimeHub, std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<TabScript>> = tab_script(move queue)
+    fn attach(app: teams.session.App, binding: str, worker: str) -> AttachedTab {
+        std.sync.Shared.with_mutex<TabScript, ()>(state, { mut st: TabScript => st.calls.push(("attach", binding.clone())) })
+        AttachedTab { tab: 7, script: "s1" }
+    }
+    fn next(tab: u64, wait_ms: u64) -> TabMessage {
+        let message = std.sync.Shared.with_mutex<TabScript, Option<TabMessage>>(state, { (mut st: TabScript) -> Option<TabMessage> => st.queue.try_remove(0) })
+        if message is .Some(message) { return message.clone() }
+        std.time.sleep(std.time.millis(wait_ms.to_i64()))
+        RealtimeHub.stop(0)
+        .Idle
+    }
+    fn evaluate(tab: u64, expression: str) -> () {
+        std.sync.Shared.with_mutex<TabScript, ()>(state, { mut st: TabScript => st.calls.push(("evaluate", expression.clone())) })
+    }
+    fn remove_script(tab: u64, script: str) -> () { std.sync.Shared.with_mutex<TabScript, ()>(state, { mut st: TabScript => st.calls.push(("remove", script.clone())) }) }
+    fn close(tab: u64) -> () { std.sync.Shared.with_mutex<TabScript, ()>(state, { mut st: TabScript => st.calls.push(("close", "")) }) }
+    fn calls() -> Vec<(str, str)> { std.sync.Shared.with_mutex<TabScript, Vec<(str, str)>>(state, { (mut st: TabScript) -> Vec<(str, str)> => st.calls.clone() }) }
+}
+
+fn binding_call(name: str, payload: str) -> TabMessage {
+    .Event { method: "Runtime.bindingCalled", params: json_object([("name", json_text(name)), ("payload", json_text(payload))]) }
+}
+
+fn page_config() -> RealtimeConfig {
+    RealtimeConfig { ensure_interval: std.time.seconds(3600), native: false, discover_host: false, ..RealtimeConfig.default() }
+}
+
+test "forwards decoded events and drops foreign or garbage payloads" {
+    let queue: Vec<TabMessage> = [
+        binding_call("__chatsvcRealtime", r#"{"channel": "status", "kind": "connected", "detail": ""}"#),
+        binding_call("__chatsvcRealtime", r#"{"channel": "event", "resourceType": "NewMessage", "eventKind": "new_message", "conversationId": "19:abc@thread.v2", "messageId": "1", "receivedAt": 1791368146999}"#),
+        binding_call("__chatsvcRealtime", r#"{"channel": "event", "resourceType": "NewMessage", "eventKind": "typing", "conversationId": null, "messageId": null, "receivedAt": 1791368147000}"#),
+        binding_call("__chatsvcRealtime", r#"{"channel": "event", "resourceType": "NewMessage", "eventKind": "typing", "conversationId": "19:abc@thread.v2", "messageId": null, "receivedAt": 1791368148000, "typing": "start", "senderId": "abc-1", "senderName": "Ada"}"#),
+        binding_call("someoneElse", "x"),
+        binding_call("__chatsvcRealtime", "garbage"),
+    ]
+    provide { CannedSession([]), SessionCache.Memory, RealtimeHub.Memory, std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed, std.Log.Null, FakeWs([], false, false, 1), FakeTab(queue.clone()) } {
+        let realtime = Realtime.start_with(page_config())?
+        realtime.run()
+        assert realtime.recv() == .Some(.Status(StatusEvent { kind: .Connected, detail: "" }))
+        assert (realtime.recv() is .Some(.Message { value }) && value.kind == .NewMessage && value.conversation_id == .Some("19:abc@thread.v2"))
+        assert (realtime.recv() is .Some(.Message { value }) && value.kind == .Typing && value.conversation_id is .None)
+        assert (realtime.recv() is .Some(.Typing { value }) && value.active && value.user_id == "abc-1" && value.display_name == "Ada" && value.conversation_id == "19:abc@thread.v2")
+        assert realtime.recv() is .None
+        assert TabLog.calls()[0] == ("attach", "__chatsvcRealtime")
+    }
+}
+
+test "start injects worker and ensures with default host" {
+    provide { CannedSession([]), SessionCache.Memory, RealtimeHub.Memory, std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed, std.Log.Null, FakeWs([], false, false, 1), FakeTab([]) } {
+        let realtime = Realtime.start_with(page_config())?
+        assert realtime.host() == "go-eu.trouter.teams.microsoft.com"
+        assert json_sorted(SessionLog.scripts()[0]) == sj(r#"
+            {
+                "host": "go-eu.trouter.teams.microsoft.com",
+                "registrar": "https://teams.cloud.microsoft/registrar/prod/V2/registrations",
+                "activity": "inactive"
+            }
+        "#)
+    }
+}
+
+test "stop unregisters in the page and removes the injected script" {
+    provide { CannedSession([]), SessionCache.Memory, RealtimeHub.Memory, std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed, std.Log.Null, FakeWs([], false, false, 1), FakeTab([]) } {
+        let realtime = Realtime.start_with(page_config())?
+        realtime.run()
+        let calls = TabLog.calls()
+        assert calls[calls.len() - 3] == ("evaluate", "window.__chatsvcTrouter ? window.__chatsvcTrouter.stop() : null")
+        assert calls[calls.len() - 2] == ("remove", "s1") && calls[calls.len() - 1].0 == "close"
+    }
+}

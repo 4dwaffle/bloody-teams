@@ -1,0 +1,740 @@
+namespace teams.mcp
+
+bundle HubTest = { std.sys.Host, std.tasks.PoolTasks, teams.store.Native, CryptoSys, Hubs.Live, std.Log.Null }
+
+priv const SHORT: std.time.Duration = std.time.Duration { ns: 50_000_000 }
+
+fn open_policy() -> AgentPolicy { AgentPolicy { enabled: true, chats: .All, channels: .All, write: true } }
+
+fn hub_with(policy: AgentPolicy) -> AgentHub needs { Hubs, teams.store.Native } fails { teams.store.Error } { AgentHub.new(teams.store.Store.open_in_memory()?, policy) }
+
+/// A hub on the same store, as after a restart of the app.
+priv fn restarted_with(hub: AgentHub, policy: AgentPolicy) -> AgentHub needs { HubIo } fails { teams.store.Error } {
+    let next = AgentHub.new(hub.store, policy)
+    next.restore_pending()?
+    next
+}
+
+priv fn restarted(hub: AgentHub) -> AgentHub needs { HubIo } fails { teams.store.Error } { restarted_with(hub, open_policy())? }
+
+fn propose(hub: AgentHub, conversation_id: str, text: str) -> Proposal needs { HubIo } fails { teams.store.Error } {
+    hub.add_proposal(NewProposal { conversation_id: conversation_id.clone(), text: text.clone() })?
+}
+
+fn react(hub: AgentHub, conversation_id: str, message_id: str) -> ReactionProposal needs { HubIo } fails { Refused } {
+    hub.add_reaction_proposal(NewReactionProposal { conversation_id: conversation_id.clone(), message_id: message_id.clone(), action: .React("👍") })?
+}
+
+priv fn write_as(hub: AgentHub, conversation_id: str, writer: str) -> Proposal needs { HubIo } fails { teams.store.Error } {
+    hub.add_proposal(NewProposal { conversation_id: conversation_id.clone(), text: "hi", agent: .Some("claude"), writer: .Some(writer.clone()) })?
+}
+
+fn from_now(seconds: i64) -> std.time.Timestamp needs { std.sys.Clock } { std.time.Timestamp { ns: std.sys.Clock.wall().ns + seconds * 1_000_000_000 } }
+
+/// Every event the hub still holds, whatever the policy.
+priv fn held_events(hub: AgentHub) -> Vec<Event> needs { Hubs } {
+    let events: Vec<Event> = []
+    hub.look { s => events = s.events.clone() }
+    events
+}
+
+priv fn events_since(hub: AgentHub, cursor: u64) -> Vec<Event> needs { Hubs, std.sys.Clock } { hub.events_after(cursor, .None).events.clone() }
+
+priv fn clear_ui(hub: AgentHub) needs { Hubs } { while hub.next_ui_event().is_some() {} }
+
+fn one_session(id: str) -> Map<str, Option<str>> {
+    let sessions: Map<str, Option<str>> = Map.new<str, Option<str>>()
+    sessions.insert(id.clone(), .Some("claude"))
+    sessions
+}
+
+priv fn delete_m1() -> NewReactionProposal { NewReactionProposal { conversation_id: "c1", message_id: "m1", action: .Delete } }
+
+test "a dispatched change cannot be replaced or discarded" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        let first = hub.add_reaction_proposal(delete_m1())?
+        assert hub.begin_reaction_execution(first.id)
+        assert (try hub.add_reaction_proposal(delete_m1())).is_err()
+        assert !hub.resolve_reaction(first.id, .Discarded)
+        assert hub.resolve_reaction(first.id, .Accepted)
+        assert (try hub.add_reaction_proposal(delete_m1())).is_ok()
+    }
+}
+
+test "a queued direct delete goes to review if the window closes" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        hub.store.upsert_chats([teams.store.ChatRecord { id: "c1" }])?
+        hub.grant_free_writing("c1", FreeWriting { until: from_now(60), from_user: true })
+        let direct = hub.add_reaction_proposal(NewReactionProposal { conversation_id: "c1", message_id: "m1", action: .Delete, direct: true })?
+        assert direct.direct
+        assert hub.begin_direct_reaction_execution(direct.id)
+        hub.release_reaction_execution(direct.id)
+
+        hub.stop_free_writing("c1")
+        assert !hub.begin_direct_reaction_execution(direct.id)
+        assert !hub.pending_reactions("c1")[0].direct
+        assert hub.begin_reaction_execution(direct.id)
+    }
+}
+
+priv fn sync_meeting(description: str) -> MeetingDraft needs { std.sys.Clock } {
+    MeetingDraft { subject: "Sync", start: std.sys.Clock.wall(), end: std.sys.Clock.wall(), attendees: ["a@example.com"], description: description.clone() }
+}
+
+test "at most five meetings wait for review" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        let draft = sync_meeting("")
+        let first = hub.propose_meeting(draft, .None, .None)?
+        for _ in 0..4u64 { let _ = hub.propose_meeting(draft, .None, .None)? }
+        assert (try hub.propose_meeting(draft, .None, .None)).is_err()
+        hub.resolve_meeting(first.id, .Discarded, .None)
+        assert (try hub.propose_meeting(draft, .None, .None)).is_ok()
+    }
+}
+
+test "a meeting waiting for review survives a restart" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        let draft = sync_meeting("Agenda")
+        let kept = hub.propose_meeting(draft, .Some("claude"), .None)?
+        let resolved = hub.propose_meeting(draft, .None, .None)?
+        hub.resolve_meeting(resolved.id, .Created, .None)
+        let restored = restarted(hub)?.pending_meetings()
+        assert restored.len() == 1
+        assert restored[0].id == kept.id
+        assert restored[0].draft.description == "Agenda"
+        assert restored[0].agent == .Some("claude")
+    }
+}
+
+test "only a session bloody teams started outlives its connection" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        hub.set_app_sessions(one_session("app-run"))
+        assert hub.writer_identity(.Some("app-run"), "c-1") == "session:app-run"
+        assert hub.writer_identity(.Some("app-run"), "c-2") == "session:app-run"
+        assert hub.writer_identity(.Some("made-up"), "c-1") == "connection:c-1"
+        assert hub.writer_identity(.None, "c-2") == "connection:c-2"
+        assert hub.app_session_agent("app-run") == .Some("claude")
+        assert hub.app_session_agent("made-up") == .None
+        let restored = hub.add_proposal(NewProposal { conversation_id: "c1", text: "hi", session_id: .Some("app-run") })?
+        assert hub.grant_holder(restored) == .Some("session:app-run")
+        let outside = Proposal { session_id: .Some("made-up"), ..restored.clone() }
+        assert hub.grant_holder(outside) == .None
+    }
+}
+
+test "a free writing window skips review until it ends or stops" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        let claude: Option<str> = .Some("connection:one")
+        assert hub.needs_review("c1", claude)
+        hub.grant_free_writing("c1", FreeWriting { until: from_now(900), holder: .Some("connection:one"), agent: .Some("claude") })
+        assert !hub.needs_review("c1", claude)
+        assert hub.needs_review("c1", .Some("connection:two"))
+        assert hub.needs_review("c1", .None)
+        assert hub.needs_review("c2", claude)
+        hub.stop_free_writing("c1")
+        assert hub.needs_review("c1", claude)
+        hub.grant_free_writing("c1", FreeWriting { until: from_now(-1) })
+        assert hub.needs_review("c1", claude)
+        let untils: Vec<Option<std.time.Timestamp>> = []
+        for event in events_since(hub, 0) { if event.kind is .FreeWritingChanged { until, .. } { untils.push(until) } }
+        assert untils.len() == 3
+        assert untils[1].is_none()
+    }
+}
+
+test "a new proposal supersedes the pending one" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        let first = propose(hub, "c1", "one")?
+        let second = propose(hub, "c1", "two")?
+        assert hub.pending_proposal("c1") == .Some(second.clone())
+        let pending = hub.store.pending_agent_proposals()?
+        assert pending.len() == 1
+        assert pending[0].id == second.id
+        assert hub.next_ui_event() == .Some(UiEvent.ProposalChanged(first.clone()))
+        assert hub.next_ui_event() == .Some(UiEvent.ProposalChanged(second.clone()))
+        assert held_events(hub)[0].kind is .ProposalResolved { outcome, .. } && outcome == .Superseded
+    }
+}
+
+test "a write window opens the conversation and survives a restart" {
+    provide { HubTest } {
+        let hub = hub_with(AgentPolicy { enabled: true })?
+        let until = from_now(900)
+        hub.grant_free_writing("c1", FreeWriting { until, from_user: true })
+        hub.grant_free_writing("c2", FreeWriting { until, holder: .Some("session:run") })
+        hub.grant_free_writing("c3", FreeWriting { until, holder: .Some("connection:gone") })
+        hub.grant_free_writing("c4", FreeWriting { until })
+        assert hub.free_until_for("c2", ["connection:other"]).is_none()
+        assert hub.free_until_for("c2", ["session:run"]) == .Some(until)
+        assert hub.policy().can_write(.Chat, "c1")
+        hub.set_policy(hub.policy())
+        assert hub.policy().granted.contains("c1")
+        let next = restarted_with(hub, AgentPolicy { enabled: true })?
+        assert next.free_writing("c1") is .Some(window) && window.until == until
+        assert next.free_writing("c2").is_some()
+        assert next.free_writing("c3").is_none()
+        assert next.free_writing("c4").is_none()
+        next.stop_free_writing("c1")
+        assert !next.policy().can_read(.Chat, "c1")
+    }
+}
+
+test "a window with mcp off opens only that chat" {
+    provide { HubTest } {
+        let hub = hub_with(AgentPolicy { enabled: false, calendar: true, ..open_policy() })?
+        hub.grant_free_writing("c1", FreeWriting { until: from_now(900), from_user: true })
+        let policy = hub.policy()
+        assert policy.can_write(.Chat, "c1")
+        assert !policy.can_read(.Chat, "c2")
+        assert !policy.calendar
+        let saved = hub.saved_policy()
+        assert !saved.enabled && saved.calendar && saved.granted.is_empty()
+        let cursor = hub.last_seq()
+        hub.stop_free_writing("c1")
+        assert !hub.policy().enabled
+        assert events_since(hub, cursor).is_empty()
+        hub.set_policy(AgentPolicy { enabled: true, chats: .None, ..open_policy() })
+        hub.grant_free_writing("c1", FreeWriting { until: from_now(900), from_user: true })
+        cursor = hub.last_seq()
+        hub.stop_free_writing("c1")
+        assert events_since(hub, cursor).len() == 1
+    }
+}
+
+test "a window the agent asked for does not lift the write switch" {
+    provide { HubTest } {
+        let hub = hub_with(AgentPolicy { write: false, ..open_policy() })?
+        hub.grant_free_writing("c1", FreeWriting { until: from_now(900) })
+        assert !hub.policy().can_write(.Chat, "c1")
+    }
+}
+
+test "a revision request hands the feedback to the agent" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        let proposal = propose(hub, "c1", "hi")?
+        let _ = hub.next_ui_event()
+        assert hub.request_revision(proposal.id, "  ").is_none()
+        let .Some(revision) = hub.request_revision(proposal.id, " shorter ") else { fail std.NotFound {} }
+        assert revision.feedback == "shorter"
+        assert hub.pending_proposal("c1").is_none()
+        assert hub.store.pending_agent_proposals()?.is_empty()
+        assert hub.revision("c1") == .Some(revision.clone())
+        assert hub.next_ui_event() == .Some(UiEvent.ProposalRemoved("c1"))
+        assert hub.next_ui_event() == .Some(UiEvent.RevisionRequested(revision.clone()))
+        let event = held_events(hub)[0].to_json()
+        assert part_text(event, "outcome") == "revision_requested"
+        assert part_text(event, "feedback") == "shorter"
+        let _ = propose(hub, "c1", "hi again")?
+        assert hub.revision("c1").is_none()
+    }
+}
+
+test "requested changes wait across a restart until delivered" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        let proposal = propose(hub, "c1", "hi")?
+        let .Some(revision) = hub.request_revision(proposal.id, "shorter") else { fail std.NotFound {} }
+        let next = restarted(hub)?
+        assert next.revision("c1") == .Some(revision.clone())
+        assert next.next_ui_event() == .Some(UiEvent.RevisionRequested(revision.clone()))
+        next.mark_revision_delivered("c1", revision.proposal_id)
+        let again = restarted(hub)?
+        assert again.revision("c1") is .Some(known) && known.delivered
+        assert again.next_ui_event().is_none()
+    }
+}
+
+test "a draft from another writer tells the first its feedback was superseded" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        let first = write_as(hub, "c1", "connection:a")?
+        let _ = hub.request_revision(first.id, "shorter")
+        let _ = write_as(hub, "c1", "connection:b")?
+        let outcomes = hub.take_outcomes(["connection:a"])
+        assert outcomes.len() == 1
+        assert outcomes[0].proposal_id == first.id
+        assert outcomes[0].outcome == "superseded"
+        assert hub.revision("c1").is_none()
+    }
+}
+
+test "a new draft from the same writer withdraws its feedback silently" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        let first = write_as(hub, "c1", "connection:a")?
+        let _ = hub.request_revision(first.id, "shorter")
+        let _ = write_as(hub, "c1", "connection:a")?
+        assert hub.take_outcomes(["connection:a"]).is_empty()
+    }
+}
+
+test "a draft stored without writer still belongs to its registered session" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        hub.set_app_sessions(one_session("s1"))
+        let proposal = hub.add_proposal(NewProposal { conversation_id: "c1", text: "hi", session_id: .Some("s1") })?
+        assert hub.request_revision(proposal.id, "shorter") is .Some(revision) && revision.writer == .Some("session:s1")
+        assert hub.take_outcomes(["session:s1"]).len() == 1
+    }
+}
+
+test "a result waits while its conversation is not readable" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        let proposal = write_as(hub, "c1", "connection:a")?
+        assert hub.resolve(proposal.id, .Sent)
+        assert hub.take_readable_outcomes(["connection:a"], { _id => false }).is_empty()
+        assert hub.take_readable_outcomes(["connection:a"], { _id => true }).len() == 1
+    }
+}
+
+test "an agent that did not wait hears the requested change on its next call" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        let proposal = write_as(hub, "c1", "connection:a")?
+        let _ = hub.request_revision(proposal.id, "shorter")
+        let outcomes = hub.take_outcomes(["connection:a"])
+        assert outcomes.len() == 1
+        assert outcomes[0].outcome == "revision_requested"
+        assert outcomes[0].feedback == .Some("shorter")
+        assert hub.take_outcomes(["connection:a"]).is_empty()
+    }
+}
+
+test "sent and discarded reach the writer but its own replacement does not" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        let first = write_as(hub, "c1", "connection:a")?
+        let second = write_as(hub, "c1", "connection:a")?
+        assert hub.resolve(second.id, .Discarded)
+        let sent = write_as(hub, "c2", "connection:a")?
+        assert hub.resolve(sent.id, .Sent)
+        let seen = hub.take_outcomes(["connection:a"]).map { outcome => "${outcome.proposal_id} ${outcome.outcome}" }
+        assert !seen.any({ line => line.starts_with(first.id) })
+        assert seen.contains("${second.id} discarded")
+        assert seen.contains("${sent.id} sent")
+    }
+}
+
+test "a reviewed reaction reports its outcome too" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        let reaction = hub.add_reaction_proposal(NewReactionProposal { conversation_id: "c1", message_id: "m1", action: .Delete, writer: .Some("connection:a") })?
+        assert hub.resolve_reaction(reaction.id, .Discarded)
+        let outcomes = hub.take_outcomes(["connection:a"])
+        assert outcomes.len() == 1
+        let event = outcomes[0].to_event()
+        assert part_text(event, "type") == "message_change_resolved"
+        assert part_text(event, "action") == "delete"
+        assert part_text(event, "outcome") == "discarded"
+    }
+}
+
+test "unseen outcomes survive a restart" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        let proposal = write_as(hub, "c1", "session:a")?
+        let _ = hub.request_revision(proposal.id, "shorter")
+        let outcomes = restarted(hub)?.take_outcomes(["session:a"])
+        assert outcomes.len() == 1
+        assert outcomes[0].proposal_id == proposal.id
+    }
+}
+
+test "only the originating connection can claim the feedback" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        let proposal = write_as(hub, "c1", "connection:a")?
+        let .Some(revision) = hub.request_revision(proposal.id, "shorter") else { fail std.NotFound {} }
+        assert !hub.revision_reaches_agent(revision)
+        assert hub.take_outcomes(["connection:b"]).is_empty()
+        assert hub.take_outcomes(["connection:a"]).len() == 1
+        assert hub.revision("c1") is .Some(known) && hub.revision_reaches_agent(known)
+    }
+}
+
+test "dismissing the bar withdraws the feedback" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        let proposal = write_as(hub, "c1", "connection:a")?
+        let _ = hub.request_revision(proposal.id, "shorter")
+        hub.dismiss_revision("c1")
+        assert hub.take_outcomes(["connection:a"]).is_empty()
+    }
+}
+
+test "cursor feedback is visible only to its writer and can be withdrawn" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        let proposal = write_as(hub, "c1", "connection:a")?
+        let cursor = hub.last_seq()
+        let _ = hub.request_revision(proposal.id, "shorter")
+        assert hub.events_after(cursor, .Some(["connection:b"])).events.is_empty()
+        assert hub.events_after(cursor, .Some(["connection:a"])).events.len() == 1
+        hub.dismiss_revision("c1")
+        assert hub.events_after(cursor, .Some(["connection:a"])).events.is_empty()
+    }
+}
+
+test "a replacement by another writer is reported" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        let previous = write_as(hub, "c1", "connection:a")?
+        let _ = write_as(hub, "c1", "connection:b")?
+        let outcomes = hub.take_outcomes(["connection:a"])
+        assert outcomes.len() == 1
+        assert outcomes[0].proposal_id == previous.id
+        assert outcomes[0].outcome == "superseded"
+    }
+}
+
+test "a pending proposal keeps its writer through a restart" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        let proposal = write_as(hub, "c1", "session:a")?
+        let next = restarted(hub)?
+        assert next.pending_proposal("c1") is .Some(known) && known.writer == .Some("session:a")
+        let _ = next.resolve(proposal.id, .Discarded)
+        assert next.take_outcomes(["session:b"]).is_empty()
+        assert next.take_outcomes(["session:a"]).len() == 1
+    }
+}
+
+test "the bar knows whether the writer is still calling in" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        let proposal = write_as(hub, "c1", "connection:a")?
+        let .Some(revision) = hub.request_revision(proposal.id, "shorter") else { fail std.NotFound {} }
+        assert !hub.revision_reaches_agent(revision)
+        clear_ui(hub)
+        let _ = hub.take_outcomes(["connection:a"])
+        assert hub.revision_reaches_agent(revision)
+        assert hub.next_ui_event() == .Some(UiEvent.AgentListening("c1"))
+    }
+}
+
+test "resolve clears the proposal and notifies the ui" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        let proposal = propose(hub, "c1", "hi")?
+        let _ = hub.next_ui_event()
+        assert hub.resolve(proposal.id, .Sent)
+        assert !hub.resolve(proposal.id, .Sent)
+        assert hub.pending_proposal("c1").is_none()
+        assert hub.store.pending_agent_proposals()?.is_empty()
+        assert hub.next_ui_event() == .Some(UiEvent.ProposalRemoved("c1"))
+    }
+}
+
+fn arrived(conversation_id: str, message_id: str, sender_is_me: bool, preview: str) -> ArrivedMessage needs { std.sys.Clock } {
+    ArrivedMessage { conversation_id: conversation_id.clone(), message_id: message_id.clone(), sender_is_me, created_at: std.sys.Clock.wall(), preview: preview.clone() }
+}
+
+test "user sent and own messages make the proposal stale" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        let stale = propose(hub, "c1", "hi")?
+        let _ = hub.next_ui_event()
+        hub.user_sent("c1")
+        assert hub.pending_proposal("c1").is_none()
+        assert hub.next_ui_event() == .Some(UiEvent.ProposalStale(stale.clone()))
+        let _ = propose(hub, "c2", "yo")?
+        hub.message_arrived(arrived("c2", "m1", false, "other"))
+        assert hub.pending_proposal("c2").is_some()
+        hub.message_arrived(arrived("c2", "m2", true, "mine"))
+        assert hub.pending_proposal("c2").is_none()
+    }
+}
+
+test "restore pending reloads unresolved proposals" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        let proposal = propose(hub, "c1", "hi")?
+        let next = restarted(hub)?
+        assert next.pending_proposal("c1") == .Some(proposal.clone())
+        assert next.next_ui_event() == .Some(UiEvent.ProposalChanged(proposal.clone()))
+    }
+}
+
+test "ending a meeting removes only its captions from a shared thread" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        hub.push_call_caption("channel", 1, "1", "Ana", "First")
+        hub.push_call_caption("channel", 2, "1", "Bo", "Second")
+        assert hub.live_captions("channel").len() == 2
+        hub.clear_call_captions("channel", 1)
+        let remaining = hub.live_captions("channel")
+        assert remaining.len() == 1
+        assert remaining[0].text == "Second"
+        hub.clear_call_captions("channel", 2)
+        assert hub.live_captions("channel").is_empty()
+    }
+}
+
+test "captions update partials and clear" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        hub.push_caption("c1", "1", "Ana", "Hel")
+        hub.push_caption("c1", "1", "Ana", "Hello")
+        hub.push_caption("c1", "2", "Bo", "Hi")
+        let lines = hub.live_captions("c1")
+        assert lines.len() == 2
+        assert lines[0].text == "Hello"
+        assert hub.live_captions("c2").is_empty()
+        hub.clear_captions("c1")
+        assert hub.live_captions("c1").is_empty()
+    }
+}
+
+test "waiting without a cursor only sees new events" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        hub.user_typing("c1")
+        let page = hub.wait_events(.None, SHORT)
+        assert page.events.is_empty()
+        assert page.next == 1
+        hub.user_typing("c1")
+        let after = hub.wait_events(.Some(page.next), SHORT)
+        assert after.events.len() == 1
+        assert after.next == 2
+    }
+}
+
+test "a cursor from before a restart starts over" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        hub.user_typing("c1")
+        let page = hub.wait_events(.Some(500), SHORT)
+        assert page.events.len() == 1
+        assert page.next == 1
+    }
+}
+
+test "a waiter wakes when an event arrives" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        let started = std.sys.Clock.now()
+        let page = scope {
+            let waiter = fork { hub.wait_events(.None, std.time.seconds(5)) }
+            std.sys.Clock.sleep(std.time.millis(20))
+            hub.message_arrived(ArrivedMessage { sender: .Some("Ada"), ..arrived("c1", "m1", false, "hello") })
+            std.tasks.Task.join_ok(move waiter)
+        }
+        assert page.events.len() == 1
+        assert page.next == page.events[0].seq
+        assert std.sys.Clock.now() - started < 4_000_000_000
+    }
+}
+
+test "events are filtered by the policy at read time" {
+    provide { HubTest } {
+        let ids: Vec<str> = ["c1"]
+        let hub = hub_with(AgentPolicy { chats: selected(ids), channels: .None, ..open_policy() })?
+        hub.user_typing("c1")
+        hub.user_typing("c2")
+        let page = hub.wait_events(.Some(0), SHORT)
+        assert page.events.len() == 1
+        assert page.events[0].kind.conversation_id() == "c1"
+        assert page.next == 2
+        hub.set_policy(AgentPolicy {})
+        assert hub.wait_events(.Some(0), SHORT).events.is_empty()
+    }
+}
+
+test "the ring buffer drops the oldest events" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        for _ in 0..EVENT_CAPACITY + 5 { hub.user_typing("c1") }
+        let events = held_events(hub)
+        assert events.len() == EVENT_CAPACITY
+        assert events[0].seq == 6
+        assert hub.last_seq() == EVENT_CAPACITY + 5
+    }
+}
+
+test "reaction proposals live beside the message proposal" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        let proposal = propose(hub, "c1", "hi")?
+        let first = react(hub, "c1", "m1")?
+        let second = react(hub, "c1", "m2")?
+        assert hub.pending_proposal("c1") == .Some(proposal.clone())
+        assert hub.pending_reactions("c1").len() == 2
+        assert hub.next_ui_event() == .Some(UiEvent.ProposalChanged(proposal.clone()))
+        assert hub.next_ui_event() == .Some(UiEvent.ReactionProposalChanged(first.clone()))
+        assert hub.next_ui_event() == .Some(UiEvent.ReactionProposalChanged(second.clone()))
+        assert held_events(hub).is_empty()
+    }
+}
+
+test "a second reaction on the same message replaces the first as superseded" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        let _ = react(hub, "c1", "m1")?
+        let second = react(hub, "c1", "m1")?
+        assert hub.pending_reactions("c1") == [second.clone()]
+        assert hub.store.pending_agent_reactions()?.len() == 1
+        assert held_events(hub)[0].kind is .ReactionResolved { outcome, .. } && outcome == .Superseded
+    }
+}
+
+test "resolving a reaction leaves the message proposal alone" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        let proposal = propose(hub, "c1", "hi")?
+        let reaction = react(hub, "c1", "m1")?
+        clear_ui(hub)
+        assert hub.resolve_reaction(reaction.id, .Accepted)
+        assert !hub.resolve_reaction(reaction.id, .Accepted)
+        assert hub.pending_proposal("c1") == .Some(proposal.clone())
+        assert hub.store.pending_agent_reactions()?.is_empty()
+        assert hub.next_ui_event() == .Some(UiEvent.ReactionProposalRemoved { conversation_id: "c1", message_id: "m1" })
+        assert held_events(hub)[0].kind is .ReactionResolved { outcome, .. } && outcome == .Accepted
+    }
+}
+
+test "an edit or delete survives a restart and reports its action" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        let edit = hub.add_reaction_proposal(NewReactionProposal {
+            conversation_id: "c1"
+            message_id: "m1"
+            action: .Edit { text: "green now, @Ada", mentions: [ProposalMention { user_id: "user-ada", name: "Ada" }] }
+        })?
+        let delete = hub.add_reaction_proposal(NewReactionProposal { conversation_id: "c1", message_id: "m2", action: .Delete })?
+        let next = restarted(hub)?
+        let pending = next.pending_reactions("c1")
+        pending.sort_by { a, b => a.message_id.cmp(b.message_id) }
+        assert pending == [edit.clone(), delete.clone()]
+        assert next.resolve_reaction(edit.id, .Discarded)
+        assert held_events(next)[0].kind is .MessageChangeResolved { action, outcome, .. } && action == "edit" && outcome == .Discarded
+    }
+}
+
+test "restore pending reloads reaction proposals" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        let reaction = react(hub, "c1", "m1")?
+        let next = restarted(hub)?
+        assert next.pending_reactions("c1") == [reaction.clone()]
+        assert next.next_ui_event() == .Some(UiEvent.ReactionProposalChanged(reaction.clone()))
+    }
+}
+
+priv fn propose_with_image(hub: AgentHub, conversation_id: str) -> Proposal needs { HubIo } fails { teams.store.Error } {
+    let image = ProposalImage { name: "image-1.png", mime_type: "image/png", bytes: [1, 2, 3] }
+    hub.add_proposal(NewProposal { conversation_id: conversation_id.clone(), text: "look", images: [image] })?
+}
+
+test "proposal images are deleted when the proposal ends" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        let resolved = propose_with_image(hub, "c1")?
+        assert hub.store.agent_proposal_image_count(resolved.id)? == 1
+        let _ = hub.resolve(resolved.id, .Sent)
+        assert hub.store.agent_proposal_image_count(resolved.id)? == 0
+
+        let superseded = propose_with_image(hub, "c2")?
+        let current = propose_with_image(hub, "c2")?
+        assert hub.store.agent_proposal_image_count(superseded.id)? == 0
+        assert hub.store.agent_proposal_image_count(current.id)? == 1
+
+        hub.user_sent("c2")
+        assert hub.store.agent_proposal_image_count(current.id)? == 0
+    }
+}
+
+test "the restore sweep drops images of proposals that are not pending" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        let kept = propose_with_image(hub, "c1")?
+        hub.store.insert_agent_proposal(teams.store.AgentProposalRecord {
+            id: "old"
+            conversation_id: "c3"
+            reply_to_message_id: .None
+            subject: .None
+            text: "x"
+            mentions: []
+            images: [teams.store.AttachmentImage { name: "i", format: "image/png", bytes: [9], width: .None, height: .None }]
+            agent: .None
+            session_id: .None
+            writer: .None
+            created_at: now_millis()
+            state: "sent"
+            resolved_at: .None
+        })?
+        assert hub.store.agent_proposal_image_count("old")? == 1
+        let _ = restarted(hub)?
+        assert hub.store.agent_proposal_image_count(kept.id)? == 1
+        assert hub.store.agent_proposal_image_count("old")? == 0
+    }
+}
+
+test "a renamed session keeps every credential and revokes them together" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        let launched = hub.session_token("launched")
+        let joined = hub.session_token("named-by-cli")
+        hub.rename_session_tokens("launched", "named-by-cli")
+        let again = hub.session_token("named-by-cli")
+        assert again == launched || again == joined
+        assert hub.authenticate_session(launched) == .Some("named-by-cli")
+        assert hub.authenticate_session(joined) == .Some("named-by-cli")
+        hub.revoke_session_token("named-by-cli")
+        assert hub.authenticate_session(launched).is_none()
+        assert hub.authenticate_session(joined).is_none()
+    }
+}
+
+test "only sessions the app started can schedule a wakeup" {
+    provide { HubTest } {
+        let hub = hub_with(open_policy())?
+        assert (try hub.schedule_wakeup("desktop", std.time.seconds(600), "check", "PR")).is_err()
+        hub.set_app_sessions(one_session("app-run"))
+        let earliest = from_now(60)
+        let wakeup = hub.schedule_wakeup("app-run", std.time.seconds(5), "check CI", "PR 7")?
+        assert wakeup.due_at >= earliest
+        assert hub.next_ui_event() == .Some(UiEvent.WakeupScheduled(wakeup.clone()))
+    }
+}
+
+test "a hub that is gone lets nothing out" {
+    provide { HubTest } {
+        let hub = hub_with(AgentPolicy { review: false, ..open_policy() })?
+        assert !hub.needs_review("c1", .None)
+        hub.release()
+        assert hub.needs_review("c1", .None)
+        assert !hub.policy().enabled
+    }
+}
+
+test "a new uuid has version four" {
+    provide { CryptoSys } {
+        let id = new_uuid()
+        assert id.len() == 36
+        assert id[14..15] == "4"
+        assert "89ab".contains(id[19..20])
+        assert new_uuid() != id
+    }
+}
+
+test "saved windows and revisions keep their shape" {
+    let grants: Map<str, FreeWriting> = Map.new<str, FreeWriting>()
+    let until = std.time.Timestamp { ns: 1_700_000_000_500_000_000 }
+    grants.insert("c1", FreeWriting { until, from_user: true })
+    let text = free_writing_text(grants)
+    assert text == r#"{"c1":{"until":"2023-11-14T22:13:20.500Z","agent":null,"holder":null,"from_user":true}}"#
+    assert free_writing_from_text(text)?.get("c1")? == FreeWriting { until, from_user: true }
+    let old = r#"{"c1":{"proposal_id":"p","conversation_id":"c1","original_text":"hi","mentions":[{"user_id":"u","name":"Ada"}],"feedback":"shorter","agent":null,"session_id":null,"reply_to_message_id":null,"subject":null,"asked_at":"2023-11-14T22:13:20Z"}}"#
+    let revision = revisions_from_text(old)?.get("c1")?
+    assert revision.feedback == "shorter" && !revision.delivered && revision.writer.is_none() && revision.mentions[0].name == "Ada"
+    assert (try revisions_from_text(r#"{"c1":{"proposal_id":"p"}}"#)).is_err()
+}

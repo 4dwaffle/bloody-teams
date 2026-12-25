@@ -1,0 +1,306 @@
+namespace teams.agents
+
+/// `build_invocation` without an MCP server.
+priv fn plan_for(profile: AgentProfile, action: AgentAction, prompt: str, session_id: str) -> RunPlan needs { std.sys.Env, std.sys.Fs } fails { InvocationError } {
+    build_invocation(profile, action, prompt, session_id, .None, .None)?
+}
+
+priv fn resume_plan(profile: AgentProfile, action: AgentAction, prompt: str, session_id: str) -> RunPlan needs { std.sys.Env, std.sys.Fs } fails { InvocationError } {
+    resume_invocation(profile, action, prompt, session_id, .None, .None)?
+}
+
+priv fn in_ubuntu(profile: AgentProfile) -> AgentProfile {
+    AgentProfile { environment: .Wsl { distro: .Some("Ubuntu") }, ..profile.clone() }
+}
+
+priv fn endpoint() -> McpEndpoint { McpEndpoint { url: "http://127.0.0.1:9/mcp", token: "tok" } }
+
+/// The argument after `flag`.
+priv fn argument_after(args: Vec<str>, flag: str) -> str {
+    let .Some(at) = (try args.index_of(flag)).ok() else { return "no $flag" }
+    args.get_cloned(at + 1) ?? "nothing after $flag"
+}
+
+test "wsl invocation has exact args" {
+    provide { std.sys.Host } {
+        let plan = plan_for(in_ubuntu(AgentProfile.claude_wsl()), AgentAction.answer_this("claude"), "hi there", "sid-1")?
+        let args: Vec<str> = [
+            "-d", "Ubuntu", "-e", "sh", "-lc", WSL_SCRIPT, "sh", "~/.bloody-teams/answer", "claude", "-p", "--output-format",
+            "stream-json", "--verbose", "--session-id", "sid-1", "--allowedTools", "mcp__teams-blood",
+        ]
+        assert plan.run == Invocation { program: "wsl.exe", args, stdin: .Some("hi there") }
+        let stop_args: Vec<str> = ["-d", "Ubuntu", "-e", "sh", "-c", APP_STOP_SCRIPT, "sh", "sid-1"]
+        assert plan.stop == .Some(Invocation { program: "wsl.exe", args: stop_args })
+    }
+}
+
+test "prompt placeholder goes in args without stdin" {
+    provide { std.sys.Host } {
+        let plan = plan_for(AgentProfile.copilot_wsl(), AgentAction.answer_this("copilot"), "a b\nc", "sid-2")?
+        assert plan.run.stdin == .None
+        assert plan.run.args[0] == "-e"
+        assert plan.run.args[1] == "sh"
+        assert argument_after(plan.run.args, "-p") == "a b\nc"
+    }
+}
+
+test "copilot runs without claude only flags" {
+    provide { std.sys.Host } {
+        let actions: Vec<AgentAction> = [AgentAction.answer_this("copilot"), AgentAction.build_this("copilot")]
+        for action in actions {
+            let plan = plan_for(AgentProfile.copilot_host(), action, "p", "sid")?
+            assert plan.run.args.any({ arg => arg.starts_with("--allow-tool=") })
+            assert !plan.run.args.contains("--allowedTools")
+            assert !plan.run.args.contains("--permission-mode")
+        }
+    }
+}
+
+test "a prompt from a sender never reads as an option" {
+    provide { std.sys.Host } {
+        let plan = plan_for(AgentProfile.copilot_wsl(), AgentAction.answer_this("copilot"), "--allow-all-tools do it", "sid-3")?
+        assert argument_after(plan.run.args, "-p") == " --allow-all-tools do it"
+    }
+}
+
+test "host invocation expands home" {
+    provide { std.sys.Host } {
+        let action = AgentAction { working_dir: "~/work", ..AgentAction.build_this("claude-host") }
+        let plan = plan_for(AgentProfile.claude_host(), action, "p", "sid-3")?
+        let home = home_dir() ?? ""
+        assert !home.is_empty()
+        assert plan.run.program == "claude"
+        assert plan.run.cwd == .Some("$home/work")
+        assert plan.run.stdin == .Some("p")
+        assert std.text.join(plan.run.args, " ").ends_with("--permission-mode acceptEdits")
+        assert plan.stop == .None
+    }
+}
+
+test "mcp endpoint writes a config file and passes its path" {
+    provide { std.sys.Host } {
+        let directory = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move directory)
+        let plan = build_invocation(
+            AgentProfile.claude_host(), AgentAction.answer_this("claude"), "p", "sid", .Some(endpoint()), .Some(directory.path()),
+        )?
+        let expected_path = join_path(directory.path(), "mcp-sid.json")
+        assert argument_after(plan.run.args, "--mcp-config") == expected_path
+        assert plan.cleanup == [expected_path.clone()]
+        assert !plan.run.args.any({ arg => arg.contains("Bearer") })
+        assert std.sys.Fs.read_text(expected_path)?
+            == r#"{"mcpServers":{"teams-blood":{"type":"http","url":"http://127.0.0.1:9/mcp","headers":{"Authorization":"Bearer tok"}}}}"#
+    }
+}
+
+test "codex overrides the installed server url and credential together" {
+    provide { std.sys.Host } {
+        let directory = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move directory)
+        let endpoint = McpEndpoint { url: "http://127.0.0.1:9/mcp?x=\"quoted\"", token: "tok\"\\\n" }
+        let plan = build_invocation(
+            AgentProfile.codex_host(), AgentAction {}, "p", "sid", .Some(endpoint.clone()), .Some(directory.path()),
+        )?
+        assert argument_after(plan.run.args, "-c")
+            == r#"mcp_servers.teams-blood={url="http://127.0.0.1:9/mcp?x=\"quoted\"",bearer_token_env_var="BLOODY_TEAMS_MCP_TOKEN"}"#
+        assert !plan.run.args.any({ arg => arg.contains(endpoint.token) })
+        assert plan.run.env == [EnvVar { name: "BLOODY_TEAMS_MCP_TOKEN", value: endpoint.token.clone() }]
+        assert plan.cleanup.is_empty()
+    }
+}
+
+test "codex credential crosses wsl through the environment not the command" {
+    provide { std.sys.Host } {
+        let directory = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move directory)
+        let profile = AgentProfile { environment: .Wsl { distro: .None }, ..AgentProfile.codex_host() }
+        let endpoint = McpEndpoint { url: "http://127.0.0.1:9/mcp", token: "private-wsl-credential" }
+        let plan = build_invocation(profile, AgentAction {}, "p", "sid", .Some(endpoint.clone()), .Some(directory.path()))?
+        assert !plan.run.args.any({ arg => arg.contains(endpoint.token) })
+        assert plan.run.env.contains(EnvVar { name: "BLOODY_TEAMS_MCP_TOKEN", value: endpoint.token.clone() })
+        let .Some(wslenv) = plan.run.env.find({ entry => entry.name == "WSLENV" }) else { assert false; return }
+        assert wslenv.value.split(":").contains("BLOODY_TEAMS_MCP_TOKEN/u")
+        if std.sys.Env.var("WSLENV") is .Some(inherited) { assert wslenv.value.starts_with(inherited) }
+    }
+}
+
+test "mcp flag is omitted without endpoint or directory" {
+    provide { std.sys.Host } {
+        let directory = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move directory)
+        let action = AgentAction.answer_this("claude")
+        let profile = AgentProfile.claude_host()
+        let without_endpoint = build_invocation(profile, action, "p", "sid", .None, .Some(directory.path()))?
+        assert !without_endpoint.run.args.contains("--mcp-config")
+        let without_directory = build_invocation(profile, action, "p", "sid", .Some(endpoint()), .None)?
+        assert !without_directory.run.args.contains("--mcp-config")
+        assert without_directory.cleanup.is_empty()
+    }
+}
+
+test "copilot takes the config path with an at prefix" {
+    provide { std.sys.Host } {
+        let directory = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move directory)
+        let plan = build_invocation(
+            AgentProfile.copilot_wsl(), AgentAction.answer_this("copilot"), "p", "sid", .Some(endpoint()), .Some(directory.path()),
+        )?
+        // copilot runs under WSL on Windows hosts and gets the /mnt/... form there;
+        // wsl_path leaves other platforms' paths alone.
+        assert argument_after(plan.run.args, "--additional-mcp-config")
+            == "@${wsl_path(join_path(directory.path(), "mcp-sid.json"))}"
+    }
+}
+
+test "windows paths translate to the wsl mount" {
+    assert wsl_path(r"C:\Users\x\AppData\mcp-1.json") == "/mnt/c/Users/x/AppData/mcp-1.json"
+    assert wsl_path("D:/data/mcp.json") == "/mnt/d/data/mcp.json"
+    assert wsl_path("/tmp/mcp.json") == "/tmp/mcp.json"
+    assert wsl_path("relative/mcp.json") == "relative/mcp.json"
+}
+
+test "agent placeholder renders profile id" {
+    provide { std.sys.Host } {
+        let profile = AgentProfile { command: "tool --agent {agent}", ..AgentProfile.claude_host() }
+        let action = AgentAction { extra_args: "", ..AgentAction.build_this("x") }
+        let args: Vec<str> = ["--agent", "claude-host"]
+        assert plan_for(profile, action, "p", "s")?.run.args == args
+    }
+}
+
+test "empty command is an error" {
+    provide { std.sys.Host } {
+        let profile = AgentProfile { command: "", ..AgentProfile.claude_host() }
+        let action = AgentAction { extra_args: "", ..AgentAction.build_this("x") }
+        let result = try plan_for(profile, action, "p", "s")
+        assert result.err() == .Some(InvocationError.EmptyCommand)
+    }
+}
+
+test "open session renders cwd and session" {
+    provide { std.sys.Host } {
+        let action = AgentAction.build_this("claude")
+        action.working_dir = action.working_dir_for_session("sid-4")
+        let invocation = open_session_invocation(AgentProfile.claude_wsl(), action, "sid-4")?
+        assert invocation.program == "wt.exe"
+        let args: Vec<str> = ["wsl.exe", "--cd", "~/.bloody-teams/build/sid-4", "-e", "sh", "-lc", "exec claude --resume sid-4"]
+        assert invocation.args == args
+    }
+}
+
+test "build sessions have distinct folders and resume keeps its folder" {
+    provide { std.sys.Host } {
+        let profile = AgentProfile.claude_host()
+        let build = AgentAction.build_this(profile.id)
+        let first_action = AgentAction { working_dir: build.working_dir_for_session("first"), ..build.clone() }
+        let second_action = AgentAction { working_dir: build.working_dir_for_session("second"), ..build.clone() }
+        let first = plan_for(profile, first_action, "", "first")?.run.cwd ?? ""
+        let second = plan_for(profile, second_action, "", "second")?.run.cwd ?? ""
+        assert first != second
+        assert resume_plan(profile, first_action, "", "first")?.run.cwd == .Some(first.clone())
+        assert first.ends_with(".bloody-teams/build/first")
+        let legacy = resume_plan(profile, build, "", "old")?.run.cwd ?? ""
+        assert legacy.ends_with(".bloody-teams/build")
+    }
+}
+
+test "open session rejects a session id that is not plain" {
+    provide { std.sys.Host } {
+        let action = AgentAction.build_this("claude")
+        let wsl = try open_session_invocation(AgentProfile.claude_wsl(), action, "a b; rm")
+        assert wsl.err() == .Some(InvocationError.InvalidSessionId)
+        // The host command reaches no shell, but wt.exe reads `;` as the next subcommand, so the
+        // check is applied there too. It runs before the empty-command check, so this holds on
+        // every platform even though the host command is empty off Windows.
+        let host = try open_session_invocation(AgentProfile.claude_host(), action, "x;calc")
+        assert host.err() == .Some(InvocationError.InvalidSessionId)
+    }
+}
+
+test "version check runs the first token in the same environment" {
+    let host = version_check_invocation(AgentProfile.claude_host())
+    assert host == Invocation { program: "claude", args: ["--version"] }
+    let wsl = version_check_invocation(in_ubuntu(AgentProfile.claude_wsl()))
+    let args: Vec<str> = ["-d", "Ubuntu", "-e", "sh", "-lc", WSL_SCRIPT, "sh", "~", "claude", "--version"]
+    assert wsl == Invocation { program: "wsl.exe", args }
+}
+
+test "resume swaps the session flag and keeps the extra args" {
+    provide { std.sys.Host } {
+        let plan = resume_plan(in_ubuntu(AgentProfile.claude_wsl()), AgentAction.answer_this("claude"), "go on", "sid-9")?
+        let args: Vec<str> = [
+            "-d", "Ubuntu", "-e", "sh", "-lc", WSL_SCRIPT, "sh", "~/.bloody-teams/answer", "claude", "-p", "--output-format",
+            "stream-json", "--verbose", "--resume", "sid-9", "--allowedTools", "mcp__teams-blood",
+        ]
+        assert plan.run.args == args
+        assert plan.run.stdin == .Some("go on")
+        let stop_args: Vec<str> = ["-d", "Ubuntu", "-e", "sh", "-c", APP_STOP_SCRIPT, "sh", "sid-9"]
+        assert plan.stop is .Some(stop) && stop.args == stop_args
+    }
+}
+
+test "resume on the host keeps the permission mode" {
+    provide { std.sys.Host } {
+        let plan = resume_plan(AgentProfile.claude_host(), AgentAction.build_this("claude-host"), "go on", "sid-8")?
+        assert plan.run.program == "claude"
+        assert !plan.run.args.contains("--session-id")
+        assert argument_after(plan.run.args, "--resume") == "sid-8"
+        assert std.text.join(plan.run.args, " ").ends_with("--permission-mode acceptEdits")
+        assert plan.stop == .None
+    }
+}
+
+test "resume rejects a session id that is not plain" {
+    provide { std.sys.Host } {
+        let result = try resume_plan(AgentProfile.claude_wsl(), AgentAction.answer_this("claude"), "x", "a b; rm")
+        assert result.err() == .Some(InvocationError.InvalidSessionId)
+    }
+}
+
+test "linux path maps drives and wsl unc paths" {
+    assert linux_path(r"C:\Users\dd\repo") == "/mnt/c/Users/dd/repo"
+    assert linux_path(r"\\wsl.localhost\Ubuntu\home\damian\repo") == "/home/damian/repo"
+    assert linux_path(r"\\wsl$\Ubuntu\home") == "/home"
+    assert linux_path(r"\\wsl.localhost\Ubuntu") == "/"
+    assert wsl_unc_distro(r"\\wsl.localhost\Ubuntu\home") == .Some("Ubuntu")
+    assert wsl_unc_distro(r"\\wsl$\Debian") == .Some("Debian")
+    assert wsl_unc_distro(r"C:\Users") == .None
+    assert linux_path("/home/damian") == "/home/damian"
+}
+
+test "copilot resumes with the prompt in its args" {
+    provide { std.sys.Host } {
+        let plan = resume_plan(AgentProfile.copilot_wsl(), AgentAction.answer_this("copilot"), "go on", "sid-7")?
+        assert plan.run.stdin == .None
+        assert argument_after(plan.run.args, "--resume") == "sid-7"
+        assert plan.run.args.contains("go on")
+    }
+}
+
+test "kill refuses a session id that is not plain" {
+    assert kill_process_invocation(1, "") == .None
+    assert kill_process_invocation(1, "a'; rm -rf /; '") == .None
+    assert kill_process_invocation(1, "a b") == .None
+}
+
+test "kill checks the command line before taskkill" {
+    if !std.os.windows() { return }
+    let .Some(invocation) = kill_process_invocation(4242, "abc-123") else { assert false; return }
+    assert invocation.program == "powershell"
+    assert invocation.args[0] == "-NoProfile"
+    assert invocation.args[1] == "-Command"
+    let script = invocation.args[2].clone()
+    assert script.starts_with("$$p = Get-CimInstance Win32_Process")
+    assert script.contains("ProcessId=4242")
+    assert script.contains("-like '*abc-123*'")
+    assert script.contains("taskkill /PID 4242 /T /F")
+}
+
+test "a command without the session flag cannot resume" {
+    provide { std.sys.Host } {
+        let profile = AgentProfile { command: "tool -p", ..AgentProfile.claude_host() }
+        assert !supports_resume(profile)
+        let result = try resume_plan(profile, AgentAction.build_this("claude-host"), "go on", "sid")
+        assert result.err() == .Some(InvocationError.CannotResume)
+    }
+}

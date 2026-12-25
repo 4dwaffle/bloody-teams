@@ -1,0 +1,121 @@
+/// Puts the Teams sites of the app's Firefox profile on Firefox's tracking protection exception
+/// list, the list Settings > Privacy & Security > Enhanced Tracking Protection > Manage Exceptions
+/// edits. Firefox keeps it as `trackingprotection` rows in the profile's `permissions.sqlite`.
+///
+/// Teams renews its web token every 24 hours in a hidden `login.microsoftonline.com` frame. Under
+/// Firefox's third-party cookie restrictions that frame answers `interaction_required` and Teams
+/// asks for sign-in again. The exception lifts the restrictions for the Teams page only.
+///
+/// The cookie prefs in `user.js` would lift the restrictions for every site, and Firefox resets
+/// them on start when the profile has a tracking protection category set (LibreWolf sets
+/// `strict`). LibreWolf's autoconfig, read after `user.js`, also clears
+/// `permissions.manager.defaultsUrl`.
+namespace teams.browser
+
+/// The schema version Firefox gives a database with only the `moz_perms` and `moz_hosts` tables.
+/// Firefox upgrades it from there on start; a newer schema is Firefox's to create.
+priv const FIRST_SCHEMA_VERSION: i64 = 12
+
+/// Firefox's own `moz_perms` and `moz_hosts` tables (`PermissionManager::CreateTable`).
+priv const CREATE_TABLES: str = """
+    CREATE TABLE moz_perms (
+        id INTEGER PRIMARY KEY, origin TEXT, type TEXT, permission INTEGER,
+        expireType INTEGER, expireTime INTEGER, modificationTime INTEGER);
+    CREATE TABLE moz_hosts (
+        id INTEGER PRIMARY KEY, host TEXT, type TEXT, permission INTEGER,
+        expireType INTEGER, expireTime INTEGER, modificationTime INTEGER,
+        isInBrowserElement INTEGER);
+    """
+
+/// Adds an allowed site that never expires, unless it is there.
+priv const ADD_EXCEPTION: str = """
+    INSERT INTO moz_perms (origin, type, permission, expireType, expireTime, modificationTime)
+    SELECT ?1, 'trackingprotection', 1, 0, 0, ?2
+    WHERE NOT EXISTS (SELECT 1 FROM moz_perms WHERE origin = ?1 AND type = 'trackingprotection')
+    """
+
+/// The sites of the apps this launch opens, the work ones also through the MCAS proxy. Firefox
+/// looks the exception up under `https://` and the page's host, whatever the page's scheme.
+priv fn app_origins(start_urls: Vec<str>) -> Vec<str> {
+    let origins: Vec<str> = []
+    for app in KNOWN_APPS {
+        let known = app.in_session()
+        if !start_urls.any({ url => known.is_app_url(url) }) { continue }
+        for origin in known.origins() {
+            let government = origin.ends_with(".microsoft.us")
+            if government && !start_urls.any({ url => starts_at(url, origin) }) { continue }
+            origins.push(origin.clone())
+            if app is .Teams && !government { origins.push("$origin${teams.session.MCAS_SUFFIX}") }
+        }
+    }
+    origins
+}
+
+/// Whether `url` is an https page on the host of `origin`, without a port of its own.
+priv fn starts_at(url: str, origin: str) -> bool { parse_url(url) is .Some(page) && page.scheme == "https" && page.port is .None && "https://${page.host}" == origin }
+
+/// Adds the missing exceptions for the apps in `start_urls`. Called right before the app starts Firefox on its own profile.
+/// A Firefox still running on the profile keeps the database locked, so this
+/// fails and the next launch adds them.
+priv fn allow_app_sites(profile: str, start_urls: Vec<str>) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let path = std.path.join_in(std.path.host_flavor(), profile, "permissions.sqlite")
+    let db = open_permissions(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    if number_of(mut db, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'moz_perms'")? == 0 {
+        // A database Firefox made in some other shape: leave it to Firefox.
+        if schema_version(mut db)? != 0 { return }
+        let _ = db.exec(CREATE_TABLES)?
+        let _ = db.exec("PRAGMA user_version = $FIRST_SCHEMA_VERSION")?
+    }
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000
+    for origin in app_origins(start_urls) {
+        let values: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(origin), bsqlite.OwnedVal.Int(now_ms)]
+        let _ = db.exec_params(ADD_EXCEPTION, values)?
+    }
+    let _ = db.exec("COMMIT")?
+}
+
+/// Opens the database for writing, waiting up to a second for a Firefox that is just closing.
+priv fn open_permissions(path: str) -> bsqlite.Database needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let deadline = std.sys.Clock.now() + 1_000_000_000
+    loop {
+        let opened: Result<bsqlite.Database, bsqlite.Error> = try bsqlite.Database.open_rw(path)
+        match move opened {
+            .Ok(db) => return db,
+            .Err(error) => if std.sys.Clock.now() >= deadline || !(error is .Busy) { fail error },
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+/// `PRAGMA user_version`, which `query` does not take.
+priv fn schema_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let statement = db.prepare("PRAGMA user_version")?
+    let read = try first_number(mut statement, mut db)
+    finish(move statement, mut db)?
+    match read {
+        .Ok(number) => number,
+        .Err(error) => fail error,
+    }
+}
+
+priv fn finish(move statement: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    match bsqlite.Statement.finish(move statement, mut db) {
+        .Closed => (),
+        .Failed(error) => fail error,
+        // Only another database would give it back, and `db` prepared it.
+        .WrongOwner(still_open) => finish(move still_open, mut db)?,
+    }
+}
+
+priv fn first_number(mut statement: bsqlite.Statement, mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !(statement.step(mut db)? is .Row) { return 0 }
+    statement.column(0)?.as_i64() ?? 0
+}
+
+/// The number in the first column of the first row; 0 without one.
+priv fn number_of(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query(sql)?
+    if rows.cell(0, 0) is .Some(cell) { cell.as_i64() ?? 0 } else { 0 }
+}

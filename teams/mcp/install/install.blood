@@ -1,0 +1,193 @@
+/// Adds the server to the settings of the agents on this computer, and removes it again.
+namespace teams.mcp.install
+
+@derive(Copy, Eq, Show)
+pub enum Target { ClaudeCode, Codex, CopilotCli, VsCode, Cursor }
+
+@derive(Eq, Show)
+pub enum Location { Windows, Wsl { distro: str }, Native }
+
+@derive(Eq, Show)
+pub struct InstallState { pub target: Target, pub available: bool, pub installed_at: Vec<Location>, pub stale: bool }
+
+@derive(Eq, Show)
+pub enum InstallReport { Written { locations: Vec<Location> }, OpenUrl { url: str } }
+
+@derive(Eq, Show)
+pub struct Home { pub location: Location, pub path: str }
+
+/// The home folders whose agents get the server.
+@derive(Eq, Show)
+pub struct Homes {
+    pub entries: Vec<Home> = []
+    /// The homes of the user, still to be found: `Homes.found`.
+    pub of_user: bool = false
+}
+
+/// The homes of the user. The worker that needs them looks for them, because asking WSL starts it and takes its time.
+pub fn Homes.of_user() -> Homes { Homes { of_user: true } }
+
+/// The homes themselves. Slow: call it on a worker.
+pub fn Homes.found(h: Homes) -> Homes needs { WslSys, std.sys.Env } { if h.of_user { Homes.detect() } else { h.clone() } }
+
+pub fn Homes.detect() -> Homes needs { WslSys, std.sys.Env } {
+    let entries: Vec<Home> = []
+    if std.os.windows() {
+        if std.sys.Env.var("USERPROFILE") is .Some(profile) { entries.push(Home { location: .Windows, path: profile.clone() }) }
+        if wsl_default_home() is .Some(home) { entries.push(home.clone()) }
+    } else if std.sys.Env.var("HOME") is .Some(home) {
+        entries.push(Home { location: .Native, path: home.clone() })
+    }
+    Homes { entries }
+}
+
+/// Whether a program in WSL reaches the server; `None` when there is no WSL.
+pub fn wsl_reachable(port: u16) -> Option<bool> needs { WslSys, std.sys.Env, std.sys.Fs } {
+    if !std.os.windows() { return .None }
+    reachable(port)
+}
+
+pub fn Target.all() -> Vec<Target> { [.ClaudeCode, .Codex, .CopilotCli, .VsCode, .Cursor] }
+
+pub fn Target.label(t: Target) -> str {
+    match t {
+        .ClaudeCode => "Claude Code",
+        .Codex => "Codex CLI",
+        .CopilotCli => "Copilot CLI",
+        .VsCode => "VS Code",
+        .Cursor => "Cursor",
+    }
+}
+
+pub fn Target.config_hint(t: Target) -> str {
+    match t {
+        .ClaudeCode => "~/.claude.json",
+        .Codex => "~/.codex/config.toml",
+        .CopilotCli => "~/.copilot/mcp-config.json",
+        .VsCode => "Code/User/mcp.json",
+        .Cursor => "~/.cursor/mcp.json",
+    }
+}
+
+/// The member of a JSON configuration that lists the servers; Codex has a TOML one.
+priv fn json_container(target: Target) -> str { if target is .VsCode { "servers" } else { "mcpServers" } }
+
+/// `parts` below `base`, with this system's separator.
+priv fn below(base: str, parts: Vec<str>) -> str {
+    let path = base.clone()
+    for part in parts { path = std.path.join_in(std.path.host_flavor(), path, part) }
+    path
+}
+
+fn Target.config_path(t: Target, location: Location, home: str) -> str {
+    match t {
+        .ClaudeCode => below(home, [".claude.json"]),
+        .Codex => below(home, [".codex", "config.toml"]),
+        .CopilotCli => below(home, [".copilot", "mcp-config.json"]),
+        .Cursor => below(home, [".cursor", "mcp.json"]),
+        .VsCode => {
+            let base = if location is .Windows { below(home, ["AppData", "Roaming"]) } else { below(home, [".config"]) }
+            below(base, ["Code", "User", "mcp.json"])
+        }
+    }
+}
+
+priv fn binary_name(target: Target) -> str {
+    match target {
+        .ClaudeCode => "claude",
+        .Codex => "codex",
+        .CopilotCli => "copilot",
+        .VsCode => "code",
+        .Cursor => "cursor",
+    }
+}
+
+priv fn stands(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)).ok() ?? false }
+
+/// An agent is there when its settings, their folder or its program is.
+priv fn is_available_in(target: Target, home: Home) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let config = target.config_path(home.location, home.path)
+    if stands(config) { return true }
+    // The settings of Claude Code lie in the home folder itself, which says nothing.
+    let marker = if target is .ClaudeCode { below(home.path, [".claude"]) } else { parent_of(config) }
+    if stands(marker) { return true }
+    !(home.location is .Wsl { .. }) && binary_on_path(binary_name(target))
+}
+
+priv fn parent_of(path: str) -> str { std.path.parent_in(std.path.host_flavor(), path) ?? "" }
+
+priv fn binary_on_path(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    for directory in std.path.split_paths(std.sys.Env.var("PATH") ?? "") {
+        for extension in ["", ".exe", ".cmd"] {
+            let path = std.path.OsPath.from_str(below(directory, ["$name$extension"]))
+            if (try std.sys.Fs.stat_follow_os(path)).ok() is .Some(stat) && stat.kind == .File { return true }
+        }
+    }
+    false
+}
+
+priv fn read_entry(target: Target, path: str) -> Option<ServerEntry> needs { std.sys.Fs } fails { InstallError } {
+    if target is .Codex { toml_read_entry(path)? } else { json_read_entry(path, json_container(target))? }
+}
+
+priv fn write_entry(target: Target, path: str, entry: ServerEntry) needs { std.sys.Fs } fails { InstallError } {
+    match target {
+        .Codex => toml_upsert(path, entry)?,
+        .ClaudeCode | .VsCode => json_upsert(path, json_container(target), entry.to_json(true, false))?,
+        .CopilotCli => json_upsert(path, json_container(target), entry.to_json(true, true))?,
+        .Cursor => json_upsert(path, json_container(target), entry.to_json(false, false))?,
+    }
+}
+
+pub fn status(target: Target, endpoint: teams.mcp.McpEndpoint, homes: Homes) -> InstallState needs { std.sys.Env, std.sys.Fs } {
+    let expected = ServerEntry.expected(endpoint)
+    let state = InstallState { target, available: false, installed_at: [], stale: false }
+    for home in homes.entries {
+        if is_available_in(target, home) { state.available = true }
+        let found = (try read_entry(target, target.config_path(home.location, home.path))).ok() ?? .None
+        if found is .Some(entry) {
+            if entry != expected { state.stale = true }
+            state.installed_at.push(home.location.clone())
+        }
+    }
+    state
+}
+
+pub fn install(target: Target, endpoint: teams.mcp.McpEndpoint, homes: Homes) -> InstallReport needs { std.sys.Env, std.sys.Fs } fails { InstallError } {
+    let entry = ServerEntry.expected(endpoint)
+    if target is .VsCode { return .OpenUrl(vscode_link(entry)) }
+    let written: Vec<Location> = []
+    for home in homes.entries {
+        if !is_available_in(target, home) { continue }
+        write_entry(target, target.config_path(home.location, home.path), entry)?
+        written.push(home.location.clone())
+    }
+    if written.is_empty() { fail .NotAvailable(target) }
+    .Written(written)
+}
+
+pub fn uninstall(target: Target, homes: Homes) needs { std.sys.Fs } fails { InstallError } {
+    for home in homes.entries {
+        let path = target.config_path(home.location, home.path)
+        if target is .Codex { toml_remove(path)? } else { json_remove(path, json_container(target))? }
+    }
+}
+
+/// What writing one settings file gave.
+@derive(Eq)
+pub struct Reinstalled { pub target: Target, pub error: Option<InstallError> }
+
+/// Writes the entry again wherever it already is, after the port or token changed.
+pub fn reinstall_all(endpoint: teams.mcp.McpEndpoint, homes: Homes) -> Vec<Reinstalled> needs { std.sys.Fs } {
+    let entry = ServerEntry.expected(endpoint)
+    let results: Vec<Reinstalled> = []
+    for target in Target.all() {
+        for home in homes.entries {
+            let path = target.config_path(home.location, home.path)
+            let found = (try read_entry(target, path)).ok() ?? .None
+            if found is .None { continue }
+            results.push(Reinstalled { target, error: (try write_entry(target, path, entry)).err() })
+        }
+    }
+    results
+}

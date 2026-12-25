@@ -1,0 +1,234 @@
+/// The part of rusqlite that this package uses: a locked connection and its prepared statements.
+namespace teams.store
+
+const ROW: i32 = 100
+const DONE: i32 = 101
+const TYPE_INTEGER: i32 = 1
+const TYPE_TEXT: i32 = 3
+const TYPE_BLOB: i32 = 4
+const TYPE_NULL: i32 = 5
+
+/// A connection held for this caller. `unlock` rolls back a transaction that was not committed.
+linear struct Conn { raw: u64 }
+
+/// A prepared statement. `text`, `int` and the others bind the next parameter, from `?1` on.
+linear struct Stmt { raw: u64, conn: u64 }
+
+fn db_error(conn: u64, code: i32) -> Error needs { Native } {
+    let buffer: Vec<u8> = Vec.filled(512, 0u8)
+    let len = Native.error_message(conn, mut buffer.items.slice_mut(0, 512))
+    Error.Sqlite { code, message: std.text.from_utf8_lossy(buffer.view_of()[0..len]) }
+}
+
+fn code_error(code: i32) -> Error needs { Native } {
+    let buffer: Vec<u8> = Vec.filled(512, 0u8)
+    let len = Native.code_message(code, mut buffer.items.slice_mut(0, 512))
+    Error.Sqlite { code, message: std.text.from_utf8_lossy(buffer.view_of()[0..len]) }
+}
+
+fn type_error(column: i32, want: str) -> Error {
+    Error.Sqlite { code: -1, message: "Invalid column type at index $column, expected $want" }
+}
+
+fn Conn.unlock(move c: Conn) needs { Native } {
+    let Conn { raw } = move c
+    Native.unlock(raw)
+}
+
+fn Conn.execute_batch(c: Conn, sql: str) needs { Native } fails { Error } {
+    let code = Native.exec(c.raw, sql)
+    if code != 0 { fail db_error(c.raw, code) }
+}
+
+fn Conn.begin(c: Conn) needs { Native } fails { Error } { c.execute_batch("BEGIN")? }
+fn Conn.begin_immediate(c: Conn) needs { Native } fails { Error } { c.execute_batch("BEGIN IMMEDIATE")? }
+fn Conn.commit(c: Conn) needs { Native } fails { Error } { c.execute_batch("COMMIT")? }
+
+fn Conn.total_changes(c: Conn) -> i64 needs { Native } { Native.total_changes(c.raw) }
+fn Conn.last_insert_rowid(c: Conn) -> i64 needs { Native } { Native.last_rowid(c.raw) }
+
+fn Conn.prepare(c: Conn, sql: str) -> Stmt needs { Native } fails { Error } {
+    let raw = 0u64
+    let code = Native.prepare(c.raw, sql, mut raw)
+    if code != 0 { fail db_error(c.raw, code) }
+    Stmt { raw, conn: c.raw }
+}
+
+/// The value of a pragma or another query that gives one integer.
+fn Conn.query_int(c: Conn, sql: str) -> i64 needs { Native } fails { Error } {
+    let s = c.prepare(sql)?
+    defer Stmt.finish(move s)
+    s.one()?
+    s.get_int(0)?
+}
+
+fn Stmt.finish(move s: Stmt) needs { Native } {
+    let Stmt { raw, .. } = move s
+    Native.stmt_finish(raw)
+}
+
+fn Stmt.text(s: Stmt, value: view str) needs { Native } { Native.bind_text(s.raw, value) }
+fn Stmt.int(s: Stmt, value: i64) needs { Native } { Native.bind_int(s.raw, value) }
+fn Stmt.size(s: Stmt, value: u64) needs { Native } { Native.bind_int(s.raw, signed(value)) }
+fn Stmt.bool(s: Stmt, value: bool) needs { Native } { Native.bind_int(s.raw, if value { 1 } else { 0 }) }
+fn Stmt.blob(s: Stmt, value: [u8]) needs { Native } { Native.bind_blob(s.raw, value) }
+
+fn Stmt.opt_text(s: Stmt, value: Option<str>) needs { Native } {
+    match value {
+        .Some(text) => Native.bind_text(s.raw, text),
+        .None => Native.bind_null(s.raw),
+    }
+}
+
+fn Stmt.opt_int(s: Stmt, value: Option<i64>) needs { Native } {
+    match value {
+        .Some(n) => Native.bind_int(s.raw, n),
+        .None => Native.bind_null(s.raw),
+    }
+}
+
+/// Runs a statement that gives no rows, makes it ready for the next set of parameters and answers
+/// how many rows it changed.
+fn Stmt.run(s: Stmt) -> u64 needs { Native } fails { Error } {
+    while s.next()? { }
+    Native.changes(s.conn).to_u64()
+}
+
+/// Steps to the next row. After the last one the statement is ready to be bound again.
+fn Stmt.next(s: Stmt) -> bool needs { Native } fails { Error } {
+    let code = Native.step(s.raw)
+    if code == ROW { return true }
+    if code == DONE {
+        Native.reset(s.raw)
+        return false
+    }
+    // A failure to bind or to step leaves its text on the connection until the reset.
+    let error = if code == 25 { code_error(code) } else { db_error(s.conn, code) }
+    Native.reset(s.raw)
+    fail error
+}
+
+/// Steps to the only row, which must exist.
+fn Stmt.one(s: Stmt) needs { Native } fails { Error } {
+    if !s.next()? { fail Error.Sqlite { code: -1, message: "Query returned no rows" } }
+}
+
+fn Stmt.is_null(s: Stmt, column: i32) -> bool needs { Native } { Native.column_type(s.raw, column) == TYPE_NULL }
+
+fn Stmt.get_int(s: Stmt, column: i32) -> i64 needs { Native } fails { Error } {
+    if Native.column_type(s.raw, column) != TYPE_INTEGER { fail type_error(column, "Integer") }
+    Native.column_int(s.raw, column)
+}
+
+fn Stmt.get_u32(s: Stmt, column: i32) -> u32 needs { Native } fails { Error } {
+    let value = s.get_int(column)?
+    if value < 0 || value > 4294967295 { fail type_error(column, "u32") }
+    value.to_u32()
+}
+
+fn Stmt.get_bool(s: Stmt, column: i32) -> bool needs { Native } fails { Error } { s.get_int(column)? != 0 }
+
+fn Stmt.bytes(s: Stmt, column: i32) -> Vec<u8> needs { Native } {
+    let len = Native.column_len(s.raw, column)
+    let out: Vec<u8> = Vec.filled(len, 0u8)
+    Native.column_copy(s.raw, column, mut out.items.slice_mut(0, len))
+    out
+}
+
+fn Stmt.get_blob(s: Stmt, column: i32) -> Vec<u8> needs { Native } fails { Error } {
+    if Native.column_type(s.raw, column) != TYPE_BLOB { fail type_error(column, "Blob") }
+    s.bytes(column)
+}
+
+fn Stmt.get_text(s: Stmt, column: i32) -> str needs { Native } fails { Error } {
+    if Native.column_type(s.raw, column) != TYPE_TEXT { fail type_error(column, "Text") }
+    try { std.text.from_utf8(s.bytes(column))? } catch { std.Malformed { .. } => fail type_error(column, "UTF-8") }
+}
+
+fn Stmt.get_opt_text(s: Stmt, column: i32) -> Option<str> needs { Native } fails { Error } {
+    if s.is_null(column) { .None } else { .Some(s.get_text(column)?) }
+}
+
+fn Stmt.get_opt_int(s: Stmt, column: i32) -> Option<i64> needs { Native } fails { Error } {
+    if s.is_null(column) { .None } else { .Some(s.get_int(column)?) }
+}
+
+fn Stmt.reset(s: Stmt) needs { Native } { Native.reset(s.raw) }
+
+fn Stmt.time(s: Stmt, value: std.time.Timestamp) needs { Native } { Native.bind_int(s.raw, to_millis(value)) }
+fn Stmt.opt_time(s: Stmt, value: Option<std.time.Timestamp>) needs { Native } { s.opt_int(optional_to_millis(value)) }
+
+fn Stmt.get_time(s: Stmt, column: i32) -> Option<std.time.Timestamp> needs { Native } fails { Error } {
+    optional_from_millis(s.get_opt_int(column)?)
+}
+
+fn Stmt.need_time(s: Stmt, column: i32) -> std.time.Timestamp needs { Native } fails { Error } {
+    from_millis(s.get_int(column)?)
+}
+
+/// Runs one statement that takes only text parameters.
+fn Conn.run_text(c: Conn, sql: str, params: [view str]) -> u64 needs { Native } fails { Error } {
+    let s = c.prepare(sql)?
+    defer Stmt.finish(move s)
+    for param in params { s.text(param) }
+    s.run()?
+}
+
+/// The first column of every row, for a statement that takes only text parameters.
+fn Conn.texts(c: Conn, sql: str, params: [view str]) -> Vec<str> needs { Native } fails { Error } {
+    let s = c.prepare(sql)?
+    defer Stmt.finish(move s)
+    for param in params { s.text(param) }
+    let out: Vec<str> = []
+    while s.next()? { out.push(s.get_text(0)?) }
+    out
+}
+
+/// The first column of the first row, for a statement that takes only text parameters.
+fn Conn.first_text(c: Conn, sql: str, params: [view str]) -> Option<str> needs { Native } fails { Error } {
+    let s = c.prepare(sql)?
+    defer Stmt.finish(move s)
+    for param in params { s.text(param) }
+    if s.next()? { .Some(s.get_text(0)?) } else { .None }
+}
+
+fn Conn.first_int(c: Conn, sql: str, params: [view str]) -> Option<i64> needs { Native } fails { Error } {
+    let s = c.prepare(sql)?
+    defer Stmt.finish(move s)
+    for param in params { s.text(param) }
+    if s.next()? { .Some(s.get_int(0)?) } else { .None }
+}
+
+/// The first column of the only row, for a statement that takes only text parameters.
+fn Conn.one_int(c: Conn, sql: str, params: [view str]) -> i64 needs { Native } fails { Error } {
+    c.first_int(sql, params)? ?? 0
+}
+
+fn Stmt.opt_u32(s: Stmt, value: Option<u32>) needs { Native } {
+    match value {
+        .Some(n) => Native.bind_int(s.raw, n.to_i64()),
+        .None => Native.bind_null(s.raw),
+    }
+}
+
+fn Stmt.get_opt_u32(s: Stmt, column: i32) -> Option<u32> needs { Native } fails { Error } {
+    if s.is_null(column) { .None } else { .Some(s.get_u32(column)?) }
+}
+
+/// The bits of `value` as a signed integer.
+@overflow(wrap)
+fn signed(value: u64) -> i64 {
+    if value > 9223372036854775807 { -((0 - value).to_i64()) } else { value.to_i64() }
+}
+
+fn Conn.run_int(c: Conn, sql: str, param: i64) needs { Native } fails { Error } {
+    let s = c.prepare(sql)?
+    defer Stmt.finish(move s)
+    s.int(param)
+    let _ = s.run()?
+}
+
+/// Steps past the rows that are left.
+fn Stmt.finish_rows(s: Stmt) needs { Native } fails { Error } {
+    while s.next()? { }
+}

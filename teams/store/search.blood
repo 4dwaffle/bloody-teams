@@ -1,0 +1,247 @@
+namespace teams.store
+
+const SENDER_FILTER: str = "from:"
+
+pub const HIGHLIGHT_START: str = "\u{1}"
+pub const HIGHLIGHT_END: str = "\u{2}"
+
+fn index_message(c: Conn, message: MessageRecord, body: str) needs { Native } fails { Error } {
+    let existing = c.first_int(
+        "SELECT id FROM search_keys WHERE conversation_id = ?1 AND message_id = ?2",
+        [message.conversation_id, message.message_id],
+    )?
+    if body.is_empty() {
+        if existing is .Some(id) {
+            c.run_int("DELETE FROM message_search WHERE rowid = ?1", id)?
+            c.run_int("DELETE FROM search_keys WHERE id = ?1", id)?
+        }
+        return
+    }
+    let sender = message.sender_name.clone() ?? ""
+    let id = 0i64
+    if existing is .Some(known) {
+        if is_indexed(c, known, body, sender)? { return }
+        c.run_int("DELETE FROM message_search WHERE rowid = ?1", known)?
+        id = known
+    } else {
+        let _ = c.run_text(
+            "INSERT INTO search_keys (conversation_id, message_id) VALUES (?1, ?2)",
+            [message.conversation_id, message.message_id],
+        )?
+        id = c.last_insert_rowid()
+    }
+    let q = c.prepare("INSERT INTO message_search (rowid, body, sender) VALUES (?1, ?2, ?3)")?
+    defer Stmt.finish(move q)
+    q.int(id)
+    q.text(body)
+    q.text(sender)
+    let _ = q.run()?
+}
+
+fn is_indexed(c: Conn, id: i64, body: str, sender: str) -> bool needs { Native } fails { Error } {
+    let q = c.prepare("SELECT body, sender FROM message_search WHERE rowid = ?1")?
+    defer Stmt.finish(move q)
+    q.int(id)
+    q.next()? && q.get_text(0)? == body && q.get_text(1)? == sender
+}
+
+fn backfill(c: Conn) needs { Native } fails { Error } {
+    let rows: Vec<MessageRecord> = []
+    {
+        let q = c.prepare("SELECT conversation_id, message_id, sender_name, body_html FROM messages WHERE deleted = 0")?
+        defer Stmt.finish(move q)
+        while q.next()? {
+            rows.push(MessageRecord {
+                conversation_id: q.get_text(0)?,
+                message_id: q.get_text(1)?,
+                sender_name: q.get_opt_text(2)?,
+                body_html: q.get_text(3)?,
+            })
+        }
+    }
+    for message in rows { index_message(c, message, plain_text(message.body_html))? }
+}
+
+/// Prefix-AND query. `from:name` filters on the sender. `.None` when nothing searchable is left.
+fn match_expression(query: str) -> Option<str> {
+    let terms: Vec<str> = []
+    for word in split_whitespace(query) {
+        let by_sender = word.starts_with(SENDER_FILTER)
+        let text = if by_sender { word[SENDER_FILTER.len()..word.len()].clone() } else { word.clone() }
+        if !has_alphanumeric(text) { continue }
+        let quoted = text.replace("\"", "\"\"")
+        terms.push(if by_sender { "sender : \"$quoted\"*" } else { "\"$quoted\"*" })
+    }
+    if terms.is_empty() { .None } else { .Some(std.text.join(terms, " ")) }
+}
+
+fn has_alphanumeric(text: str) -> bool {
+    for ch in text.chars() {
+        if std.text.is_alphanumeric(ch) { return true }
+    }
+    false
+}
+
+/// The words of `s`, cut at Unicode white space.
+fn split_whitespace(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start = 0u64
+    let at = 0u64
+    for ch in s.chars() {
+        let next = at + utf8_len(ch)
+        if std.text.is_whitespace(ch) {
+            if at > start { out.push(s[start..at].clone()) }
+            start = next
+        }
+        at = next
+    }
+    if at > start { out.push(s[start..at].clone()) }
+    out
+}
+
+/// With more matches than this, reading the messages from the newest back until enough of them match is faster than
+/// reading the time of every match.
+const FEW_HITS: u64 = 2000
+const WEEK_MILLIS: i64 = 604_800_000
+/// The first look goes one week back, each next one eight times as far, the last over everything.
+const LOOKS: u64 = 4
+
+/// Which conversations are searched. Both take the value of `?1`.
+const ONE_OR_ALL: str = "(?1 IS NULL OR id = ?1)"
+const LISTED: str = "id IN (SELECT value FROM json_each(?1))"
+
+/// Removed conversations keep their cached history, but must not take a slot in the result limit.
+fn places_sql(scope: str) -> str { "(SELECT id FROM chats WHERE $scope UNION SELECT id FROM channels WHERE $scope)" }
+
+fn has_many_hits(c: Conn, expression: str) -> bool needs { Native } fails { Error } {
+    let q = c.prepare("SELECT COUNT(*) FROM (SELECT 1 FROM message_search WHERE message_search MATCH ?1 LIMIT ?2)")?
+    defer Stmt.finish(move q)
+    q.text(expression)
+    q.size(FEW_HITS + 1)
+    q.one()?
+    q.get_int(0)? > FEW_HITS.to_i64()
+}
+
+fn ids_of(q: Stmt) -> Vec<i64> needs { Native } fails { Error } {
+    let out: Vec<i64> = []
+    while q.next()? { out.push(q.get_int(0)?) }
+    out
+}
+
+/// The newest of a few matches: looks each one up.
+fn newest_of_few(c: Conn, expression: str, scope: str, value: Option<str>, limit: u64) -> Vec<i64> needs { Native } fails { Error } {
+    let q = c.prepare(
+        "SELECT k.id FROM message_search
+         CROSS JOIN search_keys k ON k.id = message_search.rowid
+         CROSS JOIN messages m ON m.conversation_id = k.conversation_id AND m.message_id = k.message_id
+         WHERE message_search MATCH ?3 AND k.conversation_id IN ${places_sql(scope)}
+         ORDER BY m.created_at DESC LIMIT ?2",
+    )?
+    defer Stmt.finish(move q)
+    q.opt_text(value)
+    q.int(signed(limit))
+    q.text(expression)
+    ids_of(q)?
+}
+
+/// The newest of many matches: goes back in time until there are enough. Everything it reads is in two indexes.
+fn newest_of_many(c: Conn, expression: str, scope: str, value: Option<str>, limit: u64) -> Vec<i64> needs { Native } fails { Error } {
+    let places = places_sql(scope)
+    let latest: Option<i64> = .None
+    {
+        let q = c.prepare("SELECT MAX((SELECT MAX(created_at) FROM messages WHERE conversation_id = p.id)) FROM $places p")?
+        defer Stmt.finish(move q)
+        q.opt_text(value)
+        if q.next()? { latest = q.get_opt_int(0)? }
+    }
+    let .Some(newest) = latest else { return [] }
+    // `+k.id` keeps SQLite from trying every match for every message.
+    let q = c.prepare(
+        "SELECT k.id FROM $places p
+         CROSS JOIN messages m INDEXED BY messages_by_conversation_time ON m.conversation_id = p.id AND m.created_at >= ?3
+         CROSS JOIN search_keys k ON k.conversation_id = m.conversation_id AND k.message_id = m.message_id
+         WHERE +k.id IN (SELECT rowid FROM message_search WHERE message_search MATCH ?4)
+         ORDER BY m.created_at DESC LIMIT ?2",
+    )?
+    defer Stmt.finish(move q)
+    let back = WEEK_MILLIS
+    for look in 0..LOOKS {
+        let last = look + 1 == LOOKS
+        q.opt_text(value)
+        q.int(signed(limit))
+        q.int(if last || newest < LOWEST + back { LOWEST } else { newest - back })
+        q.text(expression)
+        let found = ids_of(q)?
+        if last || found.len() >= limit { return found }
+        back = back * 8
+    }
+    []
+}
+
+/// The matches with their text, newest first.
+fn search_hits(c: Conn, expression: str, ids: [i64]) -> Vec<SearchHit> needs { Native } fails { Error } {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for id in ids { w.i64(id) }
+    w.end_array()
+    // `+` reads the matches once instead of once for each id.
+    let q = c.prepare(
+        "SELECT k.conversation_id, k.message_id, m.sender_name, m.created_at,
+                snippet(message_search, 0, char(1), char(2), '...', 12)
+         FROM message_search
+         JOIN search_keys k ON k.id = message_search.rowid
+         JOIN messages m ON m.conversation_id = k.conversation_id AND m.message_id = k.message_id
+         WHERE message_search MATCH ?1 AND +message_search.rowid IN (SELECT value FROM json_each(?2))
+         ORDER BY m.created_at DESC",
+    )?
+    defer Stmt.finish(move q)
+    q.text(expression)
+    q.text(w.finish())
+    let out: Vec<SearchHit> = []
+    while q.next()? {
+        out.push(SearchHit {
+            conversation_id: q.get_text(0)?,
+            message_id: q.get_text(1)?,
+            sender_name: q.get_opt_text(2)?,
+            created_at: q.need_time(3)?,
+            snippet: q.get_text(4)?,
+        })
+    }
+    out
+}
+
+fn Store.search(s: Store, label: str, query: str, scope: str, value: Option<str>, limit: u64) -> Vec<SearchHit> needs { Native } fails { Error } {
+    let .Some(expression) = match_expression(query) else { return [] }
+    let c = s.read(label)?
+    defer Conn.unlock(move c)
+    // One snapshot for all the steps.
+    c.begin()?
+    let ids = if has_many_hits(c, expression)? { newest_of_many(c, expression, scope, value, limit)? } else { newest_of_few(c, expression, scope, value, limit)? }
+    let hits: Vec<SearchHit> = if ids.is_empty() { [] } else { search_hits(c, expression, ids)? }
+    c.commit()?
+    hits
+}
+
+/// Newest first. Snippets wrap matches in `HIGHLIGHT_START` and `HIGHLIGHT_END`.
+pub fn Store.search_messages(s: Store, query: str, conversation_id: Option<str>, limit: u64) -> Vec<SearchHit> needs { Native } fails { Error } {
+    s.search("search_messages", query, ONE_OR_ALL, conversation_id, limit)?
+}
+
+/// Like `search_messages`, restricted to `conversation_ids` before the limit applies.
+pub fn Store.search_messages_in(s: Store, query: str, conversation_ids: [str], limit: u64) -> Vec<SearchHit> needs { Native } fails { Error } {
+    s.search("search_messages_in", query, LISTED, .Some(json_ids(conversation_ids)), limit)?
+}
+
+pub fn Store.search_conversations(s: Store, query: str, limit: u64) -> Vec<ConversationHit> needs { Native } fails { Error } {
+    if query.contains(SENDER_FILTER) { return [] }
+    let .Some(expression) = match_expression(query) else { return [] }
+    let c = s.read("search_conversations")?
+    defer Conn.unlock(move c)
+    let q = c.prepare("SELECT conversation_id, title FROM title_search WHERE title_search MATCH ?1 ORDER BY rank LIMIT ?2")?
+    defer Stmt.finish(move q)
+    q.text(expression)
+    q.int(signed(limit))
+    let out: Vec<ConversationHit> = []
+    while q.next()? { out.push(ConversationHit { conversation_id: q.get_text(0)?, title: q.get_text(1)? }) }
+    out
+}

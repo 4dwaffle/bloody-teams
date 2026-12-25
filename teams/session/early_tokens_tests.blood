@@ -1,0 +1,139 @@
+/// Tokens before somebody waits for them, on the virtual clock with a scripted page.
+namespace teams.session
+
+const FOUND: str = r#"{"results": [{"status": 200, "body": {"id": "u1"}}]}"#
+
+priv fn hearing(answer: str) -> ScriptData { ScriptData { always: .Some(json(answer)), arrivals: .Some(0) } }
+
+priv fn after_ms(ms: i64) needs { std.sys.Clock } { std.time.sleep(std.time.millis(ms)) }
+
+priv fn arrive(answer: Option<str>) needs { Script, State } {
+    Script.with { mut s =>
+        s.arrivals = .Some((s.arrivals ?? 0) + 1)
+        if answer is .Some(value) { s.always = .Some(json(value)) }
+    }
+    touch()
+}
+
+priv fn asked_for_me(session: Session) -> Result<ApiResponse, Error> needs { Io } { try session.request(.Get, "https://graph.microsoft.com/v1.0/me", Scope.graph("User.Read"), .None) }
+
+test "a page that arrives ends the pause of a token wait" {
+    provide { ScriptedTab(true), Script.Live(hearing(r#"{"noToken": true}"#)), Quiet } {
+        let session = Session.connect()?
+        let before = session.sign_in_news()
+        let (answer, _) = all { asked_for_me(session), { after_ms(1000); arrive(.Some(FOUND)) } }
+        // Not at 3 s, when the clock would have looked.
+        assert answer.is_ok() && std.sys.Clock.now() == 1_000_000_000
+        assert session.sign_in_news() == SignInNews { found: before.found + 1, ..before } && count({ s => s.tokens_found }) == 1
+    }
+}
+
+test "pages that follow each other closely start one try" {
+    provide { ScriptedTab(true), Script.Live(hearing(r#"{"noToken": true}"#)), Quiet } {
+        let session = Session.connect_with(SessionConfig { token_wait: std.time.seconds(2) })?
+        let (answer, _) = all { asked_for_me(session), { after_ms(1000); for _ in 0..5u64 { arrive(.None); after_ms(10) }; arrive(.Some(FOUND)) } }
+        assert answer.is_ok() && std.sys.Clock.now() == 1_150_000_000
+        // Of each try and its look at the cache: before the reload, at 1000 and at 1150 ms.
+        assert expressions().len() == 6
+    }
+}
+
+test "after a refusal of Microsoft a token wait keeps its pace, however many pages come" {
+    provide { ScriptedTab(true), Script.Live(hearing(r#"{"noToken": true, "refreshError": "invalid_grant: AADSTS50076"}"#)), Quiet } {
+        let session = Session.connect()?
+        let (answer, _) = all { asked_for_me(session), { for _ in 0..4u64 { after_ms(500); arrive(.None) } } }
+        assert failure(answer).refresh_refused()
+        // As without events: two refusals after the reload, 3 s apart. The page is asked three times.
+        let tries: u64 = 0
+        for expression in expressions() { if !expression.contains("credentials()") { tries += 1 } }
+        assert tries == 3
+    }
+}
+
+test "only what Teams may still renew itself is asked for early" {
+    assert page_may_heal(.None)
+    for reason in ["interaction_required: Teams web asks to sign in again", "interaction_required: all refresh tokens expired", "Teams web renews its tokens itself"] { assert page_may_heal(.Some(reason.clone())) }
+    for reason in ["invalid_grant: AADSTS50076", "interaction_required: the renewal was refused behind the proxy", "TypeError: Failed to fetch", "the app is not granted X"] { assert !page_may_heal(.Some(reason.clone())) }
+}
+
+test "the look at the token cache runs on pages of Teams only and tells nothing of it" {
+    let script = on_teams_or(CREDENTIALS_CHANGE_SCRIPT, ONLY_WAITS_SCRIPT)
+    assert script.starts_with("(location.origin === 'https://teams.cloud.microsoft'")
+    assert script.ends_with("? $CREDENTIALS_CHANGE_SCRIPT : $ONLY_WAITS_SCRIPT")
+    assert !ONLY_WAITS_SCRIPT.contains("localStorage")
+    // All that it returns.
+    assert CREDENTIALS_CHANGE_SCRIPT.split("return ").len() == 3 && CREDENTIALS_CHANGE_SCRIPT.contains("return true;") && CREDENTIALS_CHANGE_SCRIPT.contains("return false;")
+}
+
+priv fn quoted(token: str) -> str { "\"$token\"" }
+
+test "a token in use is renewed while the old one still works" {
+    let start: Vec<str> = provide { std.tasks.SimClock } { [quoted(token_expiring_in(400)), quoted(token_expiring_in(4000))] }
+    provide { ScriptedTab(true), Script.Live(script_of(start)), Quiet } {
+        let session = Session.connect_with(SessionConfig { native_http: true })?
+        let me = Scope.graph("User.Read")
+        let old = session.access_token(.Teams, me, false)?
+        // It is used until 280 s, so the next one is due at 250 s.
+        assert session.renew_ahead() == std.time.seconds(250) && expressions().len() == 1
+        after_ms(250_000)
+        assert session.access_token(.Teams, me, false)? == old
+        let _ = session.renew_ahead()
+        assert expressions().len() == 2
+        // The page must not hand out the one that ends soon.
+        assert expressions()[1].contains("\"marginMs\":160000")
+        after_ms(200_000)
+        let new = session.access_token(.Teams, me, false)?
+        assert new != old && expressions().len() == 2
+    }
+}
+
+test "a token that cannot be renewed yet stays until its end and is asked for once" {
+    let start: Vec<str> = provide { std.tasks.SimClock } { [quoted(token_expiring_in(400)), r#"{"noToken": true, "refreshError": "TypeError: Failed to fetch"}"#] }
+    provide { ScriptedTab(true), Script.Live(script_of(start)), Quiet } {
+        let session = Session.connect_with(SessionConfig { native_http: true })?
+        let me = Scope.graph("User.Read")
+        let old = session.access_token(.Teams, me, false)?
+        after_ms(250_000)
+        assert session.access_token(.Teams, me, false)? == old
+        let _ = session.renew_ahead()
+        let _ = session.renew_ahead()
+        assert expressions().len() == 2 && session.access_token(.Teams, me, false)? == old
+        assert count({ s => s.wakes }) == 0
+    }
+}
+
+test "a token that nobody used for long is not renewed" {
+    let start: Vec<str> = provide { std.tasks.SimClock } { [quoted(token_expiring_in(2000))] }
+    provide { ScriptedTab(true), Script.Live(script_of(start)), Quiet } {
+        let session = Session.connect_with(SessionConfig { native_http: true })?
+        let _ = session.access_token(.Teams, Scope.graph("User.Read"), false)?
+        after_ms(1_860_000)
+        let _ = session.renew_ahead()
+        assert expressions().len() == 1
+    }
+}
+
+test "the first tokens are looked up together, and a page without a sign-in is not reloaded for them" {
+    let start = provide { std.tasks.SimClock } { ScriptData { always: .Some(json(quoted(token_expiring_in(4000)))), released: false, arrivals: .Some(0) } }
+    let lists: Vec<Vec<Scope>> = [[Scope.graph("User.Read"), Scope.graph("Files.ReadWrite")], [TokenPlane.work_chat_scope()], [TokenPlane.work_spaces_scope()]]
+    provide { ScriptedTab(true), Script.Live(start), Quiet } {
+        let session = Session.connect_with(SessionConfig { native_http: true })?
+        let (held, _) = all {
+            session.warm_tokens(lists),
+            {
+                // One for each service is on its way before any has an answer.
+                until({ => expressions().len() == 3 })
+                Script.with { mut s => s.released = true }
+                touch()
+            },
+        }
+        assert held == 4 && expressions().len() == 4
+        let _ = session.access_token(.Teams, TokenPlane.work_chat_scope(), false)?
+        assert expressions().len() == 4
+    }
+    provide { ScriptedTab(true), Script.Live(hearing(r#"{"noToken": true}"#)), Quiet } {
+        let session = Session.connect_with(SessionConfig { native_http: true })?
+        assert session.warm_tokens([[Scope.graph("User.Read"), Scope.graph("Files.ReadWrite")]]) == 0
+        assert expressions().len() == 1 && count({ s => s.wakes }) == 0 && std.sys.Clock.now() == 0
+    }
+}

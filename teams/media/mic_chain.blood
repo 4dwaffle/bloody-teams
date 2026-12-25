@@ -1,0 +1,86 @@
+/// The software chain of the microphone: high-pass, echo cancellation, gain and noise suppression
+/// on 10 ms frames of 48 kHz mono sound.
+///
+/// Gain control follows `ApmConfig.gain_controller`, with or without noise suppression. It is the
+/// same single stage as on the device track (`noise_stage`), before DeepFilterNet.
+namespace teams.media.mic_chain
+
+/// The native libraries behind the chain.
+pub bundle Native = { teams.media.webrtc.Native, teams.media.gain_stage.Native, teams.media.noise_stage.Native }
+
+pub linear struct MicChain {
+    priv processing: teams.media.mic_processing.ApmConfig
+    priv high_pass: Option<teams.media.voice_high_pass.VoiceHighPass>
+    priv front: Option<teams.media.webrtc.AudioProcessingModule>
+    priv ml_noise: Option<teams.media.noise_stage.NoiseStage>
+    priv gain: Option<teams.media.gain_stage.GainStage>
+}
+
+/// `ml_noise` asks for DeepFilterNet; `teams.media.noise_stage.prepare` loads it. After an
+/// overload WebRTC's noise suppression takes its place.
+pub fn MicChain.new(processing: teams.media.mic_processing.ApmConfig, ml_noise: bool) -> MicChain needs { Native } fails { teams.media.webrtc.RtcError } {
+    with_overload(processing, ml_noise, teams.media.noise_stage.overloaded())?
+}
+
+priv fn with_overload(wanted: teams.media.mic_processing.ApmConfig, ml_wanted: bool, overloaded: bool) -> MicChain needs { Native } fails { teams.media.webrtc.RtcError } {
+    let ml_noise = ml_wanted && !overloaded
+    let processing = teams.media.mic_processing.ApmConfig { noise_suppression: wanted.noise_suppression || (ml_wanted && !ml_noise), ..wanted }
+    let front = processing.front_module()?
+    MicChain {
+        processing
+        high_pass: if processing.high_pass_filter { .Some(teams.media.voice_high_pass.VoiceHighPass.new()) } else { .None }
+        front
+        ml_noise: if ml_noise { .Some(teams.media.noise_stage.NoiseStage.new()) } else { .None }
+        gain: if processing.gain_controller { .Some(teams.media.gain_stage.GainStage.new(ml_noise)) } else { .None }
+    }
+}
+
+pub fn MicChain.close(move c: MicChain) needs { Native } {
+    let MicChain { front, ml_noise, gain, .. } = move c
+    if front is .Some(module) { module.release() }
+    if move ml_noise is .Some(stage) { stage.close() }
+    if move gain is .Some(stage) { stage.close() }
+}
+
+/// What the speakers play, for the echo canceller. `tap` sees it as stage 0 (`wav_dump.STAGES`).
+pub fn MicChain.process_far_end(mut c: MicChain, mut frame: [i16], tap: (u64, [i16]) -> ()) needs { Native } {
+    tap(0, frame)
+    if c.front is .Some(front) { front.process_reverse_stream(mut frame, teams.media.audio.SAMPLE_RATE, 1u32) ?? () }
+}
+
+/// One microphone frame through the whole chain. `tap` sees it after every stage, for the audio dump.
+pub fn MicChain.process(mut c: MicChain, mut frame: [i16], tap: (u64, [i16]) -> ()) needs { Native, std.sys.Clock } {
+    tap(1, frame)
+    if c.high_pass is .Some(before) {
+        let high_pass = before
+        high_pass.process(mut frame)
+        c.high_pass = .Some(high_pass)
+    }
+    if c.front is .Some(front) {
+        front.set_stream_delay_ms(40i32) ?? ()
+        front.process_stream(mut frame, teams.media.audio.SAMPLE_RATE, 1u32) ?? ()
+    }
+    tap(2, frame)
+    if c.gain is .Some(gain) { gain.process(mut frame) }
+    tap(3, frame)
+    let over_budget = false
+    if c.ml_noise is .Some(noise) {
+        let started = std.sys.Clock.now()
+        noise.process_pcm(0u32, mut frame)
+        over_budget = noise.over_budget((std.sys.Clock.now() - started) / 1000)
+    }
+    if over_budget { fall_back_to_webrtc_noise_suppression(mut c) }
+    tap(4, frame)
+}
+
+/// The gain stays, because it follows the gain switch alone. WebRTC noise suppression runs
+/// in front of it, so it gets the noise limit for an already cleaned signal.
+priv fn fall_back_to_webrtc_noise_suppression(mut c: MicChain) needs { Native } {
+    let old: Option<teams.media.noise_stage.NoiseStage> = .None
+    std.mem.swap(mut old, mut c.ml_noise)
+    if move old is .Some(stage) { stage.close() }
+    c.processing = teams.media.mic_processing.ApmConfig { noise_suppression: true, ..c.processing }
+    if c.front is .Some(front) { front.release() }
+    c.front = c.processing.front_module() ?? .None
+    if c.gain is .Some(gain) { gain.set_before_noise_suppression(false) }
+}

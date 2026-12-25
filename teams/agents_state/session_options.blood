@@ -1,0 +1,148 @@
+/// The sessions of an agent that a message can be sent to instead of starting a new one.
+namespace teams.agents_state
+
+pub const SESSION_LIMIT: u64 = 10
+priv const LABEL_CHARS: u64 = 60
+
+@derive(Eq)
+pub struct SessionOption {
+    pub session_id: str
+    pub working_dir: str
+    pub label: str
+    pub meta: str
+    pub running: bool
+    pub inbox: Option<InboxTarget> = .None
+}
+
+pub fn relative_age(now: std.time.Timestamp, then: std.time.Timestamp) -> str needs { teams.base.Locale, std.sys.Clock } {
+    let minutes = (now.ns - then.ns) / 60_000_000_000
+    if minutes < 1 { return teams.base.ui_locale.tr("agent_run.age_now") }
+    if minutes < 60 { return teams.base.ui_locale.tr_with("agent_run.age_minutes", [("n", "$minutes")]) }
+    if minutes < 1440 { return teams.base.ui_locale.tr_with("agent_run.age_hours", [("n", "${minutes / 60}")]) }
+    let date = teams.base.format.Zone.at(.Local, then).date
+    if minutes < 7 * 1440 { teams.base.format.weekday_name(std.time.weekday(date), .Short) } else { teams.base.format.day_month_label(date) }
+}
+
+priv fn run_meta(run: AgentRun, now: std.time.Timestamp) -> str needs { teams.base.Locale, std.sys.Clock } {
+    let age = relative_age(now, run.ended_at ?? run.started_at)
+    match run.state {
+        .Running => teams.base.ui_locale.tr("agents.panel.running"),
+        .Done => teams.base.ui_locale.tr_with("agent_run.meta_done", [("age", age)]),
+        .Failed { .. } => teams.base.ui_locale.tr_with("agent_run.meta_failed", [("age", age)]),
+        .Stopped => teams.base.ui_locale.tr_with("agent_run.meta_stopped", [("age", age)]),
+    }
+}
+
+/// The first line of the message a run is about; it stands in `lines` under the id of the run.
+pub struct RunLine { pub run_id: u64, pub text: str }
+
+/// The sessions of `runs`, newest first, each once.
+pub fn run_options(runs: Vec<AgentRun>, lines: Vec<RunLine>, now: std.time.Timestamp) -> Vec<SessionOption> needs { teams.base.Locale, std.sys.Clock } {
+    let options: Vec<SessionOption> = []
+    for run in runs {
+        if options.len() == SESSION_LIMIT { break }
+        if run.session_id.is_empty() || (!run.launched && run.sent_to.is_none()) || options.any({ option => option.session_id == run.session_id }) { continue }
+        let message = run.chat_title.clone()
+        for line in lines { if line.run_id == run.id { message = line.text.clone() } }
+        options.push(SessionOption {
+            session_id: run.session_id.clone()
+            working_dir: run.working_dir.clone()
+            label: "${run.action_label} - ${teams.state.truncated(message, LABEL_CHARS)}"
+            meta: run_meta(run, now)
+            running: run.is_running()
+        })
+    }
+    options
+}
+
+priv struct Dated { option: SessionOption, activity: i64 }
+
+/// The sessions Claude knows of that the app did not start, running ones first.
+pub fn merged_options(load: SessionLoad, known_session_ids: Vec<str>, now: std.time.Timestamp) -> Vec<SessionOption> needs { teams.base.Locale, std.sys.Clock } {
+    let seen = known_session_ids.clone()
+    let entries: Vec<Dated> = []
+    for session in load.running {
+        if seen.contains(session.session_id) { continue }
+        seen.push(session.session_id.clone())
+        let title = session.name.clone() ?? session.session_id.clone()
+        let working_dir = session.working_dir.clone()
+        let activity: i64 = 0
+        for known in load.desktop {
+            if known.session_id != session.session_id { continue }
+            if !known.title.is_empty() { title = known.title.clone() }
+            if !known.working_dir.is_empty() { working_dir = known.working_dir.clone() }
+            activity = known.last_activity_millis
+            break
+        }
+        let option = SessionOption {
+            session_id: session.session_id.clone()
+            working_dir
+            label: teams.ui_kit.own(teams.state.truncated(title, LABEL_CHARS))
+            meta: teams.base.ui_locale.tr("agents.panel.running")
+            running: true
+            inbox: .Some(InboxTarget { session: session.clone(), sessions_dir: load.sessions_dir.clone() })
+        }
+        entries.push(Dated { option, activity })
+    }
+    for session in load.desktop {
+        if seen.contains(session.session_id) { continue }
+        seen.push(session.session_id.clone())
+        let age = relative_age(now, std.time.Timestamp { ns: session.last_activity_millis * 1_000_000 })
+        let option = SessionOption {
+            session_id: session.session_id.clone()
+            working_dir: session.working_dir.clone()
+            label: teams.ui_kit.own(teams.state.truncated(session.title, LABEL_CHARS))
+            meta: teams.base.ui_locale.tr_with("agent_run.idle_age", [("age", age)])
+            running: false
+        }
+        entries.push(Dated { option, activity: session.last_activity_millis })
+    }
+    entries.sort_by { a, b => if a.option.running == b.option.running { b.activity.cmp(a.activity) } else { place(a).cmp(place(b)) } }
+    entries.truncate(SESSION_LIMIT)
+    entries.map { entry => entry.option.clone() }
+}
+
+priv fn place(entry: Dated) -> i64 { if entry.option.running { 0 } else { 1 } }
+
+fn pick_home(environment: teams.agents.Environment, homes: teams.mcp.install.Homes) -> Option<str> {
+    for home in homes.entries {
+        let fits = match environment {
+            .Host => home.location is .Windows | .Native,
+            .Wsl(wanted) => if home.location is .Wsl(distro) { wanted.is_none() || wanted == Option<str>.Some(distro.clone()) } else { home.location is .Native },
+        }
+        if fits { return .Some(home.path.clone()) }
+    }
+    .None
+}
+
+/// What Claude knows of its sessions.
+@derive(Eq)
+pub struct SessionLoad { pub desktop: Vec<teams.agents.DesktopSession> = [], pub running: Vec<teams.agents.RunningSession> = [], pub sessions_dir: str = "" }
+
+/// Slow: call it on a worker. The demo reads no session of the user.
+pub fn load_sessions(environment: teams.agents.Environment, homes: teams.mcp.install.Homes, demo: bool) -> SessionLoad needs { std.sys.Env, std.sys.Fs } {
+    let .Some(home) = pick_home(environment, homes) else { return SessionLoad {} }
+    let sessions_dir = std.path.join(std.path.join(home, ".claude"), "sessions")
+    let desktop: Vec<teams.agents.DesktopSession> = []
+    if !demo && std.sys.Env.var("APPDATA") is .Some(folder) { desktop = teams.agents.desktop_sessions(std.path.join(folder, "Claude")) }
+    SessionLoad { desktop, running: teams.agents.running_sessions(sessions_dir), sessions_dir }
+}
+
+/// Marks the sessions that run now, so that a message is handed to them instead of resuming them.
+pub fn attach_inboxes(mut options: Vec<SessionOption>, load: SessionLoad) needs { teams.base.Locale } {
+    for i in 0..options.len() {
+        if options[i].running { continue }
+        for session in load.running {
+            if session.session_id != options[i].session_id { continue }
+            options[i].running = true
+            options[i].meta = teams.base.ui_locale.tr("agents.panel.running")
+            options[i].inbox = .Some(InboxTarget { session: session.clone(), sessions_dir: load.sessions_dir.clone() })
+            break
+        }
+    }
+}
+
+pub fn default_wsl_distro(homes: teams.mcp.install.Homes) -> Option<str> {
+    for home in homes.entries { if home.location is .Wsl(distro) { return .Some(distro.clone()) } }
+    .None
+}

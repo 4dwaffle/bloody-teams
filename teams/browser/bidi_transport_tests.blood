@@ -1,0 +1,252 @@
+namespace teams.browser
+
+struct FakeFirefox {
+    close_answers: bool = true
+    calls: Vec<std.json.Value> = []
+    /// Messages the app has not read yet.
+    waiting: Vec<str> = []
+    url: str = "https://teams.cloud.microsoft/"
+    scripts: u64 = 0
+}
+
+shareable service Firefox { fn with(body: |mut FakeFirefox| -> ()) -> () }
+
+layer Firefox.Live(move start: FakeFirefox): Firefox {
+    let cell: std.sync.Shared<std.sync.Mutex<FakeFirefox>> = std.sync.Shared.new_mutex(move start)
+    fn with(body: |mut FakeFirefox| -> ()) -> () { std.sync.Shared.with_mutex(cell, body) }
+}
+
+/// A BiDi endpoint that records every call and answers `browser.close` as `close_answers`.
+layer FirefoxWs: teams.net.Ws needs { Firefox, std.sys.Clock, std.tasks.Tasks } {
+    fn open(_url: str, _headers: Vec<teams.net.Header>) -> u64 fails { teams.net.Error } { 1 }
+    fn send(_id: u64, frame: teams.net.Frame) -> () fails { teams.net.Error } {
+        if frame is .Text(text) { Firefox.with { mut f => answer_bidi(mut f, json_value(text)) } }
+    }
+    fn recv(_id: u64, wait_ms: u64) -> teams.net.Frame fails { teams.net.Error } {
+        let deadline = std.sys.Clock.now() + wait_ms * 1_000_000
+        loop {
+            let next: Option<str> = .None
+            Firefox.with { mut f => next = f.waiting.try_remove(0) }
+            if next is .Some(text) { return if text == "CLOSE" { .Closed(1000) } else { .Text(text.clone()) } }
+            if teams.net.cancelled() { fail .Cancelled }
+            if std.sys.Clock.now() >= deadline { return .Idle }
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+    }
+    fn close(_id: u64) -> () {}
+}
+
+priv const KEY_COOKIE: str = r#"{"cookies":[{"name":"msal.cache.encryption","value":{"type":"string","value":"test-key"},"domain":"teams.cloud.microsoft","path":"/","secure":true,"httpOnly":false,"sameSite":"none"}],"partitionKey":{}}"#
+
+priv fn answer_bidi(mut f: FakeFirefox, call: std.json.Value) {
+    f.calls.push(call.clone())
+    let id = member(call, "id").encode()
+    let method = json_text(call, "method")
+    if method == "browser.close" && !f.close_answers {
+        f.waiting.push("{\"id\":$id,\"type\":\"error\",\"error\":\"unknown error\",\"message\":\"test refusal\"}")
+        return
+    }
+    let result = match method {
+        "browsingContext.getTree" => "{\"contexts\":[{\"context\":\"tab-1\",\"url\":\"${f.url}\"}]}",
+        "storage.getCookies" => KEY_COOKIE.clone(),
+        "script.evaluate" => r#"{"type":"success","result":{"type":"number","value":7}}"#,
+        "script.addPreloadScript" => {
+            f.scripts += 1
+            "{\"script\":\"script-${f.scripts}\"}"
+        }
+        _ => "{}",
+    }
+    f.waiting.push("{\"id\":$id,\"type\":\"success\",\"result\":$result}")
+}
+
+/// The methods called so far, without those that open the connection.
+priv fn methods() -> Vec<str> needs { Firefox } {
+    let names: Vec<str> = []
+    Firefox.with { mut f => for call in f.calls { names.push(json_text(call, "method")) } }
+    names.filter { name => !name.starts_with("session.") && name != "browsingContext.getTree" }
+}
+
+priv fn params_of(method: str) -> str needs { Firefox } {
+    let found = ""
+    Firefox.with { mut f => for call in f.calls { if json_text(call, "method") == method { found = member(call, "params").encode() } } }
+    found
+}
+
+priv fn firefox_says(message: str) needs { Firefox } { Firefox.with { mut f => f.waiting.push(message.clone()) } }
+
+bundle WiredFirefox = { FirefoxWs, PipeIo.Unused, NoHttp, State.Live, teams.session.State.Live, std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.Log.Null }
+
+test "the key gets its expiry before firefox is asked to quit" {
+    provide { Firefox.Live(FakeFirefox {}), WiredFirefox } {
+        let bidi = Bidi.new(9221)
+        keep_msal_cache_key(bidi)?
+        quit(bidi)?
+        assert methods() == ["storage.getCookies", "storage.setCookie", "browser.close"]
+        assert params_of("storage.setCookie").contains("\"expiry\":")
+    }
+}
+
+test "a refused quit is an error" {
+    provide { Firefox.Live(FakeFirefox { close_answers: false }), WiredFirefox } {
+        assert (try quit(Bidi.new(9221))).is_err()
+    }
+}
+
+priv fn one_binding() -> Map<str, str> {
+    let bindings: Map<str, str> = Map.new<str, str>()
+    bindings.insert("sink#1", "sink")
+    bindings
+}
+
+test "channel messages become binding calls" {
+    let message = json_value(r#"{"method":"script.message","params":{"channel":"sink#1","data":{"type":"string","value":"{\"a\":1}"},"source":{"context":"frame"}}}"#)
+    assert tab_event("tab", one_binding(), message) is .Some(event) && event.binding_payload("sink") == .Some("{\"a\":1}")
+    let foreign = json_value(r#"{"method":"script.message","params":{"channel":"other#2","data":{"type":"string","value":"x"}}}"#)
+    assert tab_event("tab", one_binding(), foreign) is .None
+}
+
+priv fn loaded(context: str) -> std.json.Value {
+    json_value("{\"method\":\"browsingContext.load\",\"params\":{\"context\":\"$context\",\"url\":\"https://teams.cloud.microsoft/\"}}")
+}
+
+test "only this tabs load is a main frame navigation" {
+    assert tab_event("tab", one_binding(), loaded("tab")) is .Some(event) && event.method == "Page.frameNavigated" && event.params.encode() == r#"{"frame":{"id":"tab","url":"https://teams.cloud.microsoft/"}}"#
+    assert tab_event("tab", one_binding(), loaded("other")) is .None
+}
+
+test "binding declaration quotes the name" {
+    assert binding_declaration("a'b") == r#"(send) => { globalThis["a'b"] = (payload) => send(String(payload)); }"#
+}
+
+test "a bidi cookie takes the cdp shape with a plain value" {
+    // Firefox (LibreWolf 161) sends the value as a remote value object.
+    let bidi = json_value(
+        r#"{"domain":"teams.cloud.microsoft","expiry":1796824668,"httpOnly":false,"name":"msal.cache.encryption","path":"/","sameSite":"none","secure":true,"size":29,"value":{"type":"string","value":"test-key"}}"#,
+    )
+    let cdp = cdp_cookie(bidi) ?? std.json.Value.Null
+    assert cdp.encode()
+        == r#"{"name":"msal.cache.encryption","value":"test-key","domain":"teams.cloud.microsoft","path":"/","secure":true,"httpOnly":false,"expires":1796824668,"sameSite":"None"}"#
+}
+
+test "a cdp cookie takes the bidi shape with a remote value" {
+    let cdp = json_value(
+        r#"{"name":"msal.cache.encryption","value":"test-key","domain":"teams.cloud.microsoft","path":"/","secure":true,"httpOnly":false,"sameSite":"None","expires":1796824668,"partitionKey":{},"sourceScheme":"Secure","sourcePort":443}"#,
+    )
+    assert bidi_cookie(cdp)?.encode()
+        == r#"{"name":"msal.cache.encryption","value":{"type":"string","value":"test-key"},"domain":"teams.cloud.microsoft","path":"/","secure":true,"httpOnly":false,"sameSite":"none","expiry":1796824668}"#
+}
+
+test "a host only cdp cookie gets its domain from the url" {
+    assert json_text(bidi_cookie(json_value(r#"{"name":"k","value":"v","url":"https://teams.cloud.microsoft/"}"#))?, "domain") == "teams.cloud.microsoft"
+    assert (try bidi_cookie(json_value(r#"{"name":"k","value":"v"}"#))).is_err()
+}
+
+test "a tab over bidi evaluates binds and cleans up its scripts" {
+    provide { Firefox.Live(FakeFirefox {}), WiredFirefox } {
+        provide { BidiTransport(Bidi.new(9221)) } {
+            teams.session.Transport.check()?
+            assert !teams.session.Transport.supports_cdp() && teams.session.Transport.supports_cookie_storage()
+            let opened = opened_tab(true)?
+            let events = events_of(opened)?
+            let control = opened.control
+            control.enable_events()?
+            assert control.evaluate("3 + 4")?.as_u64() == .Some(7)
+            control.add_binding("sink")?
+            assert methods() == ["script.evaluate", "script.addPreloadScript", "script.callFunction"]
+            assert control.inject_script("let a = 1")? == "script-2"
+            assert params_of("script.addPreloadScript") == r#"{"functionDeclaration":"() => {\nlet a = 1\n}","contexts":["tab-1"]}"#
+
+            let channel = json_text(member(items(member(json_value(params_of("script.callFunction")), "arguments"))[0], "value"), "channel")
+            assert channel.starts_with("sink#")
+            firefox_says("{\"type\":\"event\",\"method\":\"script.message\",\"params\":{\"channel\":\"$channel\",\"data\":{\"type\":\"string\",\"value\":\"hello\"}}}")
+            assert events.recv() is .Some(event) && event.binding_payload("sink") == .Some("hello")
+
+            control.remove_injected_script("script-2")?
+            let cookies = control.call("Storage.getCookies", json_value("{}"))?
+            assert json_text(items(member(cookies, "cookies"))[0], "value") == "test-key"
+            let _ = control.call("Storage.setCookies", cookies)?
+            assert (try control.call("Fetch.enable", json_value("{}"))) is .Err(error) && "$error" == "browser protocol error: Fetch.enable is not available over WebDriver BiDi"
+
+            control.close()
+            events.close()
+            // Only the script of the binding was left to remove.
+            assert params_of("script.removePreloadScript") == r#"{"script":"script-1"}"#
+            assert methods().filter({ name => name == "script.removePreloadScript" }).len() == 2
+        }
+    }
+}
+
+test "a tab over bidi ends with the connection" {
+    provide { Firefox.Live(FakeFirefox {}), WiredFirefox } {
+        provide { BidiTransport(Bidi.new(9221)) } {
+            let opened = opened_tab(true)?
+            let events = events_of(opened)?
+            firefox_says("CLOSE")
+            assert events.recv() is .None
+            assert (try opened.control.call("Runtime.evaluate", json_value("{}"))).is_err()
+        }
+    }
+}
+
+test "wake and diagnose over bidi" {
+    provide { Firefox.Live(FakeFirefox { url: "https://teams.cloud.microsoft/robots.txt" }), WiredFirefox } {
+        provide { BidiTransport(Bidi.new(9221)) } {
+            teams.session.Transport.wake(.Teams)?
+            assert params_of("browsingContext.navigate") == r#"{"context":"tab-1","url":"https://teams.cloud.microsoft/","wait":"none"}"#
+            Firefox.with { mut f => f.url = "https://login.live.com/" }
+            let diagnosis = teams.session.Transport.diagnose([.Teams])?
+            assert diagnosis.login_pending && !diagnosis.app_tab_open
+            assert teams.session.Transport.open(.Teams, false)? is .None
+        }
+    }
+}
+
+test "the transport fits the browser" {
+    provide { Firefox.Live(FakeFirefox {}), WiredFirefox, Mock.Live, BrowserFiles.Mock } {
+        let inputs = ConfigInputs { linux_data_dir: .Some("/home") }
+        let config = Config.resolve(.Linux, 9222, inputs, { path => path.clone() })?
+        // Chromium on Linux talks over its pipe, which nobody opened here.
+        provide { SessionTransport(Browser.new(config), "http://127.0.0.1:9222") } {
+            assert (try teams.session.Transport.check()) is .Err(error) && "$error".contains("debugging pipe")
+            assert teams.session.Transport.supports_cdp()
+        }
+        provide { SessionTransport(Browser.new(config.with_debug_port(9222)), "http://127.0.0.1:9222") } {
+            assert (try teams.session.Transport.check()) is .Err(error) && "$error".contains("http://127.0.0.1:9222")
+        }
+        provide { SessionTransport(Browser.new(Config { engine: .Firefox, ..config.clone() }), "") } {
+            teams.session.Transport.check()?
+            assert !teams.session.Transport.supports_cdp()
+            let opened = opened_tab(false)?
+            assert opened.control.evaluate("1")?.as_u64() == .Some(7)
+        }
+    }
+}
+
+test "only the first page seen in a tab decides" {
+    provide { Firefox.Live(FakeFirefox {}), WiredFirefox } {
+        let bidi = Bidi.new(0)
+        let idp = "https://idp.example.org/login/"
+        let teams_url = "https://teams.cloud.microsoft/"
+        let login = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
+        on_bidi(bidi) { mut c =>
+            note_first_page(mut c.first_pages, "a", teams_url)
+            note_first_page(mut c.first_pages, "a", idp)
+            note_first_page(mut c.first_pages, "b", idp)
+            note_first_page(mut c.first_pages, "b", teams_url)
+            note_first_page(mut c.first_pages, "b", idp)
+            note_first_page(mut c.first_pages, "c", login)
+            note_first_page(mut c.first_pages, "c", idp)
+        }
+        let started = bidi.started_on_teams(["a", "b", "c", "d"])
+        assert started.len() == 1 && started.contains("a")
+    }
+}
+
+test "tabs a launch opened count as started on teams" {
+    provide { Firefox.Live(FakeFirefox { url: "https://idp.example.org/login/" }), WiredFirefox } {
+        let bidi = Bidi.new(9221)
+        assert bidi.tabs()?.len() == 1 && bidi.started_on_teams(["tab-1"]).is_empty()
+        bidi.note_launched()?
+        assert bidi.started_on_teams(["tab-1"]).contains("tab-1")
+    }
+}

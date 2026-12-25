@@ -1,0 +1,521 @@
+/// The calls of one `AppState` in the windows of the app.
+///
+/// The app has one `CallShell` beside its `AppState` and does this:
+///
+///   - `declare` in the shell pass of its runner, `draw` for each `CallWindow`, `on` for each `ShellMsg`.
+///   - `take_event` for each event of the backend, before `AppState` gets it. Those it keeps are only for the windows.
+///   - `follow` once per turn of the loop, after `AppState` got its events: it hands the work of `AppState` to the engine
+///     in `teams.state`, takes the pictures and places the windows.
+///   - Beside the loop a task with `serve_previews`, `close_previews` before it joins that task, and `wake_window` for as long
+///     as calls may run: the engine does not know the window.
+///   - `PreviewDesk.Live()`, `WindowSystem.Live` and `teams.call_model.PreviewCamera.Live` around the loop.
+namespace teams.call_shell
+
+pub enum ShellMsg {
+    /// The call in its window.
+    Stage { msg: teams.call.CallMsg }
+    /// The window of shared content.
+    PopOut { msg: teams.call.CallMsg }
+    /// The small windows and the end of a call.
+    Act { act: teams.call.CallAct }
+    Join { msg: teams.call.PrejoinMsg }
+    Key { action: teams.widgets.shortcuts.Action }
+    Close { window: CallWindow }
+}
+
+/// What the last layout of a window with shared content was, to fit the content again after a change.
+@derive(Eq, std.Default)
+struct SeenStage { mode: Option<teams.call.StageMode> = .None, size: Option<(f32, f32)> = .None, maximized: Option<bool> = .None }
+
+pub struct CallShell {
+    pub theme: ui.tokens.Theme = .Dark
+    windows: CallWindows
+    stage: teams.call.State
+    join: Option<JoinPage> = .None
+    frames: teams.call.Frames
+    app: teams.call.CallApp
+    tips: teams.ui_kit.widgets.Tips
+    /// The call whose pictures are here.
+    shown_call: Option<u64> = .None
+    /// The size of the newest picture of shared content.
+    screen: Option<(f32, f32)> = .None
+    screen_sharer: Option<str> = .None
+    /// `app` has to be made again.
+    stale: bool = true
+    next_refresh: std.time.Instant
+    next_tick: std.time.Instant
+    redraw_at: std.time.Instant
+    size: ui.Size
+    fullscreen: bool = false
+    was_fullscreen: bool = false
+    typing: bool = false
+    focused: bool = false
+    mini_hovered: bool = false
+    open: OpenWindows = OpenWindows {}
+    seen_stage: SeenStage = SeenStage {}
+    seen_pop_out: SeenStage = SeenStage {}
+}
+
+pub bundle ShellNeeds = { WindowNeeds, JoinNeeds, teams.state.Backends, teams.calling.Rings }
+
+pub fn CallShell.new(app: teams.state.AppState, now: std.time.Instant) -> CallShell needs { teams.store.Native } {
+    CallShell {
+        windows: CallWindows.new(app, now), stage: teams.call.State.new(), frames: std.Default.default(), app: teams.call.CallApp { photos: Map.new() }, tips: std.Default.default(),
+        next_refresh: now, next_tick: now, redraw_at: now, size: ui.Size { w: teams.call.CALL_WINDOW_SIZE.0, h: teams.call.CALL_WINDOW_SIZE.1 },
+    }
+}
+
+/// The organization goes: lets the camera of a preview go.
+pub fn CallShell.stop(mut s: CallShell) needs { teams.call_model.PreviewCamera } {
+    let own = std.mem.replace(mut s.join, .None)
+    if move own is .Some(page) { page.stop() }
+}
+
+/// Every window of the call that should be open now.
+pub fn CallShell.open_windows(s: CallShell) -> Vec<CallWindow> { s.windows.wanted() }
+
+// ---- the windows of the runner ----
+
+pub fn call_window_title(app: teams.state.AppState) -> str needs { teams.base.Locale } {
+    let title = ""
+    if app.call is .Some(call) { title = call.model.title.clone() } else if app.prejoin is .Some(pending) { title = pending.join.title.clone() }
+    if title.is_empty() { teams.base.ui_locale.tr("common.call") } else { title }
+}
+
+pub fn CallShell.declare<WinId: std.Copy + std.Eq, Msg>(s: CallShell, app: teams.state.AppState, mut sh: ui.app.Shell<WinId, Msg>, id: |CallWindow| -> WinId, send: |move ShellMsg| -> Msg) needs { teams.base.Locale } {
+    for window in s.windows.wanted() {
+        let title = match window {
+            .Stage => call_window_title(app)
+            .Preview => if s.join is .Some(page) { page.title.clone() } else { "" }
+            .PopOut => teams.base.ui_locale.tr("calls.stage.shared_content")
+            // Nobody sees it but tools that list windows.
+            _ => "${teams.base.APP_NAME}"
+        }
+        let private_ = window.surface() is .Some(surface) && teams.call.excluded_from_capture(surface)
+        sh.window_with(id(window), title, ui.app.WindowSpec { kind: s.windows.kind(window), theme: s.theme, screen_share_private: private_ })
+        sh.on_close(send(ShellMsg.Close { window }))
+    }
+}
+
+/// The place of the call in its window.
+fn CallShell.room(s: CallShell, size: ui.Size) -> ui.Rect {
+    if s.fullscreen { return ui.Rect.new(0.0, 0.0, size.w, size.h) }
+    let gap = teams.ui_kit.layout.ISLAND_GAP
+    let top = teams.widgets.title_bar.TITLE_BAR_HEIGHT
+    ui.Rect.new(gap, top, std.f32.max(size.w - 2.0 * gap, 1.0), std.f32.max(size.h - top - gap, 1.0))
+}
+
+// ---- drawing ----
+
+priv fn draw_title<Msg>(mut v: ui.View<Msg>, title: str, width: f32, e: teams.ui_kit.Env) {
+    let height = teams.widgets.title_bar.TITLE_BAR_HEIGHT
+    let g = v.open_row("title-bar", ui.Box { w: .Fixed(width), h: .Fixed(height), gap: 12.0, align: .Center, pad: ui.Insets { left: 12.0, right: 0.0, top: 0.0, bottom: 0.0 }, style: v.style(ui.Style { window_area: .Drag }) })
+    if e.picture(mut v, teams.ui_kit.image_memory.square_key(teams.widgets.title_bar.APP_ICON, 18.0)) is .Some(icon) { v.image("icon", ui.Size { w: 18.0, h: 18.0 }, icon.id) } else { v.spacer("icon", .Fixed(18.0), .Fixed(18.0)) }
+    teams.call.short_line(mut v, "title", title, 13.0, teams.ui_kit.theme.FACE_SEMIBOLD, e.palette.text(), std.f32.max(width - 30.0 - 36.0 - teams.widgets.title_bar.CAPTION_WIDTH, 1.0))
+    v.spacer("between", .Fill, .Fixed(1.0))
+    teams.widgets.title_bar.caption_buttons(mut v, "caption", e.palette)
+    v.end(move g)
+}
+
+/// Where the chat beside the call is on `window`, when it is open. This package draws only the header of its panel;
+/// `AppState.call_chat_target` says which conversation it is.
+pub fn CallShell.chat_room(s: CallShell, app: teams.state.AppState, window: CallWindow) -> Option<ui.Rect> needs { std.sys.Clock } {
+    if window != .Stage { return .None }
+    let .Some(call) = app.call else { return .None }
+    teams.call.call_plan(call, .Some(s.app), s.room(s.size), s.fullscreen, now_instant()).chat_room()
+}
+
+/// Draws one window of the call. The parent is a stack over the whole window: it draws the chat into `chat_room` after this,
+/// and `draw_over` last.
+pub fn CallShell.draw<Msg>(s: CallShell, app: teams.state.AppState, window: CallWindow, e: teams.ui_kit.Env, mut v: ui.View<Msg>, wrap: |move ShellMsg| -> Msg) needs { teams.base.Locale, std.sys.Clock, teams.call_model.PreviewCamera } {
+    let size = teams.ui_kit.widgets.window_size(mut v)
+    let now = now_instant()
+    let small = window.surface().is_some()
+    let root = v.open_stack("root", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), style: if small { ui.StyleId.none() } else { v.style(ui.Style { bg: .Some(e.palette.background()) }) } })
+    match window {
+        .Stage => {
+            let room = s.room(size)
+            if !s.fullscreen { draw_title(mut v, call_window_title(app), size.w, e) }
+            if app.call is .Some(call) {
+                let sc = teams.call.Scene { e, call, app: s.app, frames: s.frames, now }
+                v.scope("call", { move msg: teams.call.CallMsg => wrap(ShellMsg.Stage { msg }) }) { mut v => s.stage.draw(sc, room, s.fullscreen, mut v) }
+
+            } else if app.call_end is .Some(screen) {
+                v.scope("end", { move act: teams.call.CallAct => wrap(ShellMsg.Act { act }) }) { mut v => teams.call.draw_call_end(screen, s.app, room, e, mut v) }
+            } else if s.join is .Some(page) { s.draw_join(page, room, now, e, mut v, wrap) }
+        }
+        .Preview => {
+            if s.join is .Some(page) {
+                draw_title(mut v, page.title, size.w, e)
+                let gap = teams.ui_kit.layout.ISLAND_GAP
+                let top = teams.widgets.title_bar.TITLE_BAR_HEIGHT
+                s.draw_join(page, ui.Rect.new(gap, top, std.f32.max(size.w - 2.0 * gap, 1.0), std.f32.max(size.h - top - gap, 1.0)), now, e, mut v, wrap)
+            }
+        }
+        .PopOut => {
+            if app.call is .Some(call) {
+                let sc = teams.call.Scene { e, call, app: s.app, frames: s.frames, now }
+                v.scope("content", { move msg: teams.call.CallMsg => wrap(ShellMsg.PopOut { msg }) }) { mut v => teams.call.draw_pop_out(sc, size, mut v) }
+            }
+        }
+        .Bar | .Mini | .Gallery | .Border { .. } => {
+            if app.call is .Some(call) {
+                let sc = teams.call.Scene { e, call, app: s.app, frames: s.frames, now }
+                v.scope("small", { move act: teams.call.CallAct => wrap(ShellMsg.Act { act }) }) { mut v =>
+                    match window {
+                        .Bar => teams.call.draw_share_bar(sc, s.windows.share_text(now), s.windows.bar_collapsed, s.windows.pinned, size, mut v)
+                        .Mini => teams.call.draw_mini_window(sc, size, s.windows.sharing(), s.mini_hovered, mut v)
+                        .Gallery => teams.call.draw_share_gallery(sc, s.windows.gallery, size, mut v)
+                        _ => teams.call.draw_share_border(size, e, mut v)
+                    }
+                }
+            }
+        }
+    }
+    if window == .Stage || window == .PopOut {
+        for (keys, action) in teams.widgets.shortcuts.bindings(if s.typing { .Field } else { .Shell }) {
+            let here = if window == .Stage { stage_act(action).is_some() || action is .ToggleCallShare | .OpenLobbyList } else { share_act(action).is_some() }
+            if here && app.call.is_some() && teams.widgets.shortcuts.parse_keys(keys) is .Some((key, mods)) { v.key(key, mods, wrap(ShellMsg.Key { action })) }
+        }
+    }
+    v.end(move root)
+}
+
+/// The menus and dialogs of the call window, over its chat.
+pub fn CallShell.draw_over<Msg>(s: CallShell, app: teams.state.AppState, window: CallWindow, e: teams.ui_kit.Env, mut v: ui.View<Msg>, wrap: |move ShellMsg| -> Msg) needs { teams.base.Locale, std.sys.Clock } {
+    if window != .Stage { return }
+    if app.call is .Some(call) {
+        let sc = teams.call.Scene { e, call, app: s.app, frames: s.frames, now: now_instant() }
+        v.scope("over", { move msg: teams.call.CallMsg => wrap(ShellMsg.Stage { msg }) }) { mut v => s.stage.overlay(sc, s.room(s.size), s.fullscreen, mut v) }
+    }
+    teams.ui_kit.widgets.draw_tip(s.tips, mut v, e)
+}
+
+fn CallShell.draw_join<Msg>(s: CallShell, page: JoinPage, room: ui.Rect, now: std.time.Instant, e: teams.ui_kit.Env, mut v: ui.View<Msg>, wrap: |move ShellMsg| -> Msg) needs { teams.call_model.PreviewCamera } {
+    let sc = page.scene(e, s.app, s.frames.is_live(.LocalCamera, now), page.may_join(), now)
+    v.scope("join", { move msg: teams.call.PrejoinMsg => wrap(ShellMsg.Join { msg }) }) { mut v =>
+        page.page.draw(sc, room, mut v)
+        page.page.overlay(sc, mut v)
+    }
+}
+
+// ---- what the user does ----
+
+/// Handles `msg`. `strings` are those of the screens.
+pub fn CallShell.on<Job>(mut s: CallShell, mut app: teams.state.AppState, move msg: ShellMsg, e: teams.ui_kit.Env, mut fx: teams.ui_kit.Fx<ShellMsg, Job>, mut cx: teams.state.Cx) needs { ShellNeeds } {
+    let now = now_instant()
+    match move msg {
+        .Stage { msg } => {
+            let room = s.room(s.size)
+            let asked: Option<teams.call.CallAct> = .None
+            if app.call is .Some(call) {
+                let sc = teams.call.Scene { e, call, app: s.app, frames: s.frames, now }
+                fx.scope({ move msg: teams.call.CallMsg => ShellMsg.Stage { msg } }, { move job: Job => job }) { mut fx => asked = s.stage.on(sc, room, s.fullscreen, move msg, mut fx) }
+            }
+            if asked is .Some(act) { s.act(mut app, act, now, mut cx) }
+        }
+        .PopOut { msg } => { if msg is .Act { act } { s.act(mut app, act, now, mut cx) } }
+        .Act { act } => s.act(mut app, act, now, mut cx)
+        .Join { msg } => {
+            let own = std.mem.replace(mut s.join, .None)
+            if move own is .Some(page) {
+                let sc = page.scene(e, s.app, false, page.may_join(), now)
+                let act = page.page.on(sc, move msg)
+                if act is .Some(asked) { page.act(mut app, asked, now, mut cx) }
+                s.join = .Some(move page)
+                cx.dirty = true
+            }
+        }
+        .Key { action } => s.key(mut app, action, mut cx)
+        .Close { window } => {
+            s.windows.close_asked(mut app, window, mut cx)
+            cx.dirty = true
+        }
+    }
+    s.stale = true
+}
+
+/// A shortcut of the call, pressed in one of its windows or in the main window.
+pub fn CallShell.key(mut s: CallShell, mut app: teams.state.AppState, action: teams.widgets.shortcuts.Action, mut cx: teams.state.Cx) needs { ShellNeeds } {
+    match action {
+        .ToggleCallShare => app.toggle_call_share(mut cx)
+        .OpenLobbyList => app.open_call_lobby_list(mut cx)
+        _ => { if stage_act(action) is .Some(act) { s.act(mut app, act, now_instant(), mut cx) } }
+    }
+    s.stale = true
+}
+
+fn CallShell.act(mut s: CallShell, mut app: teams.state.AppState, act: teams.call.CallAct, now: std.time.Instant, mut cx: teams.state.Cx) needs { ShellNeeds } {
+    s.windows.act(mut app, act, s.open, now, mut cx)
+    if act is .StageSize { .. } | .ShareBounds { .. } { return }
+    cx.dirty = true
+}
+
+// ---- one turn of the loop ----
+
+/// Wakes the window when the backend has news, until the scope ends. Pictures of a call come many times a second.
+pub fn wake_window() needs { teams.state.Backends, ui.Waker, std.tasks.Tasks } {
+    let seen: u64 = 0
+    while !std.tasks.scope_cancelled() {
+        teams.state.Backends.wait(seen, std.time.seconds(60))
+        seen = teams.state.Backends.generation()
+        let _ = ui.Waker.wake()
+    }
+}
+
+/// Hands the work of `AppState` to the engine and does what only the window can do.
+fn CallShell.pass_work(mut s: CallShell, mut app: teams.state.AppState, backend: teams.state.BackendId) needs { ShellNeeds } {
+    let work = app.take_call_work()
+    if work.is_empty() { return }
+    for one in teams.state.run_call_work(backend, work) {
+        match one {
+            .SoundOutput { choice } => WindowSystem.sound_output(if choice is .Device { key } { .Some(key.clone()) } else { .None })
+            .ReleasePreview { preview_id } => { if s.join is .Some(page) && page.id == preview_id { teams.call_model.PreviewCamera.stop() } }
+            _ => ()
+        }
+    }
+}
+
+/// Looks at an event of the backend before `AppState.deliver` gets it. True when it is done: that there are pictures is only for
+/// the textures of the windows, and `AppState` would copy each one.
+pub fn CallShell.take_event(mut s: CallShell, event: teams.state.BackendEvent, mut images: teams.ui_kit.image_memory.Images, now_ms: i64) -> bool {
+    s.stale = true
+    let .CallUpdate { update, .. } = event else { return false }
+    if update is .VideoReady { return true }
+    if update is .VideoStopped { key } { s.frames.forget(key) }
+    if update is .ShareThumbnail { source, picture } && teams.call.frame_of(picture.clone()) is .Some(small) {
+        let key = teams.call.thumbnail_key(source)
+        let _ = images.touch([key.clone()], now_ms)
+        images.put(key, .Some(small), now_ms)
+    }
+    false
+}
+
+/// What the tasks of the preview answered, and which camera the call has.
+fn CallShell.hear(mut s: CallShell, mut app: teams.state.AppState, backend: teams.state.BackendId, now: std.time.Instant, mut cx: teams.state.Cx) needs { ShellNeeds } {
+    let own = std.mem.replace(mut s.join, .None)
+    if move own is .Some(page) {
+        for told in take_told(page.devices_load) {
+            page.heard(mut app, told, now)
+            s.stale = true
+            cx.dirty = true
+        }
+        s.join = .Some(move page)
+    }
+    let .Some(id) = call_id(app) else { return }
+    let camera = teams.state.call_camera(backend, id)
+    if app.with_call({ mut call =>
+        let changed = call.camera != camera
+        call.camera = camera.clone()
+        changed
+    }) == .Some(true) { s.sync_join(app, now) }
+}
+fn CallShell.sync_join(mut s: CallShell, app: teams.state.AppState, now: std.time.Instant) needs { JoinNeeds } {
+    let own = std.mem.replace(mut s.join, .None)
+    if move own is .Some(page) {
+        let _ = page.sync(app, now)
+        s.join = .Some(move page)
+    }
+}
+
+/// Opens the page of the join that waits, and lets the camera of an old one go.
+fn CallShell.follow_join(mut s: CallShell, mut app: teams.state.AppState, mut images: teams.ui_kit.image_memory.Images, now: std.time.Instant, now_ms: i64, mut cx: teams.state.Cx) needs { JoinNeeds } {
+    let wanted: Option<teams.state.PendingJoin> = if app.prejoin is .Some(pending) { .Some(pending.clone()) } else { .None }
+    let own = std.mem.replace(mut s.join, .None)
+    if move own is .Some(page) {
+        if wanted is .Some(pending) && pending.id == page.id {
+            if page.follow(app, mut images, now, now_ms) { cx.dirty = true }
+            s.join = .Some(move page)
+            return
+        }
+        page.stop()
+        images.forget(page.picture_key())
+    }
+    if wanted is .Some(pending) {
+        s.join = .Some(JoinPage.new(mut app, pending, now, mut cx))
+        cx.dirty = true
+    }
+}
+
+/// What the screens read beside the call.
+fn CallShell.refresh(mut s: CallShell, app: teams.state.AppState, strings: teams.ui_kit.Strings) needs { teams.state.Ui } {
+    s.stale = false
+    let out = teams.call.CallApp {
+        photos: Map.new(), share_sound: app.call_share_sound, share_motion: app.call_share_motion, share_standout: app.call_share_standout, mic: app.call_mic, effects: app.call_effects,
+        quality: app.call_video_quality, background: app.call_background.clone(), custom_backgrounds: [path.clone() for path in app.call_backgrounds.customs if (std.sys.Fs.exists(path) ?? false)],
+        background_missing: app.call_backgrounds.selection_missing(), chat_available: app.call_chat_target().is_some(), chat_unread: app.call_chat_unread(),
+        push_to_talk_keys: teams.widgets.shortcuts.keys_for_label(teams.widgets.shortcuts.PUSH_TO_TALK_LABEL, strings) ?? "Ctrl+Space",
+        fullscreen_keys: teams.widgets.shortcuts.keys_for_label("Full screen", strings) ?? "F11",
+    }
+    if app.directory.me is .Some(me) {
+        out.own_name = me.display_name.clone()
+        out.own_user = .Some(me.user_id.clone())
+    }
+    if s.join is .Some(page) && page.separate && app.prejoin is .Some(pending) {
+        out.background = pending.background.clone()
+        out.quality = pending.quality
+    }
+    out.backgrounds = [teams.call.BackgroundImage { id: image.id.clone(), name: image.name.clone(), thumbnail: app.call_backgrounds.thumbnail(image) } for image in app.call_backgrounds.shown()]
+    if app.call.is_some() {
+        out.transfer_candidates = [to_call(one) for one in app.transfer_candidates()]
+        out.invite_candidates = [to_call(one) for one in app.invite_candidates()]
+    }
+    if app.held_call is .Some(held) {
+        out.held = .Some(teams.call.HeldCall { id: held.id, title: held.model.title.clone(), meeting: held.model.kind == .Meeting, can_resume: app.can_resume_meeting(held.id), leaving: held.pending_leave })
+    }
+    let people: Vec<str> = []
+    if out.own_user is .Some(own) { people.push(own.clone()) }
+    if app.call is .Some(call) { for tile in call.model.tiles { if tile.user_id is .Some(id) { people.push(id.clone()) } } }
+    if app.call_end is .Some(screen) && screen.peer is .Some(peer) && peer.user_id is .Some(id) { people.push(id.clone()) }
+    for one in out.transfer_candidates { if one.user_id is .Some(id) { people.push(id.clone()) } }
+    for one in out.invite_candidates { if one.user_id is .Some(id) { people.push(id.clone()) } }
+    for id in people { if app.directory.avatar(id) is .Some(.Ready { .. } | .Icon { .. }) { out.photos.insert(id.clone(), "${teams.widgets.avatar.AVATAR_PREFIX}$id") } }
+    s.app = move out
+}
+
+/// The pictures that came, into the textures of the windows. True when a video shows that did not before.
+fn CallShell.take_pictures(mut s: CallShell, app: teams.state.AppState, mut images: teams.ui_kit.image_memory.Images, now: std.time.Instant, now_ms: i64) -> bool needs { teams.state.Calls } {
+    let current = call_id(app)
+    if current != s.shown_call {
+        s.shown_call = current
+        for key in s.frames.keys() { images.forget(teams.call.video_key(key)) }
+        s.frames = std.Default.default()
+        s.screen = .None
+        s.screen_sharer = .None
+    }
+    let .Some(call) = app.call else { return false }
+    if call.model.screen_sharer != s.screen_sharer {
+        s.screen_sharer = call.model.screen_sharer.clone()
+        s.frames.forget(.Screen)
+        s.screen = .None
+    }
+    if call.model.local_share_source.is_none() { s.frames.forget(.LocalScreen) }
+    if !call.model.camera_on { s.frames.forget(.LocalCamera) }
+    let appeared = false
+    for entry in move teams.state.Calls.take_pictures(call.id) {
+        let (key, picture) = move entry
+        // One that was on its way when the video ended.
+        if key == .LocalCamera && !call.model.camera_on || key == .Screen && call.model.screen_sharer.is_none() { continue }
+        if !s.frames.is_live(key, now) { appeared = true }
+        if key == .Screen { s.screen = .Some((picture.width.to_f32(), picture.height.to_f32())) }
+        s.frames.show(mut images, key, move picture, now, now_ms)
+    }
+    appeared
+}
+
+/// Does everything between two frames. Call it in the body of the loop. `wait_ms` is lowered to the time until the next turn.
+pub fn CallShell.follow<WinId: std.Copy + std.Eq + std.Storable, Msg>(
+    mut s: CallShell, mut app: teams.state.AppState, mut images: teams.ui_kit.image_memory.Images, strings: teams.ui_kit.Strings, mut r: ui.app.Runner<WinId, Msg>, main: WinId, id: |CallWindow| -> WinId,
+    backend: teams.state.BackendId, now_ms: i64, mut wait_ms: u64, mut cx: teams.state.Cx,
+) needs { ShellNeeds, ui.WindowHost } {
+    let now = now_instant()
+    s.pass_work(mut app, backend)
+    s.hear(mut app, backend, now, mut cx)
+    s.follow_join(mut app, mut images, now, now_ms, mut cx)
+    if s.take_pictures(app, mut images, now, now_ms) { cx.dirty = true }
+
+    let before = s.windows.wanted()
+    let ids = [(window, id(window)) for window in before]
+    s.open = OpenWindows { main: r.native_window(main).to_i64(), open: [(one.0, r.native_window(one.1).to_i64()) for one in ids] }
+    if now >= s.next_tick {
+        let orders: Vec<WindowOrder> = []
+        let shown = [s.windows.kind(window) for window in before]
+        let pause = s.windows.tick(mut app, s.open, s.screen, now, mut orders, mut cx)
+        s.next_tick = teams.calling.after(now, pause)
+        for order in orders { if order is .Minimize { window } { let _ = r.with_window(id(window)) { mut w => { let _ = w.op(.Minimize) } } } }
+        s.hover_mini(mut cx)
+        // The runner opens, shows and closes windows in its next turn.
+        let after = s.windows.wanted()
+        if after != before || [s.windows.kind(window) for window in after] != shown { r.wake_now() }
+        if s.windows.share.is_some() { s.redraw_at = now }
+    }
+    if r.window(id(.Stage)) is .Some(info) { s.follow_stage(mut app, mut r, id(.Stage), info, now, mut cx) } else { s.fullscreen = false }
+    if r.window(id(.PopOut)) is .Some(info) {
+        s.follow_pop_out(mut app, info.maximized, mut cx)
+        if s.windows.fit_pop_out(ui.Size { w: info.w, h: info.h }, s.screen) is .Some(size) { let _ = r.with_window(id(.PopOut)) { mut w => w.set_logical_size(size.0.round().to_u32(), size.1.round().to_u32()) } }
+    }
+    if s.tips.follow(if r.find_slot(id(.Stage)) is .Some(slot) { r.slot_hint(slot) } else { .None }, now_ms, mut wait_ms) { r.invalidate(id(.Stage)) }
+
+    if app.call.is_some() && now >= s.redraw_at {
+        for one in ids { if !(one.0 is .Border { .. }) { r.invalidate(one.1) } }
+        s.redraw_at = teams.calling.after(now, std.time.millis(1000))
+    }
+    if app.call is .Some(call) {
+        // Reactions fly and captions fade without news.
+        let pause = std.time.millis(teams.call.next_frame_ms(call, now).to_i64())
+        if teams.calling.after(now, pause) < s.redraw_at { s.redraw_at = teams.calling.after(now, pause) }
+    }
+    if s.stale || (now >= s.next_refresh && !s.windows.idle(app)) {
+        s.next_refresh = teams.calling.after(now, std.time.millis(500))
+        s.refresh(app, strings)
+    }
+    for due in [s.next_tick, s.redraw_at] {
+        if due == s.redraw_at && app.call.is_none() { continue }
+        let left = if due > now { (std.time.since(now, due).ns / 1_000_000).to_u64() } else { 0u64 }
+        wait_ms = std.num.min<u64>(wait_ms, std.num.max<u64>(left, 1))
+    }
+    if s.join is .Some(_) { wait_ms = std.num.min<u64>(wait_ms, 33) }
+    s.pass_work(mut app, backend)
+}
+
+/// The controls of the small window show while the pointer is over it.
+fn CallShell.hover_mini(mut s: CallShell, mut cx: teams.state.Cx) needs { WindowSystem } {
+    let hovered = s.open.of(.Mini) is .Some(handle) && WindowSystem.pointer_over(handle)
+    if hovered == s.mini_hovered { return }
+    s.mini_hovered = hovered
+    cx.dirty = true
+}
+
+/// Push to talk ends with its key and with its modifier.
+pub fn key_released(mut app: teams.state.AppState, release: ui.KeyRelease, mut cx: teams.state.Cx) needs { teams.state.Calls, std.sys.Clock } {
+    if release.key == .Some(.Space) || !teams.widgets.shortcuts.push_to_talk_modifier_held(release.mods) { app.release_push_to_talk(mut cx) }
+}
+
+fn CallShell.follow_stage<WinId: std.Copy + std.Eq, Msg>(mut s: CallShell, mut app: teams.state.AppState, mut r: ui.app.Runner<WinId, Msg>, id: WinId, info: ui.WindowInfo, now: std.time.Instant, mut cx: teams.state.Cx) needs { ShellNeeds, ui.WindowHost } {
+    s.size = ui.Size { w: info.w, h: info.h }
+    if r.find_slot(id) is .Some(slot) {
+        for release in r.slot_key_releases(slot) { key_released(mut app, release, mut cx) }
+        let typing = r.slot_typing(slot)
+        if typing != s.typing {
+            s.typing = typing
+            r.invalidate(id)
+        }
+    }
+    // And when another window gets the keyboard: its release goes there.
+    if s.focused && !info.focused { app.release_push_to_talk(mut cx) }
+    s.focused = info.focused
+    let wanted = app.call_fullscreen()
+    if wanted != s.fullscreen {
+        s.fullscreen = wanted
+        if wanted { s.was_fullscreen = info.fullscreen }
+        // A window that was in full screen before the call asked for it stays there.
+        if wanted != info.fullscreen && (wanted || !s.was_fullscreen) { let _ = r.with_window(id) { mut w => { let _ = w.op(if wanted { .EnterFullscreen } else { .LeaveFullscreen }) } } }
+        r.invalidate(id)
+    }
+    s.fit_stage(mut app, info.maximized, mut cx)
+}
+
+/// Shows all of the shared content again when its place changed: `refit_share_stage_for_layout`.
+fn CallShell.fit_stage(mut s: CallShell, mut app: teams.state.AppState, maximized: bool, mut cx: teams.state.Cx) {
+    let seen = SeenStage { maximized: .Some(maximized) }
+    if app.call is .Some(call) && call.model.screen_sharer.is_some() {
+        seen.mode = .Some(if call.share_stage.popped { .PopOut } else if app.stage_fullscreen() { .Fullscreen } else { .Docked })
+        let size = call.share_stage.size()
+        if !call.share_stage.popped && size.0 > 1.0 && size.1 > 1.0 { seen.size = .Some(size) }
+    }
+    let changed = s.seen_stage.mode != seen.mode || teams.call.share_stage_size_changed(s.seen_stage.size, seen.size) || s.seen_stage.maximized != seen.maximized
+    let owns = seen.mode == .Some(.Docked) || seen.mode == .Some(.Fullscreen)
+    s.seen_stage = seen
+    if owns && changed { app.fit_share_stage(mut cx) }
+}
+
+fn CallShell.follow_pop_out(mut s: CallShell, mut app: teams.state.AppState, maximized: bool, mut cx: teams.state.Cx) {
+    let seen = SeenStage { maximized: .Some(maximized) }
+    if app.call is .Some(call) && call.model.screen_sharer.is_some() && call.share_stage.popped {
+        let size = call.share_stage.size()
+        if size.0 > 1.0 && size.1 > 1.0 { seen.size = .Some(size) }
+    }
+    let changed = teams.call.share_stage_size_changed(s.seen_pop_out.size, seen.size) || s.seen_pop_out.maximized != seen.maximized
+    s.seen_pop_out = seen
+    if changed { app.fit_share_stage(mut cx) }
+}

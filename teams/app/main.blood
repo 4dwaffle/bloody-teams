@@ -1,0 +1,468 @@
+/// Bloody Teams.
+///
+/// `teams.exe --demo` shows invented chats and touches nothing: it signs in nowhere, reaches no server, opens no web
+/// view and keeps everything in memory. `--shot file.png` saves a picture of the window and quits.
+///
+/// Without `--demo` the program signs in through the web views of `teams.webview`; a first start asks for the email, with the browser waiting behind
+/// the question at a page that signs nobody in (`account_start.blood`).
+namespace teams.app
+
+priv const WINDOW_WIDTH: f32 = 1240.0
+priv const WINDOW_HEIGHT: f32 = 820.0
+priv const WINDOW_MIN_WIDTH: f32 = 640.0
+priv const WINDOW_MIN_HEIGHT: f32 = 480.0
+/// How long `--shot` waits for the pictures and the splash.
+priv const SHOT_AFTER_MS: i64 = 2500
+
+/// Everything the loop needs from outside.
+pub bundle Io = {
+    ui.WindowHost, ui.Waker, std.tasks.Tasks, std.sys.Env, OnUi, Work, teams.agents_shell.ServeIo, teams.ui_kit.theme.FolderWatch, teams.desktop.Native, teams.call_shell.PreviewIo
+}
+
+/// The state the app starts with: what the store of `session` kept. `home` is the sync of its home organization, when one runs.
+pub fn State.of_account(session: teams.app_session.AccountSession, with: teams.app_session.SignInWith, home: Option<teams.state.BackendId>, features: Features, system: teams.ui_kit.appearance.SystemTheme, move themes: Vec<teams.ui_kit.theme.ThemeSource>, now_ms: i64)
+    -> State needs { OnUi, teams.ui_kit.assets.Embedded, std.sys.Net } fails { std.sys.IoError, teams.store.Error }
+{
+    let store = session.store
+    let saved = store.meta(teams.ui_kit.appearance.META_KEY) ?? Option<str>.None
+    let emoji = teams.ui_kit.emoji.Emoji.load()
+    mark("emoji")
+    let library = teams.chat_pane.Library.load()
+    mark("library")
+    let pane = new_pane(store, library, "en", features)
+    mark("pane")
+    let app = teams.state.AppState.new(store, session.mode, emoji.catalog.clone())?
+    session.connect(mut app, with)
+    mark("app state")
+    let first = teams.ui_kit.Fx.new<Msg, Job>()
+    let asked = teams.ui_kit.Fx.new<teams.agents_shell.Msg, teams.agents_shell.Job>()
+    let agents = open_agents(app, session, with is .WebView { .. }, mut asked)
+    agents_fx(mut first, move asked)
+    mark("agents")
+    let wanted = new_settings_fx()
+    let settings = open_settings_shell(session, with is .WebView { .. }, mut wanted)
+    settings_fx(mut first, move wanted)
+    mark("settings")
+    let loaded = teams.app_session.LoadedOrgs.new(session, move app, home)
+    let shown = loaded.shown_id()
+    let calls: Vec<OrgCalls> = [OrgCalls.new(shown, loaded.shown_app())]
+    mark("calls")
+    let notes = teams.notify_shell.State.new(shown, loaded.shown_app())?
+    mark("notes")
+    let device_preview = teams.call_shell.DevicePreview.new(loaded.shown_app(), std.time.Instant { ns: std.sys.Clock.now() })
+    mark("device preview")
+    let s = State {
+        device_preview: move device_preview
+        // Stands for the shown one among the loaded organizations while that one is here.
+        app: teams.state.AppState.stand_in(store, session.mode)?
+        loaded: move loaded, shown, notes: move notes
+        features, now_ms, side: new_side(store, false), pane: move pane, library: move library, quick_people: std.Default.default(), startup: std.Default.default(), viewer: ViewerPlace {}, team_page: TeamPage.new()
+        agents: move agents, settings: move settings, first: move first
+        look: teams.widgets.active_appearance.install(saved ?? "", system, move themes)
+        language: .Auto, strings: std.Default.default()
+        images: std.Default.default(), emoji: move emoji, tips: std.Default.default()
+        tab: .None, splash: Splash { started: now_ms }, calls: move calls
+    }
+    s.trade_places()
+    mark("state")
+    let offers = s.offers()
+    for t in [Tab.Chats, Tab.Channels, Tab.Activity, Tab.Calendar, Tab.Calls, Tab.Agents] { if s.tab is .None && offers.has_tab(t) { s.tab = .Some(t) } }
+    s.set_language(teams.base.ui_locale.load(store))
+    mark("language")
+    s.reread()
+    s
+}
+
+/// Follows the theme files until `watch` stops, so saving one restyles the app without a restart.
+fn follow_themes(watch: teams.ui_kit.theme.Watch, dir: str, done: std.sync.Channel<Msg>)
+    needs { ui.Waker, teams.ui_kit.theme.FolderWatch, std.sys.Fs }
+{
+    while watch.changed(std.u32.MAX.to_u64()) {
+        // A save is several file events; read once they have stopped.
+        while watch.changed(teams.widgets.active_appearance.THEME_FILE_SETTLE_MS.to_u64()) {}
+        let _ = done.send(Msg.ThemeFiles { sources: teams.ui_kit.theme.user_sources(dir) })
+        let _ = ui.Waker.wake()
+    }
+}
+
+fn wall_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1000000 }
+
+/// What the loop is told from outside.
+@derive(Eq, std.Default)
+pub struct Run {
+    pub headless: bool
+    /// Where `--shot` saves its picture, or "".
+    pub shot: str
+    /// Keep the window's place in the store. The demo does not.
+    pub keeps_place: bool
+    /// Follow the user's theme files. The demo does not look at them.
+    pub follows_themes: bool
+    /// Windows started the program and the user wants it hidden then: only the icon in the tray shows.
+    pub hidden: bool
+}
+
+/// Turns the loop at once when a sync has told something. The loop also looks by itself, but only a few times a second.
+fn follow_syncs() needs { ui.Waker, teams.state.Backends, std.sys.Clock, std.tasks.Tasks } {
+    let seen = teams.state.Backends.generation()
+    while !std.tasks.scope_cancelled() {
+        teams.state.Backends.wait(seen, std.time.seconds(5))
+        let now = teams.state.Backends.generation()
+        if now != seen { let _ = ui.Waker.wake() }
+        seen = now
+    }
+}
+
+/// Does what a message handler cannot: starts the program again, signs out, ends the loop. Gives what did not work, for the state that asked.
+priv fn carry_out(asks: Vec<WindowAsk>, root: str, mut quit: bool, mut raise: Vec<u64>) -> Option<Msg> needs { teams.base.Native, std.sys.Env, std.sys.Fs } {
+    for ask in asks {
+        match ask {
+            .Quit => { quit = true }
+            .Raise { n } => raise.push(n)
+            .Relaunch { state, how, open_link } => {
+                if teams.app_session.relaunch(how, open_link) is .Some(error) { return .Some(Msg.RestartFailed { state, reason: how.reason.clone(), error }) }
+                quit = true
+            }
+            .SignOut { state } => {
+                if teams.app_session.begin_sign_out(root, { => teams.app_session.restart() }) is .Some(error) { return .Some(Msg.RestartFailed { state, reason: "sign out", error }) }
+                quit = true
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_away(mut r: ui.app.Runner<Win, Msg>) -> bool needs { ui.WindowHost } {
+    let away = false
+    let _ = r.with_window(Win.Main) { mut w => { let state = w.state(); away = state.minimized || !state.visible } }
+    away
+}
+
+/// The pictures of a call and the small ones of what can be shared (`video_key` and `thumbnail_key` of `teams.call`): the call brings them, no
+/// job loads them.
+priv const CALL_PICTURE: str = "call-"
+
+/// Runs until the window closes, or until `stop` says so. `stop` is asked in each turn and may post messages, so a test can act as the user.
+/// A guest organization to sync goes into `guests`.
+pub fn run_app(mut s: State, store: teams.store.Store, opts: Run, guests: std.sync.Channel<teams.app_session.GuestRun>, stop: |State, mut Vec<Msg>| -> bool) needs { Io } {
+    let trace = StartTrace {}
+    let start = wall_ms()
+    s.now_ms = start
+    s.splash.started = start
+    s.views.waits = opts.hidden
+    s.prepare(WINDOW_WIDTH)
+    if needs_no_splash(facts(s), s.strings) { s.splash = Splash.skipped(start) }
+    mark("prepared")
+    teams.ui_kit.register_assets()
+    mark("assets registered")
+    let jobs = std.sync.Channel.unbounded<Job>()
+    let work = std.sync.Channel.unbounded<Waiting>()
+    let waited = std.sync.Channel.unbounded<Waited>()
+    let gate = Gate {}
+    let done = std.sync.Channel.unbounded<Msg>()
+    let plays = std.sync.Channel.unbounded<Play>()
+    let agent_jobs = std.sync.Channel.unbounded<teams.agents_state.AgentsJob>()
+    let agents_found = std.sync.Channel.unbounded<teams.agents_state.AgentsDone>()
+    let hub = s.agents.hub()
+    // The tasks may read only a copy of the environment.
+    provide { std.sys.Env = std.sys.Env.Snapshot } { scope {
+        let workers = fork { serve_lanes(work, done, waited, store) }
+        let watch = teams.ui_kit.theme.Watch.over(if opts.follows_themes { teams.ui_kit.theme.watch_targets() } else { [] })
+        let theme_dir = teams.ui_kit.theme.themes_dir() ?? ""
+        let themes = fork { if opts.follows_themes { follow_themes(watch, theme_dir, done) } }
+        let syncs = fork { follow_syncs() }
+        let player = fork { serve_player(plays, done) }
+        let previews = fork { teams.call_shell.serve_previews() }
+        let agents = fork { serve_agents(hub, store, agent_jobs, agents_found) }
+        // Without a screen there is nothing to put into the tray or to hear.
+        let desk = teams.notify_shell.Desk.open(s.app.mode.demo || opts.headless, s.look.settings.app_icon)
+        mark("tray and sounds")
+        let hides = opts.hidden
+        let r = if opts.headless { ui.app.Runner.open_headless<Win, Msg>() } else { ui.app.Runner.open<Win, Msg>() }
+        mark("runner open")
+        teams.ui_kit.use_fonts(mut r)
+        mark("fonts")
+        r.post(Msg.Prepared)
+        r.post(Msg.Tick)
+        let ticked: i64 = 0
+        let width = WINDOW_WIDTH
+        let zoom: f32 = 0.0
+        let active = true
+        let placed = !opts.keeps_place
+        let place: Option<Placement> = .None
+        let moved_at: i64 = 0
+        s.keeps_clocks = true
+        s.loaded.opens_behind = true
+        let told: u64 = 0
+        let user_active = true
+        let kind = ui.app.WindowKind.Standard { initial_size: ui.app.Size.new(WINDOW_WIDTH, WINDOW_HEIGHT), min: .Some(ui.app.Size.new(WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT)), borderless: true }
+        let drawn: u64 = 0
+        let main_drawn: u64 = 0
+        while r.next(
+            mut s,
+            { s, mut sh => declare_windows(s, kind, mut sh) },
+            { id, s, mut v =>
+                let since = clock_ns()
+                draw_window(s, id, mut v)
+                let took = clock_ns() - since
+                drawn += took
+                if id == Win.Main { main_drawn += took }
+                teams.base.start_trace.mark_long("drawing", since)
+            },
+            { mut s, move m, mut c =>
+                let since = clock_ns()
+                teams.ui_kit.update(jobs, mut c) { mut fx => timed_on(mut s, move m, width, mut fx) }
+                hand_on(jobs, mut gate, work)
+                teams.base.start_trace.mark_long("a message", since)
+            },
+        ) {
+            let rest_from = clock_ns()
+            trace.drawn(s)
+            s.take_done(done)
+            gate.look(s.is_settled(), wall_ms())
+            for job in move gate.pass_agents(s.agents.take_jobs()) { let _ = agent_jobs.try_send(move job) }
+            loop { match agents_found.try_recv() { .Ok(found) => s.waiting.push(Msg.AgentsFound { done: found }), .Err(_) => break } }
+            s.now_ms = wall_ms()
+            teams.base.native_dumps.heartbeat()
+            let changes = teams.state.Backends.generation()
+            if changes != told {
+                told = changes
+                s.gather_news()
+            }
+            if !s.news.is_empty() { s.waiting.push(Msg.Pump) }
+            // Slow locks of the store and its warnings.
+            for line in teams.store.take_reports() { teams.base.diagnostics.record(line) }
+            if s.now_ms - ticked >= (if s.splash.is_up() { STILL_RECHECK_MS } else { 1000 }) {
+                ticked = s.now_ms
+                if s.tick_shows() { r.post(Msg.Tick) }
+            }
+            if teams.base.user_activity.sample(user_active) is .Some(now_active) {
+                user_active = now_active
+                r.post(Msg.UserActive { on: now_active })
+                teams.state.set_backend_activity(now_active)
+            }
+            for guest in move std.mem.replace(mut s.guests, []) { let _ = guests.send(move guest) }
+            if !s.asks.is_empty() {
+                let quit = false
+                let raise: Vec<u64> = []
+                if carry_out(std.mem.replace(mut s.asks, []), s.root, mut quit, mut raise) is .Some(failed) { r.post(failed) }
+                // The main one may be hidden behind the icon in the tray.
+                for n in raise { if n == 0 { s.notes.show_main() } else { let _ = r.with_window(Win.Chat { n }) { mut w => { let _ = w.op(.Activate) } } } }
+                if quit { r.request_quit() }
+            }
+            for one in move std.mem.replace(mut s.plays, []) { let _ = plays.send(move one) }
+            s.main_window = r.native_window(Win.Main).to_i64()
+            for event in s.page_events() { r.post(Msg.PageEvent { n: event.0, event: event.1.clone() }) }
+            let wait: u64 = if s.has_pages() { 30 } else { 250 }
+            let desk_since = std.sys.Clock.now()
+            for sound in follow_desk(mut desk, mut s, mut r, mut wait) { let _ = jobs.send(Job.Sound { job: sound.clone() }) }
+            teams.base.start_trace.mark_long("  the tray and the notifications", desk_since)
+            s.run_clocks(jobs, width, mut r, mut wait)
+            if hides {
+                let begun = desk.start_hidden(mut s.notes)
+                if begun is .NoTray { let _ = r.with_window(Win.Main) { mut w => { let _ = w.op(.Minimize) } } }
+                hides = begun is .Wait
+            } else if s.views.waits && r.window(Win.Main) is .Some(info) && info.focused { r.post(Msg.Seen) }
+            if s.follow_device_preview(mut wait) { r.invalidate(Win.Main) }
+            s.follow_calls(mut r, mut wait)
+            s.follow_pop_outs(mut r, mut wait)
+            let pictures_since = std.sys.Clock.now()
+            // Nobody sees what moves in a window that is minimized or in the tray.
+            let sleeps = !opts.headless && r.open_count() == 1 && is_away(mut r)
+            for key in s.images.follow(mut r, s.now_ms, s.look.system.reduced_motion || sleeps, mut wait) { if key.starts_with(CALL_PICTURE) { s.images.comes_by_itself(key) } else { let _ = jobs.send(picture_job(s, key)) } }
+            teams.base.start_trace.mark_long("  pictures", pictures_since)
+            if s.tips.follow(r.slot_hint(0), s.now_ms, mut wait) { r.invalidate_all() }
+            let focus: teams.widgets.shortcuts.Focus = if r.slot_typing(0) { .Field } else { .Shell }
+            if focus != s.focus { r.post(Msg.Focus { at: focus }) }
+            if r.window(Win.Main) is .Some(info) {
+                width = info.w
+                if info.focused && !active { r.post(Msg.SystemLook { system: teams.ui_kit.appearance.system_theme() }) }
+                // Without a window nobody can give the focus to anything.
+                active = info.focused || opts.headless
+                if s.pane.window_active != active { r.post(Msg.Active { on: active }) }
+                // Pixels per point without the zoom: the place of the window does not change with it.
+                let scale = info.scale / (if zoom > 0.0 { zoom } else { 1.0 })
+                let restore: Option<Placement> = .None
+                if !placed {
+                    placed = true
+                    if (store.meta(MAIN_WINDOW_KEY) ?? Option<str>.None) is .Some(text) { restore = Placement.decode(text) }
+                }
+                let wanted = s.look.settings.zoom
+                let _ = r.with_window(Win.Main) { mut w =>
+                    if zoom != wanted { let _ = w.set_ui_scale((wanted * 1000.0 + 0.5).to_u64()) }
+                    zoom = wanted
+                    if restore is .Some(p) { let _ = w.set_placement(p.to_window(scale)) }
+                    if opts.keeps_place && w.placement() is .Some(p) {
+                        let at = Placement.of_window(p, scale)
+                        if place != .Some(at) { moved_at = s.now_ms; place = .Some(at) }
+                    }
+                }
+            }
+            if opts.keeps_place && moved_at > 0 && s.now_ms - moved_at > SAVE_DELAY_MS { save_place(store, place); moved_at = 0 }
+            hand_on(jobs, mut gate, work)
+            if s.splash.is_up() { wait = std.num.min<u64>(wait, STILL_RECHECK_MS.to_u64()) }
+            r.set_idle_wait_ms(wait)
+            if !opts.shot.is_empty() && s.now_ms - start > SHOT_AFTER_MS {
+                let saved = false
+                let _ = r.with_window(Win.Main) { mut w => { saved = w.screenshot(opts.shot) } }
+                if saved || s.now_ms - start > SHOT_AFTER_MS + 8000 { r.request_quit() } else { r.invalidate_all() }
+            }
+            s.turn.drawn = drawn
+            s.turn.main = main_drawn
+            s.end_turn(rest_from, r.take_waited_ns())
+            s.note_waits(waited)
+            s.tell_late_jobs()
+            let posts: Vec<Msg> = []
+            if stop(s, mut posts) { r.request_quit() }
+            s.turn = TurnTimes {}
+            drawn = 0
+            main_drawn = 0
+            for msg in move posts { s.waiting.push(move msg) }
+            if !s.waiting.is_empty() || !s.spare.is_empty() { r.post(Msg.Waiting) }
+            trace.turned()
+        }
+        r.close()
+        desk.close()
+        std.tasks.Task.cancel(move syncs)
+        for one in mut s.calls { one.shell.stop() }
+        teams.call_shell.close_previews()
+        let _ = previews.join_ok()
+        teams.agents_state.LiveWork.want_server(.None)
+        agent_jobs.close()
+        std.tasks.Task.cancel(move agents)
+        if opts.keeps_place && moved_at > 0 { save_place(store, place) }
+        s.save_view_now(s.app.store)
+        s.stop_players()
+        plays.close()
+        teams.ui_kit.stop(jobs)
+        drop_waiting(work)
+        watch.stop()
+        let _ = themes.join_ok()
+        watch.close()
+        let _ = workers.join_ok()
+        let _ = player.join_ok()
+    } }
+    plays.release()
+    jobs.release()
+    work.release()
+    waited.release()
+    done.release()
+    agent_jobs.release()
+    agents_found.release()
+}
+
+priv fn save_place(store: teams.store.Store, place: Option<Placement>) needs { teams.store.Native, std.Log } {
+    let .Some(p) = place else { return }
+    let .Some(text) = p.encode() else { return }
+    store.set_meta(MAIN_WINDOW_KEY, text) catch { _ => std.Log.warn("the place of the window was not saved") }
+}
+
+pub fn main() -> u8 {
+    provide { teams.base.Native, std.sys.Host } { teams.base.start_log.begin() }
+    provide {
+        ui.WindowHost, ui.Waker, std.tasks.PoolTasks, std.sys.Host
+        teams.ui_kit.assets.Embedded, teams.ui_kit.image_memory.Decoder, teams.ui_kit.theme.FolderWatch
+        teams.base.Native, teams.base.diagnostics.AppLog, teams.image.Native, teams.base.Locale.Live, teams.store.Native, teams.core.LocalTime.Local, NoCalls, Desktop, teams.desktop.Native, teams.net.Sys, teams.webview.Sys, teams.chatsvc.OsNative
+        teams.ui_kit.clipboard.Windows, teams.ui_kit.clipboard.SystemClipboard, teams.state.Backends.Live
+        ui.desktop.DesktopSys, ui.desktop.Host.Live, teams.file_dialog.FileDialog.Live, teams.viewers.Libmpv
+        teams.calling.Rings.Live, teams.calling.CallingSys, teams.media.gain_stage.Native, teams.media.sound_capture.Native, teams.media.devices.Native, teams.media.device_watch.Native
+        teams.media.mic_warm.Native, teams.media.awake.Native, teams.media.win_timer.Native, teams.media.screen.Native, teams.media.background.Native, teams.media.segmentation.Native
+    } {
+        mark("main")
+        let input: Vec<str> = []
+        while std.sys.Env.arg(input.len()) is .Some(a) { input.push(a.clone()) }
+        // The best models this computer can run find the person before a background. The first camera with one looks which these are.
+        let ladder = teams.media.segmentation.any_rungs()
+        provide { PartLayers, teams.calling.RelayProbe.Live, teams.media.host.MediaHost.Live(webrtc_library()), teams.media.segmentation.Models.Onnx, teams.call_shell.WindowSystem.Live, teams.call_shell.PreviewDesk.Live() } {
+            provide { teams.call_model.PreviewCamera.Live(ladder) } { start(input, ladder) }
+        }
+    }
+}
+
+/// What both kinds of a start have.
+pub bundle Common = {
+    ui.WindowHost, ui.Waker, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.Log, PartServices,
+    teams.ui_kit.assets.Embedded, teams.ui_kit.image_memory.Decoder, teams.ui_kit.theme.FolderWatch,
+    teams.base.Native, teams.image.Native, teams.base.Locale, teams.store.Native, teams.core.LocalTime, teams.state.Calls, Desktop, teams.desktop.Native,
+    teams.ui_kit.clipboard.Clipboard, teams.state.Backends, teams.net.Sys, teams.webview.Sys, teams.chatsvc.OsNative,
+    teams.file_dialog.FileDialog, teams.viewers.Mpv, teams.call_shell.WindowSystem, teams.call_model.PreviewCamera, teams.calling.Rings, teams.call_shell.PreviewIo, teams.state.CallMediaNeeds, teams.calling.RelayProbe
+}
+
+priv fn start(input: Vec<str>, ladder: Vec<teams.media.segmentation.Rung>) -> u8 needs { Common } {
+    let a = parse_arguments(input) catch { UnknownArgument { argument } => {
+        complain("unknown argument \"${argument}\"")
+        return 2
+    } }
+    if a.demo { return demo_alone(a) }
+    start_account(a, input, ladder)
+}
+
+/// Says why the program does not start: in the console, in the diagnostics log, and in a message box when nobody would see a console.
+fn complain(text: str) needs { teams.base.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio, Desktop } {
+    teams.base.diagnostics.record("start: $text")
+    Desktop.show_problem(std.bytes.of_str(teams.base.APP_NAME).view_of(), std.bytes.of_str(text).view_of())
+}
+
+/// The demo has nothing around it that could reach a server or sign in.
+priv fn demo_alone(a: Arguments) -> u8 needs { Common } {
+    provide {
+        teams.state.Engines = NoEngine, teams.net.Http = NoNetwork, teams.app_session.SignInWindow = teams.app_session.SignInWindow.Nothing, PageWindows = PageWindows.Nothing
+        teams.session.State = teams.session.State.Live, teams.session.Transport = NoTab, teams.chatsvc.SessionCache = teams.chatsvc.SessionCache.Memory, teams.core.EngineState = teams.core.EngineState.Live
+        teams.chatsvc.DavTransport = teams.chatsvc.DavTransport.Live, teams.state.calendar_sync.Keyring = NoSecrets, teams.settings.Autostart = NoAutostart
+    } { provide { teams.state.Calls = teams.state.Calls.Live } { demo(a) } }
+}
+
+/// What the demo has besides `Common`, all of it without a server.
+priv bundle DemoIo = {
+    Common, teams.state.Engines, teams.net.Http, teams.app_session.SignInWindow, PageWindows, teams.session.State, teams.session.Transport, teams.chatsvc.SessionCache, teams.core.EngineState,
+    teams.chatsvc.DavTransport, teams.state.calendar_sync.Keyring, teams.settings.Autostart
+}
+
+priv fn demo(a: Arguments) -> u8 needs { DemoIo } {
+    // Always in memory: invented chats must not get into a file named with `--database`.
+    let arguments = session_arguments(a)
+    arguments.database = .None
+    ui.Waker.warm_up()
+    let session = teams.app_session.AccountSession.open(teams.store.account.process(), arguments, "") catch { error => {
+        complain("$error")
+        return 1
+    } }
+    // Without `demo_downloads`: the demo has no network here, so it asks for no emoticons.
+    session.mode.demo_downloads = false
+    if a.remote_command is .Some(command) { teams.desktop.queue_command(command.encode()) }
+    let measured = std.sys.Env.var("TEAMS_DEMO_MEASURE") ?? ""
+    let large = std.sys.Env.var("TEAMS_DEMO_LARGE").is_some()
+    if large || !measured.is_empty() {
+        fill_large(session.store, if large { 200 } else { 0 }) catch { error => {
+            complain("$error")
+            return 1
+        } }
+    }
+    let measure = Measure.new(measured)
+    provide { teams.calendar_shell.Account = teams.calendar_shell.Account.Demo(session.store, std.time.Timestamp { ns: std.time.wall_ns() }) } {
+        run_demo(session, Startup.of(a), Run { shot: a.shot.clone() ?? "", headless: false, keeps_place: false, follows_themes: false, hidden: false }, DemoCalls.from_env()) { s, mut posts => !measured.is_empty() && measure.turn(s, mut posts) }
+    }
+}
+
+/// The demo with its calls: they play beside the window, and no camera, microphone or screen is opened for them.
+fn run_demo(session: teams.app_session.AccountSession, startup: Startup, window: Run, calls: DemoCalls, stop: |State, mut Vec<Msg>| -> bool) -> u8 needs { Io } {
+    let home = teams.state.Backends.open(.None, true)
+    let s = State.of_account(session, .Nothing, .Some(home), built_in(), teams.ui_kit.appearance.system_theme(), [], wall_ms()) catch { _ => {
+        complain("the window cannot start: its pictures or its store do not open")
+        return 1
+    } }
+    s.loaded.plays_calls = true
+    s.app.demo_switches = teams.state.DemoSwitches.from_env()
+    s.begin_with(startup)
+    s.demo_calls = calls
+    let guests = std.sync.Channel.unbounded<teams.app_session.GuestRun>()
+    scope {
+        let engine = fork { teams.state.run_demo_calls(home) }
+        run_app(mut s, session.store, window, guests) { s, mut posts => stop(s, mut posts) }
+        s.leave()
+        teams.state.stop_backend(home)
+        let _ = engine.join_ok()
+    }
+    guests.release()
+    s.close_stores()
+    0
+}

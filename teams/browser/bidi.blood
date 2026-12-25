@@ -1,0 +1,437 @@
+/// One WebDriver BiDi session for the whole app. Firefox allows a single session per browser and
+/// keeps it after the socket closes, so every caller shares this connection.
+namespace teams.browser
+
+priv const BIDI_CONNECT_MS: u64 = 5000
+/// How long a call may take.
+priv const BIDI_CALL_TIMEOUT: std.time.Duration = std.time.Duration { ns: 60_000_000_000 }
+
+/// Everything a BiDi call may use.
+pub bundle BidiIo = { State, teams.net.Ws, std.sys.Clock, std.tasks.Tasks }
+
+/// One call on its way.
+priv struct BidiCall { method: str, answer: Option<Result<std.json.Value, BrowserError>> = .None }
+
+/// The events a subscriber has not read yet. `open` ends with the connection.
+priv struct BidiRoute { events: Vec<std.json.Value> = [], open: bool = true }
+
+struct BidiState {
+    port: u16
+    socket: Option<u64> = .None
+    /// `session.new` and what follows it are done.
+    ready: bool = false
+    /// Someone opens the connection right now; others wait for it.
+    opening: bool = false
+    reading: bool = false
+    next_id: u64 = 1
+    calls: Map<u64, BidiCall> = Map.new<u64, BidiCall>()
+    listeners: Map<u64, BidiRoute> = Map.new<u64, BidiRoute>()
+    /// Per tab, whether the first page this session saw in it was Teams.
+    first_pages: Map<str, bool> = Map.new<str, bool>()
+}
+
+/// Every copy names the one connection.
+@derive(Copy, Eq, Show)
+pub struct Bidi { id: u64 }
+
+/// Events of every tab on one connection.
+@derive(Copy, Eq, Show)
+pub struct BidiEvents { bidi: Bidi, listener: u64 }
+
+/// A top-level browsing context, the BiDi word for a tab.
+@derive(Eq, Show)
+pub struct Context { pub id: str, pub url: str }
+
+pub fn Bidi.new(port: u16) -> Bidi needs { State } {
+    let id: u64 = 0
+    State.with { mut d =>
+        id = d.id()
+        d.bidis.insert(id, BidiState { port })
+    }
+    Bidi { id }
+}
+
+priv fn on_bidi(b: Bidi, change: |mut BidiState| -> ()) needs { State } {
+    State.with { mut d =>
+        let _ = d.bidis.modify(b.id, change)
+        d.changed = true
+    }
+}
+
+/// Closes the connection and forgets it.
+pub fn Bidi.release(b: Bidi) needs { State, teams.net.Ws } {
+    b.disconnect()
+    State.with { mut d => let _ = d.bidis.remove(b.id) }
+}
+
+/// Every waiting call fails and every subscription ends. The next call connects again.
+fn Bidi.disconnect(b: Bidi) needs { State, teams.net.Ws } {
+    let open: Option<u64> = .None
+    on_bidi(b) { mut c =>
+        open = c.socket
+        c.socket = .None
+        c.ready = false
+        c.calls.for_each_mut { _id, mut call =>
+            if call.answer is .None { call.answer = .Some(.Err(.Cdp("${call.method}: BiDi connection closed"))) }
+        }
+        c.listeners.for_each_mut { _id, mut route => route.open = false }
+    }
+    if open is .Some(socket) { teams.net.Ws.close(socket) }
+}
+
+/// Opens the session if there is none. `SessionTaken` when a session another
+/// process left behind blocks it: only a browser restart frees that.
+pub fn Bidi.connect(b: Bidi) needs { BidiIo } fails { BrowserError } {
+    loop {
+        let seen = State.generation()
+        let ready = false
+        let mine = false
+        let port: u16 = 0
+        State.with { mut d =>
+            let _ = d.bidis.modify(b.id, { mut c =>
+                ready = c.ready && c.socket.is_some()
+                port = c.port
+                mine = !ready && !c.opening
+                if mine { c.opening = true }
+            })
+        }
+        if ready { return }
+        if port == 0 { fail .NoBrowser("this browser was closed") }
+        if mine {
+            let outcome = try b.open_session(port)
+            on_bidi(b) { mut c => c.opening = false }
+            if outcome is .Err(error) {
+                b.disconnect()
+                fail error.clone()
+            }
+            return
+        }
+        if teams.net.cancelled() { fail .Cdp("cancelled") }
+        State.wait(seen, PUMP_MS * 1_000_000)
+    }
+}
+
+fn Bidi.open_session(b: Bidi, port: u16) needs { BidiIo } fails { BrowserError } {
+    b.disconnect()
+    let url = "ws://127.0.0.1:$port/session"
+    let socket = try { teams.net.Ws.open(url, [])? } catch { error => fail .NoBrowser("$url: ${net_reason(error)}") }
+    on_bidi(b) { mut c => c.socket = .Some(socket) }
+    let limit = std.time.millis(BIDI_CONNECT_MS.to_i64())
+    try { let _ = b.exchange("session.new", json_value(r#"{"capabilities":{}}"#), limit)? } catch {
+        BrowserError.Cdp(text) => {
+            if text.contains("session not created") { fail .SessionTaken(port) }
+            fail .Cdp(text.clone())
+        }
+        _ => ?,
+    }
+    // Subscribed once per session; readers filter by context.
+    let _ = b.exchange("session.subscribe", json_value(r#"{"events":["script.message","browsingContext.load"]}"#), limit)?
+    let tree = (try b.exchange("browsingContext.getTree", json_value(r#"{"maxDepth":0}"#), limit)).ok()
+    on_bidi(b) { mut c =>
+        if tree is .Some(open) { for context in contexts_of(open) { note_first_page(mut c.first_pages, context.id, context.url) } }
+        c.ready = true
+    }
+}
+
+priv fn note_first_page(mut first_pages: Map<str, bool>, context: str, url: str) {
+    if !first_pages.contains(context) { first_pages.insert(context.clone(), is_app_url(url)) }
+}
+
+/// Those of `ids` whose tab started on Teams.
+fn Bidi.started_on_teams(b: Bidi, ids: Vec<str>) -> Set<str> needs { State } {
+    let started: Set<str> = Set.new<str>()
+    State.with { mut d =>
+        if d.bidis.get_view(b.id) is .Some(c) { for id in ids { if (c.first_pages.get(id) ?? false) { let _ = started.insert(id.clone()) } } }
+    }
+    started
+}
+
+/// Marks the tabs open now as started on Teams: a launch with only Teams start URLs opened
+/// them, whatever page they reached since.
+fn Bidi.note_launched(b: Bidi) needs { BidiIo } fails { BrowserError } {
+    let contexts = b.contexts()?
+    on_bidi(b) { mut c => for context in contexts { c.first_pages.insert(context.id.clone(), true) } }
+}
+
+priv fn net_reason(error: teams.net.Error) -> str {
+    match error {
+        .BadUrl => "the address is not valid",
+        .Dns => "the name was not found",
+        .Connect => "nothing answers",
+        .Tls => "no secure connection",
+        .Timeout => "connect timed out",
+        .Closed => "the connection was closed",
+        .Cancelled => "cancelled",
+        .Other(message) => message.clone(),
+    }
+}
+
+pub fn Bidi.call(b: Bidi, method: str, params: std.json.Value) -> std.json.Value needs { BidiIo } fails { BrowserError } {
+    b.call_within(method, params, BIDI_CALL_TIMEOUT)?
+}
+
+/// `call` that gives up after `timeout`, once the connection is open.
+fn Bidi.call_within(b: Bidi, method: str, params: std.json.Value, timeout: std.time.Duration) -> std.json.Value needs { BidiIo } fails { BrowserError } {
+    b.connect()?
+    b.exchange(method, params, timeout)?
+}
+
+/// Sends one command on the open socket and waits for its answer.
+fn Bidi.exchange(b: Bidi, method: str, params: std.json.Value, timeout: std.time.Duration) -> std.json.Value needs { BidiIo } fails { BrowserError } {
+    let deadline = std.sys.Clock.now() + timeout.ns.to_u64()
+    let id = b.begin(method, params)?
+    loop {
+        let seen = State.generation()
+        let give_up = if std.sys.Clock.now() >= deadline { "$method timed out" } else if teams.net.cancelled() { "cancelled" } else { "" }
+        if b.take_answer(id, !give_up.is_empty()) is .Some(answer) {
+            match answer {
+                .Ok(result) => return result.clone(),
+                .Err(error) => fail error.clone(),
+            }
+        }
+        if !give_up.is_empty() { fail .Cdp(give_up) }
+        b.pump_after(seen, milliseconds_until(deadline))
+    }
+}
+
+/// Sends a command on the open socket without waiting; `take_answer` has its answer once it came.
+fn Bidi.begin(b: Bidi, method: str, params: std.json.Value) -> u64 needs { State, teams.net.Ws } fails { BrowserError } {
+    let id: u64 = 0
+    let open: Option<u64> = .None
+    on_bidi(b) { mut c =>
+        if c.socket is .Some(socket) {
+            id = c.next_id
+            c.next_id += 1
+            // The answer can come before the send returns, so the call is noted first.
+            c.calls.insert(id, BidiCall { method: method.clone() })
+            open = .Some(socket)
+        }
+    }
+    let .Some(socket) = open else { fail .Cdp("$method: BiDi connection closed") }
+    let frame = std.json.object()
+    frame.push("id", std.json.Value.from_u64(id))
+    frame.push("method", .Str(method.clone()))
+    frame.push("params", params)
+    let text = std.json.ObjectBuilder.finish(move frame).encode()
+    if (try teams.net.Ws.send(socket, .Text(text))).is_err() { b.disconnect() }
+    id
+}
+
+/// The answer of a call, once. With `forget` nobody waits for it any longer.
+fn Bidi.take_answer(b: Bidi, id: u64, forget: bool) -> Option<Result<std.json.Value, BrowserError>> needs { State } {
+    let answer: Option<Result<std.json.Value, BrowserError>> = .Some(.Err(.Cdp("BiDi connection closed")))
+    State.with { mut d =>
+        let _ = d.bidis.modify(b.id, { mut c =>
+            answer = .None
+            if c.calls.get_view(id) is .Some(call) { answer = call.answer.clone() }
+            if answer.is_some() || forget { let _ = c.calls.remove(id) }
+        })
+    }
+    answer
+}
+
+/// Moves the messages of the browser along for up to `wait_ms`, or waits for the task that does.
+pub fn Bidi.pump(b: Bidi, wait_ms: u64) needs { State, teams.net.Ws } { b.pump_after(State.generation(), wait_ms) }
+
+/// `pump` for a caller that found nothing at generation `seen`: it returns at once when something changed since,
+/// because what the caller waits for may be there already.
+fn Bidi.pump_after(b: Bidi, seen: u64, wait_ms: u64) needs { State, teams.net.Ws } {
+    let limit = std.num.min(wait_ms, PUMP_MS)
+    let open: Option<u64> = .None
+    let busy = false
+    State.with { mut d =>
+        let _ = d.bidis.modify(b.id, { mut c =>
+            busy = c.reading
+            if !c.reading && c.socket is .Some(socket) {
+                c.reading = true
+                open = .Some(socket)
+            }
+        })
+    }
+    let .Some(socket) = open else {
+        if busy { State.wait(seen, limit * 1_000_000) }
+        return
+    }
+    // Only the reader brings messages, so from here on nothing can come in unseen.
+    let received = try { teams.net.Ws.recv(socket, if State.generation() == seen { limit } else { 0 })? } catch {
+        // After `Cancelled` only this caller gave up; the connection is fine.
+        error => if error is .Cancelled { teams.net.Frame.Idle } else { teams.net.Frame.Closed(1006) }
+    }
+    on_bidi(b) { mut c =>
+        c.reading = false
+        // The connection may have been replaced while this waited.
+        if received is .Text(text) && c.socket == .Some(socket) { take_message(mut c, text) }
+    }
+    if received is .Closed(_) { b.disconnect() }
+}
+
+priv fn take_message(mut c: BidiState, text: str) {
+    let .Some(frame) = (try std.json.Value.parse(text)).ok() else { return }
+    if frame.get_view("id") is .Some(number) && number.as_u64() is .Some(id) {
+        let _ = c.calls.modify(id, { mut call => if call.answer is .None { call.answer = .Some(bidi_answer(call.method, frame)) } })
+        return
+    }
+    if json_text(frame, "type") != "event" { return }
+    if json_text(frame, "method") == "browsingContext.load" {
+        let page = member(frame, "params")
+        if member(page, "context").as_str() is .Some(context) && member(page, "url").as_str() is .Some(url) { note_first_page(mut c.first_pages, context, url) }
+    }
+    let event = std.json.object()
+    event.push("method", member(frame, "method"))
+    event.push("params", member(frame, "params"))
+    let whole = std.json.ObjectBuilder.finish(move event)
+    c.listeners.for_each_mut { _id, mut route =>
+        // A listener that does not keep up loses its oldest events.
+        if route.events.len() == EVENT_BUFFER { let _ = route.events.try_remove(0) }
+        route.events.push(whole.clone())
+    }
+}
+
+priv fn bidi_answer(method: str, frame: std.json.Value) -> Result<std.json.Value, BrowserError> {
+    if json_text(frame, "type") == "error" {
+        let error = json_text(frame, "error")
+        return .Err(.Cdp("$method: ${if error.is_empty() { "error" } else { error }}: ${json_text(frame, "message")}"))
+    }
+    .Ok(member(frame, "result"))
+}
+
+/// Events of every tab on the current connection, from the moment of the call, as `{method, params}`. They
+/// end when the connection does, for example when the browser restarts.
+pub fn Bidi.events(b: Bidi) -> BidiEvents needs { BidiIo } fails { BrowserError } {
+    b.connect()?
+    let listener: u64 = 0
+    State.with { mut d =>
+        listener = d.id()
+        let _ = d.bidis.modify(b.id, { mut c => c.listeners.insert(listener, BidiRoute { open: c.socket.is_some() }) })
+    }
+    BidiEvents { bidi: b, listener }
+}
+
+pub fn BidiEvents.forget(e: BidiEvents) needs { State } { on_bidi(e.bidi) { mut c => let _ = c.listeners.remove(e.listener) } }
+
+/// The next event, if one is there.
+fn BidiEvents.take(e: BidiEvents) -> Received needs { State } {
+    let received: Received = .Closed
+    State.with { mut d =>
+        let _ = d.bidis.modify(e.bidi.id, { mut c =>
+            let _ = c.listeners.modify(e.listener, { mut route =>
+                if !route.events.is_empty() {
+                    received = .Event(route.events.try_remove(0) ?? std.json.Value.Null)
+                } else if route.open {
+                    received = .Idle
+                }
+            })
+        })
+    }
+    received
+}
+
+/// The next event, waiting for it up to `timeout`.
+pub fn BidiEvents.recv(e: BidiEvents, timeout: std.time.Duration) -> Received needs { BidiIo } {
+    let deadline = std.sys.Clock.now() + timeout.ns.to_u64()
+    loop {
+        let seen = State.generation()
+        let received = e.take()
+        let left = milliseconds_until(deadline)
+        if !(received is .Idle) || left == 0 { return received }
+        if teams.net.cancelled() { return .Closed }
+        e.bidi.pump_after(seen, left)
+    }
+}
+
+pub fn Bidi.contexts(b: Bidi) -> Vec<Context> needs { BidiIo } fails { BrowserError } {
+    contexts_of(b.call("browsingContext.getTree", json_value(r#"{"maxDepth":0}"#))?)
+}
+
+pub fn Bidi.tabs(b: Bidi) -> Vec<Tab> needs { BidiIo } fails { BrowserError } { b.contexts()?.map({ context => tab_from_url(context.id, context.url) }) }
+
+/// Evaluates `expression` in the tab and answers its value as JSON.
+pub fn Bidi.evaluate(b: Bidi, context: str, expression: str) -> std.json.Value needs { BidiIo } fails { BrowserError } {
+    b.evaluate_within(context, expression, BIDI_CALL_TIMEOUT)?
+}
+
+fn Bidi.evaluate_within(b: Bidi, context: str, expression: str, timeout: std.time.Duration) -> std.json.Value needs { BidiIo } fails { BrowserError } {
+    let params = json_value(
+        "{\"expression\":${std.json.encode(expression)},\"target\":{\"context\":${std.json.encode(context)}},\"awaitPromise\":true,\"resultOwnership\":\"none\"}",
+    )
+    match evaluation_value(b.call_within("script.evaluate", params, timeout)?) {
+        .Ok(value) => value.clone(),
+        .Err(text) => fail .Cdp(text.clone()),
+    }
+}
+
+pub fn Bidi.navigate(b: Bidi, context: str, url: str) needs { BidiIo } fails { BrowserError } { b.navigate_within(context, url, BIDI_CALL_TIMEOUT)? }
+
+fn Bidi.navigate_within(b: Bidi, context: str, url: str, timeout: std.time.Duration) needs { BidiIo } fails { BrowserError } {
+    let params = json_value("{\"context\":${std.json.encode(context)},\"url\":${std.json.encode(url)},\"wait\":\"none\"}")
+    let _ = b.call_within("browsingContext.navigate", params, timeout)?
+}
+
+pub fn Bidi.open_tab(b: Bidi, url: str) needs { BidiIo } fails { BrowserError } {
+    let created = b.call("browsingContext.create", json_value(r#"{"type":"tab"}"#))?
+    let context = json_text(created, "context")
+    on_bidi(b) { mut c => note_first_page(mut c.first_pages, context, url) }
+    b.navigate(context, url)?
+}
+
+/// Selects the tab and focuses its window.
+pub fn Bidi.activate(b: Bidi, context: str) needs { BidiIo } fails { BrowserError } { b.activate_within(context, BIDI_CALL_TIMEOUT)? }
+
+fn Bidi.activate_within(b: Bidi, context: str, timeout: std.time.Duration) needs { BidiIo } fails { BrowserError } {
+    let _ = b.call_within("browsingContext.activate", json_value("{\"context\":${std.json.encode(context)}}"), timeout)?
+}
+
+pub fn Bidi.close_tab(b: Bidi, context: str) needs { BidiIo } fails { BrowserError } {
+    let _ = b.call("browsingContext.close", json_value("{\"context\":${std.json.encode(context)}}"))?
+}
+
+priv fn contexts_of(tree: std.json.Value) -> Vec<Context> {
+    let contexts: Vec<Context> = []
+    let .Some(list) = tree.get_view("contexts") else { return contexts }
+    for i in 0..list.len() {
+        let .Some(context) = list.at_view(i) else { break }
+        let id = json_text(context, "context")
+        if !id.is_empty() { contexts.push(Context { id, url: json_text(context, "url") }) }
+    }
+    contexts
+}
+
+/// The value of a `script.evaluate` result, or the exception text.
+pub fn evaluation_value(result: std.json.Value) -> Result<std.json.Value, str> {
+    if json_text(result, "type") == "exception" {
+        let text = json_text(member(result, "exceptionDetails"), "text")
+        return .Err(if text.is_empty() { "unknown" } else { text })
+    }
+    .Ok(remote_value_to_json(member(result, "result")))
+}
+
+/// Turns a BiDi remote value into the JSON CDP's `returnByValue` would give. Values JSON cannot
+/// hold (NaN, functions, nodes) become null.
+pub fn remote_value_to_json(remote: std.json.Value) -> std.json.Value {
+    let value = member(remote, "value")
+    match json_text(remote, "type") {
+        "string" | "boolean" | "bigint" | "date" => value,
+        "number" => if value.is_number() { value } else if value.as_str() == .Some("-0") { std.json.Value.from_u64(0) } else { .Null },
+        "array" | "set" => {
+            let items: Vec<std.json.Value> = []
+            if value.is_array() {
+                for i in 0..value.len() { items.push(remote_value_to_json(value.at(i) ?? std.json.Value.Null)) }
+            }
+            .List(move items.items)
+        }
+        "object" | "map" => {
+            let object = std.json.object()
+            if value.is_array() {
+                for i in 0..value.len() {
+                    let pair = value.at(i) ?? std.json.Value.Null
+                    let first = pair.at(0) ?? std.json.Value.Null
+                    // The key of a map can be any value; only text can be a JSON key.
+                    let key = if first.is_str() { first } else { remote_value_to_json(first) }
+                    if key.as_str() is .Some(name) { object.push(name, remote_value_to_json(pair.at(1) ?? std.json.Value.Null)) }
+                }
+            }
+            std.json.ObjectBuilder.finish(move object)
+        }
+        _ => .Null,
+    }
+}

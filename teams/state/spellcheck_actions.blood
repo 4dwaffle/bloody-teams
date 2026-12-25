@@ -1,0 +1,195 @@
+/// The dictionaries of an organization's composers and what `AppState` does with them.
+namespace teams.state
+
+/// How many words keep their suggestions.
+const KEPT_SUGGESTIONS: u64 = 200
+
+pub struct SpellcheckState {
+    pub enabled: bool = false
+    pub languages: Vec<str> = []
+    /// Words the user added, in lower case.
+    pub own_words: IdSet
+    /// Not there until a composer asks for it: see [[AppState.ensure_speller]].
+    pub speller: Option<teams.spellcheck.Speller> = .None
+    pub loading: bool = false
+    pub downloading: IdSet
+    pub failed: IdSet
+    /// Counts the loads, so an older one that ends late is dropped.
+    pub generation: u64 = 0
+    /// Where the app keeps the dictionaries it downloaded. A test gives another folder.
+    pub folder: Option<str> = .None
+    /// The suggestions found so far, for all composers.
+    suggestions: std.Map<str, Vec<str>>
+    suggesting: bool = false
+}
+
+/// What to suggest for one word.
+pub struct SpellSuggestions { pub word: str, pub suggestions: Vec<str> }
+
+pub fn SpellcheckState.new() -> SpellcheckState needs { std.sys.Random } fails { std.sys.IoError } {
+    SpellcheckState { own_words: IdSet.new()?, downloading: IdSet.new()?, failed: IdSet.new()?, suggestions: std.Map.new() }
+}
+
+/// The wrong words of a text, as byte ranges. A word takes some microseconds, so a composer may ask while it is drawn.
+pub fn SpellcheckState.misspelled(s: SpellcheckState, text: str) -> Vec<TextRange> {
+    if !s.enabled { return [] }
+    let .Some(speller) = s.speller else { return [] }
+    if speller.is_empty() { return [] }
+    teams.state.misspelled(text, s.own_words, { word => speller.knows(word) })
+}
+
+/// The suggestions for a wrong word, or none while they are not known. Then ask with [[AppState.request_spell_suggestions]].
+pub fn SpellcheckState.suggestions(s: SpellcheckState, word: str) -> Option<Vec<str>> { s.suggestions.get_cloned(word) }
+
+fn stored_spell_languages(store: teams.store.Store, fallback: Vec<str>, folder: Option<str>) -> Vec<str> needs { teams.store.Native, std.sys.Fs } {
+    if stored_meta(store, SPELLCHECK_LANGUAGES_KEY) is .Some(saved) { return parse_spellcheck_languages(saved) }
+    let found: Vec<str> = []
+    for code in default_languages(fallback) {
+        if find_spell_language(code) is .Some(language) && locate_dictionary(language, folder).is_some() { found.push(code.clone()) }
+    }
+    found
+}
+
+/// Windows has no dictionaries of its own for this, so only the folder of the app is looked at.
+fn locate_dictionary(language: SpellLanguage, folder: Option<str>) -> Option<teams.spellcheck.DictionaryFiles> needs { std.sys.Fs } {
+    locate_dictionary_in(language, [], folder)
+}
+
+pub fn AppState.load_spellcheck_settings(mut s: AppState) needs { Ui } {
+    let os_tag = teams.base.ui_locale.os_language_tag()
+    let ui_locale = teams.base.ui_locale.effective_locale(teams.base.ui_locale.load(s.store))
+    if s.spellcheck.folder.is_none() {
+        if teams.base.support.local_data_dir(s.account) is .Some(root) { s.spellcheck.folder = .Some(std.path.join_in(std.path.host_flavor(), root, teams.spellcheck.OWN_DIRECTORY)) }
+    }
+    s.spellcheck.enabled = parse_spellcheck_enabled(stored_meta(s.store, SPELLCHECK_ENABLED_KEY))
+    s.spellcheck.languages = stored_spell_languages(s.store, [os_tag, ui_locale], s.spellcheck.folder)
+    s.spellcheck.own_words.clear()
+    for word in (stored_meta(s.store, SPELLCHECK_WORDS_KEY) ?? "").lines() { if !word.is_empty() { let _ = s.spellcheck.own_words.insert(word) } }
+}
+
+/// Loads the dictionaries when a composer needs them for the first time.
+pub fn AppState.ensure_speller(mut s: AppState, mut cx: Cx) {
+    if s.spellcheck.enabled && s.spellcheck.speller.is_none() && !s.spellcheck.loading { s.reload_speller(mut cx) }
+}
+
+fn AppState.reload_speller(mut s: AppState, mut cx: Cx) {
+    s.spellcheck.loading = true
+    s.spellcheck.generation += 1
+    cx.start(.LoadSpeller { languages: s.spellcheck.languages.clone(), folder: s.spellcheck.folder.clone(), generation: s.spellcheck.generation })
+}
+
+/// Part of a job. A dictionary that cannot be read is left out.
+fn load_speller(languages: Vec<str>, folder: Option<str>) -> teams.spellcheck.Speller needs { std.sys.Fs, teams.base.Native, std.sys.Clock, std.sys.Stdio } {
+    let dictionaries: Vec<teams.spellcheck.Dictionary> = []
+    for code in languages {
+        let language = find_spell_language(code) ?? continue
+        let files = locate_dictionary(language, folder) ?? continue
+        match (try teams.spellcheck.load(files)) {
+            .Ok { value } => dictionaries.push(value),
+            .Err { error } => log_warning("spell check dictionary $code failed: ${error.message}"),
+        }
+    }
+    teams.spellcheck.Speller.new(dictionaries)
+}
+
+fn AppState.finish_speller(mut s: AppState, move answer: Answer, generation: u64, mut cx: Cx) {
+    if s.spellcheck.generation != generation { return }
+    s.spellcheck.loading = false
+    if move answer is .Speller { speller } { s.spellcheck.speller = .Some(speller) }
+    s.spellcheck.suggestions.clear()
+    cx.emit(.Spellcheck)
+    cx.notify()
+}
+
+pub fn AppState.set_spellcheck_enabled(mut s: AppState, enabled: bool, mut cx: Cx) needs { teams.store.Native } {
+    s.spellcheck.enabled = enabled
+    save_meta(s.store, SPELLCHECK_ENABLED_KEY, if enabled { "1" } else { "0" })
+    if enabled { s.ensure_speller(mut cx) }
+    cx.emit(.Spellcheck)
+    cx.notify()
+}
+
+fn AppState.save_spell_languages(s: AppState) needs { teams.store.Native } { save_meta(s.store, SPELLCHECK_LANGUAGES_KEY, std.text.join(s.spellcheck.languages, ",")) }
+
+/// Adds a language, and downloads its dictionary first when it is not there.
+pub fn AppState.add_spellcheck_language(mut s: AppState, code: str, mut cx: Cx) needs { teams.store.Native, std.sys.Fs } {
+    let language = find_spell_language(code) ?? return
+    if s.spellcheck.languages.contains(code) { return }
+    let _ = s.spellcheck.failed.remove(code)
+    if locate_dictionary(language, s.spellcheck.folder).is_some() || s.mode.demo {
+        s.spellcheck.languages.push(code.clone())
+        s.save_spell_languages()
+        s.reload_speller(mut cx)
+        cx.notify()
+        return
+    }
+    let _ = s.spellcheck.downloading.insert(code)
+    cx.notify()
+    cx.start(.DownloadDictionary { language, folder: s.spellcheck.folder.clone() })
+}
+
+/// Part of a job.
+fn download_dictionary(language: SpellLanguage, folder: Option<str>) -> Answer needs { teams.net.Http, teams.base.Native, std.sys.Fs } {
+    let .Some(directory) = folder else { return .Failed { reason: "no data directory" } }
+    let wanted = teams.spellcheck.Language { code: language.code.clone(), remote: language.remote.clone(), aff_sha256: language.aff_sha256.clone(), dic_sha256: language.dic_sha256.clone() }
+    match (try teams.spellcheck.download(wanted, directory)) {
+        .Ok { .. } => .Done,
+        .Err { error } => .Failed { reason: error.message.clone() },
+    }
+}
+
+fn AppState.finish_dictionary(mut s: AppState, code: str, answer: Answer, mut cx: Cx) needs { teams.store.Native, teams.base.Locale, teams.base.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let _ = s.spellcheck.downloading.remove(code)
+    if answer.failure() is .Some(reason) {
+        log_warning("spell check download $code failed: $reason")
+        let _ = s.spellcheck.failed.insert(code)
+    } else {
+        if !s.spellcheck.languages.contains(code) { s.spellcheck.languages.push(code.clone()) }
+        s.save_spell_languages()
+        s.reload_speller(mut cx)
+    }
+    cx.notify()
+}
+
+pub fn AppState.remove_spellcheck_language(mut s: AppState, code: str, mut cx: Cx) needs { teams.store.Native } {
+    s.spellcheck.languages.retain({ known => known != code })
+    let _ = s.spellcheck.failed.remove(code)
+    s.save_spell_languages()
+    s.reload_speller(mut cx)
+    cx.notify()
+}
+
+/// Every composer takes the word as right from now on.
+pub fn AppState.add_spellcheck_word(mut s: AppState, word: str, mut cx: Cx) needs { teams.store.Native } {
+    if word.is_empty() || !s.spellcheck.own_words.insert(std.text.lower(word)) { return }
+    save_meta(s.store, SPELLCHECK_WORDS_KEY, serialize_own_words(s.spellcheck.own_words.items()))
+    cx.emit(.Spellcheck)
+    cx.notify()
+}
+
+/// Looks for suggestions in a job, a few words at a time and the ones near the cursor first: a word can take seconds.
+/// While one job runs nothing more starts. A frame follows its answer, and the composer asks again for what is missing.
+pub fn AppState.request_spell_suggestions(mut s: AppState, words: Vec<str>, mut cx: Cx) {
+    if s.spellcheck.suggesting { return }
+    let .Some(speller) = s.spellcheck.speller else { return }
+    let missing: Vec<str> = []
+    for word in words { if !s.spellcheck.suggestions.contains(word) && !missing.contains(word) { missing.push(word.clone()) } }
+    if missing.is_empty() { return }
+    // The job has a copy of the dictionaries: some megabytes, which is little beside the search.
+    cx.start(.SpellSuggestions { speller: speller.clone(), words: missing, generation: s.spellcheck.generation })
+    s.spellcheck.suggesting = true
+}
+
+/// Part of a job.
+fn find_spell_suggestions(speller: teams.spellcheck.Speller, words: Vec<str>) -> Answer {
+    .SpellSuggestions { found: [SpellSuggestions { word: word.clone(), suggestions: rank_suggestions(word, speller.suggest(word)) } for word in words] }
+}
+
+fn AppState.finish_spell_suggestions(mut s: AppState, answer: Answer, generation: u64, mut cx: Cx) {
+    s.spellcheck.suggesting = false
+    if s.spellcheck.generation == generation && answer is .SpellSuggestions { found } {
+        if s.spellcheck.suggestions.len() + found.len() > KEPT_SUGGESTIONS { s.spellcheck.suggestions.clear() }
+        for item in found { s.spellcheck.suggestions.insert(item.word.clone(), item.suggestions.clone()) }
+    }
+    cx.notify()
+}

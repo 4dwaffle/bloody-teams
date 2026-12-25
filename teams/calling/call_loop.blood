@@ -1,0 +1,313 @@
+namespace teams.calling
+
+// The state of a running call.
+
+pub const STATS_PERIOD: std.time.Duration = std.time.Duration { ns: 200_000_000 }
+const TICKS_PER_SECOND: u32 = 5
+const ICE_RECOVERY: std.time.Duration = std.time.Duration { ns: 20_000_000_000 }
+pub const RECONNECT_WINDOW: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
+const OUTGOING_TIMEOUT: std.time.Duration = std.time.Duration { ns: 90_000_000_000 }
+const DIRECT_OUTGOING_TIMEOUT: std.time.Duration = std.time.Duration { ns: 185_000_000_000 }
+const CAPTION_START_LIMIT: std.time.Duration = std.time.Duration { ns: 40_000_000_000 }
+const RECORDING_START_LIMIT: std.time.Duration = std.time.Duration { ns: 40_000_000_000 }
+const SAME_PEER_ANSWER_LIMIT: std.time.Duration = std.time.Duration { ns: 40_000_000_000 }
+/// Teams sometimes answers a few seconds after the soft limit; keep the local offer until this grace ends.
+const SAME_PEER_LATE_GRACE: std.time.Duration = std.time.Duration { ns: 15_000_000_000 }
+const NEXT_PEER_LIMIT: std.time.Duration = std.time.Duration { ns: 40_000_000_000 }
+const RETARGET_COMPLETION_WAIT: std.time.Duration = std.time.Duration { ns: 20_000_000_000 }
+const DEFAULT_KEEP_ALIVE_SECONDS: u64 = 2700
+const MIN_KEEP_ALIVE_SECONDS: u64 = 60
+
+pub const DATA_CHANNEL_ENV: str = "CALLING_DATA_CHANNEL"
+
+pub fn data_channel_wanted(value: Option<str>) -> bool { value != .Some("0") && value != .Some("off") }
+
+/// How a call starts. Left out are the options of the command line examples: the WAV recording of the remote
+/// track and the trace flag. `write_call_dumps` has the dump folder.
+@derive(Eq)
+pub struct CallOptions {
+    /// Ends the call this long after it connected.
+    pub hold_after_connected: Option<std.time.Duration> = .None
+    pub hard_limit: Option<std.time.Duration> = .None
+    pub reconnect_window: std.time.Duration = RECONNECT_WINDOW
+    pub audio: AudioMode = .Platform
+    pub camera: DeviceChoice = .SystemDefault
+    /// The camera of the join preview, which the call takes over.
+    pub preview_camera: Option<str> = .None
+    pub tone_hz: f32 = 440.0
+    pub input: DeviceChoice = .SystemDefault
+    pub output: DeviceChoice = .SystemDefault
+    pub relay_host: str = DEFAULT_RELAY_HOST
+    pub routing: TenantRouting = TenantRouting { r#region: "de", partition: "de01", ring: "general" }
+    pub data_channel: bool = true
+    /// A consult call next to a held one.
+    pub concurrent: bool = false
+    pub start_camera: bool = false
+    pub mic: MicSettings = MicSettings {}
+    /// The app sends an explicit background choice, even when effects are off.
+    pub wait_for_background: bool = false
+}
+
+@derive(Eq)
+pub enum CallSpec {
+    Echo
+    People { callees: Vec<Callee>, thread_id: str }
+    Meeting { meeting: MeetingTarget }
+}
+
+pub fn CallSpec.target(spec: CallSpec) -> InviteTarget {
+    match spec {
+        .Echo => .Echo,
+        .People { callees, thread_id } => .People { callees: callees.clone(), thread_id: thread_id.clone() },
+        .Meeting(meeting) => .Meeting(meeting.clone()),
+    }
+}
+
+pub fn CallSpec.is_meeting(spec: CallSpec) -> bool { spec is .Meeting { .. } }
+
+pub fn CallSpec.is_people(spec: CallSpec) -> bool { spec is .People { .. } }
+
+pub fn CallSpec.callee_count(spec: CallSpec) -> u64 {
+    match spec {
+        .Echo => 1,
+        .People { callees, .. } => callees.len(),
+        .Meeting(_) => 0,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AcceptMode { Audio, Video }
+
+/// A ring the user accepted.
+pub struct IncomingCall {
+    /// `CallRoutes.changes` when the ring attached.
+    pub changes_seen: u64
+    pub accept: AcceptMode
+    pub notification: CallNotification
+    pub attached: Attached
+    pub links: CallbackLinks
+    pub participant: Participant
+}
+
+pub enum CallPlan { Outgoing { spec: CallSpec }, Incoming { call: IncomingCall } }
+
+pub fn keep_alive_period(seconds: Option<u64>) -> std.time.Duration {
+    let wanted = std.num.max(seconds ?? DEFAULT_KEEP_ALIVE_SECONDS, MIN_KEEP_ALIVE_SECONDS)
+    std.time.Duration { ns: (wanted * 900_000_000).to_i64() }
+}
+
+/// A second peer that takes over once it is connected.
+@derive(Eq)
+pub struct NextPeer {
+    pub session: PeerSession
+    pub offered: Option<OfferedMedia> = .None
+    pub answered: Option<AnsweredMedia> = .None
+    pub leg_links: StrMap<str> = StrMap { keys: [], values: [] }
+    pub remote_audio: Option<u64> = .None
+    pub reply_tags: Vec<str> = []
+    pub deadline: Option<std.time.Instant> = .None
+    pub recovery: bool = false
+    pub recovery_answer: Option<str> = .None
+    pub connected: bool = false
+    pub retargeted: bool = false
+}
+
+/// What our own audio processing does.
+@derive(Copy, Eq, Show)
+pub struct SoftwareAudioPlan { pub mic: MicSettings, pub computer_sound: bool }
+
+/// Everything but music mode uses the device track of WebRTC, like Teams in the browser.
+/// Music mode and shared computer sound run through our own processing.
+pub fn SoftwareAudioPlan.wanted(mic: MicSettings, sharing_sound: bool, uses_devices: bool) -> Option<SoftwareAudioPlan> {
+    if !sharing_sound && !(uses_devices && mic.music_mode) { return .None }
+    // Music mode takes the sound as it is, so the other switches make no difference to it.
+    let effective = if mic.music_mode { MicSettings { auto_gain: false, noise_suppression: false, music_mode: true } } else { mic }
+    .Some(SoftwareAudioPlan { mic: effective, computer_sound: sharing_sound })
+}
+
+/// The running part: the track the peer sends instead of the device track.
+@derive(Eq, Show)
+pub struct SoftwareRun { pub plan: SoftwareAudioPlan, pub track: u64, pub has_microphone: bool }
+
+/// What the loop does after a step.
+@derive(Copy, Eq, Show)
+pub enum DriveStep { Stay, Next, Stop }
+
+pub struct CallLoop {
+    pub options: CallOptions
+    pub own_mri: str
+    pub links: CallbackLinks
+    pub participant: Participant
+    pub ice: IceServer
+    pub remote: RemoteCall
+    pub current: PeerSession
+    pub media_leg_id: str
+    pub audio: AudioStarted
+    pub mic: MicStart
+    pub video: VideoReceive
+    pub stats_at: std.time.Instant
+
+    pub state: CallState = .Connecting
+    pub control: CallControl = CallControl {}
+    pub report: CallReport = CallReport {}
+    /// Renews the callback links; the loop starts its requests as jobs.
+    pub recovery: Recovery = Recovery {}
+    pub probe: MediaProbe = MediaProbe {}
+    pub changes_seen: u64 = 0
+    /// Which kind of news the next turn of the loop looks at first.
+    pub turn: u64 = 0
+    // `Live`: what has to be closed at the end.
+    pub peers: Vec<u64> = []
+    pub call_legs: Vec<str> = []
+    pub skip_leave: bool = false
+    pub cancel_leave: bool = false
+
+    pub input: DeviceChoice = .SystemDefault
+    pub output: DeviceChoice = .SystemDefault
+    pub device_lists: DeviceLists = DeviceLists {}
+    pub applied_input: Option<AppliedDevice> = .None
+    pub applied_output: Option<AppliedDevice> = .None
+    pub device_debounce: Debounce = Debounce {}
+    pub mic_settings: MicSettings = MicSettings {}
+    pub remote_audio_received: bool = false
+    pub camera_choice: DeviceChoice = .SystemDefault
+    pub video_quality: VideoQuality = .Auto
+    pub media_description_request: DescriptionRequests = DescriptionRequests { last_id: 1 }
+    pub description_resend: DescriptionResend = DescriptionResend {}
+    pub offered: Option<OfferedMedia> = .None
+    pub negotiator: MediaNegotiator = MediaNegotiator {}
+    pub remote_set: bool = false
+    pub keep_alive_link: Option<str> = .None
+    pub keep_alive_seconds: Option<u64> = .None
+    pub keep_alive_at: Option<std.time.Instant> = .None
+    pub outgoing_deadline: Option<std.time.Instant> = .None
+    pub is_meeting: bool = false
+    pub is_echo: bool = false
+    pub echo_watch: EchoWatch = EchoWatch {}
+    pub callee_gate: CalleeGate = CalleeGate { callees: 0, failed: 0, joined: false, media_connected: false }
+    pub meeting_target: Option<MeetingTarget> = .None
+    pub layout: Layout = .Conference
+    pub peer_mri: Option<str> = .None
+    pub layout_plan: OfferPlan = OfferPlan {}
+    pub direct_video_mid: Option<str> = .None
+    pub media_links: StrMap<str> = StrMap { keys: [], values: [] }
+    pub muted: bool = false
+    pub server_mute_cleared: bool = false
+    pub speaking_sources: Vec<u32> = []
+    pub speaker_sources_seen: bool = false
+    pub hard_deadline: Option<std.time.Instant> = .None
+    pub leave_at: Option<std.time.Instant> = .None
+    pub restart_requested: bool = false
+    pub restart_attempted: bool = false
+    /// When the next ICE restart is due.
+    pub restart_at: Option<std.time.Instant> = .None
+    pub reconnect_deadline: Option<std.time.Instant> = .None
+    pub next: Option<NextPeer> = .None
+    pub roster: Roster = Roster {}
+    pub roster_report: RosterReport = RosterReport {}
+    pub lobby: bool = false
+    pub capability: MeetingCapability = MeetingCapability {}
+    pub previous_packets: u64 = 0
+    pub ticks: u32 = 0
+    pub segmentation_model: Option<str> = .None
+    pub health_sampler: HealthSampler = HealthSampler {}
+    pub out_level: StreamLevels = StreamLevels {}
+    pub in_level: StreamLevels = StreamLevels {}
+    pub quality_tracker: QualityTracker = QualityTracker {}
+    pub second: u32 = 0
+    pub echo_thread: Option<str> = .None
+    pub software: Option<SoftwareRun> = .None
+    pub share_sound_wanted: bool = false
+    pub audio_disabled: bool = false
+    pub remote_audio: Option<u64> = .None
+    pub own_hand: Option<str> = .None
+    pub depacketizer: Depacketizer = Depacketizer {}
+    pub caption_flow: CaptionFlow = CaptionFlow {}
+    pub caption_deadline: Option<std.time.Instant> = .None
+    pub recording_flow: CaptionFlow = CaptionFlow {}
+    pub recording_deadline: Option<std.time.Instant> = .None
+    pub recording_plan: RecordingPlan = RecordingPlan {}
+    pub recording_audio_only: bool = false
+    pub recording_status: RecordingStatus = RecordingStatus {}
+    pub bot_pending: bool = false
+    pub admit_notices: AdmitNotices = AdmitNotices {}
+    pub consent_pending: bool = false
+    pub room_watcher: RoomWatcher = RoomWatcher {}
+    pub main_meeting_sent: bool = false
+    pub local_hold: bool = false
+    pub meeting_hold: MeetingHold = MeetingHold {}
+    pub remote_hold: bool = false
+    pub same_peer: Option<SamePeerOffer> = .None
+    pub same_peer_deadline: Option<std.time.Instant> = .None
+    pub same_peer_grace_until: Option<std.time.Instant> = .None
+    pub send_requests: RequestFilter = RequestFilter {}
+    pub send_capabilities: SendCapabilityReporter = SendCapabilityReporter {}
+    pub bitrate_governor: BitrateGovernor = BitrateGovernor {}
+    pub last_bitrate_cap_error: Option<str> = .None
+    pub meeting_chat: Option<str> = .None
+    pub start_camera_pending: bool = false
+    pub share_pending: Option<ShareSource> = .None
+    pub portal_pending: Option<ShareKind> = .None
+    pub glare_resend: Option<GlareResend> = .None
+    pub share_carry: ShareCarry = .Idle
+    pub deferred_changes: Vec<Change> = []
+    pub remote_direct_share: Option<str> = .None
+    pub content_share: Option<ContentShare> = .None
+    pub sent_replacement: Option<Replacement> = .None
+    pub echo_add_pending: bool = false
+}
+
+/// Everything a step of the call loop uses.
+pub bundle CallIo = { MediaEngine, CallRoutes, CallPipe, CallJobs, ChatDirectory, RelayCache, SessionWire, Timeline, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
+
+pub fn CallLoop.signaling_hold(s: CallLoop) -> bool { if s.is_meeting { s.meeting_hold.mixer_held || s.meeting_hold.uncertain } else { s.local_hold } }
+
+pub fn CallLoop.playout_enabled(s: CallLoop) -> bool { !s.audio_disabled && !(s.is_meeting && s.local_hold) }
+
+/// The audio device is shared. Silence only this meeting's tracks,
+/// including the replacement peer while a reconnect is in flight.
+pub fn CallLoop.audio_receivers(s: CallLoop) -> Vec<u64> {
+    let tracks: Vec<u64> = []
+    if s.remote_audio is .Some(track) { tracks.push(track) }
+    if s.next is .Some(next) && next.remote_audio is .Some(track) { tracks.push(track) }
+    tracks
+}
+
+priv fn is_hold_change(change: Change) -> bool { change is .Hold { .. } }
+
+/// Whether the change holds or resumes.
+pub fn Change.is_hold_or_resume(change: Change) -> bool { change is .Hold { .. } | .Resume }
+
+/// A hold is on its way to the other side.
+pub fn CallLoop.hold_asked(s: CallLoop) -> bool {
+    if s.same_peer is .Some(pending) && is_hold_change(pending.change) { return true }
+    if s.glare_resend is .Some(resend) && is_hold_change(resend.change) { return true }
+    false
+}
+
+/// Another negotiation runs or waits for its turn.
+pub fn CallLoop.change_running(s: CallLoop) -> bool { s.same_peer.is_some() || s.glare_resend.is_some() }
+
+pub fn CallLoop.camera_line_mid(s: CallLoop) -> str { (s.direct_video_mid ?? CAMERA_MID).clone() }
+
+pub fn CallLoop.remember_call_leg(mut s: CallLoop, url: Option<str>) {
+    let leg = url ?? ""
+    if !leg.is_empty() && !s.call_legs.contains(leg) { s.call_legs.push(leg.clone()) }
+}
+
+/// Moves the call state on and tells the app when it changed.
+pub fn advance(mut state: CallState, signal: CallSignal) -> bool needs { CallPipe, std.sys.Clock } {
+    let next = state.next(signal, clock_now())
+    if next == state { return false }
+    state = next.clone()
+    tell(.State(next))
+    true
+}
+
+/// Teams answers 404 when the caller already hung up. While we are still connecting
+/// that is a cancelled ring, not a failed call.
+pub fn accept_found_no_call(error: Error) -> bool {
+    let .Signaling(reason) = error else { return false }
+    let text = lower(reason)
+    text.contains("post acceptance") && text.contains("http 404") && text.contains("does not exist")
+}

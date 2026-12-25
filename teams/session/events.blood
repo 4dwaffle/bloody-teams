@@ -1,0 +1,308 @@
+/// The connection to one app tab: commands go in, answers and protocol events come out.
+///
+/// Blood has no detached tasks, so whoever waits for
+/// an answer or an event moves the connection along through `Transport.pump`.
+namespace teams.session
+
+const EVALUATE_TIMEOUT: std.time.Duration = std.time.seconds(30)
+
+@derive(Eq)
+pub struct TabEvent { pub method: str, pub params: std.json.Value }
+
+pub fn TabEvent.binding_payload(event: TabEvent, binding_name: str) -> Option<str> {
+    if event.method != "Runtime.bindingCalled" || text_at(event.params, "name") != .Some(binding_name.clone()) { return .None }
+    text_at(event.params, "payload")
+}
+
+/// One call on its way: `answer` is set once, `guarded` ones are skipped when their caller gave up.
+priv struct Call { guarded: bool, dispatched: bool = false, answer: Option<Result<std.json.Value, Error>> = .None }
+
+/// What both ends of a tab connection share.
+priv struct Tab {
+    commands: Vec<TabCommand> = []
+    calls: Map<u64, Call> = Map.new()
+    events: Vec<TabEvent> = []
+    control_open: bool = true
+    commands_open: bool = true
+    events_open: bool
+    sink_open: bool
+}
+
+pub struct TabCommand {
+    pub method: str
+    pub params: std.json.Value
+    priv tab: u64
+    priv call: u64
+}
+
+/// Call immediately before sending. Skip a write if its caller already timed out.
+pub fn TabCommand.begin_dispatch(command: TabCommand) -> bool needs { State } {
+    let go = false
+    State.with { mut d =>
+        let _ = d.tabs.modify(command.tab, { mut tab =>
+            // Only a write is guarded, so a call that is gone was one.
+            go = tab.calls.modify(command.call, { mut call => call.dispatched = true }) || !command.guarded()
+        })
+    }
+    go
+}
+
+priv fn TabCommand.guarded(command: TabCommand) -> bool { command.call % 2 == 1 }
+
+pub fn TabCommand.respond(move command: TabCommand, move outcome: Result<std.json.Value, Error>) needs { State } {
+    State.with { mut d =>
+        let _ = d.tabs.modify(command.tab, { mut tab =>
+            let _ = tab.calls.modify(command.call, { mut call => if call.answer is .None { call.answer = .Some(outcome.clone()) } })
+        })
+        d.changed = true
+    }
+}
+
+/// Both ends of a tab connection, for a transport that serves the commands itself.
+pub struct TabChannel {
+    pub control: TabControl
+    pub events: Option<TabEvents>
+    pub commands: TabCommands
+    pub event_sink: Option<EventSink>
+}
+
+@derive(Copy, Eq) pub struct TabControl { pub tab: u64 }
+@derive(Copy, Eq) pub struct TabEvents { pub tab: u64 }
+@derive(Copy, Eq) pub struct TabCommands { pub tab: u64 }
+@derive(Copy, Eq) pub struct EventSink { pub tab: u64 }
+
+pub fn TabChannel.new(with_events: bool) -> TabChannel needs { State } {
+    let tab: u64 = 0
+    State.with { mut d =>
+        tab = d.id()
+        d.tabs.insert(tab, Tab { events_open: with_events, sink_open: with_events })
+    }
+    TabChannel {
+        control: TabControl { tab },
+        events: if with_events { .Some(TabEvents { tab }) } else { .None },
+        commands: TabCommands { tab },
+        event_sink: if with_events { .Some(EventSink { tab }) } else { .None },
+    }
+}
+
+/// Changes one tab, and forgets it once every end is closed.
+priv fn on_tab(id: u64, change: |mut Tab| -> ()) needs { State } {
+    State.with { mut d =>
+        let over = false
+        let _ = d.tabs.modify(id, { mut tab =>
+            change(mut tab)
+            over = !tab.control_open && !tab.commands_open && !tab.events_open && !tab.sink_open
+        })
+        if over { let _ = d.tabs.remove(id) }
+        d.changed = true
+    }
+}
+
+/// The next command, if one waits.
+pub fn TabCommands.try_recv(commands: TabCommands) -> Option<TabCommand> needs { State } {
+    let next: Option<TabCommand> = .None
+    State.with { mut d =>
+        let _ = d.tabs.modify(commands.tab, { mut tab => next = tab.commands.try_remove(0) })
+    }
+    next
+}
+
+/// The next command, waiting for one. `.None` once the control is closed and the queue empty, or when
+/// the scope was cancelled.
+pub fn TabCommands.recv(commands: TabCommands) -> Option<TabCommand> needs { State, std.tasks.Tasks } {
+    loop {
+        let seen = State.generation()
+        let next = commands.try_recv()
+        if next is .Some(_) { return next }
+        if commands.is_closed() || teams.net.cancelled() { return .None }
+        State.wait(seen, .None)
+    }
+}
+
+/// How many commands wait.
+pub fn TabCommands.len(commands: TabCommands) -> u64 needs { State } {
+    let count: u64 = 0
+    State.with { mut d => if d.tabs.get_view(commands.tab) is .Some(tab) { count = tab.commands.len() } }
+    count
+}
+
+/// Whether no command can come anymore.
+pub fn TabCommands.is_closed(commands: TabCommands) -> bool needs { State } {
+    let open = false
+    State.with { mut d => open = d.tabs.get_view(commands.tab) is .Some(tab) && tab.control_open }
+    !open
+}
+
+/// The serving end is gone: every call without an answer fails with `reason`.
+pub fn TabCommands.close_with(commands: TabCommands, reason: str) needs { State } {
+    on_tab(commands.tab) { mut tab =>
+        tab.commands_open = false
+        tab.commands = []
+        tab.calls.for_each_mut({ _id, mut call => if call.answer is .None { call.answer = .Some(.Err(.Cdp { reason: reason.clone() })) } })
+    }
+}
+
+pub fn TabCommands.close(commands: TabCommands) needs { State } { commands.close_with("tab connection closed") }
+
+/// False when nobody listens anymore.
+pub fn EventSink.send(sink: EventSink, move event: TabEvent) -> bool needs { State } {
+    let taken = false
+    State.with { mut d =>
+        let _ = d.tabs.modify(sink.tab, { mut tab => if tab.events_open && tab.sink_open { tab.events.push(event.clone()); taken = true } })
+        d.changed = true
+    }
+    taken
+}
+
+pub fn EventSink.is_closed(sink: EventSink) -> bool needs { State } {
+    let open = false
+    State.with { mut d => open = d.tabs.get_view(sink.tab) is .Some(tab) && tab.events_open }
+    !open
+}
+
+/// Ends the stream: `recv` gives what is left, then `.None`.
+pub fn EventSink.close(sink: EventSink) needs { State } { on_tab(sink.tab) { mut tab => tab.sink_open = false } }
+
+/// The next event. `.None` when the stream ended or the scope was cancelled.
+pub fn TabEvents.recv(events: TabEvents) -> Option<TabEvent> needs { Io } {
+    loop { if events.recv_within(60_000)? is .Some(event) { return .Some(event) } }
+}
+
+/// The next event within `wait_ms`: `.Some(.None)` when none came, `.None` at the end of the stream.
+pub fn TabEvents.recv_within(events: TabEvents, wait_ms: u64) -> Option<Option<TabEvent>> needs { Io } {
+    let deadline = std.sys.Clock.now() + wait_ms * 1_000_000
+    loop {
+        let seen = State.generation()
+        let next: Option<TabEvent> = .None
+        let live = false
+        State.with { mut d =>
+            let _ = d.tabs.modify(events.tab, { mut tab => next = tab.events.try_remove(0); live = tab.sink_open && tab.events_open })
+        }
+        if next is .Some(_) { return .Some(next) }
+        if !live || teams.net.cancelled() { return .None }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return .Some(.None) }
+        move_along(events.tab, seen, deadline - now)
+    }
+}
+
+/// Stops listening. With the control closed too, the connection ends.
+pub fn TabEvents.close(events: TabEvents) needs { Io } {
+    on_tab(events.tab) { mut tab => tab.events_open = false; tab.events = [] }
+    let _ = Transport.pump(events.tab, State.generation(), 0)
+}
+
+/// Lets the transport work for the tab, or waits for its own tasks to change something.
+priv fn move_along(tab: u64, seen: u64, left_ns: u64) needs { Transport, State } {
+    if !Transport.pump(tab, seen, left_ns / 1_000_000 + 1) { State.wait(seen, .Some(left_ns)) }
+}
+
+/// The caller needs no more answers. A connection with events lives on until these are closed.
+pub fn TabControl.close(control: TabControl) needs { Io } {
+    on_tab(control.tab) { mut tab => tab.control_open = false }
+    let _ = Transport.pump(control.tab, State.generation(), 0)
+}
+
+pub fn TabControl.call(control: TabControl, method: str, params: std.json.Value) -> std.json.Value needs { Io } fails { Error } {
+    let call = control.enqueue(method, params, false)?
+    let (outcome, _) = control.answer(call, .None)
+    outcome?
+}
+
+/// Odd ids are guarded calls: see `TabCommand.begin_dispatch`.
+fn TabControl.enqueue(control: TabControl, method: str, params: std.json.Value, guarded: bool) -> u64 needs { State } fails { Error } {
+    let queued: Option<u64> = .None
+    State.with { mut d =>
+        let id = d.id() * 2 + if guarded { 1 } else { 0 }
+        let _ = d.tabs.modify(control.tab, { mut tab =>
+            if tab.commands_open {
+                tab.calls.insert(id, Call { guarded })
+                tab.commands.push(TabCommand { method: method.clone(), params: params.clone(), tab: control.tab, call: id })
+                queued = .Some(id)
+            }
+        })
+        d.changed = true
+    }
+    if queued is .Some(id) { return id }
+    fail .Cdp { reason: "tab connection closed" }
+}
+
+/// Waits for an answer, and whether the call had been sent by then. A call given up here never goes
+/// out later when it is a write.
+priv fn TabControl.answer(control: TabControl, call: u64, timeout: Option<std.time.Duration>) -> (Result<std.json.Value, Error>, bool) needs { Io } {
+    let started = std.sys.Clock.now()
+    let limit = if timeout is .Some(d) { d.ns.to_u64() } else { std.u64.MAX }
+    loop {
+        let seen = State.generation()
+        let waited = std.sys.Clock.now() - started
+        let give_up: Option<str> = if waited >= limit { .Some("Runtime.evaluate timed out") } else if teams.net.cancelled() { .Some("cancelled") } else { .None }
+        let found: Option<Call> = .None
+        State.with { mut d =>
+            let gone = true
+            let _ = d.tabs.modify(control.tab, { mut tab =>
+                if tab.calls.get_view(call) is .Some(waiting) {
+                    gone = false
+                    if waiting.answer is .Some(_) || give_up is .Some(_) { found = tab.calls.remove(call) }
+                }
+            })
+            if gone { found = .Some(Call { guarded: false, answer: .Some(.Err(.Cdp { reason: "tab connection closed" })) }) }
+        }
+        if move found is .Some(done) {
+            let Call { answer, dispatched, .. } = move done
+            return (answer ?? .Err(.Cdp { reason: give_up ?? "" }), dispatched)
+        }
+        move_along(control.tab, seen, std.num.min(limit - waited, 60_000_000_000u64))
+    }
+}
+
+pub fn TabControl.enable_events(control: TabControl) needs { Io } fails { Error } {
+    let _ = control.call("Runtime.enable", object([]))?
+    let _ = control.call("Page.enable", object([]))?
+}
+
+pub fn TabControl.add_binding(control: TabControl, name: str) needs { Io } fails { Error } {
+    let _ = control.call("Runtime.addBinding", object([("name", text(name))]))?
+}
+
+pub fn TabControl.evaluate(control: TabControl, expression: str) -> std.json.Value needs { Io } fails { Error } {
+    control.evaluate_within(expression, EVALUATE_TIMEOUT)?
+}
+
+pub fn TabControl.evaluate_within(control: TabControl, expression: str, timeout: std.time.Duration) -> std.json.Value needs { Io } fails { Error } {
+    control.evaluate_request(expression, timeout, false)?
+}
+
+fn TabControl.evaluate_request(control: TabControl, expression: str, timeout: std.time.Duration, has_write: bool) -> std.json.Value needs { Io } fails { Error } {
+    let params = object([("expression", text(expression)), ("awaitPromise", .Bool { value: true }), ("returnByValue", .Bool { value: true })])
+    let call = control.enqueue("Runtime.evaluate", params, has_write)?
+    let (outcome, dispatched) = control.answer(call, .Some(timeout))
+    try { evaluation_result(outcome?)? } catch {
+        error => {
+            // A loading document can refuse storage before the script body runs. That is
+            // not an ambiguous write: the wrappers retry this denial once.
+            if error.is_loading_document_denial() || !has_write || !dispatched { fail error }
+            fail .WriteInterrupted { reason: "$error" }
+        }
+    }
+}
+
+priv fn evaluation_result(result: std.json.Value) -> std.json.Value fails { Error } {
+    if result.get_view("exceptionDetails") is .Some(details) {
+        let said = at(at(details, "exception"), "description")
+        // As `or_else` does: a description that is no text hides the plain text.
+        let shown = if said is .Null { text_at(details, "text") } else { said.as_str() }
+        fail .Cdp { reason: "page script failed: ${shown ?? "unknown"}" }
+    }
+    at(at(result, "result"), "value")
+}
+
+/// Runs `source` in every future document of the tab and once in the current one.
+pub fn TabControl.inject_script(control: TabControl, source: str) -> str needs { Io } fails { Error } {
+    let added = control.call("Page.addScriptToEvaluateOnNewDocument", object([("source", text(source))]))?
+    let _ = control.evaluate(source)?
+    text_at(added, "identifier") ?? ""
+}
+
+pub fn TabControl.remove_injected_script(control: TabControl, identifier: str) needs { Io } fails { Error } {
+    let _ = control.call("Page.removeScriptToEvaluateOnNewDocument", object([("identifier", text(identifier))]))?
+}

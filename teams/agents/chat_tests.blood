@@ -1,0 +1,127 @@
+namespace teams.agents
+
+priv fn json_of_text(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+
+test "openai text and tool calls parse" {
+    assert parse_openai(json_of_text(r#"{"choices":[{"message":{"content":" hello "}}]}"#)?) == .Ok(.Text("hello"))
+    let tools = json_of_text(r#"{"choices":[{"message":{"content":"","tool_calls":[{"id":"c1","function":{"name":"propose_message","arguments":"{\"text\":\"hi\"}"}}]}}]}"#)?
+    assert parse_openai(tools) == .Ok(.Tools {
+        text: ""
+        calls: [ToolCall { id: "c1", name: "propose_message", arguments: r#"{"text":"hi"}"# }]
+    })
+}
+
+test "anthropic text and tool use parse" {
+    assert parse_anthropic(json_of_text(r#"{"content":[{"type":"text","text":"done"}]}"#)?) == .Ok(.Text("done"))
+    let tools = json_of_text(r#"{"content":[{"type":"text","text":"looking"},{"type":"tool_use","id":"t1","name":"list_chats","input":{"limit":1}}]}"#)?
+    assert parse_anthropic(tools) == .Ok(.Tools {
+        text: "looking"
+        calls: [ToolCall { id: "t1", name: "list_chats", arguments: r#"{"limit":1}"# }]
+    })
+}
+
+test "model lists keep ollama names and openai ids" {
+    let ollama: Vec<str> = ["llama3.2:latest", "qwen2.5:7b"]
+    assert model_names(json_of_text(r#"{"models":[{"name":"llama3.2:latest"},{"name":"qwen2.5:7b"}]}"#)?) == ollama
+    let openai: Vec<str> = ["gpt-4o", "gpt-4o-mini"]
+    assert model_names(json_of_text(r#"{"data":[{"id":"gpt-4o"},{"id":"gpt-4o-mini"}]}"#)?) == openai
+    let rows: Vec<str> = []
+    for index in 0..12u64 { rows.push("{\"id\":\"m$index\"}") }
+    assert model_names(json_of_text("{\"data\":${json_list(rows)}}")?).len() == 12
+}
+
+test "ollama models use the native tags path" {
+    assert models_url("http://127.0.0.1:11434/v1") == "http://127.0.0.1:11434/api/tags"
+    assert chat_url("http://127.0.0.1:11434/v1") == "http://127.0.0.1:11434/v1/chat/completions"
+    assert chat_url("http://mac-01.lan:11434") == "http://mac-01.lan:11434/v1/chat/completions"
+}
+
+priv fn openai_profile(base_url: str) -> AgentProfile {
+    AgentProfile {
+        id: "test"
+        name: "Test"
+        backend: .OpenAi { base_url: base_url.clone(), model: "test-model", api_key: "test-key" }
+    }
+}
+
+priv fn request_headers(base_url: str, session_id: Option<str>) -> Vec<teams.net.Header> needs { std.sys.Random } {
+    match build_post_request(openai_profile(base_url), "sys", [ChatMessage.user("hi")], [], session_id) {
+        .Ok(request) => request.headers.clone(),
+        .Err(_) => [],
+    }
+}
+
+test "opencode requests send stable session header and fallback" {
+    provide { std.sys.Host } {
+        for base_url in ["https://opencode.ai/zen/go/v1", "https://opencode.ai/inference/go/v1", "https://api.opencode.ai/v1"] {
+            for _ in 0..2u64 {
+                let headers = request_headers(base_url, .Some("session-123"))
+                assert teams.net.header(headers, OPENCODE_SESSION_HEADER) == .Some("session-123")
+                assert teams.net.header(headers, "authorization") == .Some("Bearer test-key")
+            }
+            let fallback = teams.net.header(request_headers(base_url, .None), OPENCODE_SESSION_HEADER) ?? ""
+            assert !fallback.is_empty()
+            let blank = teams.net.header(request_headers(base_url, .Some("   ")), OPENCODE_SESSION_HEADER) ?? ""
+            assert !blank.trim().is_empty()
+        }
+    }
+}
+
+test "non opencode hosts omit opencode session header" {
+    provide { std.sys.Host } {
+        for base_url in [
+            "https://api.openai.com/v1",
+            "https://evil-opencode.ai/zen/go/v1",
+            "https://opencode.ai.example.com/v1",
+            "https://example.com/opencode.ai/zen/go/v1",
+        ] {
+            let headers = request_headers(base_url, .Some("session-123"))
+            assert !headers.is_empty()
+            assert teams.net.header(headers, OPENCODE_SESSION_HEADER) == .None
+        }
+    }
+}
+
+/// Answers "ok" only to the request the app must send, and shows any other in its error.
+layer StrictHttp(status: u32, move body: str): teams.net.Http {
+    fn send(req: teams.net.Request) -> teams.net.Response fails { teams.net.Error } {
+        let user_agent = teams.net.header(req.headers, "User-Agent") ?? "none"
+        if user_agent != USER_AGENT { fail teams.net.Error.Other("user agent $user_agent") }
+        if teams.net.header(req.headers, OPENCODE_SESSION_HEADER).is_some() { fail teams.net.Error.Other("session header") }
+        teams.net.Response { status, headers: [], body: std.bytes.of_str(body) }
+    }
+}
+
+test "chat requests send bloody teams user agent" {
+    let profile = openai_profile("http://127.0.0.1:9/v1")
+    let body = r#"{"choices":[{"message":{"content":"ok"}}]}"#
+    provide { std.sys.Host, StrictHttp(200, body) } {
+        assert next_turn(profile, "sys", [ChatMessage.user("hi")], [], .Some("session-123")) == .Ok(.Text("ok"))
+        assert complete_text(profile, "sys", "hi") == .Ok("ok")
+    }
+}
+
+test "bodies have the shape each api expects" {
+    let tools: Vec<ToolSpec> = [ToolSpec { name: "t", description: "d", parameters: json_of_text(r#"{"type":"object"}"#)? }]
+    let call = ToolCall { id: "c1", name: "t", arguments: r#"{"a":1}"# }
+    let messages: Vec<ChatMessage> = [ChatMessage.user("hi \"you\""), ChatMessage.assistant("", [move call]), ChatMessage.tool("c1", "done")]
+    assert openai_body("m", "sys", messages, tools) == r#"{"messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi \"you\""},{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"t","arguments":"{\"a\":1}"}}]},{"role":"tool","tool_call_id":"c1","content":"done"}],"stream":false,"tools":[{"type":"function","function":{"name":"t","description":"d","parameters":{"type":"object"}}}],"model":"m"}"#
+    assert anthropic_body("m", "sys", messages, tools) == r#"{"model":"m","max_tokens":4096,"messages":[{"role":"user","content":"hi \"you\""},{"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"t","input":{"a":1}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":"done"}]}],"system":"sys","tools":[{"name":"t","description":"d","input_schema":{"type":"object"}}]}"#
+}
+
+test "failed answers are readable" {
+    let profile = openai_profile("http://127.0.0.1:9/v1")
+    provide { std.sys.Host, StrictHttp(401, r#"{"error":{"message":"bad key"}}"#) } {
+        assert complete_text(profile, "", "hi") == .Err("bad key")
+    }
+    provide { std.sys.Host, StrictHttp(502, "") } {
+        assert complete_text(profile, "", "hi") == .Err("HTTP 502 Bad Gateway with an empty body")
+        assert complete_text(AgentProfile.claude_host(), "", "hi") == .Err("this agent is a command, not a chat API")
+        assert complete_text(AgentProfile.anthropic(), "", "hi") == .Err("the Anthropic key is empty")
+        assert complete_text(AgentProfile.ollama(), "", "hi") == .Err("choose a model first")
+    }
+    provide { StrictHttp(200, r#"{"data":[{"id":"b"},{"id":"A"},{"id":"b"}]}"#) } {
+        let names: Vec<str> = ["A", "b"]
+        assert list_models(profile) == .Ok(names)
+    }
+}

@@ -1,0 +1,112 @@
+/// Keeps the managed browser running and tells what happens to it.
+namespace teams.browser
+
+@derive(Copy, Eq, Show)
+pub enum BrowserEvent { Started, Died, Restarted, LoginRequired, Hung }
+
+@derive(Copy)
+pub struct WatchdogConfig {
+    pub poll_interval: std.time.Duration = std.time.Duration { ns: 500_000_000 }
+    pub initial_backoff: std.time.Duration = std.time.Duration { ns: 500_000_000 }
+    pub max_backoff: std.time.Duration = std.time.Duration { ns: 10_000_000_000 }
+    pub died_wait: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
+    pub probe_interval: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
+    pub probe_failures: u32 = 2
+    pub login_grace: std.time.Duration = std.time.Duration { ns: 4_000_000_000 }
+}
+
+/// The longest wait while someone starts or stops the browser.
+priv const BUSY_POLL_NS: i64 = 250_000_000
+
+priv fn next_backoff(current: std.time.Duration, max: std.time.Duration) -> std.time.Duration {
+    std.time.Duration { ns: std.num.min(current.ns * 2, max.ns) }
+}
+
+/// What the watchdog knows from its last look.
+@derive(Copy)
+priv struct Watch {
+    backoff: std.time.Duration
+    alive: bool = false
+    died: bool = false
+    login_announced: bool = false
+    login_since: Option<u64> = .None
+    probe_failures: u32 = 0
+    last_probe: u64
+}
+
+/// Watches `browser` until the scope it runs in is cancelled or `events` is closed.
+/// The caller forks it.
+pub fn Browser.watch(browser: Browser, config: WatchdogConfig, events: std.sync.Sink<BrowserEvent>) needs { BrowserIo } {
+    browser.set_wanted(true)
+    let watch = Watch { backoff: config.initial_backoff, last_probe: std.sys.Clock.now() }
+    while !teams.net.cancelled() && watch.step(browser, config, events) {}
+}
+
+/// Hands on an event; false when nobody listens anymore.
+priv fn tell(events: std.sync.Sink<BrowserEvent>, event: BrowserEvent) -> bool { events.try_send(event).is_ok() }
+
+/// One look at the browser. False when nobody listens anymore.
+fn Watch.step(mut w: Watch, browser: Browser, config: WatchdogConfig, events: std.sync.Sink<BrowserEvent>) -> bool needs { BrowserIo } {
+    if browser.is_busy() {
+        std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(config.poll_interval.ns, BUSY_POLL_NS) })
+        return true
+    }
+    if browser.is_running() { return w.look_at_running(browser, config, events) }
+    if w.alive {
+        w.alive = false
+        w.login_announced = false
+        w.login_since = .None
+        if browser.is_wanted() {
+            w.died = true
+            if !tell(events, .Died) { return false }
+            std.sys.Clock.sleep(config.died_wait)
+            return true
+        }
+    }
+    if !browser.is_wanted() {
+        std.sys.Clock.sleep(config.poll_interval)
+        return true
+    }
+    if (try browser.ensure_running()).is_err() {
+        std.sys.Clock.sleep(w.backoff)
+        w.backoff = next_backoff(w.backoff, config.max_backoff)
+    }
+    true
+}
+
+fn Watch.look_at_running(mut w: Watch, browser: Browser, config: WatchdogConfig, events: std.sync.Sink<BrowserEvent>) -> bool needs { BrowserIo } {
+    w.backoff = config.initial_backoff
+    if !w.alive {
+        w.alive = true
+        let event: BrowserEvent = if w.died { .Restarted } else { .Started }
+        w.died = false
+        if !tell(events, event) { return false }
+    }
+    if (try browser.status()).ok() is .Some(status) && status.login_state is .Required {
+        let first_seen = w.login_since ?? std.sys.Clock.now()
+        w.login_since = .Some(first_seen)
+        if std.sys.Clock.now() - first_seen >= config.login_grace.ns.to_u64() && !w.login_announced {
+            w.login_announced = true
+            if !tell(events, .LoginRequired) { return false }
+        }
+    } else {
+        w.login_since = .None
+        w.login_announced = false
+    }
+    if std.sys.Clock.now() - w.last_probe >= config.probe_interval.ns.to_u64() {
+        w.probe_failures = if browser.probe_renderer() is .Hung { w.probe_failures + 1 } else { 0 }
+        w.last_probe = std.sys.Clock.now()
+        if w.probe_failures >= config.probe_failures {
+            w.probe_failures = 0
+            if !tell(events, .Hung) { return false }
+            if (try browser.restart_hung()).is_ok() {
+                w.alive = false
+                w.died = true
+                w.login_announced = false
+            }
+            return true
+        }
+    }
+    std.sys.Clock.sleep(config.poll_interval)
+    true
+}

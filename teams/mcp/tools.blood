@@ -1,0 +1,841 @@
+/// The 17 tools agents call. Every read is checked against what the user allowed, every write goes through
+/// the hub, which asks the user unless review is off or a time window runs.
+namespace teams.mcp
+
+priv const REVIEW_NEXT: str = "The user reviews this now. Before you end your turn, call wait_for_event until the result for this proposal_id arrives; revision_requested carries feedback: write it again with that feedback. If you stop earlier, the result comes with your next call as your_outcomes."
+priv const NOT_ALLOWED: str = "conversation not found or not allowed (allow it in bloody-teams Settings > MCP)"
+priv const WRITE_DISABLED: str = "writing is turned off (enable it in bloody-teams Settings > MCP)"
+priv const CALENDAR_DISABLED: str = "calendar access is turned off (enable it in bloody-teams Settings > MCP)"
+priv const TRANSCRIPTS_DISABLED: str = "meeting transcripts are turned off (enable them in bloody-teams Settings > MCP)"
+priv const MIN_FREE_WRITING_MINUTES: u64 = 5
+priv const MAX_FREE_WRITING_MINUTES: u64 = 480
+priv const MAX_FREE_WRITING_REASON: u64 = 200
+priv const DEFAULT_LIST_LIMIT: u64 = 50
+priv const MAX_LIST_LIMIT: u64 = 200
+priv const DEFAULT_READ_LIMIT: u64 = 30
+priv const MAX_READ_LIMIT: u64 = 200
+priv const DEFAULT_SEARCH_LIMIT: u64 = 20
+priv const MAX_SEARCH_LIMIT: u64 = 100
+priv const HOUR_NS: i64 = 3_600_000_000_000
+priv const DAY_NS: i64 = 86_400_000_000_000
+priv const DEFAULT_RECENT_HOURS: i64 = 24
+priv const DEFAULT_IMAGE_EDGE: u64 = 1568
+priv const MIN_IMAGE_EDGE: u64 = 64
+priv const MAX_IMAGE_EDGE: u64 = 4096
+priv const MAX_REFRESHED_CONVERSATIONS: u64 = 10
+priv const REFRESH_TIMEOUT: std.time.Duration = std.time.Duration { ns: 10_000_000_000 }
+priv const REFRESH_MEMORY_NS: u64 = 300_000_000_000
+priv const DEFAULT_WAIT_SECONDS: u64 = 25
+priv const MAX_WAIT_SECONDS: u64 = 50
+priv const PROGRESS_INTERVAL_NS: u64 = 10_000_000_000
+priv const MAX_PROPOSAL_CHARACTERS: u64 = 20_000
+priv const MAX_PENDING_REACTIONS: u64 = 20
+priv const PEOPLE_SCAN_MESSAGES: u64 = 2000
+priv const DEFAULT_MEETING_DAYS: i64 = 7
+priv const MAX_MEETING_DAYS: i64 = 62
+
+/// What one MCP connection remembers.
+struct Connection {
+    /// Every identity it wrote under.
+    writers: Vec<str> = []
+    /// Per conversation, for which newest message it was refreshed and when.
+    refreshed: Map<str, Refreshed> = Map.new<str, Refreshed>()
+}
+
+@derive(Copy)
+struct Refreshed { last_message_at: std.time.Timestamp, at: u64 }
+
+/// Everything the tools may use.
+pub bundle ToolsIo = { HubIo, TeamsSource, std.tasks.Tasks }
+
+/// The tools of `hub` for the server.
+pub layer McpApp.Teams(hub: AgentHub): McpApp needs { ToolsIo } {
+    fn authenticate_session(token: str) -> Option<str> { hub.authenticate_session(token) }
+    fn tools() -> str { tool_list() }
+    fn call_tool(call: ToolCall, progress: str -> bool) -> ToolResult fails { jsonrpc.RpcError } {
+        let tools = TeamsTools { hub, connection_id: call.connection_id.clone(), client_name: call.client_name.clone() }
+        tools.call_with_outcomes(call, progress)?
+    }
+    fn forget_connection(connection_id: str) -> () { Hubs.with { mut d => let _ = d.connections.remove(connection_id) } }
+}
+
+/// The tools as one connection sees them.
+struct TeamsTools { hub: AgentHub, connection_id: str, client_name: Option<str> }
+
+fn TeamsTools.on_connection(t: TeamsTools, change: |mut Connection| -> ()) needs { Hubs } {
+    Hubs.with { mut d =>
+        if !d.connections.contains(t.connection_id) { d.connections.insert(t.connection_id.clone(), Connection {}) }
+        let _ = d.connections.modify(t.connection_id, change)
+    }
+}
+
+/// Appends what became of this agent's earlier writes to any tool result but wait_for_event's.
+fn TeamsTools.call_with_outcomes(t: TeamsTools, call: ToolCall, progress: str -> bool) -> ToolResult needs { ToolsIo } fails { jsonrpc.RpcError } {
+    let args = Args { value: std.json.Value.parse(call.arguments) ?? std.json.Value.Null, session_id: proven_session(call.name, call.caller) }
+    let outcome: Result<Vec<str>, ToolFailure> = try t.run_or_refuse(call.name, args, progress)
+    let content: Vec<str> = []
+    let is_error = false
+    match move outcome {
+        .Ok(blocks) => content = blocks,
+        .Err(failure) => match failure {
+            .Refused(message) => {
+                content = [text_block(message)]
+                is_error = true
+            }
+            .Unknown => fail jsonrpc.RpcError.invalid_params("tool not found"),
+        },
+    }
+    if call.name != "wait_for_event" {
+        let unseen = t.take_readable_outcomes(t.writers())
+        if !unseen.is_empty() {
+            let events = unseen.map { outcome => outcome.to_event().encode() }
+            content.push(text_block("{\"your_outcomes\":[${std.text.join(events, ",")}]}"))
+        }
+    }
+    ToolResult { content: "[${std.text.join(content, ",")}]", is_error }
+}
+
+/// The session a call may act for. A session_id in the arguments is only a claim: a run's own credential decides it,
+/// the global token gets none.
+priv fn proven_session(tool: str, caller: Caller) -> Option<str> {
+    let session = caller.session_id()
+    if session.is_some() { return session }
+    if tool == "schedule_wakeup" { .Some("") } else { .None }
+}
+
+/// No tool of this name.
+@derive(Copy)
+struct UnknownTool {}
+
+/// Why a tool gave no answer.
+priv enum ToolFailure { Refused { message: str }, Unknown }
+
+priv fn text_block(text: str) -> str { "{\"type\":\"text\",\"text\":${std.json.encode(text)}}" }
+
+fn TeamsTools.run_or_refuse(t: TeamsTools, tool: str, args: Args, progress: str -> bool) -> Vec<str> needs { ToolsIo } fails { ToolFailure } {
+    try { t.run(tool, args, progress)? } catch {
+        Refused { message } => fail .Refused(message)
+        UnknownTool {} => fail .Unknown
+    }
+}
+
+/// The content blocks of the answer, as JSON.
+fn TeamsTools.run(t: TeamsTools, tool: str, args: Args, progress: str -> bool) -> Vec<str> needs { ToolsIo } fails { Refused, UnknownTool } {
+    if tool == "get_image" { return t.get_image(args)? }
+    let answer = match tool {
+        "list_chats" => t.list_chats(args)?,
+        "list_channels" => t.list_channels()?,
+        "read_messages" => t.read_messages(args)?,
+        "recent_messages" => t.recent_messages(args)?,
+        "search_messages" => t.search_messages(args)?,
+        "write_message" => t.write_message(args)?,
+        "add_reaction" => t.add_reaction(args)?,
+        "remove_reaction" => t.remove_reaction(args)?,
+        "edit_message" => t.edit_message(args)?,
+        "delete_message" => t.delete_message(args)?,
+        "wait_for_event" => t.wait_for_event(args, progress)?,
+        "schedule_wakeup" => t.schedule_wakeup(args)?,
+        "find_availability" => t.find_availability(args)?,
+        "create_meeting" => t.create_meeting(args)?,
+        "list_meetings" => t.list_meetings(args)?,
+        "get_transcript" => t.get_transcript(args)?,
+        _ => fail UnknownTool {},
+    }
+    [text_block(answer)]
+}
+
+priv fn store_refusal(error: teams.store.Error) -> Refused { Refused { message: error.to_string() } }
+
+priv fn source_refusal(error: SourceError) -> Refused { Refused { message: "$error" } }
+
+priv fn open_store() -> teams.store.Store needs { TeamsSource } fails { Refused } { try { TeamsSource.store()? } catch { error => fail source_refusal(error) } }
+
+priv fn limit_of(args: Args, default: u64, most: u64) -> u64 fails { Refused } { std.num.min(std.num.max(args.opt_number("limit")? ?? default, 1), most) }
+
+priv fn time_or_null(time: Option<std.time.Timestamp>) -> std.json.Value { if time is .Some(at) { json_text(timestamp(at)) } else { .Null } }
+
+/// A row of a list of conversations.
+priv fn list_row(members: Vec<(str, std.json.Value)>) -> str {
+    let row = std.json.object()
+    for (key, value) in members { row.push(key, value) }
+    std.json.ObjectBuilder.finish(move row).encode()
+}
+
+fn TeamsTools.list_chats(t: TeamsTools, args: Args) -> str needs { ToolsIo } fails { Refused } {
+    let limit = limit_of(args, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT)?
+    let _ = t.writer(args.session_id)
+    let policy = t.hub.policy()
+    let store = open_store()?
+    let rows: Vec<str> = []
+    for chat in allowed_chats(store, policy)? {
+        if rows.len() == limit { break }
+        rows.push(list_row([
+            ("id", json_text(chat.id)),
+            ("title", json_text(chat.display_title())),
+            ("kind", json_text(chat.kind)),
+            ("last_message_at", time_or_null(chat.last_message_at)),
+            ("unread", .Bool(chat.unread)),
+            ("free_until", time_or_null(t.free_until(chat.id))),
+        ]))
+    }
+    "{\"chats\":[${std.text.join(rows, ",")}]}"
+}
+
+/// The channels the policy opens, with the name of their team.
+struct OpenChannel { team: str, channel: teams.store.ChannelRecord }
+
+priv fn open_channels(store: teams.store.Store, policy: AgentPolicy) -> Vec<OpenChannel> needs { teams.store.Native } fails { Refused } {
+    let sidebar = try { store.sidebar()? } catch { error => fail store_refusal(error) }
+    let open: Vec<OpenChannel> = []
+    for team in sidebar.teams {
+        for channel in team.channels { if policy.can_read(.Channel, channel.id) { open.push(OpenChannel { team: team.team.name.clone(), channel: channel.clone() }) } }
+    }
+    open
+}
+
+fn TeamsTools.list_channels(t: TeamsTools) -> str needs { ToolsIo } fails { Refused } {
+    let rows: Vec<str> = []
+    let store = open_store()?
+    for open in open_channels(store, t.hub.policy())? {
+        rows.push(list_row([
+            ("id", json_text(open.channel.id)),
+            ("team", json_text(open.team)),
+            ("channel", json_text(open.channel.name)),
+            ("last_message_at", time_or_null(open.channel.last_message_at)),
+            ("unread", .Bool(open.channel.unread)),
+            ("free_until", time_or_null(t.free_until(open.channel.id))),
+        ]))
+    }
+    "{\"channels\":[${std.text.join(rows, ",")}]}"
+}
+
+/// A message as the agents see it. `conversation` comes first in lists over several conversations.
+priv fn message_view(my_user_id: Option<str>, message: teams.store.MessageRecord, kind: ConversationKind, conversation: Option<str>) -> std.json.Value needs { TeamsSource } {
+    let extras = TeamsSource.message_extras(message, my_user_id)
+    let row = std.json.object()
+    if conversation is .Some(title) {
+        row.push("conversation_id", json_text(message.conversation_id))
+        row.push("conversation", json_text(title))
+    }
+    row.push("message_id", json_text(message.message_id))
+    row.push("sender", json_option(message.sender_name))
+    row.push("sender_id", json_option(message.sender_id))
+    row.push("time", json_text(timestamp(message.created_at)))
+    row.push("edited_at", time_or_null(message.edited_at))
+    row.push("text", json_text(extras.text))
+    row.push("subject", json_option(message.subject))
+    row.push("reply_to", json_option(message.reply_to_id))
+    if kind is .Channel { row.push("thread_root_id", json_text(message.reply_to_id.clone() ?? message.message_id.clone())) }
+    if !extras.images.is_empty() { row.push("images", encoded(std.json.encode(extras.images))) }
+    if !extras.reactions.is_empty() { row.push("reactions", encoded(std.json.encode(extras.reactions))) }
+    if !extras.mentions.is_empty() { row.push("mentions", encoded(std.json.encode(extras.mentions))) }
+    if !extras.files.is_empty() { row.push("files", encoded(std.json.encode(extras.files))) }
+    if extras.quote is .Some(quote) { row.push("quote", encoded(std.json.encode(quote))) }
+    if !extras.forwarded.is_empty() { row.push("forwarded", encoded(std.json.encode(extras.forwarded))) }
+    if !extras.cards.is_empty() { row.push("cards", encoded(std.json.encode(extras.cards))) }
+    if !extras.links.is_empty() { row.push("links", encoded(std.json.encode(extras.links))) }
+    std.json.ObjectBuilder.finish(move row)
+}
+
+/// The stored message with this id, deleted or not.
+priv fn stored_message(store: teams.store.Store, conversation_id: str, message_id: str) -> Option<teams.store.MessageRecord> needs { teams.store.Native } fails { Refused } {
+    let ids: Vec<str> = [message_id.clone()]
+    let found = try { store.messages_by_id(conversation_id, ids)? } catch { error => fail store_refusal(error) }
+    found.get_cloned_str(message_id)
+}
+
+fn TeamsTools.read_messages(t: TeamsTools, args: Args) -> str needs { ToolsIo } fails { Refused } {
+    let conversation = args.text("conversation_id")?
+    let given_limit = limit_of(args, DEFAULT_READ_LIMIT, MAX_READ_LIMIT)?
+    let before_id = args.opt_text("before_message_id")?
+    let root_id = args.opt_text("thread_root_id")?
+    ensure_short("conversation_id", conversation)?
+    ensure_short("before_message_id", before_id ?? "")?
+    ensure_short("thread_root_id", root_id ?? "")?
+    let store = open_store()?
+    let kind = t.readable_kind(store, conversation)?
+    let me = TeamsSource.me_id()
+    let before: Option<teams.store.MessageRecord> = .None
+    if before_id is .Some(id) {
+        before = stored_message(store, conversation, id)?
+        if before.is_none() { fail Refused { message: "unknown before_message_id $id" } }
+    }
+    let records = if root_id is .Some(root) { thread_page(store, conversation, kind, root, before, given_limit)? } else {
+        let since: Option<std.time.Timestamp> = if before is .Some(message) { .Some(message.created_at) } else { .None }
+        try { store.messages(conversation, since, given_limit)? } catch { error => fail store_refusal(error) }
+    }
+    let rows: Vec<str> = []
+    for message in records { if !message.deleted { rows.push(message_view(me, message, kind, .None).encode()) } }
+    "{\"conversation_id\":${std.json.encode(conversation)},\"messages\":[${std.text.join(rows, ",")}]}"
+}
+
+/// The newest `limit` messages of a thread older than `before`.
+priv fn thread_page(store: teams.store.Store, conversation: str, kind: ConversationKind, root_id: str, before: Option<teams.store.MessageRecord>, limit: u64) -> Vec<teams.store.MessageRecord> needs { teams.store.Native } fails { Refused } {
+    if !(kind is .Channel) { fail Refused { message: "thread_root_id only works in channels" } }
+    let thread = try { store.thread_messages(conversation, root_id)? } catch { error => fail store_refusal(error) }
+    let .Some(at) = thread.find_index({ message => message.message_id == root_id }) else { fail Refused { message: "unknown thread_root_id $root_id" } }
+    if thread[at].reply_to_id is .Some(parent) { fail Refused { message: "$root_id is a reply, use its thread_root_id $parent" } }
+    let older = if before is .Some(limit_message) { thread.filter { message => is_older(message, limit_message) } } else { thread }
+    let from = if older.len() > limit { older.len() - limit } else { 0 }
+    older[from..].to_vec()
+}
+
+priv fn is_older(message: teams.store.MessageRecord, than: teams.store.MessageRecord) -> bool {
+    message.created_at < than.created_at || (message.created_at == than.created_at && message.message_id < than.message_id)
+}
+
+struct RecentCandidate {
+    conversation_id: str
+    title: str
+    kind: ConversationKind
+    last_message_at: Option<std.time.Timestamp>
+    after: std.time.Timestamp
+}
+
+/// The conversation kinds a call asks for; `None` for all.
+priv fn wanted_kinds(args: Args) -> Option<Vec<str>> fails { Refused } {
+    let given = part(args.value, "kinds")
+    if given.is_null() { return .None }
+    if !given.is_array() { fail bad_argument("kinds: expected a sequence") }
+    let kinds: Vec<str> = []
+    for i in 0..given.len() {
+        let kind = item(given, i).as_str() ?? ""
+        if kind != "chat" && kind != "channel" && kind != "meeting" { fail bad_argument("unknown variant `$kind`, expected one of `chat`, `channel`, `meeting`") }
+        kinds.push(kind)
+    }
+    .Some(kinds)
+}
+
+priv fn is_wanted(kinds: Option<Vec<str>>, kind: str) -> bool { if kinds is .Some(asked) { asked.contains(kind) } else { true } }
+
+fn TeamsTools.recent_messages(t: TeamsTools, args: Args) -> str needs { ToolsIo } fails { Refused } {
+    let since_given = args.opt_time("since")?
+    let limit = limit_of(args, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT)?
+    let unread_only = args.opt_flag("unread_only")? ?? false
+    let kinds = wanted_kinds(args)?
+    let cursor_text = args.opt_text("cursor")?
+    ensure_short("cursor", cursor_text ?? "")?
+    let policy = t.hub.policy()
+    let store = open_store()?
+    let before: Option<RecentCursor> = if cursor_text is .Some(text) { .Some(parse_cursor(text)?) } else { .None }
+    let a_day_ago = std.time.Timestamp { ns: std.sys.Clock.wall().ns - DEFAULT_RECENT_HOURS * HOUR_NS }
+    let since = if before is .Some(cursor) { cursor.since } else { since_given ?? a_day_ago }
+    let me = TeamsSource.me_id()
+
+    let candidates: Vec<RecentCandidate> = []
+    for chat in allowed_chats(store, policy)? {
+        let kind = chat_kind(chat)
+        if !is_wanted(kinds, if kind is .Meeting { "meeting" } else { "chat" }) || (unread_only && !chat.unread) { continue }
+        let after = since
+        if unread_only && chat.last_read_at is .Some(read_at) && read_at > since { after = read_at }
+        candidates.push(RecentCandidate { conversation_id: chat.id.clone(), title: chat.display_title(), kind, last_message_at: chat.last_message_at, after })
+    }
+    if is_wanted(kinds, "channel") {
+        for open in open_channels(store, policy)? {
+            if unread_only && !open.channel.unread { continue }
+            candidates.push(RecentCandidate {
+                conversation_id: open.channel.id.clone()
+                title: "${open.team} / ${open.channel.name}"
+                kind: .Channel
+                last_message_at: open.channel.last_message_at
+                after: since
+            })
+        }
+    }
+    if before.is_none() { t.refresh_stale(store, candidates, since) }
+
+    let scopes = candidates.map { candidate => teams.store.RecentScope { conversation_id: candidate.conversation_id.clone(), after: candidate.after } }
+    let place: Option<(std.time.Timestamp, str, str)> = if before is .Some(cursor) { .Some((cursor.time, cursor.message_id.clone(), cursor.conversation_id.clone())) } else { .None }
+    let records = try { store.recent_messages(scopes, place, limit + 1)? } catch { error => fail store_refusal(error) }
+    let next: std.json.Value = .Null
+    if records.len() > limit {
+        records.truncate(limit)
+        let last = records[limit - 1].clone()
+        next = json_text(RecentCursor { time: last.created_at, message_id: last.message_id, conversation_id: last.conversation_id, since }.encode())
+    }
+    let rows: Vec<str> = []
+    for message in records {
+        let .Some(at) = candidates.find_index({ candidate => candidate.conversation_id == message.conversation_id }) else { continue }
+        rows.push(message_view(me, message, candidates[at].kind, .Some(candidates[at].title.clone())).encode())
+    }
+    "{\"messages\":[${std.text.join(rows, ",")}],\"next_cursor\":${next.encode()}}"
+}
+
+fn TeamsTools.get_image(t: TeamsTools, args: Args) -> Vec<str> needs { ToolsIo } fails { Refused } {
+    let conversation = args.text("conversation_id")?
+    let message_id = args.text("message_id")?
+    let image_id = args.text("image_id")?
+    let edge = args.opt_number("max_edge")? ?? DEFAULT_IMAGE_EDGE
+    ensure_short("conversation_id", conversation)?
+    ensure_short("message_id", message_id)?
+    ensure_short("image_id", image_id)?
+    let store = open_store()?
+    let _ = t.readable_kind(store, conversation)?
+    let .Some(message) = stored_message(store, conversation, message_id)? else { fail Refused { message: "unknown message_id $message_id" } }
+    if message.deleted { fail Refused { message: "unknown message_id $message_id" } }
+    if !TeamsSource.message_extras(message, .None).images.any({ image => image.image_id == image_id }) {
+        fail Refused { message: "unknown image_id $image_id (use an image_id from the images of this message)" }
+    }
+    let max_edge = std.num.min(std.num.max(edge, MIN_IMAGE_EDGE), MAX_IMAGE_EDGE).to_u32()
+    let image = try { TeamsSource.image(message, image_id, max_edge)? } catch { error => fail source_refusal(error) }
+    let description = list_row([
+        ("image_id", json_text(image_id)),
+        ("kind", encoded(std.json.encode(image.kind))),
+        ("width", std.json.Value.from_u64(image.width.to_u64())),
+        ("height", std.json.Value.from_u64(image.height.to_u64())),
+        ("alt", json_option(image.alt)),
+    ])
+    [
+        "{\"type\":\"image\",\"data\":\"${std.enc.base64_str(image.bytes, .Standard)}\",\"mimeType\":${std.json.encode(image.mime_type)}}",
+        text_block(description),
+    ]
+}
+
+fn TeamsTools.search_messages(t: TeamsTools, args: Args) -> str needs { ToolsIo } fails { Refused } {
+    let query = args.text("query")?
+    let limit = limit_of(args, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT)?
+    ensure_short("query", query)?
+    let policy = t.hub.policy()
+    let store = open_store()?
+    let ids: Vec<str> = []
+    let titles: Vec<str> = []
+    for chat in allowed_chats(store, policy)? {
+        ids.push(chat.id.clone())
+        titles.push(chat.display_title())
+    }
+    for open in open_channels(store, policy)? {
+        ids.push(open.channel.id.clone())
+        titles.push("${open.team} / ${open.channel.name}")
+    }
+    let rows: Vec<str> = []
+    let hits = try { store.search_messages_in(query, ids, limit)? } catch { error => fail store_refusal(error) }
+    for hit in hits {
+        let title: std.json.Value = if ids.find_index({ id => id == hit.conversation_id }) is .Some(at) { json_text(titles[at]) } else { .Null }
+        rows.push(list_row([
+            ("conversation_id", json_text(hit.conversation_id)),
+            ("conversation", title),
+            ("message_id", json_text(hit.message_id)),
+            ("sender", json_option(hit.sender_name)),
+            ("time", json_text(timestamp(hit.created_at))),
+            ("snippet", json_text(hit.snippet.replace(teams.store.HIGHLIGHT_START, "").replace(teams.store.HIGHLIGHT_END, ""))),
+        ]))
+    }
+    "{\"hits\":[${std.text.join(rows, ",")}]}"
+}
+
+/// The trimmed text of a message, when it is not empty and not too long.
+priv fn message_text(given: str) -> str fails { Refused } {
+    let text = given.trim()
+    if text.is_empty() || std.text.char_count(text) > MAX_PROPOSAL_CHARACTERS { fail Refused { message: "text must be 1 to $MAX_PROPOSAL_CHARACTERS characters long" } }
+    text
+}
+
+/// What the agent asks for with `ask_free_writing`.
+priv fn asked_window(args: Args) -> Option<FreeWritingAsk> fails { Refused } {
+    let given = part(args.value, "ask_free_writing")
+    if given.is_null() { return .None }
+    if !given.is_object() { fail bad_argument("ask_free_writing: expected a struct") }
+    let ask = Args { value: given, session_id: .None }
+    let minutes = std.num.min(std.num.max(ask.number("minutes")?, MIN_FREE_WRITING_MINUTES), MAX_FREE_WRITING_MINUTES)
+    .Some(FreeWritingAsk { minutes: minutes.to_u32(), reason: first_characters(ask.text("reason")?.trim(), MAX_FREE_WRITING_REASON) })
+}
+
+priv fn first_characters(text: str, count: u64) -> str {
+    let out = ""
+    let taken: u64 = 0
+    for c: u32 in text.chars() {
+        if taken == count { break }
+        out.push_char(std.text.Char(c))
+        taken += 1
+    }
+    out
+}
+
+priv fn mention_params(args: Args) -> Vec<MentionParams> fails { Refused } {
+    let mentions: Vec<MentionParams> = []
+    for entry in args.list("mentions")? { mentions.push(MentionParams { user_id: entry.text("user_id")?, name: entry.text("name")? }) }
+    mentions
+}
+
+priv fn image_params(args: Args) -> Vec<ImageParams> fails { Refused } {
+    let images: Vec<ImageParams> = []
+    for entry in args.list("images")? { images.push(ImageParams { data_base64: entry.text("data_base64")?, mime_type: entry.text("mime_type")? }) }
+    images
+}
+
+/// Who the text mentions: the people the agent names, and everyone whose full name follows an `@`.
+priv fn mentions_in(store: teams.store.Store, conversation: str, text: str, given: Vec<MentionParams>) -> AutoMentions needs { teams.store.Native, TeamsSource } fails { Refused } {
+    let people = people_of(store, conversation)?
+    let explicit = validate_mentions(people, text, given, { markdown, names, ignore_case => TeamsSource.plain_mention_spans(markdown, names, ignore_case) })?
+    let found = auto_mentions(people, text, TeamsSource.rendered_text(text), explicit, { markdown, names, ignore_case => TeamsSource.plain_mention_spans(markdown, names, ignore_case) })
+    if found.mentions.len() > MAX_PROPOSAL_MENTIONS { fail Refused { message: "at most $MAX_PROPOSAL_MENTIONS mentions" } }
+    found
+}
+
+fn TeamsTools.write_message(t: TeamsTools, args: Args) -> str needs { ToolsIo } fails { Refused } {
+    let conversation = args.text("conversation_id")?
+    let given_text = args.text("text")?
+    let reply_to = args.opt_text("reply_to_message_id")?
+    let given_subject = args.opt_text("subject")?
+    let raw_mentions = mention_params(args)?
+    let raw_images = image_params(args)?
+    let ask = asked_window(args)?
+    ensure_short("conversation_id", conversation)?
+    ensure_short("reply_to_message_id", reply_to ?? "")?
+    ensure_short("session_id", args.session_id ?? "")?
+    let store = open_store()?
+    let kind = t.readable_kind(store, conversation)?
+    if !t.hub.policy().can_write(kind, conversation) { fail Refused { message: WRITE_DISABLED } }
+    let subject = post_subject(given_subject, kind, reply_to.is_some())?
+    if reply_to is .Some(message_id) && stored_message(store, conversation, message_id)?.is_none() {
+        fail Refused { message: "reply_to_message_id $message_id is not a message of this conversation" }
+    }
+    let text = message_text(given_text)?
+    if !t.hub.take_permit() { fail Refused { message: "cancelled" } }
+    defer t.hub.give_back_permit()
+    let writer: Option<str> = .Some(t.writer(args.session_id))
+    let direct = !t.hub.needs_review(conversation, writer)
+    let found = mentions_in(store, conversation, text, raw_mentions)?
+    let images = decode_images(raw_images, { bytes => TeamsSource.image_dimensions(bytes) })?
+    let draft = NewProposal {
+        conversation_id: conversation.clone()
+        text
+        reply_to_message_id: reply_to
+        subject
+        mentions: found.mentions.clone()
+        images
+        free_writing_ask: if direct { .None } else { ask }
+        agent: t.agent(args.session_id)
+        writer
+        session_id: args.session_id.clone()
+        direct
+    }
+    let proposal = try { t.hub.add_proposal(draft)? } catch { error => fail store_refusal(error) }
+    let result = std.json.object()
+    result.push("proposal_id", json_text(proposal.id))
+    result.push("state", json_text(write_state(proposal.direct)))
+    if t.free_until(conversation) is .Some(until) { result.push("free_until", json_text(timestamp(until))) }
+    if !found.not_mentioned.is_empty() { result.push("not_mentioned", encoded(std.json.encode(found.not_mentioned))) }
+    if !proposal.direct { result.push("next", json_text(REVIEW_NEXT)) }
+    std.json.ObjectBuilder.finish(move result).encode()
+}
+
+/// Whether the write goes out now or waits for the user.
+priv fn write_state(direct: bool) -> str { if direct { "sending" } else { "pending" } }
+
+fn TeamsTools.add_reaction(t: TeamsTools, args: Args) -> str needs { ToolsIo } fails { Refused } {
+    let given = args.text("emoji")?
+    let target = t.message_target(args, .Some(given.clone()))?
+    let emoji = given.trim()
+    if reacted(target.message, emoji) { fail Refused { message: "already reacted with this emoji" } }
+    if !TeamsSource.reaction_supported(emoji) { fail Refused { message: "emoji is not a reaction Teams supports, use a single common emoji" } }
+    t.propose_action(target, .React(emoji), args.session_id, [])?
+}
+
+fn TeamsTools.remove_reaction(t: TeamsTools, args: Args) -> str needs { ToolsIo } fails { Refused } {
+    let given = args.text("emoji")?
+    let target = t.message_target(args, .Some(given.clone()))?
+    let emoji = given.trim()
+    if !reacted(target.message, emoji) { fail Refused { message: "the user has no such reaction on this message" } }
+    t.propose_action(target, .Unreact(emoji), args.session_id, [])?
+}
+
+fn TeamsTools.edit_message(t: TeamsTools, args: Args) -> str needs { ToolsIo } fails { Refused } {
+    let given = args.text("text")?
+    let raw_mentions = mention_params(args)?
+    let target = t.message_target(args, .None)?
+    ensure_own(target.message)?
+    let text = message_text(given)?
+    let found = mentions_in(target.store, target.message.conversation_id, text, raw_mentions)?
+    t.propose_action(target, .Edit { text, mentions: found.mentions.clone() }, args.session_id, found.not_mentioned)?
+}
+
+fn TeamsTools.delete_message(t: TeamsTools, args: Args) -> str needs { ToolsIo } fails { Refused } {
+    let target = t.message_target(args, .None)?
+    ensure_own(target.message)?
+    t.propose_action(target, .Delete, args.session_id, [])?
+}
+
+fn TeamsTools.wait_for_event(t: TeamsTools, args: Args, progress: str -> bool) -> str needs { ToolsIo } fails { Refused } {
+    let seconds = std.num.min(std.num.max(args.opt_number("timeout_seconds")? ?? DEFAULT_WAIT_SECONDS, 1), MAX_WAIT_SECONDS)
+    let given = args.opt_number("since")?
+    let deadline = std.sys.Clock.now() + seconds * 1_000_000_000
+    let cursor = given ?? t.hub.last_seq()
+    let intervals: u64 = 0
+    let writers = t.writers()
+    loop {
+        let now = std.sys.Clock.now()
+        let remaining = if now >= deadline { 0 } else { deadline - now }
+        let unseen = t.take_readable_outcomes(writers)
+        let interval = if unseen.is_empty() { std.num.min(remaining, PROGRESS_INTERVAL_NS) } else { 0 }
+        let page = t.hub.wait_events_for(.Some(cursor), std.time.Duration { ns: interval.to_i64() }, writers)
+        if !page.events.is_empty() || !unseen.is_empty() || remaining <= PROGRESS_INTERVAL_NS || teams.net.cancelled() {
+            return "{\"events\":[${std.text.join(t.merge_outcomes(page.events, unseen, writers), ",")}],\"next\":${page.next}}"
+        }
+        cursor = page.next
+        intervals += 1
+        // A client that is gone hears nothing; its results wait for its next call.
+        if !progress("\"progress\":$intervals.0,\"message\":\"waiting for events\"") { return "{\"events\":[],\"next\":$cursor}" }
+    }
+}
+
+fn TeamsTools.schedule_wakeup(t: TeamsTools, args: Args) -> str needs { ToolsIo } fails { Refused } {
+    let seconds = args.number("delay_seconds")?
+    let prompt = args.text("prompt")?
+    let reason = args.text("reason")?
+    ensure_short("reason", reason)?
+    ensure_short("prompt", prompt)?
+    // The hub keeps the delay within its bounds.
+    let delay = std.time.seconds(std.num.min(seconds, 1_000_000).to_i64())
+    let wakeup = t.hub.schedule_wakeup(args.session_id ?? "", delay, prompt, reason)?
+    "{\"due_at\":\"${timestamp(wakeup.due_at)}\"}"
+}
+
+fn TeamsTools.find_availability(t: TeamsTools, args: Args) -> str needs { ToolsIo } fails { Refused } {
+    let request = FindAvailabilityParams { attendees: args.texts("attendees")?, start: args.time("start")?, end: args.time("end")? }
+    if !t.hub.policy().can_organize_meetings() { fail Refused { message: MEETINGS_DISABLED } }
+    let emails = availability_request(request)?
+    let people = try { TeamsSource.availability(emails, request.start, request.end)? } catch { error => fail source_refusal(error) }
+    "{\"people\":[${std.text.join(people.map({ person => person.to_json().encode() }), ",")}]}"
+}
+
+fn TeamsTools.create_meeting(t: TeamsTools, args: Args) -> str needs { ToolsIo } fails { Refused } {
+    let request = CreateMeetingParams {
+        subject: args.text("subject")?
+        start: args.time("start")?
+        end: args.time("end")?
+        attendees: args.texts("attendees")?
+        description: args.opt_text("description")?
+        session_id: args.session_id.clone()
+    }
+    if !t.hub.policy().can_organize_meetings() { fail Refused { message: MEETINGS_DISABLED } }
+    ensure_short("session_id", args.session_id ?? "")?
+    let draft = meeting_draft(request, std.sys.Clock.wall())?
+    if t.hub.policy().review {
+        let proposal = t.hub.propose_meeting(draft, t.agent(args.session_id), args.session_id)?
+        return "{\"state\":\"pending\",\"proposal_id\":\"${proposal.id}\"}"
+    }
+    let created = try { TeamsSource.create_meeting(draft)? } catch { error => fail source_refusal(error) }
+    "{\"state\":\"created\",\"join_url\":${json_option(created.join_url).encode()}}"
+}
+
+fn TeamsTools.list_meetings(t: TeamsTools, args: Args) -> str needs { ToolsIo } fails { Refused } {
+    let given_start = args.opt_time("start")?
+    let given_end = args.opt_time("end")?
+    let policy = t.hub.policy()
+    if !policy.enabled || !policy.calendar { fail Refused { message: CALENDAR_DISABLED } }
+    let start = given_start ?? start_of_today()
+    let wanted_end = if given_end is .Some(end) { end.ns } else { start.ns + DEFAULT_MEETING_DAYS * DAY_NS }
+    let end = std.time.Timestamp { ns: std.num.min(wanted_end, start.ns + MAX_MEETING_DAYS * DAY_NS) }
+    if end <= start { fail Refused { message: "end must be after start" } }
+    let meetings = try { TeamsSource.calendar(start, end)? } catch { error => fail source_refusal(error) }
+    "{\"meetings\":[${std.text.join(meetings.map({ meeting => meeting.to_json().encode() }), ",")}]}"
+}
+
+priv fn start_of_today() -> std.time.Timestamp needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    std.time.Timestamp { ns: now - now % DAY_NS }
+}
+
+fn TeamsTools.get_transcript(t: TeamsTools, args: Args) -> str needs { ToolsIo } fails { Refused } {
+    let chat = args.text("meeting_chat_id")?
+    ensure_short("meeting_chat_id", chat)?
+    let policy = t.hub.policy()
+    if !policy.enabled || !policy.transcripts { fail Refused { message: TRANSCRIPTS_DISABLED } }
+    let store = open_store()?
+    let _ = t.readable_kind(store, chat)?
+    let captions = t.hub.live_captions(chat).map { line => line.to_json().encode() }
+    let live = "\"live_captions\":[${std.text.join(captions, ",")}]"
+    let given: Result<Transcript, SourceError> = try TeamsSource.transcript(chat)
+    match given {
+        .Ok(transcript) => {
+            let head = "\"meeting_chat_id\":${std.json.encode(chat)},\"recording_name\":${json_option(transcript.recording_name).encode()}"
+            "{$head,\"created_at\":${json_option(transcript.created_at).encode()},\"turns\":${std.json.encode(transcript.turns)},$live}"
+        }
+        .Err(error) => {
+            if captions.is_empty() { fail source_refusal(error) }
+            "{\"meeting_chat_id\":${std.json.encode(chat)},\"turns\":[],$live}"
+        }
+    }
+}
+
+/// Asks the app to fetch the conversations whose newest message is not stored yet, each at most once in five
+/// minutes, and waits for that up to ten seconds.
+fn TeamsTools.refresh_stale(t: TeamsTools, store: teams.store.Store, candidates: Vec<RecentCandidate>, since: std.time.Timestamp) needs { ToolsIo } {
+    let stale: Vec<StaleConversation> = []
+    for candidate in candidates {
+        let .Some(last_message_at) = candidate.last_message_at else { continue }
+        if last_message_at <= since { continue }
+        let .Some(newest) = (try store.messages(candidate.conversation_id, .None, 1)).ok() else { continue }
+        if newest.is_empty() || last_message_at > newest[0].created_at { stale.push(StaleConversation { last_message_at, id: candidate.conversation_id.clone() }) }
+    }
+    stale.sort_by { a, b => b.last_message_at.ns.cmp(a.last_message_at.ns) }
+    let now = std.sys.Clock.now()
+    let claimed: Vec<StaleConversation> = []
+    t.on_connection { mut c =>
+        for conversation in stale {
+            if claimed.len() == MAX_REFRESHED_CONVERSATIONS { break }
+            let current = c.refreshed.get_view(conversation.id) is .Some(known) && known.last_message_at == conversation.last_message_at && now - known.at < REFRESH_MEMORY_NS
+            if current { continue }
+            c.refreshed.insert(conversation.id.clone(), Refreshed { last_message_at: conversation.last_message_at, at: now })
+            claimed.push(conversation.clone())
+        }
+    }
+    if claimed.is_empty() { return }
+    try { with_timeout(REFRESH_TIMEOUT) { t.refresh_all(claimed) } } catch { std.tasks.Timeout {} => std.Log.debug("mcp: refreshing recent conversations took too long") }
+}
+
+struct StaleConversation { last_message_at: std.time.Timestamp, id: str }
+
+fn TeamsTools.refresh_all(t: TeamsTools, claimed: Vec<StaleConversation>) needs { ToolsIo } {
+    scope {
+        let running = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..claimed.len() { running.push_linear(fork { t.refresh_one(claimed[i]) }) }
+        for task in move running { std.tasks.Task.join_ok(move task) }
+    }
+}
+
+fn TeamsTools.refresh_one(t: TeamsTools, conversation: StaleConversation) needs { ToolsIo } {
+    // A conversation that cannot be fetched now is shown as it is stored.
+    let _ = (try TeamsSource.refresh_recent([conversation.id.clone()])).ok()
+    let at = std.sys.Clock.now()
+    t.on_connection { mut c => c.refreshed.insert(conversation.id.clone(), Refreshed { last_message_at: conversation.last_message_at, at }) }
+}
+
+/// The agent name shown on cards: of the session the app started, else from the client's MCP handshake.
+fn TeamsTools.agent(t: TeamsTools, session_id: Option<str>) -> Option<str> needs { Hubs, std.Log } {
+    if session_id is .Some(id) && t.hub.app_session_agent(id) is .Some(agent) { return .Some(agent.clone()) }
+    let .Some(client) = t.client_name else { return .None }
+    let agent = agent_from_client_name(client)
+    if agent.is_none() { std.Log.info("mcp: client \"$client\" has no known agent name") }
+    agent
+}
+
+struct MessageTarget { store: teams.store.Store, message: teams.store.MessageRecord }
+
+/// Checks shared by every change to an existing message: the conversation is writable and the message is there.
+fn TeamsTools.message_target(t: TeamsTools, args: Args, emoji: Option<str>) -> MessageTarget needs { ToolsIo } fails { Refused } {
+    let conversation = args.text("conversation_id")?
+    let message_id = args.text("message_id")?
+    ensure_short("conversation_id", conversation)?
+    ensure_short("message_id", message_id)?
+    ensure_short("session_id", args.session_id ?? "")?
+    ensure_short("emoji", emoji ?? "")?
+    let store = open_store()?
+    let kind = t.readable_kind(store, conversation)?
+    if !t.hub.policy().can_write(kind, conversation) { fail Refused { message: WRITE_DISABLED } }
+    let missing = Refused { message: "message_id $message_id is not a message of this conversation" }
+    let .Some(message) = stored_message(store, conversation, message_id)? else { fail missing }
+    if message.deleted { fail missing }
+    let pending = t.hub.pending_reactions(conversation)
+    if pending.len() >= MAX_PENDING_REACTIONS && !pending.any({ change => change.message_id == message_id }) {
+        fail Refused { message: "$MAX_PENDING_REACTIONS reactions and changes are already waiting in this conversation, wait for the user" }
+    }
+    MessageTarget { store, message }
+}
+
+priv fn ensure_own(message: teams.store.MessageRecord) needs { TeamsSource } fails { Refused } {
+    let me = TeamsSource.me_id()
+    if me.is_none() || message.sender_id != me { fail Refused { message: "only the user's own messages can be changed" } }
+}
+
+priv fn reacted(message: teams.store.MessageRecord, emoji: str) -> bool needs { TeamsSource } {
+    let wanted = base_emoji(emoji)
+    TeamsSource.message_extras(message, TeamsSource.me_id()).reactions.any { reaction => reaction.mine && reaction.emoji == wanted }
+}
+
+fn TeamsTools.propose_action(t: TeamsTools, target: MessageTarget, action: MessageAction, session_id: Option<str>, not_mentioned: Vec<str>) -> str needs { ToolsIo } fails { Refused } {
+    let conversation = target.message.conversation_id.clone()
+    let writer: Option<str> = .Some(t.writer(session_id))
+    let direct = !t.hub.needs_review(conversation, writer)
+    let proposal = t.hub.add_reaction_proposal(NewReactionProposal {
+        conversation_id: conversation
+        message_id: target.message.message_id.clone()
+        action: action.clone()
+        agent: t.agent(session_id)
+        writer
+        session_id: session_id.clone()
+        direct
+    })?
+    let result = std.json.object()
+    result.push("proposal_id", json_text(proposal.id))
+    result.push("state", json_text(write_state(proposal.direct)))
+    if !proposal.direct { result.push("next", json_text(REVIEW_NEXT)) }
+    if !not_mentioned.is_empty() { result.push("not_mentioned", encoded(std.json.encode(not_mentioned))) }
+    std.json.ObjectBuilder.finish(move result).encode()
+}
+
+/// The identity this call writes under, remembered for the connection.
+fn TeamsTools.writer(t: TeamsTools, session_id: Option<str>) -> str needs { Hubs } {
+    let writer = t.hub.writer_identity(session_id, t.connection_id)
+    t.on_connection { mut c => if !c.writers.contains(writer) { c.writers.push(writer.clone()) } }
+    writer
+}
+
+/// Every identity this connection wrote under, its own connection included.
+fn TeamsTools.writers(t: TeamsTools) -> Vec<str> needs { Hubs } {
+    let writers: Vec<str> = []
+    t.on_connection { mut c => writers = c.writers.clone() }
+    let own = "connection:${t.connection_id}"
+    if !writers.contains(own) { writers.push(own) }
+    writers
+}
+
+/// Unseen outcomes first, without the ones the events already carry; resolved events count as seen.
+fn TeamsTools.merge_outcomes(t: TeamsTools, events: Vec<Event>, unseen: Vec<UnseenOutcome>, writers: Vec<str>) -> Vec<str> needs { HubIo } {
+    let resolved: Vec<str> = []
+    for event in events { if event.kind.proposal_id() is .Some(id) { resolved.push(id.clone()) } }
+    t.hub.forget_outcomes(resolved, writers)
+    let rows: Vec<str> = []
+    for outcome in unseen { if !resolved.contains(outcome.proposal_id) { rows.push(outcome.to_event().encode()) } }
+    for event in events { rows.push(event.to_json().encode()) }
+    rows
+}
+
+fn TeamsTools.free_until(t: TeamsTools, conversation_id: str) -> Option<std.time.Timestamp> needs { Hubs, std.sys.Clock } { t.hub.free_until_for(conversation_id, t.writers()) }
+
+/// Results only for conversations the user still allows by their actual kind.
+fn TeamsTools.take_readable_outcomes(t: TeamsTools, writers: Vec<str>) -> Vec<UnseenOutcome> needs { ToolsIo } {
+    let .Some(store) = (try open_store()).ok() else { return [] }
+    let policy = t.hub.policy()
+    t.hub.take_readable_outcomes(writers, { conversation_id => can_read_by_kind(store, policy, conversation_id) })
+}
+
+priv fn can_read_by_kind(store: teams.store.Store, policy: AgentPolicy, conversation_id: str) -> bool needs { teams.store.Native } {
+    let kind = (try conversation_kind(store, conversation_id)).ok() ?? Option<ConversationKind>.None
+    kind is .Some(known) && policy.can_read(known, conversation_id)
+}
+
+/// The kind of a conversation the user allowed. One that is not allowed looks like one that does not exist.
+fn TeamsTools.readable_kind(t: TeamsTools, store: teams.store.Store, conversation_id: str) -> ConversationKind needs { ToolsIo } fails { Refused } {
+    let policy = t.hub.policy()
+    if conversation_kind(store, conversation_id)? is .Some(kind) && policy.can_read(kind, conversation_id) { return kind }
+    fail Refused { message: NOT_ALLOWED }
+}
+
+priv fn conversation_kind(store: teams.store.Store, conversation_id: str) -> Option<ConversationKind> needs { teams.store.Native } fails { Refused } {
+    try {
+        if store.chat(conversation_id)? is .Some(chat) { return .Some(chat_kind(chat)) }
+        if store.channel(conversation_id)? is .Some(_) { .Some(ConversationKind.Channel) } else { .None }
+    } catch { error => fail store_refusal(error) }
+}
+
+priv fn chat_kind(chat: teams.store.ChatRecord) -> ConversationKind { if std.text.eq_ignore_ascii_case(chat.kind, "meeting") { .Meeting } else { .Chat } }
+
+priv fn allowed_chats(store: teams.store.Store, policy: AgentPolicy) -> Vec<teams.store.ChatRecord> needs { teams.store.Native } fails { Refused } {
+    let chats = try { store.recent_chats(std.i64.MAX.to_u64())? } catch { error => fail store_refusal(error) }
+    chats.filter { chat => policy.can_read(chat_kind(chat), chat.id) }
+}
+
+/// The members of a chat, or everyone who wrote in the conversation when they are not known.
+priv fn people_of(store: teams.store.Store, conversation_id: str) -> People needs { teams.store.Native } fails { Refused } {
+    let entries: Vec<Person> = []
+    try {
+        if store.chat(conversation_id)? is .Some(chat) {
+            for member in chat.members { if member.user_id is .Some(id) { entries.push(Person { user_id: id.clone(), name: member.display_name.clone() }) } }
+        }
+        if !entries.is_empty() { return People { from_members: true, entries } }
+        for (id, name) in store.conversation_people(conversation_id, PEOPLE_SCAN_MESSAGES)? { entries.push(Person { user_id: id.clone(), name: name.clone() }) }
+    } catch { error => fail store_refusal(error) }
+    People { from_members: false, entries: entries.clone() }
+}

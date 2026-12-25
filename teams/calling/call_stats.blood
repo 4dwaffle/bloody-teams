@@ -1,0 +1,212 @@
+namespace teams.calling
+
+@derive(Copy, Eq, Show)
+pub struct SourceEnergy { pub energy: f64 = 0.0, pub duration: f64 = 0.0 }
+
+@derive(Eq, Show)
+pub struct StreamEnergy { pub id: str, pub energy: SourceEnergy }
+
+/// What one reading of a peer's stats says, summed for the call report.
+@derive(Eq, Show)
+pub struct StatsSnapshot {
+    pub inbound_packets: u64 = 0
+    pub inbound_bytes: u64 = 0
+    pub outbound_packets: u64 = 0
+    pub outbound_bytes: u64 = 0
+    pub source_levels: Vec<str> = []
+    pub video_senders: Vec<str> = []
+    pub audio_level: f64 = 0.0
+    pub local_level: f64 = 0.0
+    /// `totalAudioEnergy` and `totalSamplesDuration` of each inbound audio stream, by its stats id.
+    pub inbound_energy: Vec<StreamEnergy> = []
+    /// The same of each local audio source.
+    pub local_energy: Vec<StreamEnergy> = []
+    pub echo_return_loss_enhancement: f64 = 0.0
+    pub video: VideoReport = VideoReport {}
+    pub camera_target_bitrate: u64 = 0
+    pub share_inbound_packets: u64 = 0
+    pub share_outbound_packets: u64 = 0
+    pub share_receive: Option<InboundRtpStats> = .None
+    pub dtls_state: str = ""
+    pub tls_version: str = ""
+    pub dtls_cipher: str = ""
+    pub srtp_cipher: str = ""
+    pub selected_pair: Option<str> = .None
+    pub health: HealthCounters = HealthCounters {}
+    pub transport: TransportDetails = TransportDetails {}
+    /// Packets per inbound audio stream, one entry per SSRC (the values stay out of the report).
+    pub inbound_audio_streams: Vec<u64> = []
+    /// All packets the transport received (RTP, RTCP, DTLS), before any stream demux.
+    pub transport_packets_received: u64 = 0
+    pub audio: AudioCounters = AudioCounters {}
+    pub collected: bool = false
+}
+
+/// Tells "nothing arrives" from "packets arrive but no audio stream takes them".
+pub fn StatsSnapshot.audio_receive_summary(snapshot: StatsSnapshot) -> str {
+    let counts = std.text.join(["$count" for count in snapshot.inbound_audio_streams], ", ")
+    " audio streams=${snapshot.inbound_audio_streams.len()} [$counts] transport in packets=${snapshot.transport_packets_received}"
+}
+
+/// The level of one audio stream or source over the interval between two report
+/// samples.
+///
+/// `audioLevel` is the level of the last few milliseconds: in a speech pause it is 0
+/// even when the microphone works. `totalAudioEnergy` adds up `audioLevel²` times
+/// the duration of every captured frame, so the root of the energy gained divided by
+/// the duration gained is the RMS level of the whole interval (WebRTC stats spec,
+/// RTCAudioSourceStats). On the same 0..1 scale as `audioLevel`.
+priv fn interval_rms(old: SourceEnergy, new: SourceEnergy) -> Option<f64> {
+    let energy = new.energy - old.energy
+    let duration = new.duration - old.duration
+    // Written so NaN fails the test too: every comparison with NaN is false.
+    if !(duration > 0.0 && std.f64.is_finite(duration) && energy >= 0.0 && std.f64.is_finite(energy)) { return .None }
+    let level = std.f64.sqrt(energy / duration)
+    .Some(if level > 1.0 { 1.0 } else { level })
+}
+
+/// The send or receive level over the interval between two report samples: the
+/// interval level of each local audio source or inbound audio stream, the loudest
+/// one counts, as `local_level` and `audio_level` of the snapshot take the loudest
+/// too. Summing them would let a silent one of the same duration lower the level of
+/// the one that carries speech to about 0.71 of it (the root of one half).
+@derive(Eq, Show)
+pub struct StreamLevels { priv streams: Vec<StreamEnergy> = [] }
+
+/// The loudest RMS level since the last call, or `snapshot` when no stream has
+/// a usable interval (first reading, stats missing, counters restarted).
+pub fn StreamLevels.level(mut levels: StreamLevels, now: Vec<StreamEnergy>, snapshot: f64) -> f64 {
+    let loudest: Option<f64> = .None
+    for stream in now {
+        if levels.streams.find_index({ old => old.id == stream.id }) is .Some(at) {
+            if interval_rms(levels.streams[at].energy, stream.energy) is .Some(level) { loudest = .Some(larger(level, loudest ?? 0.0)) }
+        }
+    }
+    levels.streams = now.clone()
+    loudest ?? snapshot
+}
+
+/// The share stream in the call report; the mean QP tells its picture quality.
+pub fn share_receive_summary(share: InboundRtpStats) -> str {
+    let qp: u64 = if share.frames_decoded == 0 { 0 } else { share.qp_sum / share.frames_decoded.to_u64() }
+    let fps = (share.frames_per_second + 0.5).to_u64()
+    " share in decoded=${share.frames_decoded} keyframes=${share.key_frames_decoded} ${share.frame_width}x${share.frame_height} fps=$fps qp=$qp bytes=${share.bytes_received} pli=${share.pli_count} fir=${share.fir_count} freezes=${share.freeze_count}"
+}
+
+pub fn collect_stats(peer: u64, share_mids: Vec<str>) -> StatsSnapshot needs { MediaEngine } {
+    let asked = try MediaEngine.stats(peer)
+    let .Ok(stats) = asked else { return StatsSnapshot {} }
+    snapshot_of(stats, share_mids)
+}
+
+pub fn snapshot_of(stats: Vec<RtcStats>, share_mids: Vec<str>) -> StatsSnapshot {
+    let snapshot = StatsSnapshot { collected: true }
+    let (health, transport) = health_from_stats(stats)
+    snapshot.health = health
+    snapshot.transport = transport
+    let selected_pair = ""
+    for entry in stats {
+        match entry {
+            .InboundRtp(inbound) => if inbound.kind == .Audio { add_inbound_audio(mut snapshot, inbound, stats) } else { add_inbound_video(mut snapshot, inbound, share_mids) },
+            .OutboundRtp(outbound) => if outbound.kind == .Audio { add_outbound_audio(mut snapshot, outbound, stats) } else { add_outbound_video(mut snapshot, outbound, share_mids) },
+            .AudioSource { id, track_identifier, audio_level, total_audio_energy, total_samples_duration, echo_return_loss_enhancement } => {
+                snapshot.local_level = larger(snapshot.local_level, audio_level)
+                snapshot.local_energy.push(StreamEnergy { id: id.clone(), energy: SourceEnergy { energy: total_audio_energy, duration: total_samples_duration } })
+                snapshot.source_levels.push("$track_identifier=${three_places(audio_level)}")
+                snapshot.echo_return_loss_enhancement = echo_return_loss_enhancement
+            },
+            .RemoteInboundRtp { kind, round_trip_time, round_trip_time_measurements, .. } => {
+                if kind == .Video {
+                    snapshot.video.remote_reports += round_trip_time_measurements
+                    snapshot.video.remote_round_trip_ms = larger(snapshot.video.remote_round_trip_ms, round_trip_time * 1000.0)
+                }
+            },
+            .Transport(found) => {
+                snapshot.transport_packets_received += found.packets_received
+                snapshot.dtls_state = found.dtls_state.clone()
+                snapshot.tls_version = found.tls_version.clone()
+                snapshot.dtls_cipher = found.dtls_cipher.clone()
+                snapshot.srtp_cipher = found.srtp_cipher.clone()
+                if !found.selected_candidate_pair_id.is_empty() { selected_pair = found.selected_candidate_pair_id.clone() }
+            },
+            _ => (),
+        }
+    }
+    for entry in stats {
+        if entry is .CandidatePair { id, local_candidate_id, remote_candidate_id, .. } {
+            if !selected_pair.is_empty() && id == selected_pair {
+                snapshot.selected_pair = .Some("local ${candidate_text(stats, local_candidate_id)} <-> remote ${candidate_text(stats, remote_candidate_id)}")
+            }
+        }
+    }
+    snapshot
+}
+
+/// A level with three decimals.
+priv fn three_places(value: f64) -> str {
+    let thousandths = (value * 1000.0 + 0.5).to_u64()
+    let digits = "${1000 + thousandths % 1000}"
+    "${thousandths / 1000}.${digits[1..4]}"
+}
+
+priv fn add_inbound_audio(mut snapshot: StatsSnapshot, inbound: InboundRtpStats, stats: Vec<RtcStats>) {
+    snapshot.inbound_packets += inbound.packets_received
+    snapshot.inbound_audio_streams.push(inbound.packets_received)
+    snapshot.inbound_bytes += inbound.bytes_received
+    snapshot.audio.in_bytes += inbound.bytes_received
+    if inbound.packets_lost > 0 { snapshot.audio.in_lost += inbound.packets_lost.to_u64() }
+    snapshot.audio.in_samples += inbound.total_samples_received
+    snapshot.audio.in_concealed_samples += grown(inbound.concealed_samples, inbound.silent_concealed_samples)
+    snapshot.audio.in_fec_packets += inbound.fec_packets_received
+    if snapshot.audio.in_codec.is_empty() { snapshot.audio.in_codec = codec_text(stats, inbound.codec_id) }
+    snapshot.audio_level = larger(snapshot.audio_level, inbound.audio_level)
+    snapshot.inbound_energy.push(StreamEnergy { id: inbound.id.clone(), energy: SourceEnergy { energy: inbound.total_audio_energy, duration: inbound.total_samples_duration } })
+}
+
+priv fn add_outbound_audio(mut snapshot: StatsSnapshot, outbound: OutboundRtpStats, stats: Vec<RtcStats>) {
+    snapshot.outbound_packets += outbound.packets_sent
+    snapshot.outbound_bytes += outbound.bytes_sent
+    snapshot.audio.out_bytes += outbound.bytes_sent
+    if snapshot.audio.out_codec.is_empty() { snapshot.audio.out_codec = codec_text(stats, outbound.codec_id) }
+}
+
+priv fn add_inbound_video(mut snapshot: StatsSnapshot, inbound: InboundRtpStats, share_mids: Vec<str>) {
+    snapshot.video.inbound_packets += inbound.packets_received
+    if share_mids.contains(inbound.mid) {
+        snapshot.share_inbound_packets += inbound.packets_received
+        snapshot.share_receive = .Some(inbound.clone())
+    }
+    snapshot.video.inbound_frames_decoded += inbound.frames_decoded.to_u64()
+    snapshot.video.inbound_width = std.num.max(snapshot.video.inbound_width, inbound.frame_width)
+    snapshot.video.inbound_height = std.num.max(snapshot.video.inbound_height, inbound.frame_height)
+}
+
+priv fn add_outbound_video(mut snapshot: StatsSnapshot, outbound: OutboundRtpStats, share_mids: Vec<str>) {
+    snapshot.video.outbound_packets += outbound.packets_sent
+    if share_mids.contains(outbound.mid) { snapshot.share_outbound_packets += outbound.packets_sent }
+    else if outbound.active { snapshot.camera_target_bitrate = std.num.max(snapshot.camera_target_bitrate, outbound.target_bitrate.to_u64()) }
+    snapshot.video.outbound_frames_encoded += outbound.frames_encoded.to_u64()
+    let target = (outbound.target_bitrate / 1000.0 + 0.5).to_u64()
+    snapshot.video_senders.push("mid ${outbound.mid} packets=${outbound.packets_sent} key=${outbound.key_frames_encoded} pli=${outbound.pli_count} fir=${outbound.fir_count} nack=${outbound.nack_count} target=${target}kbps limit=${bare(outbound.quality_limitation_reason)} active=${outbound.active}")
+    snapshot.video.outbound_width = std.num.max(snapshot.video.outbound_width, outbound.frame_width)
+    snapshot.video.outbound_height = std.num.max(snapshot.video.outbound_height, outbound.frame_height)
+}
+
+/// Kind and protocol of a candidate, never its address.
+priv fn candidate_text(stats: Vec<RtcStats>, candidate_id: str) -> str {
+    for entry in stats {
+        if entry is .Candidate { id, kind, protocol, relay_protocol } {
+            if id == candidate_id { return if relay_protocol.is_empty() { "$kind/$protocol" } else { "$kind/$protocol via $relay_protocol" } }
+        }
+    }
+    "?"
+}
+
+priv fn codec_text(stats: Vec<RtcStats>, codec_id: str) -> str {
+    for entry in stats {
+        if entry is .Codec { id, mime_type, payload_type, sdp_fmtp_line } {
+            if !codec_id.is_empty() && id == codec_id { return "$mime_type $payload_type $sdp_fmtp_line".trim_end() }
+        }
+    }
+    ""
+}

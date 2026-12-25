@@ -1,0 +1,292 @@
+/// Recap of a meeting: its recordings, the transcript, who was there, and the files. `RecapState` holds what is
+/// loaded; the app loads what it asks for.
+namespace teams.conversation
+
+priv const URGENT_EXPIRY_DAYS: i64 = 7
+priv const RECORDING_EXTENSION: str = "mp4"
+
+@derive(Eq)
+pub enum Load<T> { Loading, Failed { reason: str }, Ready { value: T } }
+
+pub fn shows_recording(details: Load<teams.chatsvc.RecordingDetails>) -> bool { !(details is .Ready { value } && value.transcript_only) }
+
+pub fn expiry_label(days: i64, e: teams.ui_kit.Strings) -> str {
+    if days == 0 { teams.ui_kit.own(e.tr("base.recap.expires_today")) }
+    else if days == 1 { teams.ui_kit.own(e.tr("base.recap.expires_in_one_day")) }
+    else { e.tr_with("base.recap.expires_in_days", [("days", "${days}")]) }
+}
+
+pub fn expiry_is_urgent(days: i64) -> bool { days < URGENT_EXPIRY_DAYS }
+
+priv fn two(n: u64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+/// `1:02:03`, or `30:32` below an hour.
+pub fn recap_clock(seconds: u64) -> str {
+    let hours = seconds / 3600
+    let minutes = seconds % 3600 / 60
+    if hours > 0 { "${hours}:${two(minutes)}:${two(seconds % 60)}" } else { "${minutes}:${two(seconds % 60)}" }
+}
+
+pub fn span_label(seconds: u64, e: teams.ui_kit.Strings) -> str {
+    let hours = seconds / 3600
+    let minutes = seconds % 3600 / 60
+    if hours == 0 && minutes == 0 { teams.ui_kit.own(e.tr("base.recap.span_under_minute")) }
+    else if hours == 0 { e.tr_with("base.recap.span_minutes", [("minutes", "${minutes}")]) }
+    else if minutes == 0 { e.tr_with("base.recap.span_hours", [("hours", "${hours}")]) }
+    else { e.tr_with("base.recap.span_hours_minutes", [("hours", "${hours}"), ("minutes", "${minutes}")]) }
+}
+
+pub fn occurrence_label(o: teams.chatsvc.Occurrence, today: std.time.Date, zone: teams.base.format.Zone) -> str needs { teams.base.Locale, std.sys.Clock } {
+    let .Some(started) = o.started_at else { return o.recording_name.clone() ?? "" }
+    let local = zone.at(started)
+    "${teams.base.format.day_label(local.date, today)}, ${teams.base.format.clock_label(local.time)}"
+}
+
+pub fn time_label(time: Option<std.time.Timestamp>, zone: teams.base.format.Zone) -> str needs { teams.base.Locale, std.sys.Clock } {
+    match time { .Some(t) => teams.base.format.clock_label(zone.at(t).time), .None => "-" }
+}
+
+/// The turns whose text or speaker holds `query`.
+pub fn matching_turns(turns: Vec<teams.chatsvc.TranscriptTurn>, query: str) -> Vec<u64> {
+    let needle = std.text.lower("${query.trim()}")
+    [ix for ix in 0..turns.len() if needle.is_empty() || std.text.lower(turns[ix].text).contains(needle) || std.text.lower(turns[ix].speaker).contains(needle)]
+}
+
+/// Where `query` stands in `text`, ignoring case, in bytes.
+pub fn query_ranges(text: str, query: str) -> Vec<teams.chatsvc.TextRange> {
+    let needle = std.text.lower("${query.trim()}")
+    let out: Vec<teams.chatsvc.TextRange> = []
+    if needle.is_empty() { return out }
+    let at: u64 = 0
+    while at < text.len() {
+        if matched_len(text, at, needle) is .Some(n) {
+            out.push(teams.chatsvc.TextRange { start: at, end: at + n })
+            at = at + n
+        } else { at = at + std.text.scalar_len(text.byte(at)) }
+    }
+    out
+}
+
+/// How many bytes of `text` from `from` on are `lowered_needle` in some case.
+priv fn matched_len(text: str, from: u64, lowered_needle: str) -> Option<u64> {
+    let lowered = ""
+    let at = from
+    while at < text.len() {
+        let next = at + std.text.scalar_len(text.byte(at))
+        lowered.push(std.text.lower("${text[at..next]}"))
+        at = next
+        if lowered == lowered_needle { return .Some(at - from) }
+        if !lowered_needle.starts_with(lowered) { return .None }
+    }
+    .None
+}
+
+pub fn save_name(o: teams.chatsvc.Occurrence, extension: str) -> str needs { teams.base.Locale } {
+    let stem = match o.recording_name {
+        .Some(name) => {
+            let dot = name.rfind(".") catch { _ => name.len() }
+            "${name[0..dot]}"
+        }
+        .None => teams.base.ui_locale.tr("base.recap.default_file_name")
+    }
+    "${stem}.${extension}"
+}
+
+@derive(Copy, Eq)
+pub enum RecapDownload { Recording, Vtt, Docx }
+
+/// Who was there, ready to show.
+@derive(Eq)
+priv struct AttendanceRow { name: str, joined: str, left: str, seconds: u64 }
+
+/// A row of the tab's list. Its number is its key.
+@derive(Copy, Eq)
+priv enum RecapRow { Picker, Recording, TranscriptHead, Search, Turn { ix: u64 }, TranscriptNote, AttendanceHead, Attendee { ix: u64 }, FilesHead, File { ix: u64 }, End }
+
+pub struct RecapState {
+    pub occurrences: Vec<teams.chatsvc.Occurrence> = []
+    priv labels: Vec<str> = []
+    pub selected: u64 = 0
+    priv details: Load<teams.chatsvc.RecordingDetails> = .Loading
+    priv transcript: Load<Vec<teams.chatsvc.TranscriptTurn>> = .Loading
+    priv attendance: Load<teams.chatsvc.Attendance> = .Loading
+    priv people: Vec<AttendanceRow> = []
+    priv query: str = ""
+    priv matches: Vec<u64> = []
+    priv downloads: Vec<(RecapDownload, teams.base.downloads.DownloadState)> = []
+    /// Counts what was asked for; an answer to something earlier is dropped.
+    priv generation: u64 = 0
+    /// The user organized the meeting, so the recording may be deleted.
+    pub me: Option<str> = .None
+    /// The files of the chat, as places in `SharedState.items`.
+    priv files: Vec<(u64, SharedItem)> = []
+    priv rows: Vec<RecapRow> = []
+    priv list: teams.ui_kit.widgets.List
+    priv confirm_delete: bool = false
+}
+
+@derive(Eq)
+pub enum RecapMsg {
+    List { msg: teams.ui_kit.widgets.ListMsg }
+    Occurrence { ix: u64 }
+    Play
+    Download { what: RecapDownload }
+    AskDelete
+    Delete
+    KeepRecording
+    Retry
+    Query { text: str }
+    OpenFile { ix: u64 }
+    JumpToPost { ix: u64 }
+}
+
+@derive(Eq)
+pub enum RecapAction {
+    None
+    /// Load details, transcript and attendance of an occurrence. The answers go to `RecapState.loaded` and
+    /// `RecapState.attended`.
+    Load { generation: u64, occurrence: teams.chatsvc.Occurrence }
+    OpenUrl { url: str }
+    /// Ask where to save, with `name` as the suggestion.
+    Save { what: RecapDownload, name: str, occurrence: teams.chatsvc.Occurrence }
+    Delete { occurrence: teams.chatsvc.Occurrence }
+    /// The place of the item in `SharedState.items`.
+    OpenItem { ix: u64 }
+    JumpToPost { ix: u64 }
+}
+
+pub fn RecapState.new() -> RecapState { RecapState { list: teams.ui_kit.widgets.List.new(44.0, false) } }
+
+/// Takes over the recordings of the chat, the newest first.
+pub fn RecapState.set_occurrences(mut s: RecapState, move all: Vec<teams.chatsvc.Occurrence>, now_ms: i64, zone: teams.base.format.Zone) needs { teams.base.Locale, std.sys.Clock } {
+    let today = today_at(now_ms, zone)
+    s.labels = [occurrence_label(o, today, zone) for o in all]
+    s.occurrences = move all
+    s.selected = 0
+    s.place()
+}
+
+pub fn RecapState.set_files(mut s: RecapState, items: Vec<SharedItem>) {
+    s.files.clear()
+    for ix in 0..items.len() { if items[ix].content is .File { .. } { s.files.push((ix, items[ix].clone())) } }
+    s.place()
+}
+
+/// Shows occurrence `ix` and asks for what belongs to it.
+pub fn RecapState.select(mut s: RecapState, ix: u64) -> RecapAction {
+    if ix >= s.occurrences.len() { return .None }
+    s.selected = ix
+    s.details = .Loading
+    s.transcript = .Loading
+    s.attendance = .Loading
+    s.people.clear()
+    s.downloads.clear()
+    s.generation = s.generation + 1
+    s.place()
+    .Load { generation: s.generation, occurrence: s.occurrences[ix].clone() }
+}
+
+/// What the tab needs when it opens: nothing when an occurrence is loaded already.
+pub fn RecapState.open(mut s: RecapState) -> RecapAction { if s.details is .Loading { s.select(s.selected) } else { .None } }
+
+pub fn RecapState.loaded(mut s: RecapState, generation: u64, move details: Load<teams.chatsvc.RecordingDetails>, move transcript: Load<Vec<teams.chatsvc.TranscriptTurn>>) {
+    if generation != s.generation { return }
+    s.details = move details
+    s.transcript = move transcript
+    s.place()
+}
+
+pub fn RecapState.attended(mut s: RecapState, generation: u64, move attendance: Load<teams.chatsvc.Attendance>, zone: teams.base.format.Zone) needs { teams.base.Locale, std.sys.Clock } {
+    if generation != s.generation { return }
+    s.people.clear()
+    if attendance is .Ready { value } && value is .Report(records) {
+        for r in records { s.people.push(AttendanceRow { name: r.name.clone(), joined: time_label(r.joined_at, zone), left: time_label(r.left_at, zone), seconds: r.duration_seconds }) }
+    }
+    s.attendance = move attendance
+    s.place()
+}
+
+pub fn RecapState.set_download(mut s: RecapState, what: RecapDownload, move state: teams.base.downloads.DownloadState) {
+    s.downloads.retain({ d => d.0 != what })
+    s.downloads.push((what, move state))
+}
+
+fn RecapState.download(s: RecapState, what: RecapDownload) -> Option<teams.base.downloads.DownloadState> {
+    for d in s.downloads { if d.0 == what { return .Some(d.1.clone()) } }
+    .None
+}
+
+/// The recording is gone. True when none is left.
+pub fn RecapState.deleted(mut s: RecapState, message_id: str) -> bool {
+    let at = s.occurrences.find_index({ o => o.message_id == message_id })
+    if at is .Some(gone) {
+        s.labels = [s.labels[ix].clone() for ix in 0..s.labels.len() if ix != gone]
+        s.occurrences = [s.occurrences[ix].clone() for ix in 0..s.occurrences.len() if ix != gone]
+    }
+    s.selected = 0
+    s.place()
+    s.occurrences.is_empty()
+}
+
+pub fn RecapState.can_delete(s: RecapState) -> bool {
+    s.selected < s.occurrences.len() && s.me is .Some(me) && s.occurrences[s.selected].organizer_id is .Some(organizer) && organizer == me
+}
+
+priv fn RecapState.place(mut s: RecapState) {
+    let rows: Vec<RecapRow> = []
+    if !s.occurrences.is_empty() {
+        rows.push(.Picker)
+        if shows_recording(s.details) { rows.push(.Recording) }
+        rows.push(.TranscriptHead)
+        s.matches.clear()
+        if s.transcript is .Ready { value } && !value.is_empty() {
+            s.matches = matching_turns(value, s.query)
+            rows.push(.Search)
+            for ix in s.matches { rows.push(.Turn { ix }) }
+        }
+        if s.matches.is_empty() { rows.push(.TranscriptNote) }
+        rows.push(.AttendanceHead)
+        for ix in 0..s.people.len() { rows.push(.Attendee { ix }) }
+    }
+    if !s.files.is_empty() {
+        rows.push(.FilesHead)
+        for ix in 0..s.files.len() { rows.push(.File { ix }) }
+    }
+    if !rows.is_empty() { rows.push(.End) }
+    s.list.set_rows([match r {
+        .Picker => 1u64, .Recording => 2, .TranscriptHead => 3, .Search => 4, .TranscriptNote => 5, .AttendanceHead => 6, .FilesHead => 7, .End => 8
+        .Attendee { ix } => 1_000 + ix
+        .File { ix } => 100_000 + ix
+        .Turn { ix } => 1_000_000 + ix
+    } for r in rows])
+    s.rows = move rows
+}
+
+pub fn RecapState.on(mut s: RecapState, move msg: RecapMsg) -> RecapAction needs { teams.base.Locale } {
+    let one: Option<teams.chatsvc.Occurrence> = s.occurrences.get_cloned(s.selected)
+    match move msg {
+        .List { msg } => s.list.on(move msg)
+        .Occurrence { ix } => return s.select(ix)
+        .Retry => return s.select(s.selected)
+        .Play => if one is .Some(o) { return .OpenUrl { url: o.recording_url.clone() } }
+        .Download { what } => {
+            let .Some(o) = one else { return .None }
+            if s.download(what) is .Some(.Saving { .. }) { return .None }
+            let extension = match what { .Recording => RECORDING_EXTENSION, .Vtt => "vtt", .Docx => "docx" }
+            return .Save { what, name: save_name(o, extension), occurrence: o.clone() }
+        }
+        .AskDelete => { s.confirm_delete = s.can_delete() }
+        .KeepRecording => { s.confirm_delete = false }
+        .Delete => {
+            s.confirm_delete = false
+            if one is .Some(o) { return .Delete { occurrence: o.clone() } }
+        }
+        .Query { text } => {
+            s.query = move text
+            s.place()
+        }
+        .OpenFile { ix } => if ix < s.files.len() { return .OpenItem { ix: s.files[ix].0 } }
+        .JumpToPost { ix } => if ix < s.files.len() { return .JumpToPost { ix: s.files[ix].0 } }
+    }
+    .None
+}

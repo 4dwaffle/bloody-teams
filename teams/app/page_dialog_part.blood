@@ -1,0 +1,145 @@
+/// The dialogs of cards that show a page of their app. The page runs in a web view; what it asks for comes
+/// here, and what the user enters goes to the app of the card through the app state.
+namespace teams.app
+
+/// The windows of such pages. A service, because only a program that signs in through web views has them.
+pub shareable service PageWindows {
+    /// `.None` without web views.
+    fn open(spec: teams.webview.DialogSpec) -> Option<teams.webview.DialogHandle>
+    fn available() -> bool
+    fn post(window: teams.webview.DialogHandle, json: str) -> ()
+    fn resize(window: teams.webview.DialogHandle, width: Option<u32>, height: Option<u32>) -> ()
+    fn close(window: teams.webview.DialogHandle) -> ()
+    fn next_event(window: teams.webview.DialogHandle) -> Option<teams.webview.DialogEvent>
+}
+
+pub layer PageWindows.Nothing: PageWindows {
+    fn open(spec: teams.webview.DialogSpec) -> Option<teams.webview.DialogHandle> { .None }
+    fn available() -> bool { false }
+    fn post(window: teams.webview.DialogHandle, json: str) -> () {}
+    fn resize(window: teams.webview.DialogHandle, width: Option<u32>, height: Option<u32>) -> () {}
+    fn close(window: teams.webview.DialogHandle) -> () {}
+    fn next_event(window: teams.webview.DialogHandle) -> Option<teams.webview.DialogEvent> { .None }
+}
+
+/// The windows of `teams.webview`, when the program has web views.
+pub layer PageWindowsOf(web_views: bool): PageWindows needs { teams.webview.Ui, teams.session.State } {
+    fn open(spec: teams.webview.DialogSpec) -> Option<teams.webview.DialogHandle> { if web_views { .Some(teams.webview.open_dialog(spec)) } else { .None } }
+    fn available() -> bool { web_views }
+    fn post(window: teams.webview.DialogHandle, json: str) -> () { window.post(json) }
+    fn resize(window: teams.webview.DialogHandle, width: Option<u32>, height: Option<u32>) -> () { window.resize(width, height) }
+    fn close(window: teams.webview.DialogHandle) -> () { window.close() }
+    fn next_event(window: teams.webview.DialogHandle) -> Option<teams.webview.DialogEvent> { window.next_event() }
+}
+
+/// An open page, or one that waits for who the user is.
+struct PageDialog {
+    n: u64
+    state: teams.state.StateId
+    dialog: teams.state.UrlDialog
+    window: Option<teams.webview.DialogHandle> = .None
+    context: Option<teams.base.task_dialog.HostContext> = .None
+    /// The page sent its result and waits for what the app says.
+    submitted: bool = false
+}
+
+/// A page gets no more windows than a user can use.
+priv const MAX_PAGES: u64 = 4
+
+/// Opens the page once the app knows who the user is. Without web views the browser shows the page the app names for that.
+fn State.open_page_dialog(mut s: State, state: teams.state.StateId, dialog: teams.state.UrlDialog, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PageWindows, teams.base.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    // The page signs in as the user and may change something on its own, so a run that only reads shows none.
+    if s.app_of(state).mode.read_only { teams.base.diagnostics.record("task dialog: not opened, this run only reads"); return }
+    if !PageWindows.available() { fx.run(Job.OpenUrl { url: dialog.fallback_url.clone() }); return }
+    if s.pages.len() >= MAX_PAGES { return }
+    s.last_page += 1
+    s.pages.push(PageDialog { n: s.last_page, state, dialog: dialog.clone() })
+    fx.run(Job.WhoAmI { n: s.last_page, engine: s.app_of(state).engine })
+}
+
+/// On a worker. An identity nobody knows is empty.
+fn who_am_i(engine: Option<teams.state.EngineId>) -> teams.core.DialogIdentity needs { teams.state.Engines } {
+    let nobody = teams.core.DialogIdentity { user_id: "", display_name: "", tenant_id: "" }
+    let .Some(id) = engine else { return nobody }
+    let answer = try teams.state.Engines.call(id, .DialogIdentity)
+    if answer is .Ok(found) && found is .Identity { identity } { identity.clone() } else { nobody }
+}
+
+fn State.page_ready(mut s: State, n: u64, identity: teams.core.DialogIdentity) needs { PageWindows, teams.base.Native, std.sys.Random } {
+    let .Some(ix) = s.pages.find_index({ one => one.n == n }) else { return }
+    let dialog = s.pages[ix].dialog.clone()
+    let shade = s.look.palette()
+    let session_id = std.enc.hex_str((try std.sys.Random.bytes(16)).ok() ?? [])
+    s.pages[ix].context = .Some(teams.base.task_dialog.HostContext {
+        user_id: identity.user_id.clone(), user_display_name: identity.display_name.clone(), tenant_id: identity.tenant_id.clone()
+        conversation_id: dialog.scope.conversation_id.clone(), app_id: dialog.app_id.clone(), session_id: as_uuid(session_id), dark: s.look.schemes.shade().is_dark()
+        web_application_resource: dialog.web_application_resource.clone()
+    })
+    let background = shade.background_hex()
+    let page_html = teams.base.task_dialog.HostPage { task_url: dialog.url.clone(), background, token_acquirer_script: teams.session.token_acquirer_script() }.html()
+    let window = PageWindows.open(teams.webview.DialogSpec {
+        mode: .Hosted, title: teams.base.plain_line(dialog.title), width: dialog.width, height: dialog.height, background, owner: if s.main_window == 0 { .None } else { .Some(s.main_window) }
+        page_url: teams.base.task_dialog.host_page_url(), page_html
+    })
+    if window.is_none() { let _ = s.pages.try_remove(ix); return }
+    s.pages[ix].window = window
+}
+
+/// 32 digits in the groups of a UUID.
+priv fn as_uuid(hex: str) -> str { if hex.len() == 32 { "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}" } else { hex.clone() } }
+
+/// What the pages said since the last look. The loop asks after each turn.
+pub fn State.page_events(s: State) -> Vec<(u64, teams.webview.DialogEvent)> needs { PageWindows } {
+    let out: Vec<(u64, teams.webview.DialogEvent)> = []
+    for one in s.pages {
+        let .Some(window) = one.window else { continue }
+        loop {
+            let .Some(event) = PageWindows.next_event(window) else { break }
+            let last = event is .Closed
+            out.push((one.n, event.clone()))
+            if last { break }
+        }
+    }
+    out
+}
+
+pub fn State.has_pages(s: State) -> bool { !s.pages.is_empty() }
+
+fn State.on_page(mut s: State, n: u64, event: teams.webview.DialogEvent, mut home: AtHome, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PageWindows } {
+    let .Some(ix) = s.pages.find_index({ one => one.n == n }) else { return }
+    let .Message { text } = event else { let _ = s.pages.try_remove(ix); return }
+    let (.Some(window), .Some(context)) = (s.pages[ix].window, s.pages[ix].context.clone()) else { return }
+    let handled = teams.base.task_dialog.handle(text, context)
+    for directive in handled.directives { PageWindows.post(window, directive.encode()) }
+    match handled.effect {
+        .None => ()
+        .Some(.Resize { width, height }) => PageWindows.resize(window, width, height)
+        .Some(.OpenLink { link }) => fx.run(Job.OpenUrl { url: link.clone() })
+        // One result at a time: the answer does not say which one it is for.
+        .Some(.Submit { value }) => if !s.pages.any({ one => one.submitted && one.state == s.pages[ix].state }) {
+            s.pages[ix].submitted = true
+            home = .SubmitPage { state: s.pages[ix].state, dialog: s.pages[ix].dialog.clone(), value: value.clone() }
+        }
+    }
+}
+
+/// The app of the card answered the result of a page.
+fn State.page_next(mut s: State, state: teams.state.StateId, next: teams.state.UrlDialogNext) needs { PageWindows } {
+    let .Some(ix) = s.pages.find_index({ one => one.submitted && one.state == state }) else { return }
+    s.pages[ix].submitted = false
+    let .Some(window) = s.pages[ix].window else { return }
+    match next {
+        .Close => PageWindows.close(window)
+        // `AppState` has checked the address against the domains of the app.
+        .Navigate { url, width, height } => {
+            PageWindows.resize(window, .Some(width), .Some(height))
+            PageWindows.post(window, load_command(url))
+        }
+    }
+}
+
+/// Tells the page around the task to show another one.
+fn load_command(url: str) -> str { "{\"kind\":\"load\",\"url\":${std.json.Value.Str { value: url.clone() }.encode()}}" }
+
+/// The organization is gone, and its pages with it.
+fn State.close_pages_of(s: State, state: teams.state.StateId) needs { PageWindows } { for one in s.pages { if one.state == state && one.window is .Some(window) { PageWindows.close(window) } } }

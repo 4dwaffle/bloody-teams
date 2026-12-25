@@ -1,0 +1,109 @@
+namespace teams.calling
+
+// Requests outside a call leg: who we are, the Echo bot chat, the whiteboard, the options page and the live
+// state of a meeting.
+
+/// The parts of `teams.chatsvc` these requests use.
+pub shareable service ChatDirectory {
+    /// The URL at the host of the user's cloud and region.
+    fn rewrite_url(url: str) -> str
+    fn thread_url(chat_region: str, thread_id: str) -> str
+    /// The id of the new chat.
+    fn create_one_to_one(chat_region: str, members: Vec<str>) -> str fails { Error }
+}
+
+/// A request whose answer has to be a success.
+pub fn session_send(request: SessionRequest, scope: SessionScope) -> ApiResponse needs { SessionWire } fails { Error } {
+    let answered = try SessionWire.batch(.Main, request, scope, .None)
+    match answered {
+        .Ok(response) => {
+            // The query names chats and people, so it stays out of the text.
+            if !response.is_success() { fail .Wire(wire_error(teams.session.Error.api(response.status, before(request.url, "?"), response.body))) }
+            ApiResponse { status: response.status, body: response.body.clone() }
+        },
+        .Err(error) => fail .Wire(error.clone()),
+    }
+}
+
+priv fn get_request(url: str) -> SessionRequest { SessionRequest { method: .Get, url: url.clone() } }
+
+priv fn page_scope() -> SessionScope { SessionScope { resource: SPACES, scope: "user_impersonation" } }
+
+const GRAPH: str = "https://graph.microsoft.com"
+
+pub fn fetch_self() -> SelfIdentity needs { SessionWire } fails { Error } {
+    let url = "$GRAPH/v1.0/me?$$select=id,displayName"
+    let response = session_send(get_request(url), SessionScope { resource: GRAPH, scope: "User.ReadBasic.All" })?
+    let .Some(object_id) = json_owned(response.body, "id") else { fail .Signaling("graph /me without id") }
+    SelfIdentity { object_id, display_name: json_text(response.body, "displayName") }
+}
+
+/// The 1:1 chat with the Echo bot; Teams sends it as `groupChat` when adding the bot.
+pub fn find_echo_bot_thread(self_object_id: str) -> Option<str> needs { SessionWire, ChatDirectory } fails { Error } {
+    let bot_id = after_prefix(ECHO_BOT_MRI, "28:") ?? ""
+    for thread_id in ["19:${self_object_id}_$bot_id@unq.gbl.spaces", "19:${bot_id}_$self_object_id@unq.gbl.spaces"] {
+        let url = ChatDirectory.rewrite_url(ChatDirectory.thread_url(CHATSVC_REGION, thread_id))
+        let answered = try SessionWire.batch(.Main, get_request(url), ic3_scope(), .None)
+        match answered {
+            .Ok(response) => {
+                if response.is_success() { return .Some(thread_id.clone()) }
+            },
+            .Err(error) => fail .Wire(error.clone()),
+        }
+    }
+    .None
+}
+
+/// Finds the Echo bot 1:1 chat or creates it so `add_echo_bot` can send `groupChat`.
+pub fn ensure_echo_bot_thread(self_object_id: str) -> str needs { SessionWire, ChatDirectory } fails { Error } {
+    if find_echo_bot_thread(self_object_id)? is .Some(thread_id) { return thread_id }
+    let created = try ChatDirectory.create_one_to_one(CHATSVC_REGION, ["8:orgid:$self_object_id", ECHO_BOT_MRI])
+    match created {
+        .Ok(thread_id) => thread_id.clone(),
+        .Err(error) => {
+            // Create may succeed without a parseable id; the unique roster is still findable.
+            if find_echo_bot_thread(self_object_id)? is .Some(thread_id) { return thread_id }
+            fail .Signaling("echo bot chat create failed: ${error.text()}")
+        },
+    }
+}
+
+pub fn fetch_board(target: MeetingTarget, meeting_title: str) -> str needs { SessionWire, ChatDirectory } fails { Error } {
+    let response = session_send(get_request(ChatDirectory.rewrite_url(board_url(target, meeting_title))), page_scope())?
+    if json_owned(response.body, "url") is .Some(url) { return url }
+    if json_owned(response.body, "shareUrl") is .Some(url) { return url }
+    fail .Signaling("whiteboard answer without a url")
+}
+
+priv fn with_options_headers(move request: SessionRequest) -> SessionRequest needs { std.sys.Random } {
+    request.headers.push(teams.net.Header { name: "X-Ms-Migration", value: "True" })
+    request.headers.push(teams.net.Header { name: "x-ms-client-caller", value: "meeting-options-dialog" })
+    request.headers.push(teams.net.Header { name: "X-MS-Request-Id", value: new_uuid() })
+    request
+}
+
+pub fn fetch_meeting_options(target: MeetingTarget) -> MeetingOptions needs { SessionWire, ChatDirectory, std.sys.Random } fails { Error } {
+    let request = with_options_headers(get_request(ChatDirectory.rewrite_url(read_url(target))))
+    let response = session_send(request, page_scope())?
+    match MeetingOptions.from_response(response.body) {
+        .Some(options) => options.clone(),
+        .None => fail .Signaling("meeting options answer without the expected options"),
+    }
+}
+
+pub fn write_meeting_option(target: MeetingTarget, change: OptionWrite) needs { SessionWire, ChatDirectory, std.sys.Random } fails { Error } {
+    let request = with_options_headers(SessionRequest { method: .Post, url: ChatDirectory.rewrite_url(write_url(target)), body: .Some(change.body()) })
+    request.headers.push(teams.net.Header { name: "x-ms-test-user", value: "False" })
+    let response = session_send(request, page_scope())?
+    if write_failed(response.body) { fail .Signaling("the service refused ${change.name}") }
+}
+
+pub fn save_meeting_options(target: MeetingTarget, writes: Vec<OptionWrite>) -> MeetingOptions needs { SessionWire, ChatDirectory, std.sys.Random } fails { Error } {
+    for change in writes { write_meeting_option(target, change)? }
+    fetch_meeting_options(target)?
+}
+
+pub fn fetch_live_meeting(thread_id: str) -> Option<LiveMeeting> needs { SessionWire, ChatDirectory, std.sys.Clock } fails { Error } {
+    let response = session_send(get_request(ChatDirectory.rewrite_url(ChatDirectory.thread_url(CHATSVC_REGION, thread_id))), ic3_scope())?
+    live_meeting(thread_id, thread_properties(response.body), std.time.wall_ns() / 1_000_000_000)
+}

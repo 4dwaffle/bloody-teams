@@ -1,0 +1,535 @@
+namespace teams.calling
+
+// What Teams tells a running call: `on_callback`.
+
+/// What the server says stops the call before it is up, for a call that waits for somebody to answer.
+priv fn end_setup(mut s: CallLoop, body: std.json.Value) -> DriveStep needs { CallPipe, std.sys.Clock } {
+    let end = embedded_end(body)
+    let kind: EndKind = match end {
+        .Some(found) => setup_end_kind(found),
+        .None => .Unavailable,
+    }
+    s.report.end = end
+    advance(mut s.state, .RemoteEnd(kind))
+    .Stop
+}
+
+pub fn acknowledge_answer(s: CallLoop, signaling: Signaling, answer: MediaAnswer) needs { SignalIo } {
+    if answer.links.get_cloned("mediaAcknowledgement") is .Some(url) { let _ = try signaling.post_empty("POST mediaAcknowledgement", url) }
+}
+
+pub fn on_acceptance(mut s: CallLoop, signaling: Signaling, acceptance: Acceptance) needs { CallIo } fails { Error } {
+    if !acceptance.from_mixer {
+        if acceptance.accepted_by is .Some(accepted_by) {
+            let known = direct_roster([(s.own_mri.clone(), s.participant.display_name.clone()), (accepted_by.mri.clone(), accepted_by.display_name.clone())])
+            if s.roster.apply(known) { tell(.Roster(s.roster.entries())) }
+        }
+        if s.callee_gate.callee_joined() { advance(mut s.state, .MediaConnected) }
+    }
+    let action = s.negotiator.on_acceptance(acceptance.from_mixer, s.layout == .OneToOne)
+    if action == .Escalate {
+        escalate(mut s, signaling, acceptance.links)
+        return
+    }
+    if action != .ApplyAnswer && action != .ApplyAnswerThenEscalate { return }
+    let .Some(media) = s.offered.clone() else { return }
+    Timeline.dump_sdp("3-teams-answer.sdp", acceptance.sdp)
+    if (try to_browser_answer(acceptance.sdp, media.signaled, media.browser_offer)) is .Ok(answer) { Timeline.dump_sdp("4-browser-answer.sdp", answer) }
+    let applied = try apply_answer(s.current.peer, acceptance.sdp, media.signaled, media.browser_offer)
+    if applied is .Err(error) {
+        Timeline.record("answer rejected", error.text())
+        fail error.clone()
+    }
+    s.remote_set = true
+    s.media_links.extend(acceptance.links.clone())
+    if s.layout == .Conference { negotiate_video_lines(mut s, acceptance.sdp, media.signaled.lines, acceptance.from_mixer) }
+    if acceptance.links.get_cloned("replacement") is .Some(link) {
+        let precise = if s.sent_replacement is .Some(sent) { sent.participant_id.is_some() } else { false }
+        if !precise {
+            s.sent_replacement = .Some(Replacement.of_call(link))
+            tell(.ReplacementLink(Replacement.of_call(link)))
+        }
+    }
+    if !s.callee_gate.is_waiting() { s.outgoing_deadline = .None }
+    let directions = [bare(line.current_direction ?? .Inactive) for line in MediaEngine.lines(s.current.peer)]
+    Timeline.record("setRemoteDescription", "answer applied, directions ${std.text.join(directions, ",")}")
+    if acceptance.in_lobby() {
+        s.lobby = true
+        tell(.Lobby(true))
+    }
+    s.keep_alive_link = acceptance.links.get_cloned("callLeg")
+    s.remember_call_leg(s.keep_alive_link.clone())
+    s.keep_alive_seconds = acceptance.keep_alive_seconds
+    s.keep_alive_at = .Some(after(clock_now(), keep_alive_period(s.keep_alive_seconds)))
+    if action == .ApplyAnswerThenEscalate { escalate(mut s, signaling, acceptance.links) }
+    if s.is_echo { s.echo_add_pending = true }
+    CallJobs.start(.EndpointMetadata { remote: s.remote.clone(), echo: s.is_echo, thread_id: s.echo_thread.clone(), links: s.links.clone() })
+}
+
+/// Whether the callback answers our offer that waits: on the same peer or on the next one.
+priv fn answers_pending(s: CallLoop, path: str) -> bool {
+    if s.same_peer is .Some(pending) && answers_offer(path, pending.reply_tags) { return true }
+    if s.next is .Some(pending) && answers_offer(path, pending.reply_tags) { return true }
+    false
+}
+
+/// Whether the callback answers an offer that glare already rolled back.
+priv fn answers_glare(s: CallLoop, path: str) -> bool {
+    if s.glare_resend is .Some(resend) { !resend.reply_tags.is_empty() && answers_offer(path, resend.reply_tags) } else { false }
+}
+
+/// Our rolled-back offer was answered: it can go out again now.
+priv fn hurry_resend(mut s: CallLoop) needs { std.sys.Clock } {
+    if s.glare_resend.take() is .Some(resend) {
+        let hurried = resend.clone()
+        hurried.at = clock_now()
+        s.glare_resend = .Some(hurried)
+    }
+}
+
+pub fn on_media_answer(mut s: CallLoop, signaling: Signaling, answer: MediaAnswer, path: str) -> DriveStep needs { CallIo } {
+    if !s.remote_set && !answer.from_mixer && s.same_peer.is_none() && s.next.is_none() && s.outgoing_deadline.is_some() {
+        Timeline.record("provisional answer", if answer.no_ring_back { "no ringback" } else { "ringing" })
+        s.outgoing_deadline = .Some(after(clock_now(), OUTGOING_TIMEOUT))
+        if !answer.no_ring_back { tell(.Progress(.Ringing)) }
+        return .Stay
+    }
+    if answers_glare(s, path) {
+        acknowledge_answer(s, signaling, answer)
+        if answer.from_mixer { s.negotiator.note_mixer_path() }
+        hurry_resend(mut s)
+        return .Stay
+    }
+    if (s.same_peer.is_some() || s.next.is_some()) && !answers_pending(s, path) {
+        Timeline.record("media answer ignored", "it answers an offer that is no longer pending")
+        acknowledge_answer(s, signaling, answer)
+        return .Next
+    }
+    let action = s.negotiator.on_media_answer()
+    if action == .Ignore { acknowledge_answer(s, signaling, answer) }
+    if action == .ApplyOnSamePeer && s.same_peer.take() is .Some(pending) { answer_same_peer(mut s, signaling, answer, pending) }
+    if action == .ApplyOnNewPeer { return answer_new_peer(mut s, signaling, answer) }
+    .Stay
+}
+
+priv fn apply_same_peer_answer(mut s: CallLoop, answer: MediaAnswer, pending: SamePeerOffer) needs { MediaEngine } fails { Error } {
+    if pending.change.is_hold_or_resume() || (pending.change == .IceRestart && s.signaling_hold()) {
+        let camera_mid: Option<str> = if s.layout == .OneToOne { .Some(s.camera_line_mid()) } else { .None }
+        apply_hold_answer(mut s.current, answer.sdp, pending, camera_mid)?
+    } else { apply_answer(s.current.peer, answer.sdp, pending.signaled, pending.browser_offer)? }
+}
+
+priv fn answer_same_peer(mut s: CallLoop, signaling: Signaling, answer: MediaAnswer, pending: SamePeerOffer) needs { CallIo } {
+    s.same_peer_deadline = .None
+    s.same_peer_grace_until = .None
+    let applied = try apply_same_peer_answer(mut s, answer, pending)
+    if applied is .Err(error) {
+        Timeline.record("same-peer answer rejected", error.text())
+        rollback_offer(s.current.peer)
+        if !s.is_meeting || !s.meeting_hold.answer_missing(pending.change) { undo_change(pending.change) }
+        return
+    }
+    let share_error = finish_share_answer(pending.change, answer.from_mixer)
+    if share_error is .Some(notice) { report_stopped_share(mut s, notice) }
+    acknowledge_answer(s, signaling, answer)
+    if pending.change.is_hold_or_resume() {
+        let held = pending.change is .Hold { .. }
+        if s.is_meeting {
+            if s.meeting_hold.answered(held) && !s.control.switch_hold_waits() { set_meeting_media_hold(mut s, false) }
+        } else {
+            s.local_hold = held
+            // A mute that came while the answer was on its way counts.
+            silence_sent_audio(mut s)
+            tell(.Hold(HoldState.from_flags(s.local_hold, s.remote_hold)))
+        }
+    } else if pending.change is .Camera(on) { tell(.Camera(on)) }
+    if share_error.is_some() && !answer.from_mixer && MediaEngine.local_video().share_sending { offer_share_stop(mut s, signaling) }
+    if !answer.from_mixer { return }
+    s.media_links.extend(answer.links.clone())
+    if share_error.is_some() { tell_mixer_share(mut s) }
+    if pending.change == .IceRestart { return }
+    let video = MediaEngine.local_video()
+    if s.local_hold || !(video.camera_on || video.share_live) { s.negotiator.note_mixer_path() }
+    else if s.negotiator.escalate_after_mixer_answer() || (s.layout == .OneToOne && s.next.is_none() && s.negotiator.begin_conference_upgrade()) { upgrade_for_video(mut s, signaling) }
+}
+
+priv fn apply_next_answer(s: CallLoop, answer: MediaAnswer) needs { MediaEngine } fails { Error } {
+    if s.next is .Some(pending) && pending.offered is .Some(media) {
+        apply_answer(pending.session.peer, answer.sdp, media.signaled, media.browser_offer)?
+        return
+    }
+    fail .Webrtc("no pending peer connection for the answer")
+}
+
+priv fn answer_new_peer(mut s: CallLoop, signaling: Signaling, answer: MediaAnswer) -> DriveStep needs { CallIo } {
+    let applied = try apply_next_answer(s, answer)
+    if applied is .Err(error) {
+        s.negotiator.escalation_failed()
+        if s.next.take() is .Some(pending) {
+            close_failed_peer(mut s, pending)
+            if pending.recovery {
+                Timeline.record("replacement answer rejected", error.text())
+                return .Next
+            }
+        }
+        refuse_escalation(mut s)
+        Timeline.record("escalation answer rejected", error.text())
+        return .Stay
+    }
+    if s.next.take() is .Some(waiting) {
+        let pending = waiting.clone()
+        pending.leg_links.extend(answer.links.clone())
+        // Until promotion the original can still recover. Keep its
+        // video subscriptions and renegotiation URL intact.
+        if pending.recovery { pending.recovery_answer = .Some(answer.sdp.clone()) }
+        let lines: Vec<SignaledLine> = if pending.offered is .Some(media) { media.signaled.lines.clone() } else { [] }
+        let planned = !pending.recovery && pending.offered.is_some()
+        s.next = .Some(pending)
+        if planned {
+            s.media_links.extend(answer.links.clone())
+            negotiate_video_lines(mut s, answer.sdp, lines, true)
+        }
+    }
+    acknowledge_answer(s, signaling, answer)
+    .Stay
+}
+
+/// Our upgrade was refused. A direct call cannot keep its camera and share then.
+priv fn refuse_escalation(mut s: CallLoop) needs { CallIo } {
+    let _ = share_carry_failed(mut s)
+    if s.layout != .OneToOne { return }
+    s.start_camera_pending = false
+    drop_local_media()
+    // Its capture is gone: starting it later would capture
+    // without the picker.
+    s.share_pending = .None
+}
+
+pub fn on_rejection(mut s: CallLoop, body: std.json.Value, path: str) -> DriveStep needs { CallIo } {
+    if answers_glare(s, path) {
+        hurry_resend(mut s)
+        return .Stay
+    }
+    if !answers_pending(s, path) {
+        Timeline.record("rejection ignored", "it names an offer that is no longer pending")
+        return .Stay
+    }
+    match s.negotiator.on_rejection() {
+        .SamePeer => {
+            s.same_peer_deadline = .None
+            s.same_peer_grace_until = .None
+            let .Some(pending) = s.same_peer.take() else { return .Stay }
+            if is_glare_rejection(body) {
+                let resend = pending.rollback_for_glare(s.current.peer, s.camera_line_mid(), clock_now())
+                resend.reply_tags = []
+                s.glare_resend = .Some(resend)
+                MediaEngine.share_offer_rolled_back()
+                Timeline.record("glare", "our offer met theirs, it goes out again")
+            } else {
+                rollback_offer(s.current.peer)
+                undo_change(pending.change)
+            }
+        },
+        .NewPeer => {
+            if s.next.take() is .Some(pending) {
+                close_failed_peer(mut s, pending)
+                if pending.recovery {
+                    Timeline.record("ICE restart", "replacement offer rejected")
+                    return .Next
+                }
+            }
+            refuse_escalation(mut s)
+            Timeline.record("escalation failed", "offer rejected, staying on the old peer connection")
+        },
+        .None => (),
+    }
+    .Stay
+}
+
+pub fn on_media_acknowledgement(mut s: CallLoop, ack: MediaAcknowledgement, path: str) needs { CallIo } {
+    let tag = callback_tag(path) ?? ""
+    if s.next.clone() is .Some(waiting) {
+        let pending = waiting
+        if pending.session.acknowledge(tag) {
+            pending.leg_links.extend(ack.links.clone())
+            pending.retargeted = true
+            s.next = .Some(pending)
+            return
+        }
+    }
+    if !s.current.acknowledge(tag) || ack.links.is_empty() { return }
+    let old_request = request_link(s.media_links)
+    let old_update = s.media_links.get_cloned("updateMediaDescriptions")
+    replace_leg_media_links(mut s.media_links, ack.links)
+    adopt_call_leg(mut s)
+    if s.layout != .Conference { return }
+    let new_request = request_link(s.media_links)
+    if new_request != old_request && new_request is .Some(url) { replace_video_requester(mut s, url) }
+    let video = MediaEngine.local_video()
+    if s.media_links.get_cloned("updateMediaDescriptions") != old_update && video.has_lines {
+        s.send_capabilities = SendCapabilityReporter {}
+        if video.camera_on { tell_bound_camera(mut s) }
+        if video.share_live { tell_bound_share(mut s) }
+    }
+}
+
+pub fn on_retarget_completion(mut s: CallLoop, signaling: Signaling, body: std.json.Value) -> DriveStep needs { CallIo } {
+    let .Some(code) = json_i64(body, "retargetCompleted/code") else { return .Stay }
+    if code == 0 {
+        s.media_description_request.retarget_completed()
+        if s.next.clone() is .Some(waiting) {
+            let pending = waiting
+            pending.retargeted = true
+            s.next = .Some(pending)
+        } else {
+            resend_refused_descriptions(mut s)
+            if s.share_carry.may_offer_early() { carry_share_to_own_line(mut s, signaling) }
+        }
+        return .Stay
+    }
+    let .Some(pending) = s.next.take() else { return .Stay }
+    close_failed_peer(mut s, pending)
+    s.negotiator.escalation_failed()
+    if pending.recovery {
+        Timeline.record("ICE restart", "replacement retarget rejected")
+        return .Next
+    }
+    abandon_escalation(mut s, pending)
+    Timeline.record("escalation failed", "retarget rejected, staying on the old peer connection")
+    .Stay
+}
+
+pub fn on_add_participant_failure(mut s: CallLoop, body: std.json.Value) -> DriveStep needs { CallIo } {
+    let bot_add = s.bot_pending
+    s.bot_pending = false
+    if !bot_add && s.callee_gate.callees_failed(failed_participant_count(body)) { return end_setup(mut s, body) }
+    if s.roster.caption_bot().is_some() { return .Stay }
+    if s.recording_flow.is_wanted() {
+        Timeline.record("recorder bot failed", "addParticipantFailure")
+        s.recording_flow.failed()
+        s.recording_deadline = .None
+        tell(.RecordingPending(false))
+        tell(.Notice(RECORDING_JOIN_FAILED_NOTICE))
+    }
+    if s.caption_flow.is_wanted() {
+        Timeline.record("caption bot failed", "addParticipantFailure")
+        s.caption_flow.failed()
+        s.caption_deadline = .None
+        tell(.Captions(.Failed(CAPTIONS_JOIN_FAILED_NOTICE)))
+    }
+    .Stay
+}
+
+pub fn on_transfer_event(mut s: CallLoop, event: TransferEvent) -> DriveStep needs { CallIo } {
+    if event == .Accepted {
+        Timeline.record("transfer accepted", "by the target")
+        return .Stay
+    }
+    if event.succeeded() {
+        Timeline.record("transfer", "completed")
+        tell(.TransferResult(true))
+        tell(.Notice(CALL_TRANSFERRED_NOTICE))
+        advance(mut s.state, .LocalLeave)
+        return .Stop
+    }
+    if event is .Completed { code, sub_code } { Timeline.record("transfer failed", "code $code subCode $sub_code") }
+    tell(.TransferResult(false))
+    tell(.Notice(TRANSFER_FAILED_NOTICE))
+    .Stay
+}
+
+pub fn on_send_request(mut s: CallLoop, body: std.json.Value) needs { CallIo } {
+    let .Some(request) = parse_request(body) else { return }
+    let .Some(limits) = s.send_requests.admit(request) else { return }
+    let own_screen: Option<i64> = match s.roster.screen_source_of(s.own_mri) {
+        .Some(id) => .Some(id.to_i64()),
+        .None => .None,
+    }
+    let source: SendSource = if request.source_id.is_some() && request.source_id == own_screen { .Share } else { .Camera }
+    let applied = try MediaEngine.apply_send_limit(source, limits)
+    match applied {
+        .Ok(plans) => {
+            if plans is .Some(text) { Timeline.record("send limits", "${bare(source)} $text") }
+        },
+        .Err(error) => Timeline.record("send limits failed", error.text()),
+    }
+}
+
+/// Meeting state from a conversationUpdate, or from the conversation answer at join: Teams runs
+/// both through one handler, so a consent that is already required stops media from the start.
+pub fn apply_conversation_update(mut s: CallLoop, body: std.json.Value) needs { MediaEngine, CallPipe, CallJobs } {
+    if chat_thread_id(body) is .Some(thread) && !holds(s.meeting_chat, thread) {
+        tell(.MeetingChat(thread.clone()))
+        s.meeting_chat = .Some(thread.clone())
+    }
+    if s.capability.apply(body) { tell(.Capability(s.capability)) }
+    let change = s.recording_status.apply(body)
+    if change.recording is .Some(on) {
+        tell(.Recording(on))
+        if on { recording_runs(mut s) }
+    }
+    if change.transcription is .Some(on) {
+        tell(.Transcribing(on))
+        if on { recording_runs(mut s) }
+    }
+    if change.consent_required is .Some(required) {
+        s.consent_pending = required
+        tell(.ConsentRequired(required))
+        if required {
+            // A camera queued to start once media connects would only be refused later.
+            s.start_camera_pending = false
+            withhold_media(mut s)
+        }
+    }
+    if !s.main_meeting_sent && main_meeting_target(body) is .Some(main) {
+        s.main_meeting_sent = true
+        tell(.BreakoutRoom(main.clone()))
+    }
+}
+
+priv fn recording_runs(mut s: CallLoop) needs { CallPipe } {
+    s.recording_deadline = .None
+    tell(.RecordingPending(false))
+}
+
+priv fn breakout_move(s: CallLoop, found: Option<BreakoutMove>, verb: str) needs { CallIo } {
+    let .Some(moved) = found else { return }
+    if is_own_meeting(s.meeting_target, moved.target) { return }
+    Timeline.record("breakout", "$verb ${moved.room_name}")
+    tell(.BreakoutMove(moved.clone()))
+}
+
+/// A roster push, or with `snapshot` the full list a link refresh brought.
+pub fn on_roster_update(mut s: CallLoop, signaling: Signaling, body: std.json.Value, snapshot: bool) -> DriveStep needs { CallIo } {
+    let server_muted_before = s.muted && s.own_server_muted()
+    if !snapshot && s.recovery.roster_push(s.roster, body) is .Some(detail) { record_recovery(detail) }
+    let changed = if snapshot { s.roster.apply_snapshot(body) } else { s.roster.apply(body) }
+    if !changed { return .Stay }
+    if s.roster_report.line(s.roster, s.own_mri) is .Some(line) { Timeline.record("roster", line) }
+    tell(.Roster(s.roster.entries()))
+    let own_server_muted = s.own_server_muted()
+    let decision = sync_server_mute(own_server_muted, s.muted, s.server_mute_cleared)
+    s.server_mute_cleared = decision.cleared
+    if decision.silence_without_signal {
+        silence_for_server_mute(s)
+        s.muted = true
+    } else if s.muted && own_server_muted && !server_muted_before {
+        // An organizer mute supersedes the system switch even if
+        // the microphone is already silent in a parked meeting.
+        tell(.Muted(true))
+    }
+    let mris = [member.mri.clone() for member in s.roster.members]
+    if s.is_echo && s.echo_watch.bot_left(mris) {
+        Timeline.record("echo bot left", "test call ends like in Teams")
+        advance(mut s.state, .RemoteEnd(.Normal))
+        return .Stop
+    }
+    if s.callee_gate.is_waiting() && roster_has_callee(mris, s.own_mri) {
+        s.outgoing_deadline = .None
+        if s.callee_gate.callee_joined() { advance(mut s.state, .MediaConnected) }
+    }
+    let own_streams = s.roster.stream_summaries(s.own_mri)
+    if own_streams != s.report.own_streams {
+        Timeline.record("own media streams", std.text.join(own_streams, "; "))
+        s.report.own_streams = own_streams
+    }
+    reselect_video(mut s)
+    let replacement = s.roster.transfer_replacement(s.own_mri)
+    if replacement.is_some() && s.sent_replacement != replacement {
+        if replacement is .Some(link) { tell(.ReplacementLink(link.clone())) }
+        s.sent_replacement = replacement
+    }
+    if s.roster.is_in_lobby(s.own_mri) is .Some(in_lobby) && in_lobby != s.lobby {
+        s.lobby = in_lobby
+        tell(.Lobby(in_lobby))
+    }
+    let audio_only = false
+    if s.roster.caption_bot() is .Some(bot) {
+        s.bot_pending = false
+        audio_only = bot.recording && bot.audio_only
+    }
+    if audio_only != s.recording_audio_only {
+        s.recording_audio_only = audio_only
+        tell(.RecordingAudioOnly(audio_only))
+    }
+    if s.caption_flow.is_wanted() {
+        run_bot_steps(mut s, signaling, .Captions)
+        if s.caption_flow.on() { s.caption_deadline = .None }
+    }
+    if s.recording_flow.is_wanted() { run_bot_steps(mut s, signaling, .Recording) }
+    .Stay
+}
+
+pub fn record_recovery(detail: str) needs { CallRoutes, Timeline } {
+    Timeline.record("callback recovery", detail)
+    CallRoutes.note_recovery(detail)
+}
+
+pub fn on_callback(mut s: CallLoop, signaling: Signaling, callback: TrouterCallback) -> DriveStep needs { CallIo } fails { Error } {
+    let read = try handle_callback(callback)
+    match read {
+        .Ok(event) => on_call_event(mut s, signaling, event, callback.path)?,
+        .Err(error) => {
+            Timeline.record("callback not understood", error.text())
+            .Stay
+        },
+    }
+}
+
+pub fn on_call_event(mut s: CallLoop, signaling: Signaling, event: CallEvent, path: str) -> DriveStep needs { CallIo } fails { Error } {
+    match event {
+        .Acceptance(acceptance) => on_acceptance(mut s, signaling, acceptance)?,
+        .MediaAnswer(answer) => return on_media_answer(mut s, signaling, answer, path),
+        .MediaRenegotiation(renegotiation) => on_renegotiation(mut s, signaling, renegotiation),
+        .RosterUpdate(body) => return on_roster_update(mut s, signaling, body, false),
+        .AddParticipantFailure(body) => return on_add_participant_failure(mut s, body),
+        .ConversationUpdate(body) => apply_conversation_update(mut s, body),
+        .LocalParticipantUpdate(body) => {
+            breakout_move(s, s.room_watcher.apply(room_assignment(body)), "moved to")
+            breakout_move(s, invite_move(body), "invited to")
+        },
+        .ContentShareUpdate(body) => {
+            if apply_content_share_update(mut s.content_share, body) { tell(.Whiteboard(s.content_share.clone())) }
+        },
+        .ContentShareEnd(body) => {
+            if apply_content_share_end(mut s.content_share, body) { tell(.Whiteboard(.None)) }
+        },
+        .Transfer(transfer) => return on_transfer_event(mut s, transfer),
+        .Reactions(reactions) => {
+            for own in reactions { tell(.Reaction { mri: own.mri.clone(), reaction: own.reaction.clone() }) }
+        },
+        .Progress(status) => {
+            if status == .Ringing {
+                tell(.Progress(.Ringing))
+                if s.outgoing_deadline.is_some() { s.outgoing_deadline = .Some(after(clock_now(), OUTGOING_TIMEOUT)) }
+            }
+        },
+        .ControlVideoStreaming(body) => on_send_request(mut s, body),
+        .Speakers(sources) => {
+            let speakers = s.roster.mris_for_sources(sources)
+            if s.video.note_speakers(speakers) { reselect_video(mut s) }
+            tell(.Speakers(speakers))
+        },
+        .ConversationEnd(body) => {
+            if s.callee_gate.is_waiting() {
+                s.skip_leave = true
+                return end_setup(mut s, body)
+            }
+        },
+        .Rejection(body) => return on_rejection(mut s, body, path),
+        .MediaAcknowledgement(ack) => on_media_acknowledgement(mut s, ack, path),
+        .RetargetCompletion(body) => return on_retarget_completion(mut s, signaling, body),
+        .End(end) => {
+            s.report.end = .Some(end.clone())
+            advance(mut s.state, .RemoteEnd(end.kind()))
+            return .Stop
+        },
+        // The admit request was accepted and the server refused it later, for example a
+        // presenter where only organizers may admit. Without a word the guest would just wait.
+        .AdmitFailure(_) => {
+            if s.admit_notices.refused(clock_now()) is .Some(notice) { tell(.Notice(notice.clone())) }
+        },
+        _ => (),
+    }
+    .Stay
+}

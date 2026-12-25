@@ -1,0 +1,142 @@
+/// Brightness for dark rooms and the soft focus on the person, both on the luma plane.
+namespace teams.media.luma_effects
+
+const DARK_LUMA: f32 = 0.35f32
+const VERY_DARK_LUMA: f32 = 0.05f32
+const GAMMA_AT_DARK: f32 = 0.75f32
+const GAMMA_AT_VERY_DARK: f32 = 0.6f32
+const GAMMA_TIME_CONSTANT: f32 = 1.0f32
+const GAMMA_SETTLED: f32 = 0.005f32
+const LUMA_SAMPLE_STEP: u64 = 4
+const SOFT_FOCUS_MAX_ALPHA: f32 = 0.7f32
+const CELL: u64 = 4
+const FILTER_EPSILON: f32 = 100.0f32
+const NEAR_WEIGHTS: [f32; 4] = [0.625f32, 0.875f32, 0.875f32, 0.625f32]
+const INSIDE_START: f32 = 0.5f32
+
+pub fn mean_luma(plane: [u8], width: u64, height: u64) -> f32 {
+    let sum: u64 = 0
+    let count: u64 = 0
+    let row: u64 = 0
+    while row < height {
+        let column: u64 = 0
+        while column < width {
+            sum += plane[row * width + column].to_u64()
+            count += 1
+            column += LUMA_SAMPLE_STEP
+        }
+        row += LUMA_SAMPLE_STEP
+    }
+    if count == 0 { 0.0f32 } else { sum.to_f32() / (count.to_f32() * 255.0f32) }
+}
+
+pub fn target_gamma(luma: f32) -> f32 {
+    if luma >= DARK_LUMA { return 1.0f32 }
+    let darkness = std.f32.clamp((DARK_LUMA - luma) / (DARK_LUMA - VERY_DARK_LUMA), 0.0f32, 1.0f32)
+    GAMMA_AT_DARK + (GAMMA_AT_VERY_DARK - GAMMA_AT_DARK) * darkness
+}
+
+pub fn smooth_gamma(current: f32, target: f32, elapsed_seconds: f32) -> f32 {
+    let next = current + (target - current) * (1.0f32 - std.f32.exp(-elapsed_seconds / GAMMA_TIME_CONSTANT))
+    if std.f32.abs(next - target) < GAMMA_SETTLED { target } else { next }
+}
+
+pub fn gamma_table(gamma: f32) -> [u8; 256] {
+    let out: [u8; 256] = [0u8; 256]
+    for i in 0..256u64 { out[i] = std.f32.round(255.0f32 * std.f32.pow(i.to_f32() / 255.0f32, gamma)).to_u8() }
+    out
+}
+
+pub fn apply_table(mut plane: [u8], table: [u8; 256]) { for i in 0..plane.len() { plane[i] = table[plane[i].to_u64()] } }
+
+pub fn inside_person(mask_value: f32) -> f32 { std.f32.clamp((mask_value - INSIDE_START) / (1.0f32 - INSIDE_START), 0.0f32, 1.0f32) }
+
+pub fn soft_focus_alpha(strength_percent: u8, inside: f32) -> f32 {
+    std.num.min(strength_percent, 100u8).to_f32() / 100.0f32 * SOFT_FOCUS_MAX_ALPHA * inside
+}
+/// Gain and bias that move a value by `alpha` towards the filter's `slope * value + offset`.
+pub fn blend_coefficients(alpha: f32, slope: f32, offset: f32) -> (f32, f32) { (1.0f32 + alpha * (slope - 1.0f32), alpha * offset) }
+@inline pub fn apply_coefficients(value: u8, gain: f32, bias: f32) -> u8 { (value.to_f32() * gain + bias + 0.5f32).to_u8() }
+
+struct Cells { gain: Vec<f32>, bias: Vec<f32>, alpha: Vec<f32>, width: u64, height: u64 }
+
+priv fn smoothing_cells(plane: [u8], width: u64, height: u64, mask: teams.media.mask.Mask, strength_percent: u8) -> Cells {
+    let cw = width / CELL
+    let ch = height / CELL
+    let small: Vec<f32> = Vec.with_capacity(cw * ch)
+    for row in 0..ch {
+        for column in 0..cw {
+            let sum: u32 = 0
+            for y in 0..CELL { for x in 0..CELL { sum += plane[(row * CELL + y) * width + column * CELL + x].to_u32() } }
+            small.push(sum.to_f32() / 16.0f32)
+        }
+    }
+    let squared = [v * v for v in small]
+    let mean = teams.media.matte.box_filter(small, cw, ch, 1)
+    let mean_squared = teams.media.matte.box_filter(squared, cw, ch, 1)
+    let slope: Vec<f32> = Vec.with_capacity(small.len())
+    let offset: Vec<f32> = Vec.with_capacity(small.len())
+    for i in 0..small.len() {
+        let variance = std.f32.max(mean_squared[i] - mean[i] * mean[i], 0.0f32)
+        slope.push(variance / (variance + FILTER_EPSILON))
+        offset.push(mean[i] * (1.0f32 - slope[i]))
+    }
+    let mean_slope = teams.media.matte.box_filter(slope, cw, ch, 1)
+    let mean_offset = teams.media.matte.box_filter(offset, cw, ch, 1)
+    let inside = mask.resampled(cw, ch)
+    let cells = Cells { gain: Vec.with_capacity(small.len()), bias: Vec.with_capacity(small.len()), alpha: Vec.with_capacity(small.len()), width: cw, height: ch }
+    for i in 0..small.len() {
+        let alpha = soft_focus_alpha(strength_percent, inside_person(inside[i]))
+        let (gain, bias) = blend_coefficients(alpha, mean_slope[i], mean_offset[i])
+        cells.gain.push(gain)
+        cells.bias.push(bias)
+        cells.alpha.push(alpha)
+    }
+    cells
+}
+
+/// The other cell a pixel blends with: the one before in the first half of its cell, else the one after.
+priv fn neighbor(index: u64, step: u64, last: u64) -> u64 {
+    if step < CELL / 2 { std.u64.saturating_sub(index, 1) } else { std.num.min(index + 1, last) }
+}
+
+priv fn blend_rows(mut band: [u8], first_row: u64, width: u64, cells: Cells) {
+    let last = cells.width - 1
+    let gain_row = Vec.filled(cells.width, 0.0f32)
+    let bias_row = Vec.filled(cells.width, 0.0f32)
+    let touched = Vec.filled(cells.width, false)
+    for offset in 0..band.len() / width {
+        let row = first_row + offset
+        if row >= cells.height * CELL { return }
+        let step = row % CELL
+        let near = row / CELL * cells.width
+        let far = neighbor(row / CELL, step, cells.height - 1) * cells.width
+        let w = NEAR_WEIGHTS[step]
+        let any = false
+        for c in 0..cells.width {
+            touched[c] = cells.alpha[near + c] > 0.0f32 || cells.alpha[far + c] > 0.0f32
+            any = any || touched[c]
+            gain_row[c] = cells.gain[near + c] * w + cells.gain[far + c] * (1.0f32 - w)
+            bias_row[c] = cells.bias[near + c] * w + cells.bias[far + c] * (1.0f32 - w)
+        }
+        if !any { continue }
+        for c in 0..cells.width {
+            // Untouched cells keep their exact pixels, no rounding.
+            if !touched[c] && !touched[std.u64.saturating_sub(c, 1)] && !touched[std.num.min(c + 1, last)] { continue }
+            for x in 0..CELL {
+                let other = neighbor(c, x, last)
+                let n = NEAR_WEIGHTS[x]
+                let i = offset * width + c * CELL + x
+                band[i] = apply_coefficients(band[i], gain_row[c] * n + gain_row[other] * (1.0f32 - n), bias_row[c] * n + bias_row[other] * (1.0f32 - n))
+            }
+        }
+    }
+}
+
+/// Edge-preserving smoothing (fast guided filter, radius about 4) of the luma plane, blended in only inside the person mask.
+pub fn soften_luma(mut plane: [u8], width: u64, height: u64, mask: teams.media.mask.Mask, strength_percent: u8) needs { std.tasks.Tasks } {
+    if strength_percent == 0u8 || width < CELL * 2 || height < CELL * 2 { return }
+    let cells = smoothing_cells(plane, width, height, mask, strength_percent)
+    let rows = teams.media.matte.div_ceil(teams.media.matte.rows_per_band(height), CELL) * CELL
+    std.tasks.par_for_chunks_mut(mut plane, rows * width) { index, mut band => blend_rows(mut band, index * rows, width, cells) }
+}

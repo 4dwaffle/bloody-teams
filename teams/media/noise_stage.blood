@@ -1,0 +1,163 @@
+/// DeepFilterNet3 on the microphone, WebRTC's noise suppression as its fallback, and which of the
+/// calls decides what the capture hook of the device track does.
+///
+/// The processing is `native/mic_stage.c`: WebRTC calls it on its own audio thread.
+namespace teams.media.noise_stage
+
+const FRAME_BUDGET_US: u64 = 6000
+const SLOW_FRAME_LIMIT: u64 = 5
+
+pub shareable extern service Native {
+    priv fn model(which: i32, mut out: [u8]) -> u64 = "rt_media_model"
+    priv fn noise_prepare(enc: [u8], erb: [u8], df: [u8]) -> i32 = "rt_media_noise_prepare"
+    priv fn noise_ready() -> i32 = "rt_media_noise_ready"
+    priv fn noise_new() -> u64 = "rt_media_noise_new"
+    priv fn noise_limit(n: u64, db: f32) -> i32 = "rt_media_noise_limit"
+    priv fn noise_free(n: u64) -> () = "rt_media_noise_free"
+    priv fn noise_process(n: u64, channel: u32, mut samples: [f32]) -> i32 = "rt_media_noise_process"
+    priv fn noise_fallback(n: u64, channel: u32, mut samples: [f32]) -> () = "rt_media_noise_fallback"
+    priv fn noise_overloaded() -> i32 = "rt_media_noise_overloaded"
+    priv fn noise_set_overloaded(on: i32) -> () = "rt_media_noise_set_overloaded"
+    priv fn noise_over_budget(n: u64, elapsed_us: u64) -> i32 = "rt_media_noise_over_budget"
+    priv fn stage_new() -> u64 = "rt_media_stage_new"
+    priv fn stage_start_gain(s: u64, db: f32, before_noise: i32) -> () = "rt_media_stage_start_gain"
+    priv fn stage_before_noise(s: u64) -> i32 = "rt_media_stage_before_noise"
+    priv fn stage_process(s: u64, channel: u32, mut samples: [f32], work: u32, overloaded: i32) -> () = "rt_media_stage_process"
+    priv fn stage_free(s: u64) -> () = "rt_media_stage_free"
+    priv fn hook_work() -> u32 = "rt_media_hook_work"
+    priv fn hook_set_work(work: u32) -> () = "rt_media_hook_set_work"
+    priv fn hook_reset() -> () = "rt_media_hook_reset"
+}
+
+/// One of the model files embedded in the program: 0 DeepFilterNet3, 1 MediaPipe, 2 PP-HumanSeg.
+pub fn embedded_model(which: i32) -> Vec<u8> needs { Native } {
+    let none: Vec<u8> = []
+    let out = Vec.filled(Native.model(which, mut none), 0u8)
+    let _ = Native.model(which, mut out)
+    out
+}
+
+/// The file `name` of an uncompressed tar archive, whatever folder it sits in.
+priv fn tar_entry(tar: [u8], name: str) -> [u8] {
+    let at: u64 = 0
+    while at + 512 <= tar.len() && tar[at] != 0u8 {
+        let end: u64 = at
+        while end < at + 100 && tar[end] != 0u8 { end += 1 }
+        let size: u64 = 0
+        for i in at + 124..at + 135 { if tar[i] >= 48u8 && tar[i] <= 55u8 { size = size * 8 + (tar[i] - 48u8).to_u64() } }
+        let from = at + 512
+        if from + size > tar.len() { break }
+        let wanted: [u8] = name
+        if end - at >= wanted.len() && std.bytes.cmp(tar[end - wanted.len()..end], wanted) == .Equal { return tar[from..from + size] }
+        at = from + (size + 511) / 512 * 512
+    }
+    tar[0..0]
+}
+
+/// Builds the DeepFilterNet3 model, in some hundred milliseconds: call it from a task of its own.
+/// Frames get WebRTC's noise suppression until it is ready. Later calls return at once.
+pub fn prepare() -> bool needs { Native } {
+    if is_ready() { return true }
+    let packed = embedded_model(0i32)
+    let tar: Vec<u8> = []
+    let decoder = std.compress.gzip.Decoder.new()
+    // The three graphs and the settings are 8.6 MB unpacked.
+    let unpacked = try {
+        let _ = decoder.push_bounded(packed, 16_000_000, mut tar)?
+        let _ = decoder.finish(mut tar)?
+        true
+    } catch { _ => false }
+    unpacked && Native.noise_prepare(tar_entry(tar, "/enc.onnx"), tar_entry(tar, "/erb_dec.onnx"), tar_entry(tar, "/df_dec.onnx")) == 0i32
+}
+pub fn is_ready() -> bool needs { Native } { Native.noise_ready() != 0i32 }
+
+/// True once DeepFilterNet ran over its frame budget. WebRTC noise suppression then takes over until
+/// the last call is gone.
+pub fn overloaded() -> bool needs { Native } { Native.noise_overloaded() != 0i32 }
+
+/// Noise suppression for the software chain and the hook, each channel with its own model state.
+pub linear struct NoiseStage { priv raw: u64 }
+
+pub fn NoiseStage.new() -> NoiseStage needs { Native } { NoiseStage { raw: Native.noise_new() } }
+pub fn NoiseStage.close(move n: NoiseStage) needs { Native } {
+    let NoiseStage { raw } = move n
+    Native.noise_free(raw)
+}
+
+/// Runs DeepFilterNet if the frame is 48 kHz (480 samples) and the model is loaded; other frames
+/// pass unchanged. Samples are 16-bit values as floats.
+pub fn NoiseStage.process(n: NoiseStage, channel: u32, mut samples: [f32]) -> bool needs { Native } { Native.noise_process(n.raw, channel, mut samples) != 0i32 }
+
+/// Single-stage WebRTC NS for non-48 kHz headsets (e.g. 16 kHz Bluetooth/wireless HFP),
+/// while DeepFilterNet is warming up, or after CPU budget overload.
+pub fn NoiseStage.process_fallback_ns(n: NoiseStage, channel: u32, mut samples: [f32]) needs { Native } { Native.noise_fallback(n.raw, channel, mut samples) }
+
+pub fn NoiseStage.process_pcm(n: NoiseStage, channel: u32, mut samples: [i16]) needs { Native } {
+    let floats: Vec<f32> = Vec.with_capacity(samples.len())
+    for s in samples { floats.push(s.to_f32()) }
+    let _ = n.process(channel, mut floats)
+    for i in 0..samples.len() { samples[i] = floats[i].to_i16() }
+}
+
+/// Reports when frames keep running over their budget, and remembers it until the last call is
+/// gone.
+pub fn NoiseStage.over_budget(n: NoiseStage, elapsed_us: u64) -> bool needs { Native } { Native.noise_over_budget(n.raw, elapsed_us) != 0i32 }
+
+/// What the capture hook does to the platform device track. WebRTC's own gain control and noise
+/// suppression stay off there, so each runs once.
+@derive(Copy, Eq, Show) pub struct HookWork { pub gain: bool = false, pub noise: bool = false }
+
+pub fn HookWork.wanted(settings: teams.media.mic_processing.MicSettings) -> HookWork {
+    HookWork { gain: settings.uses_device_track() && settings.auto_gain, noise: settings.uses_device_track() && settings.ml_noise_suppression() }
+}
+pub fn HookWork.armed() -> HookWork needs { Native } { HookWork.from_bits(Native.hook_work()) }
+pub fn HookWork.from_bits(bits: u32) -> HookWork { HookWork { gain: bits & 1u32 != 0u32, noise: bits & 2u32 != 0u32 } }
+pub fn HookWork.bits(w: HookWork) -> u32 { (if w.gain { 1u32 } else { 0u32 }) | (if w.noise { 2u32 } else { 0u32 }) }
+
+@derive(Copy) struct HookEntry { id: u64, work: HookWork, sends: bool }
+
+/// The calls that share the one capture hook. All calls share the hook, and it does what the call
+/// wants that started to send its device track last. When that call goes silent or ends, the hook
+/// goes back to another call that sends. One value for the whole program: its owner keeps it
+/// behind a lock, and calls `apply` after every change.
+pub struct HookCalls {
+    priv next_id: u64 = 0
+    /// Of the calls that send, the one that started last comes last.
+    priv calls: Vec<HookEntry> = []
+}
+
+pub fn HookCalls.new() -> HookCalls { HookCalls {} }
+pub fn HookCalls.join(mut c: HookCalls, work: HookWork) -> u64 {
+    c.next_id += 1
+    c.calls.push(HookEntry { id: c.next_id, work, sends: false })
+    c.next_id
+}
+pub fn HookCalls.leave(mut c: HookCalls, id: u64) { c.calls.retain { call => call.id != id } }
+pub fn HookCalls.set_work(mut c: HookCalls, id: u64, work: HookWork) {
+    for i in 0..c.calls.len() { if c.calls[i].id == id { c.calls[i].work = work } }
+}
+pub fn HookCalls.set_sending(mut c: HookCalls, id: u64, sends: bool) {
+    for i in 0..c.calls.len() {
+        if c.calls[i].id != id { continue }
+        if c.calls[i].sends != sends {
+            let call = c.calls[i]
+            let _ = c.calls.try_remove(i)
+            c.calls.push(HookEntry { sends, ..call })
+        }
+        return
+    }
+}
+
+/// What the hook has to do now. `None` leaves it as it is, because no call sends.
+pub fn HookCalls.work(c: HookCalls) -> Option<HookWork> {
+    if c.calls.len() == 0 { return .Some(HookWork {}) }
+    let found: Option<HookWork> = .None
+    for call in c.calls { if call.sends { found = .Some(call.work) } }
+    found
+}
+
+/// Brings the hook to what the calls want. After the last call the next one starts afresh.
+pub fn HookCalls.apply(c: HookCalls) needs { Native } {
+    if c.work() is .Some(work) && work != HookWork.armed() { Native.hook_set_work(work.bits()) }
+    if c.calls.len() == 0 { Native.hook_reset() }
+}

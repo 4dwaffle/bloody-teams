@@ -1,0 +1,479 @@
+namespace teams.media.blur
+
+const MASK_WIDTH: u64 = 256
+const MASK_HEIGHT: u64 = 144
+const WIDTH: u64 = 160
+const HEIGHT: u64 = 90
+
+fn ms(n: u64) -> f32 { n.to_f32() / 1000.0f32 }
+fn white() -> Option<teams.media.background.BackgroundPicture> { teams.media.background.BackgroundPicture.from_rgb(Vec.filled(12, 255u8), 2, 2) }
+
+test "only the current picture load can uncover the camera or report an error" {
+    let settings_state = settings_state()
+    let settings = BlurSettings.over(settings_state)
+    let first = settings.begin_picture_load()
+    let second = settings.begin_picture_load()
+    let current = settings.begin_picture_load()
+    assert !settings.finish_picture_load(first, white())
+    assert !settings.finish_picture_load(second, .None)
+    assert settings.background() == .Pending
+    assert settings.picture_id() == 0
+    assert !settings.finish_picture_load(current, white())
+    assert settings.background() == .Enabled
+    assert settings.picture_id() != 0
+
+    let failed = settings.begin_picture_load()
+    assert settings.finish_picture_load(failed, .None)
+    assert settings.background() == .Pending
+    assert settings.picture_id() == 0
+    let cancelled = settings.begin_picture_load()
+    settings.set_background(false, .None)
+    assert !settings.finish_picture_load(cancelled, white())
+    assert !settings.enabled()
+    assert settings.picture_id() == 0
+    std.sync.Shared.release_mutex(move settings_state)
+}
+
+test "the step times are averaged over the frames since the last report" {
+    let settings_state = settings_state()
+    let settings = BlurSettings.over(settings_state)
+    assert settings.take_steps_summary() == .None
+    settings.note_steps(1_000_000, 2_000_000, 4_000_000)
+    settings.note_steps(3_000_000, 2_000_000, 5_000_000)
+    settings.set_inference(12_340_000)
+    assert settings.take_steps_summary() == .Some(" effects mask=2.0ms matte=2.0ms background=4.5ms inference=12.3ms")
+    assert settings.take_steps_summary() == .None
+    std.sync.Shared.release_mutex(move settings_state)
+}
+
+fn board(row: u64, column: u64) -> bool { (row / 3 + column / 3) % 2 == 0 }
+fn checkerboard() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for row in 0..HEIGHT {
+        for column in 0..WIDTH {
+            let value = if board(row, column) { 20u8 } else { 235u8 }
+            out.push(value)
+            out.push(value)
+            out.push(value)
+            out.push(255u8)
+        }
+    }
+    out
+}
+fn oval_mask() -> teams.media.mask.Mask {
+    teams.media.mask.Mask.from_fn(MASK_WIDTH, MASK_HEIGHT) { x, y => if (x - 0.5f32) * (x - 0.5f32) / 0.04f32 + (y - 0.5f32) * (y - 0.5f32) / 0.09f32 <= 1.0f32 { 1.0f32 } else { 0.0f32 } }
+}
+fn full(value: f32) -> teams.media.mask.Mask { teams.media.mask.Mask.filled(MASK_WIDTH, MASK_HEIGHT, value) }
+fn pixel(rgba: [u8], x: u64, y: u64) -> u8 { rgba[(y * WIDTH + x) * 4] }
+fn apart(a: u8, b: u8) -> i32 { std.i32.abs(a.to_i32() - b.to_i32()) }
+fn roughness(rgba: [u8], x: u64, y: u64) -> i32 {
+    let sum: i32 = 0
+    for step in 0..8u64 { sum += apart(pixel(rgba, x + step + 1, y), pixel(rgba, x + step, y)) }
+    sum
+}
+fn grid(value: f32) -> teams.media.motion.LumaGrid { teams.media.motion.LumaGrid { width: 16, height: 9, values: Vec.filled(16 * 9, value) } }
+
+fn flicker_after(before: teams.media.motion.LumaGrid, now: teams.media.motion.LumaGrid) -> f32 {
+    let smoothed = teams.media.mask.Mask.filled(32, 18, 1.0f32)
+    let previous = smoothed.clone()
+    let history = history_at(smoothed)
+    let lowest: f32 = 1.0f32
+    let highest: f32 = 0.0f32
+    for round in 0..120u64 {
+        let fresh = teams.media.mask.Mask.filled(32, 18, if round % 2 == 0 { 0.0f32 } else { 1.0f32 })
+        smooth_into(mut smoothed, fresh, previous, still_cells(before, now, 32, 18), ms(33), mut history)
+        previous = fresh
+        if round >= 10 {
+            lowest = std.f32.min(lowest, smoothed.values[0])
+            highest = std.f32.max(highest, smoothed.values[0])
+        }
+    }
+    highest - lowest
+}
+
+test "a mask that flips on a still picture stays calm" { assert flicker_after(grid(100.0f32), grid(101.0f32)) < 0.15f32 }
+test "an exposure shift of the whole picture is not motion" { assert flicker_after(grid(100.0f32), grid(130.0f32)) < 0.15f32 }
+
+test "gaining the person follows quickly" {
+    let now = grid(100.0f32)
+    for i in 0..4u64 { now.values[i] = 160.0f32 }
+    let smoothed = teams.media.mask.Mask.filled(32, 18, 0.0f32)
+    let nobody = smoothed.clone()
+    let history = history_at(smoothed)
+    smooth_into(mut smoothed, teams.media.mask.Mask.filled(32, 18, 1.0f32), nobody, still_cells(grid(100.0f32), now, 32, 18), ms(33), mut history)
+    assert smoothed.values[0] > 0.75f32
+}
+
+/// What is left of a full person after `rounds` empty masks on a still picture.
+fn left_after(rounds: u64, interval: u64) -> f32 {
+    let still = still_cells(grid(100.0f32), grid(100.0f32), 32, 18)
+    let fresh = teams.media.mask.Mask.filled(32, 18, 0.0f32)
+    let smoothed = teams.media.mask.Mask.filled(32, 18, 1.0f32)
+    let history = history_at(smoothed)
+    for _ in 0..rounds { smooth_into(mut smoothed, fresh, fresh, still, ms(interval), mut history) }
+    smoothed.values[0]
+}
+
+test "losing the person decays in time independent of stride" {
+    assert std.f32.abs(left_after(3, 33) - left_after(1, 99)) < 0.0001f32
+    assert left_after(2, 33) > 0.60f32
+}
+test "sustained departure clears after the hold cap" { assert left_after(10, 100) < 0.01f32 }
+
+fn smoothed_over(start: f32, still: bool, frames: u64, interval: u64, model: (u64) -> f32) -> Vec<f32> {
+    let smoothed = teams.media.mask.Mask.filled(1, 1, start)
+    let previous = smoothed.clone()
+    let history = history_at(smoothed)
+    let out: Vec<f32> = []
+    for frame in 0..frames {
+        let fresh = teams.media.mask.Mask.filled(1, 1, model(frame))
+        smooth_into(mut smoothed, fresh, previous, [still], ms(interval), mut history)
+        previous = fresh
+        out.push(smoothed.values[0])
+    }
+    out
+}
+fn lowest(values: Vec<f32>) -> f32 {
+    let out: f32 = 1.0f32
+    for v in values { out = std.f32.min(out, v) }
+    out
+}
+
+test "background the model hits now and then does not stay half visible" {
+    for still in [false, true] {
+        let shown = smoothed_over(0.0f32, still, 60, 33) { frame => if frame % 10 == 0 { 1.0f32 } else { 0.0f32 } }
+        for i in 0..6u64 { assert shown[3 + i * 10] < 0.05f32 }
+    }
+}
+test "a body part lost for a few frames stays covered on a still picture" {
+    let shown = smoothed_over(1.0f32, true, 60, 33) { frame => if frame >= 30 && frame < 34 { 0.0f32 } else { 1.0f32 } }
+    assert lowest(shown) > 0.5f32
+}
+test "a moving picture follows the model at once" {
+    let shown = smoothed_over(1.0f32, false, 3, 33) { _f => 0.0f32 }
+    assert shown[1] < 0.05f32
+}
+test "one bad mask on a slow computer does not cut the person away" {
+    let shown = smoothed_over(1.0f32, true, 10, 200) { frame => if frame != 5 { 1.0f32 } else { 0.0f32 } }
+    assert lowest(shown) > 0.4f32
+}
+test "a place the person left clears within a quarter second" {
+    for still in [false, true] {
+        let shown = smoothed_over(1.0f32, still, 8, 33) { _f => 0.0f32 }
+        assert shown[7] < 0.02f32
+    }
+}
+
+test "only cells near a luma change count as moving" {
+    let now = grid(100.0f32)
+    now.values[0] = 160.0f32
+    let still = still_cells(grid(100.0f32), now, 16, 9)
+    assert !still[0] && !still[1] && !still[16]
+    assert still[3] && still[8 * 16 + 15]
+    for cell in still_cells(teams.media.motion.LumaGrid.empty(), now, 16, 9) { assert !cell }
+}
+
+test "the person stays sharp and the background is smoothed" {
+    provide { std.tasks.PoolTasks } {
+        let original = checkerboard()
+        let blurred = compose(original, WIDTH, HEIGHT, oval_mask())
+        let x = WIDTH / 2
+        let y = HEIGHT / 2
+        assert pixel(blurred, x, y) == pixel(original, x, y)
+        assert roughness(blurred, x - 4, y) == roughness(original, x - 4, y)
+        assert roughness(blurred, 2, 2) * 4 < roughness(original, 2, 2)
+        assert roughness(blurred, WIDTH - 12, HEIGHT - 3) * 4 < roughness(original, WIDTH - 12, HEIGHT - 3)
+    }
+}
+
+fn checkerboard_i420() -> teams.media.webrtc.I420Buffer {
+    let out = teams.media.webrtc.I420Buffer.new_black(WIDTH.to_u32(), HEIGHT.to_u32())
+    for row in 0..HEIGHT { for column in 0..WIDTH { out.y[row * WIDTH + column] = if board(row, column) { 20u8 } else { 235u8 } } }
+    for row in 0..HEIGHT / 2 { for column in 0..WIDTH / 2 { out.u[row * (WIDTH / 2) + column] = if board(row, column) { 60u8 } else { 200u8 } } }
+    out
+}
+fn luma_roughness(b: teams.media.webrtc.I420Buffer, x: u64, y: u64) -> i32 {
+    let sum: i32 = 0
+    for step in 0..8u64 { sum += apart(b.y[y * WIDTH + x + step + 1], b.y[y * WIDTH + x + step]) }
+    sum
+}
+fn blue_at(b: teams.media.webrtc.I420Buffer, x: u64, y: u64) -> u8 { b.u[y * (WIDTH / 2) + x] }
+fn blue_spread(b: teams.media.webrtc.I420Buffer) -> i32 {
+    let sum: i32 = 0
+    for x in 2..10u64 { sum += apart(blue_at(b, x + 1, 2), blue_at(b, x, 2)) }
+    sum
+}
+
+test "the planar blur keeps the person and smooths luma and chroma outside" {
+    provide { std.tasks.PoolTasks } {
+        let original = checkerboard_i420()
+        let blurred = checkerboard_i420()
+        compose_i420(mut blurred, oval_mask())
+        let x = WIDTH / 2
+        let y = HEIGHT / 2
+        assert luma_roughness(blurred, x - 4, y) == luma_roughness(original, x - 4, y)
+        assert luma_roughness(blurred, 2, 2) * 4 < luma_roughness(original, 2, 2)
+        assert blue_at(blurred, x / 2, y / 2) == blue_at(original, x / 2, y / 2)
+        assert blue_spread(blurred) * 4 < blue_spread(original)
+    }
+}
+
+test "the planar blur matches the rgba blur on gray frames" {
+    provide { std.tasks.PoolTasks } {
+        let planar = checkerboard_i420()
+        for i in 0..planar.u.len() { planar.u[i] = 128u8 }
+        compose_i420(mut planar, oval_mask())
+        let rgba = compose(checkerboard(), WIDTH, HEIGHT, oval_mask())
+        let worst: i32 = 0
+        for y in 0..HEIGHT { for x in 0..WIDTH { worst = std.num.max(worst, apart(planar.y[y * WIDTH + x], pixel(rgba, x, y))) } }
+        assert worst <= 24
+    }
+}
+
+test "a full person mask leaves the planes untouched" {
+    provide { std.tasks.PoolTasks } {
+        let untouched = checkerboard_i420()
+        compose_i420(mut untouched, full(1.0f32))
+        assert untouched == checkerboard_i420()
+    }
+}
+
+/// How often the row through the middle goes from changed to unchanged.
+fn switches(shown: [u8], original: [u8]) -> u64 {
+    let y = HEIGHT / 2
+    let count: u64 = 0
+    for x in 0..WIDTH - 1 { if pixel(shown, x, y) != pixel(original, x, y) && pixel(shown, x + 1, y) == pixel(original, x + 1, y) { count += 1 } }
+    count
+}
+
+test "the edge between person and background is feathered" {
+    provide { std.tasks.PoolTasks } {
+        let original = checkerboard()
+        // A hard seam shows as one switch per side.
+        assert switches(compose(original, WIDTH, HEIGHT, oval_mask()), original) <= 2
+        assert compose(original, WIDTH, HEIGHT, full(1.0f32)) == original
+    }
+}
+
+test "an empty mask blurs the whole frame" {
+    provide { std.tasks.PoolTasks } {
+        let original = checkerboard()
+        let blurred = compose(original, WIDTH, HEIGHT, full(0.0f32))
+        assert roughness(blurred, 70, 40) * 4 < roughness(original, 70, 40)
+        for i in 0..WIDTH * HEIGHT { if blurred[i * 4 + 3] != 255u8 { assert false } }
+    }
+}
+
+fn cover_of(r: u8, g: u8, b: u8) -> teams.media.composite.PicturePlanes {
+    let rgb: Vec<u8> = []
+    for _ in 0..16u64 {
+        rgb.push(r)
+        rgb.push(g)
+        rgb.push(b)
+    }
+    let covered = if teams.media.background.BackgroundPicture.from_rgb(rgb, 4, 4) is .Some(p) { p.covering(WIDTH, HEIGHT) } else { [] }
+    teams.media.composite.PicturePlanes.new(covered, WIDTH, HEIGHT)
+}
+fn refined(mask: teams.media.mask.Mask, rgba: [u8]) -> teams.media.matte.Matte needs { std.tasks.Tasks } {
+    teams.media.matte.refine(mask, teams.media.yuv.abgr_to_i420(rgba, WIDTH * 4, WIDTH.to_u32(), HEIGHT.to_u32()))
+}
+
+test "the person stays and the picture replaces everything else" {
+    provide { std.tasks.PoolTasks } {
+        let original = checkerboard()
+        let replaced = compose_image(original, WIDTH, HEIGHT, refined(oval_mask(), original), cover_of(10u8, 120u8, 200u8))
+        assert pixel(replaced, WIDTH / 2, HEIGHT / 2) == pixel(original, WIDTH / 2, HEIGHT / 2)
+        for (x, y) in [(2u64, 2u64), (WIDTH - 3, HEIGHT - 3), (2u64, HEIGHT - 3)] {
+            let at = (y * WIDTH + x) * 4
+            assert apart(replaced[at], 10u8) <= 3 && apart(replaced[at + 1], 120u8) <= 3 && apart(replaced[at + 2], 200u8) <= 3 && replaced[at + 3] == 255u8
+        }
+    }
+}
+
+test "the picture edge is feathered like the blur edge" {
+    provide { std.tasks.PoolTasks } {
+        let original = checkerboard()
+        let black = cover_of(0u8, 0u8, 0u8)
+        assert switches(compose_image(original, WIDTH, HEIGHT, refined(oval_mask(), original), black), original) <= 2
+        assert compose_image(original, WIDTH, HEIGHT, refined(full(1.0f32), original), black) == original
+        let nobody = compose_image(original, WIDTH, HEIGHT, refined(full(0.0f32), original), black)
+        for i in 0..WIDTH * HEIGHT { if nobody[i * 4] != 0u8 || nobody[i * 4 + 1] != 0u8 || nobody[i * 4 + 2] != 0u8 || nobody[i * 4 + 3] != 255u8 { assert false } }
+    }
+}
+
+// ---- the mask source ----
+
+fn marked(marker: u8) -> teams.media.webrtc.I420Buffer {
+    let out = teams.media.webrtc.I420Buffer.new(2u32, 2u32)
+    for i in 0..4u64 { out.y[i] = marker }
+    out
+}
+/// Answers the waiting frame as a model that took `inference_ns`, and gives its marker.
+fn segment(inbox: std.sync.Channel<MaskJob>, results: std.sync.Channel<MaskResult>, mut worker: MaskWorker, inference_ns: u64) -> u8 {
+    match inbox.try_recv() {
+        .Ok(job) => {
+            let marker = job.frame.y[0]
+            let _ = teams.media.latest.put(results, worker.finish(job, .Some(Inference { mask: full(marker.to_f32() / 255.0f32) }), inference_ns))
+            marker
+        }
+        .Err(_) => 0u8
+    }
+}
+
+test "a frame does not wait when the rest of the effect needs the time" {
+    let inbox = teams.media.latest.slot<MaskJob>()
+    let results = teams.media.latest.slot<MaskResult>()
+    let source = MaskSource.new(inbox, results)
+    source.seen = true
+    source.inference_ns = 15_000_000
+    assert keeps_up(source)
+    source.note_rest(20_000_000)
+    assert !keeps_up(source)
+    std.sync.Channel.release(move inbox)
+    std.sync.Channel.release(move results)
+}
+
+/// Gives half a person everywhere.
+layer HalfPerson: teams.media.segmentation.Models {
+    fn open(spec: teams.media.segmentation.ModelSpec, _device: teams.media.segmentation.Device) -> u64 fails { teams.media.segmentation.ModelError } { spec.width }
+    fn run(_id: u64, spec: teams.media.segmentation.ModelSpec, _input: Vec<f32>) -> Vec<f32> fails { teams.media.segmentation.ModelError } { Vec.filled((if spec.network == .PpHumanSeg { 2u64 } else { 1u64 }) * spec.width * spec.height, 0.9f32) }
+    fn close(_id: u64) -> () {}
+}
+
+test "the mask source segments when due and keeps one mask" {
+    let inbox = teams.media.latest.slot<MaskJob>()
+    let results = teams.media.latest.slot<MaskResult>()
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, HalfPerson } {
+        let source = MaskSource.new(inbox, results)
+        let ladder = teams.media.segmentation.rungs(false, false)
+        let current = false
+        scope {
+            let worker = fork { run_ladder_worker(inbox, results, ladder) }
+            let frame = teams.media.yuv.abgr_to_i420(checkerboard(), WIDTH * 4, WIDTH.to_u32(), HEIGHT.to_u32())
+            for i in 0..2000u64 {
+                let _ = source.refresh_at(i * 33_000_000, frame)
+                if source.is_current() {
+                    current = true
+                    break
+                }
+                std.tasks.sleep(std.time.millis(5)) ?? ()
+            }
+            std.sync.Channel.close(inbox)
+            std.tasks.Task.join_ok(move worker)
+        }
+        // A fast model puts the mask on the frame it was made from.
+        assert current
+        assert !source.mask.is_empty()
+        assert source.mask.values.len() == source.mask.width * source.mask.height
+        assert source.model != ""
+    }
+    std.sync.Channel.release(move inbox)
+    std.sync.Channel.release(move results)
+}
+
+test "a frame that is not due is not copied for the worker" {
+    let inbox = teams.media.latest.slot<MaskJob>()
+    let results = teams.media.latest.slot<MaskResult>()
+    provide { std.sys.Clock.Live } {
+        let source = MaskSource.new(inbox, results)
+        source.mask = full(1.0f32)
+        source.stride = 3
+        source.frames = 1
+        assert !source.due()
+        assert !source.refresh_at(0, marked(1u8))
+        assert inbox.len() == 0
+    }
+    std.sync.Channel.release(move inbox)
+    std.sync.Channel.release(move results)
+}
+
+test "a slow segmenter never blocks the sender" {
+    let inbox = teams.media.latest.slot<MaskJob>()
+    let results = teams.media.latest.slot<MaskResult>()
+    provide { std.sys.Clock.Test } {
+        // The source reads the clock only while it waits.
+        std.sys.Clock.Test.set_step(std.time.millis(1))
+        let source = MaskSource.new(inbox, results)
+        let worker = MaskWorker.new()
+        let started = std.sys.Clock.now()
+        for i in 0..30u64 {
+            let _ = source.refresh_at(i * 33_000_000, marked(1u8))
+            // One answer, after 300 ms of model time.
+            if i == 10 { let _ = segment(inbox, results, mut worker, 300_000_000) }
+        }
+        assert source.stride == 3 && !keeps_up(source)
+        assert std.sys.Clock.now() - started <= 1_000_000
+    }
+    std.sync.Channel.release(move inbox)
+    std.sync.Channel.release(move results)
+}
+
+test "the mask age counts the frames shown since its source frame" {
+    let inbox = teams.media.latest.slot<MaskJob>()
+    let results = teams.media.latest.slot<MaskResult>()
+    provide { std.sys.Clock.Live } {
+        let source = MaskSource.new(inbox, results)
+        let worker = MaskWorker.new()
+        assert !source.refresh_at(0, marked(5u8))
+        let taken = inbox.try_recv().ok()
+        for i in 1..4u64 { assert !source.refresh_at(i * 10_000_000, marked(6u8)) }
+        if taken is .Some(job) { let _ = teams.media.latest.put(results, worker.finish(job, .Some(Inference { mask: full(0.02f32) }), 60_000_000)) }
+        assert source.refresh_at(40_000_000, marked(6u8))
+        assert source.age() == 4
+        assert source.reference.values.len() == 4
+        assert !source.refresh_at(50_000_000, marked(7u8))
+        assert source.age() == 5
+    }
+    std.sync.Channel.release(move inbox)
+    std.sync.Channel.release(move results)
+}
+
+test "the worker hands over the newest frame and drops stale ones" {
+    let inbox = teams.media.latest.slot<MaskJob>()
+    let results = teams.media.latest.slot<MaskResult>()
+    provide { std.sys.Clock.Live } {
+        let source = MaskSource.new(inbox, results)
+        let worker = MaskWorker.new()
+        let _ = source.refresh_at(0, marked(10u8))
+        assert segment(inbox, results, mut worker, 100_000_000) == 10u8
+        for marker in [20u8, 30u8, 40u8] { let _ = source.refresh_at(marker.to_u64() * 1_000_000, marked(marker)) }
+        assert segment(inbox, results, mut worker, 100_000_000) == 40u8
+        assert segment(inbox, results, mut worker, 100_000_000) == 0u8
+    }
+    std.sync.Channel.release(move inbox)
+    std.sync.Channel.release(move results)
+}
+
+test "model crossfade blends smoothly over 300ms instead of jumping" {
+    let outgoing = teams.media.mask.Mask.filled(320, 192, 1.0f32).into_matte()
+    let incoming = full(0.0f32)
+    let reference = grid(120.0f32)
+    let start: u64 = 500_000_000
+    let steps: u64 = 0
+    if start_crossfade(outgoing, incoming, start) is .Some(running) {
+        let fade = running.clone()
+        for (after, wanted, over) in [(0u64, 0.0f32, false), (150_000_000u64, 0.5f32, false), (300_000_000u64, 1.0f32, true)] {
+            let (output, finished) = step_crossfade(mut fade, incoming, reference, reference, start + after)
+            assert finished == over
+            // Another kind of mask is refined on its own path.
+            if output is .Separate { outgoing: mask, weight } {
+                assert mask.matte && (mask.width, mask.height) == (320, 192)
+                assert std.f32.abs(weight - wanted) < 0.0001f32
+                steps += 1
+            }
+        }
+    }
+    assert steps == 3
+    // Same-mode switches blend directly in mask space.
+    if start_crossfade(teams.media.mask.Mask.filled(320, 192, 1.0f32), incoming, start) is .Some(running) {
+        let same = running.clone()
+        let (output, finished) = step_crossfade(mut same, incoming, reference, reference, start + 150_000_000)
+        assert !finished
+        if output is .Blended { mask } {
+            assert (mask.width, mask.height, mask.matte) == (256, 144, false)
+            assert std.f32.abs(mask.values[0] - 0.5f32) < 0.0001f32
+            steps += 1
+        }
+    }
+    assert steps == 4
+}

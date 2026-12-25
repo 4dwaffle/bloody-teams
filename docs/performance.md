@@ -1,0 +1,111 @@
+# Performance
+
+What a user has to wait for, how it is measured, and what keeps it short.
+
+## Targets, with 150 ms for each answer of a server
+
+| What | Target |
+|---|---|
+| Signed in until the first page of chats and all teams are on screen | 2 s |
+| Signed in until the list is complete | 8 s |
+| Start with a cache until the list is on screen and usable | 0.7 s |
+| Click on a chat with cached messages until they are on screen | 100 ms |
+| Click on a chat without cached messages | 600 ms |
+| A turn of the window's loop, also while everything syncs | under 16 ms, never over 50 ms |
+| Program start to the first picture | 0.3 s |
+
+## How to measure
+
+- `tools/bench.sh` starts the real app without a window, with an account of a real size on a scripted Teams, and prints a table.
+  `--pace 150 --runs 1` takes half a minute, `--targets` ends with 1 when a target is missed.
+- `blood test teams/bench` holds the targets that are about waiting, on a clock that does not depend on the computer.
+- The app writes a timeline into its diagnostics log, always: `start +N ms: ..` for each step of a start, `slow turn` for a turn of the loop over 50 ms,
+  `slow jobs` for jobs that waited over 1 s for a worker, `slow request` for more than 3 s. Counts and kinds only, no names, ids, titles or addresses.
+
+## A start, measured
+
+`tools/bench.sh --pace 150 --runs 3` on 2026-12-24: 200 chats, 15 teams with 70 channels, 150 ms for each answer. Milliseconds, middle of three runs.
+"Before" is 2026-12-23, when other builds kept the computer busy, which matters little for the steps that wait for answers.
+
+| Step | Before | Now | Before, with cache | Now, with cache |
+|---|---|---|---|---|
+| Signed in until the first chats and all teams | 9448 | 1402 | 625 | 93 |
+| Signed in until the list is complete | 9448 | 3789 | 974 | 525 |
+| Program start until chats are on screen | 9656 | 1486 | 831 | 183 |
+| Click on a new chat | 955 | 195 | 720 | 203 |
+| Click on a chat with cached messages | 33 | 14 | 23 | 17 |
+| Longest turn of the window's loop | 2091 | 27 | 131 | 44 |
+| Requests to services | 253 | 230 | 79 | 92 |
+
+## Rules
+
+- Measure first, change then, measure again. Give both numbers. A guess is not a finding.
+- Not more requests than before: `teams/app/request_tests.blood` and `teams/state/request_rate_tests.blood` stay green, also with `RATE_HOURS=1`. At
+  once instead of one after the other is fine, up to the limit that `teams.session` keeps for each host; a 429 with Retry-After is always respected.
+- What a user sees may arrive in steps, but must not jump: rows keep their place, the selection and the scroll position stay, nothing flickers.
+- Nothing is loosened to make a test pass. New behaviour has tests, with a virtual clock where time matters.
+
+## Pictures and the build
+
+Measured with `teams.picture_times` and with `--demo`, on a computer where five other builds ran.
+
+| What | Before | After |
+|---|---|---|
+| A face from its file to pixels | 0.91 ms | 0.33 ms |
+| A small emoji | 0.57 ms | 0.03 ms |
+| A photo of 12 megapixels in a message, in memory | 46 MB | 3.3 MB |
+| Turns over 16 ms while 18,000 new pictures scroll past (3,000 turns) | 1125 to 1332 | 4 to 9 |
+| Memory in an hour of that (7,200 steps before, 3,600 after) | at most 281 MB | at most 228 MB |
+| The texts of a German window | 16.4 ms | 2.7 ms |
+
+- A release build has `-O3` for Blood and for every C file, and AVX2 in both; a `c_flags` without `-O2` loses nothing. `blood build` without a flag is a
+  release build too, `--dev` is the slow one: 2 to 4 times for what is written in Blood.
+- `--lto thin` made nothing measurably faster and the program 4 MB larger, so the package is built without it.
+- `package-info.txt` holds size, start time and memory. `tools/package-windows.ps1` warns when a new package is clearly worse than the one it replaces.
+
+## Turns of the window's loop
+
+`TEAMS_DEMO_MEASURE=<file>` with `--demo` plays a first sync, bursts of changes, scrolling, typing, menus, tabs, organizations and a quiet time on 200
+chats, 15 teams and 70 channels, and writes how long the turns took (`teams/app/measure.blood`). Set `BLOOD_UI_NO_VSYNC=1` with it: otherwise a turn
+waits for the screen, and the numbers are the refresh rate. "Work" is the time the thread had the processor, so other programs do not change it.
+`TEAMS_DEMO_LARGE=1` fills the demo the same way to look at it, and `teams.trial_cloud --large` is a scripted Teams of that size. A turn over 50 ms
+also stands in the diagnostics, with its parts and the kind of its longest message, never with content (`teams/app/turn_times.blood`).
+
+What keeps a turn short, and has to stay so:
+
+- The runner draws the window after every message it hands over. What the workers and the syncs send goes into `State.waiting` and through one
+  message, `Msg.Waiting`, for at most 6 ms a turn. New code in the loop pushes there and does not call `Runner.post`.
+- `State.settle` notes in `list_stale` that the list changed; it is read once, after the last message (`State.fresh_list`). Whoever uses `s.list`
+  calls that first. What an event surely does not change there stands in `shows_in_list`.
+- News of a sync that say the same are heard once (`latest_of`).
+- `teams.sidebar.on` builds the rows only when something they are made of changed (`State.shape`). What only a menu shows is read when it opens.
+- Clocks do not draw: the one of the notification cards runs in the loop (`quiet_clock.blood`), and `Msg.Tick` comes only when something shows (`State.tick_shows`). A label that
+  counts seconds has to say so there.
+- Searching the messages and opening the cache of a guest organization are jobs.
+
+## Channels
+
+Seen in a real log: 50 posts with their replies took 3.6 to 4.6 s, and then up to 90 pictures shared four workers with photos and presence, oldest first, so
+the last waited 33 s.
+
+- The first page of a channel is 20 posts (`SyncConfig.channel_page_size`).
+- Pictures in messages have sixteen workers of their own, and the one asked for last comes first (`Lane.Newest`).
+
+Measured on 2026-12-24, release, work of the window's thread for a turn in ms (median / 95 % / maximum); debug is about the same:
+
+| What | Before | After |
+|---|---|---|
+| 200 chats change at once | 2.6 / 5.0 / 260 | 2.3 / 10.2 / 38.8 (debug 12.4, during a call 16.0) |
+| 100 answers of workers at once | 2.3 / 82.7 / 86.9 | 2.3 / 2.9 / 5.3 |
+| A page of 40 chats in the first sync | 2.6 / 4.7 / 8.7 | 2.8 / 4.1 / 7.4 |
+| Scrolling the chat list | 5.5 / 10.0 / 13.7 | 4.1 / 6.6 / 8.4 |
+| Hovering the chat list | 3.4 / 4.3 / 7.4 | 2.1 / 2.7 / 3.2 |
+| Filtering the list | 3.2 / 8.1 / 9.6 | 2.9 / 5.3 / 6.5 |
+| Scrolling a long chat | 6.9 / 9.9 / 17.8 | 6.3 / 9.7 / 14.3 |
+| Typing | 3.4 / 5.3 / 7.3 | 2.9 / 4.1 / 5.1 |
+| Changing the width of the list | 7.4 / 9.9 / 12.1 | 7.0 / 8.6 / 11.5 |
+| Switching tabs | 2.2 / 12.0 / 15.0 | 1.8 / 10.3 / 16.0 |
+| Opening chats | 2.1 / 12.8 / 18.4 | 2.1 / 11.8 / 17.0 |
+| Switching organizations in the demo | 1.7 / 8.2 / 111 | 1.9 / 9.6 / 120 |
+
+The last one paints the pictures of the invented people, and so does the start of the demo; an account does neither.

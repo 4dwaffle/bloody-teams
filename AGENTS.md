@@ -1,0 +1,40 @@
+# AGENTS.md
+
+Bloody Teams: a native Microsoft Teams client in Blood, Windows only. It must behave like the Teams web client.
+
+## Commands
+
+Run from the top folder. `tools/blood-slot.sh <verb> ..` runs `blood` with the right environment and at most five at once on this computer.
+
+| Task | Command |
+|---|---|
+| Check | `tools/blood-slot.sh check` |
+| Test one package | `tools/blood-slot.sh test teams/<package>` |
+| Build | `tools/blood-slot.sh build teams.app.main -o app.exe`, then `app.exe --demo` |
+| Measure | `tools/bench.sh --pace 150` ([docs/performance.md](docs/performance.md)) |
+| Package | `pwsh -File tools/package-windows.ps1` |
+
+- Blood 0.0.23. Look things up with `blood guide`, `blood map --sig 'std.text.*'` and `blood show --docs`. Do not guess an API.
+- One `blood` command at a time in a checkout: a second one ends the first.
+- Set `SOURCE_DATE_EPOCH=1767225600`, or all C files compile again (anomalyco/blood#2071, fixed after 0.0.23). The script does it.
+- `teams.media` needs its library once in each checkout: `pwsh -File teams/media/native/webrtc/build.ps1`.
+- `blood check` accepts things `blood build` refuses, so build the app before you hand over: code that uses something from a `*_tests.blood` file, and a
+  `race`, `all` or `with_timeout` that captures too much (`UseUninit`, anomalyco/blood#581). So layers under the calls keep no state of their own.
+
+## Behaviour
+
+- Contents, texts, click paths, shortcuts, defaults and everything other people see are those of Teams. Look, speed and local storage may differ.
+- No button for something that does not work. No own properties or message formats on the server.
+- Not more requests than needed: `teams/app/request_tests.blood` and `teams/state/request_rate_tests.blood` hold the number.
+- `--read-only` changes nothing on the server.
+
+## Rules
+
+- No real account in tests, logs or pictures: no names, ids or tokens, and no connection to Teams. Use `--demo`, `teams.core.scripted` and 127.0.0.1.
+- `%LOCALAPPDATA%\bloody-teams` holds the user's session. Tests never touch it; a trial sets `BLOODY_TEAMS_HOME` to an empty folder.
+- Network goes through `teams.net`, never through Blood's own TLS or crypto packages, which are unaudited.
+- Native code is a small C shim in the package that needs it; its symbols start with `rt_<package>_`.
+- Whatever depends on `teams.net` says `allow_ffi: true`, or the whole workspace is refused.
+- IO, clock and network are services with a `Live` layer and one for tests.
+- Control characters in strings are escapes: Git changes real line endings.
+- Screens: [docs/ui.md](docs/ui.md).

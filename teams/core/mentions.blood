@@ -1,0 +1,208 @@
+/// The people, channels and bots a composed text mentions.
+namespace teams.core
+
+/// `text` is the display name exactly as it appears after the `@` in the message text.
+@derive(Eq, Show, std.Json) pub struct MentionInput {
+    pub target: teams.graph.MentionTarget
+    pub text: str
+    /// Drafts and outbox retries must distinguish a mention from identical literal text.
+    @std.Json(omit_empty: true) occurrence: Option<Occurrence> = .None
+}
+
+/// How many places before and after this one spell the same mention.
+@derive(Copy, Eq, Show, std.Json) struct Occurrence { before: u64, after: u64 }
+
+/// Which of `count` matches this is. Don't guess if rendering changed the number of matches.
+fn Occurrence.select(at: Occurrence, count: u64) -> Option<u64> { if at.before < count && count - at.before - 1 == at.after { .Some(at.before) } else { .None } }
+
+/// Once restored, the live token tracks its own position as text changes.
+pub fn MentionInput.without_occurrence(input: MentionInput) -> MentionInput from {} { MentionInput { occurrence: .None, ..input.clone() } }
+
+/// Recompute each edit token's position, including mentions added during the edit.
+pub fn MentionInput.at_offset(input: MentionInput, d: Draft, offset: u64) -> Option<MentionInput> from {} {
+    let spans = mention_spans(d, input.text, false, true)
+    let before = spans.find_index({ span => span.start == offset })?
+    .Some(MentionInput { occurrence: .Some(Occurrence { before, after: spans.len() - before - 1 }), ..input.clone() })
+}
+
+pub fn MentionInput.draft_range(input: MentionInput, d: Draft, cursor: u64) -> Option<Range> {
+    let spans = mention_spans(d, input.text, false, input.occurrence.is_some())
+    if input.occurrence is .Some(at) {
+        let span = spans[at.select(spans.len())?]
+        return if span.start >= cursor { .Some(span) } else { .None }
+    }
+    spans.find { span => span.start >= cursor }
+}
+
+pub fn MentionInput.user(user_id: str, text: str) -> MentionInput from {} { MentionInput { target: .User { user_id: user_id.clone() }, text: text.clone() } }
+pub fn MentionInput.channel(channel_id: str, text: str) -> MentionInput from {} { MentionInput { target: .Channel { channel_id: channel_id.clone() }, text: text.clone() } }
+pub fn MentionInput.team(team_id: str, text: str) -> MentionInput from {} { MentionInput { target: .Team { team_id: team_id.clone() }, text: text.clone() } }
+pub fn MentionInput.everyone(chat_id: str, text: str) -> MentionInput from {} { MentionInput { target: .Everyone { chat_id: chat_id.clone() }, text: text.clone() } }
+pub fn MentionInput.tag(tag_id: str, text: str) -> MentionInput from {} { MentionInput { target: .Tag { tag_id: tag_id.clone() }, text: text.clone() } }
+pub fn MentionInput.bot(bot_id: str, app_id: Option<str>, text: str) -> MentionInput from {} {
+    MentionInput { target: .Bot { bot_id: bot_id.clone(), app_id: app_id.clone() }, text: text.clone() }
+}
+
+priv fn lower_of(c: u32) -> u32 { std.text.lower_char(std.text.Char(c)) }
+
+/// An `@` opens a mention only at the start, after whitespace or after opening punctuation: not in `ops@acme.com` or `medium.com/@ada`.
+priv fn opens_mention(before: Option<u32>, inline_images_open: bool) -> bool {
+    let .Some(c) = before else { return true }
+    is_white(c) || inline_images_open && c == 0xfffc || has_char("([{\"'<,:;", c)
+}
+
+/// Where the text that spells `name` from `at` ends, compared character by character.
+priv fn spelled_end(text: str, at: u64, name: str, ignore_case: bool) -> Option<u64> {
+    let end = at
+    for expected in chars_of(name) {
+        let actual = char_at(text, end)?
+        if actual != expected && !(ignore_case && lower_of(actual) == lower_of(expected)) { return .None }
+        end += char_len(actual)
+    }
+    if end > at { .Some(end) } else { .None }
+}
+
+priv fn in_plain_run(d: Draft, span: Range) -> bool {
+    for mark in d.marks {
+        if !overlaps(mark.range, span) { continue }
+        if mark.kind is .Link(_) | .Code || mark.range.start > span.start || mark.range.end < span.end { return false }
+    }
+    !d.lines[d.line_at(span.start)].is_code() && !d.lines[d.line_at(minus(span.end, 1))].is_code()
+}
+
+/// Every `@name` a mention may sit on: whole word on both sides, in plain text, not in a link, code or half-formatted.
+pub fn plain_mention_spans(d: Draft, name: str, ignore_case: bool) -> Vec<Range> { mention_spans(d, name, ignore_case, false) }
+
+fn mention_spans(d: Draft, name: str, ignore_case: bool, inline_images_open: bool) -> Vec<Range> {
+    let spans: Vec<Range> = []
+    for start in matches_of(d.text, "@") {
+        let .Some(end) = spelled_end(d.text, start + 1, name, ignore_case) else { continue }
+        if !opens_mention(char_before(d.text, start), inline_images_open) { continue }
+        if char_at(d.text, end) is .Some(next) && is_word_char(next) { continue }
+        if in_plain_run(d, Range { start, end }) { spans.push(Range { start, end }) }
+    }
+    spans
+}
+
+@derive(Copy) struct TextChar { c: u32, start: u64, end: u64, plain: bool }
+
+/// The character an entity at `at` stands for, and its length.
+fn decode_entity(html: str, at: u64) -> Option<(u32, u64)> {
+    let named: [(str, u32); 4] = [("&amp;", 0x26), ("&lt;", 0x3c), ("&gt;", 0x3e), ("&quot;", 0x22)]
+    for pair in named {
+        if std.text.matches_at(html, at, pair.0) { return .Some((pair.1, pair.0.len())) }
+    }
+    if !std.text.matches_at(html, at, "&#") { return .None }
+    let start = at + 2
+    let end = html.skip_bytes(start) { b => b != ';' }
+    if end >= html.len() || end - start >= 10 { return .None }
+    let digits = html[start..end].clone()
+    let hex = digits.starts_with("x") || digits.starts_with("X")
+    let code = if hex { parse_hex(digits[1..].clone())? } else if is_all_digits(digits) { parse_whole(digits)? } else { return .None }
+    if code > 0x10ffff || code >= 0xd800 && code <= 0xdfff { return .None }
+    .Some((code.to_u32(), end + 1 - at))
+}
+
+/// The characters of the text nodes with their HTML offsets; `plain` is false inside a, code and pre.
+priv fn text_characters(html: str, positioned: bool) -> Vec<TextChar> {
+    let chars: Vec<TextChar> = []
+    let depth: u64 = 0
+    let offset: u64 = 0
+    while offset < html.len() {
+        let close = if html.byte(offset) == '<' { find_in(html, ">", offset) } else { Option<u64>.None }
+        if close is .Some(tag_end) {
+            let tag = trimmed(html[offset + 1..tag_end].clone())
+            let closing = tag.starts_with("/")
+            let opened = trimmed_start_of(tag, "/")
+            let name = lowered(opened[..opened.skip_bytes(0) { b => std.text.is_ascii_alnum(b) }].clone())
+            if (one_of(name, ["a", "code", "pre"]) || positioned && name == "table") && !tag.ends_with("/") {
+                depth = if closing { minus(depth, 1) } else { depth + 1 }
+            }
+            let tag_start = offset
+            offset = tag_end + 1
+            // Match a real inline image to the draft's object boundary. Emoji
+            // images must keep the same non-opening boundary as their glyphs.
+            if positioned && name == "img" && !closing {
+                let itemtype = teams.chatsvc.attribute(tag, "itemtype") ?? ""
+                let emoji = itemtype == "http://schema.skype.com/Emoji" || itemtype == CUSTOM_ITEMTYPE
+                chars.push(TextChar { c: if emoji { 0xfff7 } else { 0xfffc }, start: tag_start, end: offset, plain: false })
+            } else if one_of(name, ["br", "p", "div", "li", "ul", "ol", "blockquote", "pre", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "table", "tr", "td", "th", "figure"]) {
+                chars.push(TextChar { c: ' ', start: offset, end: offset, plain: true })
+            }
+            continue
+        }
+        let c = scalar(html, offset)
+        let length = char_len(c)
+        if decode_entity(html, offset) is .Some(entity) {
+            c = entity.0
+            length = entity.1
+        }
+        chars.push(TextChar { c, start: offset, end: offset + length, plain: depth == 0 })
+        offset += length
+    }
+    chars
+}
+
+priv fn spelled_at(chars: Vec<TextChar>, at: u64, name: Vec<u32>) -> bool {
+    let end = at + 1 + name.len()
+    if end > chars.len() || chars[at].c != '@' || !chars[at].plain { return false }
+    for i in 0..name.len() {
+        let found = chars[at + 1 + i]
+        if found.c != name[i] || !found.plain || found.start != chars[at + i].end { return false }
+    }
+    let before: Option<u32> = if at > 0 { .Some(chars[at - 1].c) } else { .None }
+    opens_mention(before, true) && !(end < chars.len() && is_word_char(chars[end].c))
+}
+
+/// Match in order in plain text runs. Edit tokens identify their own occurrence;
+/// other inputs take the first match after the previous one.
+pub fn apply_mentions(html: str, inputs: Vec<MentionInput>) -> (str, Vec<teams.graph.OutgoingMention>) from {} {
+    let outgoing: Vec<teams.graph.OutgoingMention> = []
+    if inputs.is_empty() { return (html.clone(), outgoing) }
+    // Positioned inputs follow editor boundaries. Older records depend on
+    // matching the original HTML stream, where images did not add a boundary.
+    let positioned = inputs.any { input => input.occurrence.is_some() }
+    let chars = text_characters(html, positioned)
+    let output = ""
+    let cursor: u64 = 0
+    for input in inputs {
+        let name = chars_of(input.text)
+        if name.is_empty() { continue }
+        let at = chars.len()
+        if input.occurrence is .Some(expected) {
+            let found: Vec<u64> = []
+            for i in 0..chars.len() {
+                if spelled_at(chars, i, name) { found.push(i) }
+            }
+            let .Some(selected) = expected.select(found.len()) else { continue }
+            if chars[found[selected]].start < cursor { continue }
+            at = found[selected]
+        } else {
+            at = chars.view_of().partition_point { c => c.start < cursor }
+            while at < chars.len() && !spelled_at(chars, at, name) { at += 1 }
+            if at == chars.len() { continue }
+        }
+        let id = outgoing.len().to_u32()
+        output.push(html[cursor..chars[at].start])
+        output.push("<at id=\"$id\">${escape_html(input.text)}</at>")
+        cursor = chars[at + name.len()].end
+        outgoing.push(teams.graph.OutgoingMention { id, text: input.text.clone(), target: input.target.clone() })
+    }
+    output.push(html[cursor..])
+    (output, outgoing)
+}
+
+/// Whether every mention is one a chat can hold: no channel, team or tag.
+pub fn allowed_in_chat(inputs: Vec<MentionInput>) -> bool { inputs.all { input => input.target is .User { .. } | .Everyone { .. } | .Bot { .. } } }
+
+/// Resolve user and bot mentions while `<at>` spans are still distinct from literal `@name`s.
+pub fn Draft.from_spans_with_mentions(spans: Vec<Span>, infos: Vec<MentionInfo>) -> (Draft, Vec<MentionInput>) from {} {
+    let (d, placed) = Draft.from_spans_placed(spans)
+    let inputs: Vec<MentionInput> = []
+    for mention in placed {
+        let .Some(info) = infos.find({ info => info.id == .Some(mention.0.id) }) else { continue }
+        let .Some(input) = info.edit_input(mention.0.name) else { continue }
+        if input.at_offset(d, mention.1) is .Some(positioned) { inputs.push(positioned.clone()) }
+    }
+    (d.trimmed(), inputs)
+}

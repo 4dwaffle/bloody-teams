@@ -1,0 +1,199 @@
+namespace teams.calling
+
+// Offers of the far side: `MediaRenegotiation`.
+
+pub fn on_renegotiation(mut s: CallLoop, signaling: Signaling, renegotiation: Renegotiation) needs { CallIo } {
+    let new_peer = renegotiation.new_offer || renegotiation.escalation
+    let ours = if s.next is .Some(pending) { pending.offered.is_some() } else { false }
+    if new_peer && s.share_carry is .Offered { .. } && ours {
+        if s.next.take() is .Some(pending) { close_pending_peer(pending.session.peer) }
+        s.negotiator.escalation_failed()
+        let _ = share_carry_failed(mut s)
+        Timeline.record("share carry", "Teams offers a new peer, ours gives way and goes out after")
+    }
+    if !new_peer && s.same_peer.take() is .Some(pending) {
+        s.same_peer_deadline = .None
+        s.same_peer_grace_until = .None
+        s.negotiator.same_peer_offer_failed()
+        // A late answer can arrive even after the resend timer fires.
+        // Rejecting the resend says nothing about the original offer.
+        if s.is_meeting { s.meeting_hold.rolled_back_for_glare(pending.change) }
+        s.glare_resend = .Some(pending.rollback_for_glare(s.current.peer, s.camera_line_mid(), clock_now()))
+        MediaEngine.share_offer_rolled_back()
+        Timeline.record("glare", "the remote offer is answered first, ours goes out again after")
+    }
+    let answered = try answer_renegotiation(mut s, signaling, renegotiation)
+    if answered is .Err(error) { Timeline.record("renegotiation failed", error.text()) }
+}
+
+priv fn answer_renegotiation(mut s: CallLoop, signaling: Signaling, renegotiation: Renegotiation) needs { CallIo } fails { Error } {
+    match s.negotiator.on_renegotiation(renegotiation.new_offer, renegotiation.escalation) {
+        .AnswerOnNewPeer => answer_escalation(mut s, signaling, renegotiation)?,
+        .AnswerOnSamePeer => answer_live_offer(mut s, signaling, renegotiation)?,
+        .RejectGlare => reject_offer(s, signaling, renegotiation, .InProgress),
+        _ => (),
+    }
+}
+
+priv fn reject_offer(s: CallLoop, signaling: Signaling, renegotiation: Renegotiation, failure: NegotiationFailure) needs { SignalIo } {
+    if renegotiation.links.get_cloned("rejection") is .Some(url) { let _ = try signaling.reject_renegotiation(url, s.remote.participant, s.links.call_id(), failure) }
+}
+
+/// The answer to an escalation failed, so the call stays as it was unless another new peer waits.
+priv fn give_up_escalation(mut s: CallLoop) needs { CallIo } {
+    if s.next.is_some() { return }
+    s.negotiator.server_escalation_failed()
+    for change in s.deferred_changes { undo_change(change) }
+    s.deferred_changes = []
+}
+
+priv fn answer_escalation(mut s: CallLoop, signaling: Signaling, renegotiation: Renegotiation) needs { CallIo } fails { Error } {
+    if s.same_peer.take() is .Some(pending) {
+        s.same_peer_deadline = .None
+        s.same_peer_grace_until = .None
+        Timeline.record("same-peer offer", "superseded by the escalation offer")
+        rollback_offer(s.current.peer)
+        defer_to_new_peer(pending.change, s.is_meeting, mut s.meeting_hold, mut s.deferred_changes)
+    }
+    if s.glare_resend.take() is .Some(resend) { defer_to_new_peer(resend.change, s.is_meeting, mut s.meeting_hold, mut s.deferred_changes) }
+    let video = MediaEngine.local_video()
+    let built = try answer_on_new_peer(s.ice, s.outgoing_track(), renegotiation.sdp, s.is_meeting && s.signaling_hold(), video)
+    match built {
+        .Ok(found) => {
+            let session = found.0.clone()
+            let answered = found.1.clone()
+            Timeline.record_sdp("local answer", answered.answer_sdp)
+            let sent = try send_media_answer(mut session, signaling, s.remote.participant, s.links, renegotiation.links, answered, s.media_leg_id, video.share_live && !s.local_hold)
+            match sent {
+                .Ok(extra) => {
+                    s.peers.push(session.peer)
+                    if s.next.take() is .Some(replaced) { close_pending_peer(replaced.session.peer) }
+                    let leg_links = renegotiation.links.clone()
+                    absorb_answered_links(mut leg_links, extra.0, extra.1)
+                    s.next = .Some(NextPeer { session, answered: .Some(answered), leg_links, deadline: .Some(after(clock_now(), NEXT_PEER_LIMIT)) })
+                },
+                .Err(error) => {
+                    close_pending_peer(session.peer)
+                    give_up_escalation(mut s)
+                    // The server may have applied the answer: tell it this peer
+                    // is gone, as when the answer could not be built.
+                    reject_offer(s, signaling, renegotiation, .AnswerError)
+                    fail error.clone()
+                },
+            }
+        },
+        .Err(error) => {
+            give_up_escalation(mut s)
+            reject_offer(s, signaling, renegotiation, .AnswerError)
+            fail error.clone()
+        },
+    }
+}
+
+/// After a server escalation the follow-up offer matches the
+/// pending peer's m-line order: never answer it on the old peer.
+priv fn answer_live_offer(mut s: CallLoop, signaling: Signaling, renegotiation: Renegotiation) needs { CallIo } fails { Error } {
+    let video = MediaEngine.local_video()
+    let keep_slots = s.layout == .Conference
+    let wish = AnswerWish { previous: .Some(s.layout_plan.clone()), camera_on: video.camera_on, hold: s.signaling_hold() }
+    wish.direct = s.layout == .OneToOne && s.negotiator.path == .Direct
+    let session = s.current.clone()
+    let on_pending = false
+    if s.next is .Some(pending) && pending.answered is .Some(earlier) {
+        on_pending = true
+        keep_slots = true
+        wish.direct = false
+        wish.previous = .Some(earlier.remote.plan())
+        session = pending.session.clone()
+    }
+    wish.keep_receive_slots = keep_slots
+    wish.mixer = keep_slots
+    if video.camera_on { wish.camera = .Some(MediaEngine.local_track(.Camera)) }
+    if video.share_live {
+        wish.sending_share_mid = video.share_mid.clone()
+        wish.share_track = .Some(MediaEngine.local_track(.Share))
+    }
+    let built = try answer_offer_with(mut session, renegotiation.sdp, wish)
+    match built {
+        .Ok(answered) => {
+            Timeline.record_sdp("local answer", answered.answer_sdp)
+            let sent = try send_media_answer(mut session, signaling, s.remote.participant, s.links, renegotiation.links, answered, s.media_leg_id, video.share_live && !s.local_hold)
+            if on_pending { keep_pending_answer(mut s, session, renegotiation, answered, sent) }
+            else {
+                s.current = session.clone()
+                s.media_links.extend(renegotiation.links.clone())
+                if sent is .Ok(extra) { absorb_answered_links(mut s.media_links, extra.0, extra.1) }
+                remember_share_mids(mut s.layout_plan, answered.remote)
+                if s.layout == .Conference { negotiate_video_lines(mut s, answered.offer_sdp, answered.remote.lines, true) }
+                else { follow_direct_answer(mut s, renegotiation, answered) }
+            }
+            let hold_offered = try is_hold(renegotiation.sdp)
+            let held = if hold_offered is .Ok(found) { found } else { false }
+            if !s.is_meeting && held != s.remote_hold {
+                s.remote_hold = held
+                tell(.Hold(HoldState.from_flags(s.local_hold, held)))
+            }
+            if sent is .Err(error) { fail error.clone() }
+        },
+        .Err(error) => {
+            if !MediaEngine.peer_state(session.peer).stable { rollback_remote_offer(session.peer) }
+            reject_offer(s, signaling, renegotiation, .AnswerError)
+            fail error.clone()
+        },
+    }
+}
+
+priv fn keep_pending_answer(mut s: CallLoop, session: PeerSession, renegotiation: Renegotiation, answered: AnsweredMedia, sent: Result<(StrMap<str>, str), Error>) needs { Timeline } {
+    let .Some(waiting) = s.next.take() else { return }
+    let pending = waiting.clone()
+    pending.session = session.clone()
+    pending.leg_links.extend(renegotiation.links.clone())
+    if sent is .Ok(extra) { absorb_answered_links(mut pending.leg_links, extra.0, extra.1) }
+    pending.answered = .Some(answered.clone())
+    s.next = .Some(pending)
+}
+
+/// Moves the lines of a direct call to where the answered offer put them.
+priv fn follow_direct_answer(mut s: CallLoop, renegotiation: Renegotiation, answered: AnsweredMedia) needs { CallIo } {
+    let peer = s.current.peer
+    let stopped = stop_removed_share()
+    let adopted = try adopt_negotiated_share(peer, answered.remote)
+    if adopted is .Err(error) {
+        Timeline.record("sharing line not attached", error.text())
+        if MediaEngine.local_video().share_live {
+            stop_unanswered_share()
+            stopped = .Some(notice_with_detail(SHARING_START_NOTICE, error.text()))
+        }
+    }
+    if stopped is .Some(notice) {
+        let resends_share = if s.glare_resend is .Some(retry) { retry.change == .Share(true) } else { false }
+        if resends_share { s.glare_resend = .None }
+        report_stopped_share(mut s, notice)
+    }
+    if moved_camera_line(peer, s.direct_video_mid, answered.camera_mid) is .Some(moved) {
+        let share = MediaEngine.local_video().share_line
+        if s.direct_video_mid.clone() is .Some(old) {
+            let key = s.video.key_for(old)
+            s.video.route(old, .None)
+            s.video.route(moved.0, key)
+        }
+        s.direct_video_mid = .Some(moved.0.clone())
+        bind_call_lines(peer, VideoLines { camera: moved.1, share })
+    }
+    if s.glare_resend.take() is .Some(waiting) {
+        let resend = waiting.clone()
+        resend.change.remember_hold_camera(peer, s.camera_line_mid())
+        s.glare_resend = .Some(resend)
+    }
+    if answered.receiving_share_mid != s.remote_direct_share {
+        if s.remote_direct_share.clone() is .Some(mid) { s.video.route(mid, .None) }
+        if answered.receiving_share_mid is .Some(mid) { s.video.route(mid, .Some(.Screen)) }
+        s.remote_direct_share = answered.receiving_share_mid.clone()
+        tell(.ScreenShare(if s.remote_direct_share.is_some() { s.peer_mri.clone() } else { .None }))
+    }
+    if offer_sends_video(renegotiation.sdp) { return }
+    if main_video_mid(answered.remote) is .Some(mid) && s.video.key_for(mid) is .Some(key) {
+        MediaEngine.forget_picture(key)
+        tell(.VideoStopped(key.clone()))
+    }
+}

@@ -1,0 +1,162 @@
+// Consumer presence read for personal Teams Free.
+//
+// Proven live: `POST https://presence.teams.live.com/v1/presence/getpresence/`
+// (`regionGtms.unifiedPresence`) with `X-Skypetoken` (attached by [`PersonalCookieTransport`])
+// and `x-ms-client-consumer-type: teams4life` answers 200 with the same
+// `[{mri, presence: {availability, activity, …}}]` shape the work client parses.
+// The enterprise host `presence.teams.microsoft.com` answers 401 for the consumer token, so
+// personal presence must stay on this host.
+namespace teams.chatsvc
+
+pub const PERSONAL_PRESENCE_URL: str = "https://presence.teams.live.com/v1/presence/getpresence/"
+/// The global host redirects an account to its region, and a browser refuses that redirect for a
+/// request with these headers (`PreflightMissingAllowOriginHeader`). The region is then asked directly.
+const PRESENCE_URLS: [str; 4] = [
+    PERSONAL_PRESENCE_URL,
+    "https://noam.presence.teams.live.com/v1/presence/getpresence/",
+    "https://emea.presence.teams.live.com/v1/presence/getpresence/",
+    "https://apac.presence.teams.live.com/v1/presence/getpresence/",
+]
+/// The consumer web client sends this; the service answers 400 with
+/// «Consumer client type header must not be empty» when it is missing.
+pub const CONSUMER_CLIENT_TYPE_HEADER: str = "x-ms-client-consumer-type"
+pub const CONSUMER_CLIENT_TYPE: str = "teams4life"
+const PERSONAL_PRESENCE_LIVE_PREFIX: str = "8:live:"
+const PERSONAL_PRESENCE_ORGID_PREFIX: str = "8:orgid:"
+const OUT_OF_OFFICE: str = "OutOfOffice"
+/// The service's code next to the presence of an account that exists. For an mri without an
+/// account it answers `Offline` with another code (40401).
+const ACCOUNT_FOUND: i64 = 20000
+/// What was learned about personal accounts: the full mri of a bare id, and the presence host that
+/// answered last.
+pub shareable service KnownMris {
+    fn known(id: str) -> Option<str>
+    /// An exact mri replaces an earlier one; one from a lookup does not.
+    fn remember(id: str, mri: str, exact: bool) -> ()
+    fn answering_host() -> u64
+    fn set_answering_host(index: u64) -> ()
+}
+
+struct KnownMrisState { mris: std.BTreeMap<str, str>, host: u64 }
+
+fn known_mris_open() -> std.sync.Shared<std.sync.Mutex<KnownMrisState>> {
+    std.sync.Shared.new_mutex<KnownMrisState>(KnownMrisState { mris: std.BTreeMap.new(), host: 0 })
+}
+
+pub layer KnownMris.Memory(): KnownMris {
+    let state: std.sync.Shared<std.sync.Mutex<KnownMrisState>> = known_mris_open()
+    fn known(id: str) -> Option<str> {
+        std.sync.Shared.with_mutex<KnownMrisState, Option<str>>(state, { (mut st: KnownMrisState) -> Option<str> => st.mris.get_cloned(id) })
+    }
+    fn remember(id: str, mri: str, exact: bool) -> () {
+        std.sync.Shared.with_mutex<KnownMrisState, ()>(state, { mut st: KnownMrisState =>
+            if exact || !st.mris.contains(id) { st.mris.insert(id.clone(), mri.clone()) }
+        })
+    }
+    fn answering_host() -> u64 { std.sync.Shared.with_mutex<KnownMrisState, u64>(state, { (mut st: KnownMrisState) -> u64 => st.host }) }
+    fn set_answering_host(index: u64) -> () { std.sync.Shared.with_mutex<KnownMrisState, ()>(state, { mut st: KnownMrisState => st.host = index }) }
+}
+
+/// Chatsvc user ids are bare; consumer accounts address people as `8:live:…` mris, and accounts
+/// that began as a Skype name as `8:…`. The presence service tells the two apart.
+/// Values that already carry an mri prefix are passed through untouched.
+pub fn mri_for_user_id(user_id: str) -> str needs { KnownMris } {
+    if user_id.contains(":") { return user_id.clone() }
+    KnownMris.known(user_id) ?? "${PERSONAL_PRESENCE_LIVE_PREFIX}${user_id}"
+}
+
+/// Every mri the bare `user_id` may stand for, until one is known.
+fn possible_mris(user_id: str) -> Vec<str> needs { KnownMris } {
+    if user_id.contains(":") || user_id.starts_with(".cid.") || KnownMris.known(user_id).is_some() { return [mri_for_user_id(user_id)] }
+    let mris: Vec<str> = ["${PERSONAL_PRESENCE_LIVE_PREFIX}${user_id}", "8:${user_id}"]
+    if (try std.Uuid.parse(user_id)).is_ok() { mris.push("${PERSONAL_PRESENCE_ORGID_PREFIX}${user_id}") }
+    mris
+}
+
+/// Lower is better: an account that exists, then the place of its mri among the asked ones.
+fn account_rank(asked: Vec<str>, entry: std.json.Value) -> u64 {
+    place_in(asked, text_at(entry, "mri") ?? "") + (if exists(entry) { 0 } else { asked.len() + 1 })
+}
+
+/// One answer per person. The same id can name two accounts, `8:live:x` and `8:x`: an account that
+/// exists wins over one that does not, then the form the caller asked for first (`8:live:`).
+fn existing_accounts(asked: Vec<str>, entries: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let ids: Vec<str> = []
+    let best: Vec<std.json.Value> = []
+    for entry in entries {
+        let id = bare_id(text_at(entry, "mri") ?? "")
+        if ids.find_index({ known => known == id }) is .Some(i) {
+            if account_rank(asked, entry) < account_rank(asked, best[i]) { best[i] = entry.clone() }
+        } else {
+            ids.push(id)
+            best.push(entry.clone())
+        }
+    }
+    best
+}
+
+/// Only an explicit success names an account; other codes also come with a placeholder presence.
+fn exists(entry: std.json.Value) -> bool { i64_at(entry, "status") == .Some(ACCOUNT_FOUND) }
+
+fn remember_found(entries: Vec<std.json.Value>) needs { KnownMris } {
+    for entry in entries {
+        if exists(entry) && text_at(entry, "mri") is .Some(mri) { KnownMris.remember(bare_id(mri), mri, false) }
+    }
+}
+
+/// Remembers the full mri of a chat member. It is exact, so it replaces what a lookup found.
+pub fn remember_mri(mri: str) needs { KnownMris } {
+    if mri.starts_with("8:") { KnownMris.remember(bare_id(mri), mri, true) }
+}
+
+fn bare_id(mri: str) -> str {
+    for prefix in [PERSONAL_PRESENCE_ORGID_PREFIX, PERSONAL_PRESENCE_LIVE_PREFIX, "8:"] {
+        if strip_prefix(mri, prefix) is .Some(id) { return id }
+    }
+    mri.clone()
+}
+
+pub fn getpresence_request(mris: Vec<str>) -> teams.session.Request {
+    let body: Vec<std.json.Value> = mris.map({ mri => json_object([("mri", json_text(mri))]) })
+    teams.session.Request { headers: [(CONSUMER_CLIENT_TYPE_HEADER, CONSUMER_CLIENT_TYPE)], ..teams.session.Request.with_body(.Post, PERSONAL_PRESENCE_URL, json_list(body)) }
+}
+
+/// Reads presence for the given chatsvc user ids, chunked the way the work client chunks.
+pub fn presences(user_ids: Vec<str>) -> Vec<UserPresence> needs { MessageTransport, KnownMris } fails { Error } {
+    require_researched(.Presence)?
+    let mris: Vec<str> = []
+    for id in user_ids { mris.append_move(possible_mris(id)) }
+    let entries: Vec<std.json.Value> = []
+    for chunk in chunks(mris, MAX_PRESENCE_IDS) {
+        let answer = ask_presence(chunk)?
+        ensure_success(answer)?
+        entries.append_move(owned_list(items(answer.body)))
+    }
+    let found = existing_accounts(mris, entries)
+    remember_found(found)
+    parse_presences(json_list(found))
+}
+
+/// Asks the host that answered last, then the others while the page gets no answer (status 0): a
+/// blocked redirect, but also no network or sign-in. Any real answer, also an error, ends it.
+fn ask_presence(mris: Vec<str>) -> teams.session.ApiResponse needs { MessageTransport, KnownMris } fails { Error } {
+    let first_host = KnownMris.answering_host()
+    let blocked: Option<teams.session.ApiResponse> = .None
+    for step in 0..PRESENCE_URLS.len() {
+        let index = (first_host + step) % PRESENCE_URLS.len()
+        let answer = MessageTransport.send(teams.session.Request { url: PRESENCE_URLS[index].clone(), ..getpresence_request(mris) })?
+        if answer.status != 0 {
+            // After an error the next lookup starts at the global host again.
+            KnownMris.set_answering_host(if answer.is_success() { index } else { 0 })
+            return answer
+        }
+        if blocked is .None { blocked = .Some(answer) }
+    }
+    must(blocked)
+}
+
+pub fn parse_presences(body: std.json.Value) -> Vec<UserPresence> {
+    let out: Vec<UserPresence> = []
+    for presence in parse_service_presences(body) { out.push(UserPresence { user_id: bare_id(presence.user_id), ..presence.clone() }) }
+    out
+}

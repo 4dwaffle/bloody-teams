@@ -1,0 +1,213 @@
+/// The tests of small decisions of the sync: message windows, line fills, writes about users, links, reactions, sending,
+/// teams, announcements, skin tone, default reactions, profiles, folders and receipts.
+namespace teams.core
+
+fn sd_at(minute: u64) -> std.time.Timestamp { parse_time("2026-10-06T09:${if minute < 10 { "0$minute" } else { "$minute" }}:00Z") ?? std.time.Timestamp { ns: 0 } }
+
+fn sd_record(minute: u64) -> teams.store.MessageRecord { teams.store.MessageRecord { message_id: "$minute", created_at: sd_at(minute) } }
+
+fn sd_edited(minute: u64, edit_minute: u64) -> teams.store.MessageRecord { teams.store.MessageRecord { edited_at: .Some(sd_at(edit_minute)), ..sd_record(minute) } }
+
+fn sd_ids(records: Vec<teams.store.MessageRecord>) -> Vec<str> { records.map { record => record.message_id.clone() } }
+
+test "jump plan and island filter" {
+    assert jump_plan(.None, .None, .Some(sd_at(5))) == JumpPlan.LoadWindow
+    assert jump_plan(.None, .Some(sd_at(4)), .Some(sd_at(5))) == JumpPlan.LoadWindow
+    assert jump_plan(.None, .Some(sd_at(5)), .Some(sd_at(5))) == JumpPlan.LeaveWindow
+    assert jump_plan(.None, .Some(sd_at(1)), .None) == JumpPlan.LeaveWindow
+    let window: Option<TimeSpan> = .Some(TimeSpan { oldest: sd_at(10), newest: sd_at(20) })
+    assert jump_plan(window, .Some(sd_at(15)), .Some(sd_at(30))) == JumpPlan.InPlace
+    assert jump_plan(window, .Some(sd_at(25)), .Some(sd_at(5))) == JumpPlan.LeaveWindow
+    assert jump_plan(window, .Some(sd_at(9)), .Some(sd_at(30))) == JumpPlan.LoadWindow
+    assert sd_ids(without_islands([sd_record(1), sd_record(5), sd_record(6)], .Some(sd_at(5)))) == ["5", "6"]
+    assert without_islands([sd_record(1)], .None).len() == 1
+    assert sd_ids(without_islands([sd_edited(1, 7), sd_edited(2, 4), sd_record(6)], .Some(sd_at(5)))) == ["1", "6"]
+}
+
+fn sd_nothing_asked() -> std.BTreeMap<str, LineAsked> { std.BTreeMap.new() }
+
+fn sd_unknown(chat_id: str, minute: u64) -> UnknownLine { UnknownLine { chat_id: chat_id.clone(), listed_at: sd_at(minute) } }
+
+/// Picks like a run and records every picked chat as asked.
+fn sd_pick_and_ask(unknown: Vec<UnknownLine>, mut asked: std.BTreeMap<str, LineAsked>, limit: u64) -> Vec<str> {
+    let ids: Vec<str> = []
+    for line in pick_unknown_lines(unknown, asked, limit) {
+        if next_ask(asked.get_cloned(line.chat_id), line.listed_at) is .Some(next) { asked.insert(line.chat_id.clone(), next) }
+        ids.push(line.chat_id.clone())
+    }
+    ids
+}
+
+fn sd_fail(mut asked: std.BTreeMap<str, LineAsked>, chat_id: str) {
+    if asked.get_cloned(chat_id) is .Some(line) { asked.insert(chat_id.clone(), LineAsked { failed: true, ..line }) }
+}
+
+test "chats asked before leave the window to the next ones" {
+    let asked = sd_nothing_asked()
+    let chats = [sd_unknown("a", 9), sd_unknown("b", 8), sd_unknown("c", 7), sd_unknown(NOTES_CHAT_ID, 6), sd_unknown("d", 5)]
+    assert sd_pick_and_ask(chats.to_vec(), mut asked, 2) == ["a", "b"]
+    assert sd_pick_and_ask(chats.to_vec(), mut asked, 2) == ["c", "d"]
+    assert sd_pick_and_ask(chats.to_vec(), mut asked, 2).is_empty()
+}
+
+test "a newer listed message is asked again once" {
+    let asked = sd_nothing_asked()
+    assert sd_pick_and_ask([sd_unknown("a", 5)], mut asked, 20) == ["a"]
+    assert sd_pick_and_ask([sd_unknown("a", 5)], mut asked, 20).is_empty()
+    assert sd_pick_and_ask([sd_unknown("a", 9)], mut asked, 20) == ["a"]
+    assert sd_pick_and_ask([sd_unknown("a", 9)], mut asked, 20).is_empty()
+}
+
+test "a failed read is retried once on a later run" {
+    let asked = sd_nothing_asked()
+    assert sd_pick_and_ask([sd_unknown("a", 5)], mut asked, 20) == ["a"]
+    sd_fail(mut asked, "a")
+    assert sd_pick_and_ask([sd_unknown("a", 5)], mut asked, 20) == ["a"]
+    sd_fail(mut asked, "a")
+    assert sd_pick_and_ask([sd_unknown("a", 5)], mut asked, 20).is_empty()
+}
+
+test "a read is stale once a write overlaps it" {
+    let writes = UserWrites {}
+    let mark = writes.mark()
+    assert writes.none_since(mark)
+    writes.begin()
+    assert !writes.none_since(mark)
+    let during = writes.mark()
+    assert !writes.none_since(during)
+    writes.end()
+    assert !writes.none_since(during)
+    assert writes.none_since(writes.mark())
+}
+
+fn sd_body(message_id: str, reply_to_id: Option<str>, body_html: str) -> teams.store.MessageRecord {
+    teams.store.MessageRecord { message_id: message_id.clone(), reply_to_id: reply_to_id.clone(), body_html: body_html.clone() }
+}
+
+fn sd_channel() -> Conversation { .Channel { team_id: "team" } }
+
+test "messages without anchors need no request" { assert link_conversations("19:c", .Chat, [sd_body("1", .None, "<p>hi</p>")]).is_empty() }
+
+test "a chat is read once" {
+    let found = link_conversations("19:c", .Chat, [sd_body("1", .None, "<a href=\"https://a.example\">a</a>"), sd_body("2", .None, "<a href=\"https://b.example\">b</a>")])
+    assert found == [teams.chatsvc.ConversationRef.chat("19:c")]
+}
+
+test "channel replies are read per thread with a cap" {
+    let anchor = "<a href=\"https://a.example\">a</a>"
+    let records = [sd_body("1", .None, anchor)].to_vec()
+    for index in 0u64..8 { records.push(sd_body("r$index", .Some("root$index"), anchor)) }
+    let found = link_conversations("19:ch", sd_channel(), records)
+    assert found.len() == 6
+    assert found[0] == teams.chatsvc.ConversationRef.channel_root("19:ch")
+    assert found[1] == teams.chatsvc.ConversationRef.channel_reply("19:ch", "root0")
+}
+
+test "chat service keys replace graph reactions and keep names" {
+    let record = teams.store.MessageRecord { reactions_json: r#"[{"reaction_type":"👍","user_id":"aaa","user_name":"Lea","created_at":null}]"# }
+    let text = merged_reactions_json(record, [teams.chatsvc.EmotionReaction { key: "yes-tone2", user_id: .Some("aaa"), time_ms: .Some(1_792_135_855_841) }])
+    let parsed = reactions(teams.store.MessageRecord { reactions_json: text })
+    assert parsed[0].reaction_type == "👍🏼"
+    assert parsed[0].user_name == .Some("Lea")
+    assert parsed[0].created_at.is_some()
+    assert merged_reactions_json(record, []) == "[]"
+}
+
+test "channel messages group by thread" {
+    let groups = emotion_groups("19:ch", sd_channel(), [sd_body("r1", .None, ""), sd_body("a", .Some("r1"), ""), sd_body("b", .Some("r1"), "")])
+    assert groups.len() == 2
+    assert groups[0].target == teams.chatsvc.ConversationRef.channel_root("19:ch")
+    assert groups[1].target == teams.chatsvc.ConversationRef.channel_reply("19:ch", "r1")
+    assert groups[1].indices == [1, 2]
+}
+
+fn sd_uploaded(object_id: str) -> teams.chatsvc.AmsImage { teams.chatsvc.AmsImage { object_id: object_id.clone(), url: "https://ams.example/${object_id}" } }
+
+test "hosted images become ams images in place or last" {
+    let html = r#"<p>a<img src="../hostedContents/2/$value" width="20">b</p>"#
+    assert with_ams_images(html, [sd_uploaded("one"), sd_uploaded("two")]) == r#"<p>a<img itemtype="http://schema.skype.com/AMSImage" itemscope="" src="https://ams.example/two" itemid="two" alt="image">b</p><p><img itemtype="http://schema.skype.com/AMSImage" itemscope="" src="https://ams.example/one" itemid="one" alt="image"></p>"#
+}
+
+test "a file names its site" {
+    let url = "https://contoso-my.sharepoint.com/personal/ann_contoso_com/Documents/Plan.DOCX"
+    let files = files_property([teams.graph.FileReference { attachment_id: "guid-1", content_url: url.clone(), name: "Plan.DOCX" }])
+    assert dig(files, "0/baseUrl") == json_str("https://contoso-my.sharepoint.com/personal/ann_contoso_com/")
+    assert dig(files, "0/fileType") == json_str("docx")
+    assert dig(files, "0/fileInfo/fileUrl") == json_str(url)
+}
+
+test "deleted channels are kept for an hour" {
+    let now_ms: i64 = 36_000_000
+    let deleted = parse_deleted_channels("{\"19:fresh\":${now_ms - 1000},\"19:old\":${now_ms - 3_660_000}}")
+    let recent = recent_deleted_channels(deleted, now_ms)
+    assert recent.contains("19:fresh")
+    assert !recent.contains("19:old")
+    assert parse_deleted_channels("garbage").is_empty()
+}
+
+test "png size reads the header" {
+    let header: [u8; 24] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 'I', 'H', 'D', 'R', 0, 0, 5, 0x25, 0, 0, 1, 0x6e]
+    assert png_size(header) == .Some((1317, 366))
+    assert png_size(b"GIF89a") == .None
+}
+
+test "the account tone is stored and read back" {
+    assert skin_tone_from_meta(.None) == 0
+    assert skin_tone_from_meta(.Some("2")) == 2
+}
+
+test "falls back to the teams set until the account has one" {
+    let teams_set = ["like", "heart", "laugh", "surprised"]
+    assert default_reactions_from_meta(.None) == teams_set
+    assert default_reactions_from_meta(.Some(default_reactions_to_meta(.Some(["fire", "like"])))) == ["fire", "like"]
+    assert default_reactions_from_meta(.Some(default_reactions_to_meta(.Some([])))).is_empty()
+    assert default_reactions_from_meta(.Some(default_reactions_to_meta(.None))) == teams_set
+}
+
+test "a different user principal name is kept beside the mail" {
+    assert distinct_principal_name(.Some("ada@example.com"), .Some("1001@corp.example.com")) == .Some("1001@corp.example.com")
+    assert distinct_principal_name(.Some("Ada@Example.com"), .Some("ada@example.com")) == .None
+    assert distinct_principal_name(.Some("ada@other.example"), .Some("ada_other.example#EXT#@example.onmicrosoft.com")) == .None
+    assert distinct_principal_name(.None, .Some("ada@example.com")) == .None
+}
+
+test "listed teams come first by order and unlisted follow in server order" {
+    let order: Vec<(str, i64)> = [("a", 0), ("b", 1), ("gone", 2)]
+    assert teams_in_order(["x", "b", "y", "a", "z"], order) == ["a", "b", "x", "y", "z"]
+}
+
+test "an empty order keeps the server order" { assert teams_in_order(["c", "a", "b"], []) == ["c", "a", "b"] }
+
+test "photos fetched before the larger rendition count as stale" {
+    let since = parse_time("2026-10-17T17:00:00Z").get()?
+    let day: i64 = 86_400_000_000_000
+    assert avatar_cutoff(std.time.Timestamp { ns: since.ns + day }) == since
+    assert avatar_cutoff(std.time.Timestamp { ns: since.ns + 30 * day }) == std.time.Timestamp { ns: since.ns + 23 * day }
+}
+
+test "file extension strips parameters and ignores case" {
+    assert file_extension("video/mp4; codecs=\"avc1\"", b"") == "mp4"
+    assert file_extension("Video/MP4", b"") == "mp4"
+    assert file_extension("image/jpeg; charset=binary", b"") == "jpg"
+}
+
+test "receipts name the readers in reading order" {
+    let members: Vec<teams.store.MemberRecord> = [
+        teams.store.MemberRecord { user_id: .Some("me"), display_name: "Me" },
+        teams.store.MemberRecord { user_id: .Some("ann"), display_name: "Ann" },
+        teams.store.MemberRecord { user_id: .Some("bob"), display_name: "Bob" },
+    ]
+    let horizons: Vec<teams.store.ReadHorizonRecord> = [
+        teams.store.ReadHorizonRecord { member_id: "8:orgid:ME", read_until: sd_at(9), read_at: .None },
+        teams.store.ReadHorizonRecord { member_id: "8:orgid:ann", read_until: sd_at(9), read_at: .Some(sd_at(12)) },
+        teams.store.ReadHorizonRecord { member_id: "8:orgid:bob", read_until: sd_at(8), read_at: .None },
+    ]
+    let receipts = ConversationReceipts.build("me", horizons, members).get()?
+    let own = teams.store.MessageRecord { sender_id: .Some("me"), ..sd_record(7) }
+    let both: Vec<ReceiptReader> = [ReceiptReader { name: "Bob", at: sd_at(8) }, ReceiptReader { name: "Ann", at: sd_at(12) }]
+    assert receipts.state_of(own) == ReceiptState.Read { readers: both, total_others: 2 }
+    assert receipts.state_of(teams.store.MessageRecord { sender_id: .Some("me"), ..sd_record(10) }) == ReceiptState.Sent
+    assert receipts.state_of(sd_record(7)) == ReceiptState.Unknown
+    assert ConversationReceipts.build("me", [], members).is_none()
+    assert ConversationReceipts.sent_only("me").state_of(own) == ReceiptState.Sent
+}

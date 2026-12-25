@@ -1,0 +1,452 @@
+/// The MCP server inside the app and the proposals of the agents. A plain value with one owner:
+/// `Agents` holds it together with the runs.
+namespace teams.agents_state
+
+@derive(Eq)
+pub enum ServerStatus { Off, Starting, Running { port: u16 }, PortInUse { port: u16 }, Failed { message: str } }
+
+priv const SEEN_PROPOSALS_KEY: str = "activity_seen_proposals"
+
+pub fn endpoint_url(port: u16) -> str { "http://127.0.0.1:$port/mcp" }
+
+pub fn describe_server_error(error: teams.mcp.ServerError) -> str needs { teams.base.Locale } {
+    match error {
+        .PortInUse(port) => teams.base.ui_locale.tr_with("settings.mcp.port_in_use", [("port", "$port")]),
+        .Bind { port, source } => teams.base.ui_locale.tr_with("agent_api.cannot_start_server", [("port", "$port"), ("error", source.clone())]),
+    }
+}
+
+/// Gives the server of the demo another port.
+pub const DEMO_PORT_ENV: str = "BLOODY_TEAMS_MCP_PORT"
+
+/// The port of the demo's server: the configured one or a free one, never that of a running app. It has to be a number:
+/// a server on port 0 would move with every change of the policy.
+pub fn demo_port(configured: Option<str>) -> u16 needs { std.sys.Net } {
+    if configured is .Some(text) && (try std.num.parse_u64(text)).ok() is .Some(port) && port > 0 && port <= 65_535 { return port.to_u16() }
+    let address = (try teams.net.loopback.closed_port()).ok() ?? ""
+    let parts = address.split(":")
+    if (try std.num.parse_u64(parts[parts.len() - 1])).ok() is .Some(port) { port.to_u16() } else { 0 }
+}
+
+/// The homes the agents have their settings in; the demo writes to a folder of its own.
+pub fn agent_homes(demo: bool, temp_dir: str) -> teams.mcp.install.Homes {
+    if !demo { return teams.mcp.install.Homes.of_user() }
+    teams.mcp.install.Homes { entries: [teams.mcp.install.Home { location: .Native, path: std.path.join(temp_dir, "bloody-teams-demo-home") }] }
+}
+
+pub struct AgentApi {
+    priv hub: teams.mcp.AgentHub
+    priv store: teams.store.Store
+    priv token: str
+    /// Where the agents keep their settings; the endpoint is written there again when it changes.
+    priv homes: teams.mcp.install.Homes
+    priv demo: bool
+    /// At most one per conversation.
+    priv proposals: Vec<ProposalEntry> = []
+    priv reactions: Vec<teams.mcp.ReactionProposal> = []
+    priv excerpts: Vec<Excerpt> = []
+    priv seen: Vec<str>
+    priv status: ServerStatus = ServerStatus.Off
+    priv generation: u64 = 0
+    priv reinstall_note: Option<str> = .None
+    priv announced_meetings: Vec<str> = []
+    /// Conversations with a timer for the last call of their agent.
+    priv watched: Vec<str> = []
+}
+
+fn AgentApi.open(start: AgentsStart, mut cx: AgentsCx) -> AgentApi needs { teams.mcp.HubIo, LiveWork } {
+    let policy = teams.mcp.load_policy(start.store)
+    if start.demo { policy.port = start.demo_port }
+    let hub = teams.mcp.AgentHub.new(start.store, policy)
+    let a = AgentApi {
+        hub
+        store: start.store
+        token: (try teams.mcp.load_or_create_token(start.store)).ok() ?? ""
+        homes: start.homes.clone()
+        demo: start.demo
+        seen: decode_seen(stored_text(start.store, SEEN_PROPOSALS_KEY))
+    }
+    let _ = (try hub.restore_pending()).ok()
+    for grant in hub.free_writing_grants() { end_free_writing_at(grant.conversation_id, grant.window.until, mut cx) }
+    a.reconcile(mut cx)
+    a
+}
+
+pub fn AgentApi.hub(a: AgentApi) -> teams.mcp.AgentHub { a.hub }
+
+pub fn AgentApi.is_demo(a: AgentApi) -> bool { a.demo }
+
+pub fn AgentApi.status(a: AgentApi) -> ServerStatus { a.status.clone() }
+
+pub fn AgentApi.token(a: AgentApi) -> str { a.token.clone() }
+
+pub fn AgentApi.reinstall_note(a: AgentApi) -> Option<str> { a.reinstall_note.clone() }
+
+/// The address of the running server.
+pub fn AgentApi.mcp_endpoint(a: AgentApi) -> Option<teams.mcp.McpEndpoint> {
+    if a.status is .Running(port) { return .Some(teams.mcp.McpEndpoint { url: endpoint_url(port), token: a.token.clone() }) }
+    .None
+}
+
+pub fn AgentApi.agent_endpoint(a: AgentApi) -> Option<teams.agents.McpEndpoint> {
+    if a.mcp_endpoint() is .Some(endpoint) { return .Some(teams.agents.McpEndpoint { url: endpoint.url.clone(), token: endpoint.token.clone() }) }
+    .None
+}
+
+/// The address as the settings of an agent get it, whether the server runs or not.
+pub fn AgentApi.configured_endpoint(a: AgentApi) -> teams.mcp.McpEndpoint needs { teams.mcp.Hubs, std.sys.Clock } { teams.mcp.McpEndpoint { url: endpoint_url(a.hub.policy().port), token: a.token.clone() } }
+
+/// What the user set in Settings > MCP.
+pub fn AgentApi.policy(a: AgentApi) -> teams.mcp.AgentPolicy needs { teams.mcp.Hubs } { a.hub.saved_policy() }
+
+pub fn AgentApi.chat_allowed(a: AgentApi, conversation_id: str) -> bool needs { teams.mcp.Hubs, std.sys.Clock } {
+    let policy = a.hub.policy()
+    policy.can_read_any_kind(conversation_id) && (policy.write || policy.granted.contains(conversation_id))
+}
+
+/// Lets agents read and write one conversation.
+pub fn AgentApi.allow_chat(mut a: AgentApi, conversation_id: str, mut cx: AgentsCx) needs { teams.mcp.HubIo, LiveWork } {
+    let is_channel = (try a.store.channel(conversation_id)).ok() is .Some(found) && found.is_some()
+    let policy = a.policy()
+    policy.enabled = true
+    policy.write = true
+    if is_channel { policy.channels = with_id(policy.channels, conversation_id) } else { policy.chats = with_id(policy.chats, conversation_id) }
+    a.set_policy(policy, mut cx)
+}
+
+priv fn with_id(access: teams.mcp.Access, id: str) -> teams.mcp.Access {
+    if access is .All { return .All }
+    let ids = if access is .Selected(known) { known.clone() } else { Set.new<str>() }
+    ids.insert(id.clone())
+    .Selected(ids)
+}
+
+/// Stores the policy after the user changed it, and starts, stops or moves the server.
+pub fn AgentApi.set_policy(mut a: AgentApi, policy: teams.mcp.AgentPolicy, mut cx: AgentsCx) needs { teams.mcp.HubIo, LiveWork } {
+    let previous_port = a.policy().port
+    teams.mcp.save_policy(a.store, policy)
+    a.hub.set_policy(policy)
+    a.reconcile(mut cx)
+    if policy.port != previous_port { a.reinstall_agent_configs(mut cx) }
+    cx.notify()
+}
+
+pub fn AgentApi.regenerate_token(mut a: AgentApi, mut cx: AgentsCx) needs { teams.mcp.HubIo, LiveWork } {
+    let .Some(token) = (try teams.mcp.regenerate_token(a.store)).ok() else { return }
+    a.hub.clear_session_tokens()
+    a.token = token.clone()
+    a.reinstall_agent_configs(mut cx)
+    if a.hub.policy().enabled { a.start_server(mut cx) }
+    cx.notify()
+}
+
+priv fn AgentApi.reinstall_agent_configs(a: AgentApi, mut cx: AgentsCx) needs { teams.mcp.Hubs, std.sys.Clock } { cx.start(.Reinstall { endpoint: a.configured_endpoint(), homes: a.homes.clone() }) }
+
+// Proposals.
+
+priv fn AgentApi.entry_at(a: AgentApi, conversation_id: str) -> Option<u64> { a.proposals.find_index { entry => entry.proposal.conversation_id == conversation_id } }
+
+priv fn AgentApi.reaction_at(a: AgentApi, conversation_id: str, message_id: str) -> Option<u64> { a.reactions.find_index { reaction => reaction.conversation_id == conversation_id && reaction.message_id == message_id } }
+
+/// The draft the user reviews in this conversation.
+pub fn AgentApi.proposal(a: AgentApi, conversation_id: str) -> Option<ProposalEntry> {
+    let .Some(at) = a.entry_at(conversation_id) else { return .None }
+    if a.proposals[at].proposal.direct { .None } else { .Some(a.proposals[at].clone()) }
+}
+
+/// The draft with this id, reviewed or not.
+pub fn AgentApi.draft_with_id(a: AgentApi, id: str) -> Option<ProposalEntry> { a.proposals.find({ entry => entry.proposal.id == id }) }
+
+/// Drafts that go out without review.
+pub fn AgentApi.direct_messages(a: AgentApi) -> Vec<ProposalEntry> { a.proposals.filter { entry => entry.proposal.direct && entry.status is .Pending } }
+
+pub fn AgentApi.direct_reactions(a: AgentApi) -> Vec<teams.mcp.ReactionProposal> { a.reactions.filter { reaction => reaction.direct } }
+
+pub fn AgentApi.hold_for_review(mut a: AgentApi, conversation_id: str, mut cx: AgentsCx) {
+    let .Some(at) = a.entry_at(conversation_id) else { return }
+    a.proposals[at].proposal.direct = false
+    cx.notify()
+}
+
+pub fn AgentApi.hold_reaction_for_review(mut a: AgentApi, conversation_id: str, message_id: str, mut cx: AgentsCx) {
+    let .Some(at) = a.reaction_at(conversation_id, message_id) else { return }
+    a.reactions[at].direct = false
+    cx.notify()
+}
+
+/// The changes to messages the user reviews in this conversation, one per message.
+pub fn AgentApi.reaction_proposals(a: AgentApi, conversation_id: str) -> Vec<teams.mcp.ReactionProposal> { a.reactions.filter { reaction => reaction.conversation_id == conversation_id && !reaction.direct } }
+
+/// Which agent has a draft waiting in this conversation.
+pub fn AgentApi.pending_agent(a: AgentApi, conversation_id: str) -> Option<str> {
+    let .Some(at) = a.entry_at(conversation_id) else { return .None }
+    if a.proposals[at].waits() { .Some(agent_label(a.proposals[at].proposal.agent)) } else { .None }
+}
+
+pub fn AgentApi.pending_proposals(a: AgentApi) -> Vec<PendingProposal> { collect_pending(a.proposals, a.reactions, a.excerpts, a.seen) }
+
+pub fn AgentApi.unseen_proposal_count(a: AgentApi) -> u64 { a.pending_proposals().count { pending => !pending.seen } }
+
+pub fn AgentApi.mark_proposal_seen(mut a: AgentApi, proposal_id: str, mut cx: AgentsCx) needs { teams.store.Native } {
+    let matching = a.pending_proposals().filter { pending => pending.id == proposal_id }
+    a.mark_seen(matching, mut cx)
+}
+
+pub fn AgentApi.mark_conversation_proposals_seen(mut a: AgentApi, conversation_id: str, mut cx: AgentsCx) needs { teams.store.Native } {
+    let matching = a.pending_proposals().filter { pending => pending.conversation_id == conversation_id }
+    a.mark_seen(matching, mut cx)
+}
+
+pub fn AgentApi.mark_all_proposals_seen(mut a: AgentApi, mut cx: AgentsCx) needs { teams.store.Native } {
+    let all = a.pending_proposals()
+    a.mark_seen(all, mut cx)
+}
+
+priv fn AgentApi.mark_seen(mut a: AgentApi, matching: Vec<PendingProposal>, mut cx: AgentsCx) needs { teams.store.Native } {
+    let fresh = matching.filter { pending => !pending.seen }
+    if fresh.is_empty() { return }
+    for pending in fresh { a.seen.push(pending.id.clone()) }
+    let known = a.pending_proposals().map { pending => pending.id.clone() }
+    let seen: Vec<str> = []
+    for id in a.seen { if known.contains(id) { seen.push(id.clone()) } }
+    a.seen = seen
+    let _ = (try a.store.set_meta(SEEN_PROPOSALS_KEY, encode_seen(a.seen))).ok()
+    cx.notify()
+}
+
+pub fn AgentApi.resolve_proposal(mut a: AgentApi, conversation_id: str, outcome: teams.mcp.Outcome, mut cx: AgentsCx) needs { teams.mcp.HubIo } {
+    let .Some(at) = a.entry_at(conversation_id) else { return }
+    let .Some(entry) = a.proposals.try_remove(at) else { return }
+    if !(entry.status is .Stale(_)) { let _ = a.hub.resolve(entry.proposal.id, outcome) }
+    cx.notify()
+}
+
+pub fn AgentApi.fail_proposal(mut a: AgentApi, conversation_id: str, reason: str, mut cx: AgentsCx) {
+    let .Some(at) = a.entry_at(conversation_id) else { return }
+    a.proposals[at].status = .Failed(reason.clone())
+    cx.notify()
+}
+
+/// Hands the user's feedback to the agent that wrote the draft.
+pub fn AgentApi.request_revision(mut a: AgentApi, conversation_id: str, proposal_id: str, feedback: str, mut cx: AgentsCx) needs { teams.mcp.HubIo } {
+    let .Some(at) = a.entry_at(conversation_id) else { return }
+    if a.proposals[at].proposal.id != proposal_id || a.proposals[at].status is .Stale(_) { return }
+    if a.hub.request_revision(proposal_id, feedback).is_none() { return }
+    let _ = a.proposals.try_remove(at)
+    cx.notify()
+}
+
+pub fn AgentApi.resolve_reaction_proposal(mut a: AgentApi, conversation_id: str, message_id: str, proposal_id: str, outcome: teams.mcp.ReactionOutcome, mut cx: AgentsCx) needs { teams.mcp.HubIo } {
+    let .Some(at) = a.reaction_at(conversation_id, message_id) else { return }
+    if a.reactions[at].id != proposal_id || !a.hub.resolve_reaction(proposal_id, outcome) { return }
+    let _ = a.reactions.try_remove(at)
+    cx.notify()
+}
+
+/// The user discards the old draft while waiting for the new one.
+pub fn AgentApi.dismiss_revision(mut a: AgentApi, conversation_id: str, mut cx: AgentsCx) needs { teams.mcp.HubIo } {
+    a.hub.dismiss_revision(conversation_id)
+    a.unwatch(conversation_id)
+    cx.notify()
+}
+
+// Time windows.
+
+fn end_free_writing_at(conversation_id: str, until: std.time.Timestamp, mut cx: AgentsCx) needs { std.sys.Clock } {
+    cx.after(std.time.Duration { ns: std.num.max(until.ns - std.sys.Clock.wall().ns, 0) }, .FreeWritingEnds(conversation_id.clone()))
+}
+
+/// The window an agent asked for with a draft.
+pub fn AgentApi.allow_free_writing(mut a: AgentApi, minutes: u32, proposal: teams.mcp.Proposal, mut cx: AgentsCx) needs { teams.mcp.HubIo, LiveWork } {
+    let holder = a.hub.grant_holder(proposal)
+    if holder.is_none() { return }
+    let until = std.time.Timestamp { ns: std.sys.Clock.wall().ns + minutes.to_i64() * 60_000_000_000 }
+    a.grant(proposal.conversation_id, teams.mcp.FreeWriting { until, holder, agent: proposal.agent.clone() }, mut cx)
+}
+
+/// A write window the user opens from the chat menu: any agent, also in a chat not allowed in Settings > MCP.
+pub fn AgentApi.let_agents_write(mut a: AgentApi, conversation_id: str, until: std.time.Timestamp, mut cx: AgentsCx) needs { teams.mcp.HubIo, LiveWork } {
+    a.grant(conversation_id, teams.mcp.FreeWriting { until, from_user: true }, mut cx)
+}
+
+priv fn AgentApi.grant(mut a: AgentApi, conversation_id: str, window: teams.mcp.FreeWriting, mut cx: AgentsCx) needs { teams.mcp.HubIo, LiveWork } {
+    a.hub.grant_free_writing(conversation_id, window)
+    end_free_writing_at(conversation_id, window.until, mut cx)
+    a.reconcile(mut cx)
+    cx.notify()
+}
+
+pub fn AgentApi.stop_free_writing(mut a: AgentApi, conversation_id: str, mut cx: AgentsCx) needs { teams.mcp.HubIo, LiveWork } {
+    a.hub.stop_free_writing(conversation_id)
+    a.reconcile(mut cx)
+    cx.notify()
+}
+
+// Captions of a call.
+
+pub fn AgentApi.note_caption(a: AgentApi, line: teams.state.CaptionLine) needs { teams.mcp.Hubs, std.sys.Clock } {
+    let policy = a.hub.policy()
+    if policy.enabled && policy.transcripts { a.hub.push_call_caption(line.thread, line.call_id, line.caption_id, line.speaker, line.text) }
+}
+
+pub fn AgentApi.captions_ended(a: AgentApi, thread: str, call_id: u64) needs { teams.mcp.Hubs } { a.hub.clear_call_captions(thread, call_id) }
+
+// Meetings.
+
+pub fn AgentApi.pending_meetings(a: AgentApi) -> Vec<teams.mcp.MeetingProposal> needs { teams.mcp.Hubs } { a.hub.pending_meetings() }
+
+fn unannounced(announced: Vec<str>, pending: Vec<teams.mcp.MeetingProposal>) -> Vec<teams.mcp.MeetingProposal> { pending.filter { proposal => !announced.contains(proposal.id) } }
+
+pub fn AgentApi.discard_meeting(a: AgentApi, proposal_id: str, mut cx: AgentsCx) needs { teams.mcp.HubIo } {
+    a.hub.resolve_meeting(proposal_id, .Discarded, .None)
+    cx.notify()
+}
+
+pub fn AgentApi.create_meeting(a: AgentApi, proposal_id: str, mut cx: AgentsCx) needs { teams.base.Locale, teams.mcp.HubIo } {
+    let .Some(proposal) = a.hub.take_meeting(proposal_id) else { return }
+    cx.notify()
+    if !a.hub.policy().can_organize_meetings() {
+        a.hub.resolve_meeting(proposal.id, .Discarded, .None)
+        cx.emit(.Notice { text: teams.base.ui_locale.tr_with("agent_api.meetings_off", [("subject", proposal.draft.subject.clone())]), review: false })
+        return
+    }
+    if a.demo { return a.hub.resolve_meeting(proposal.id, .Created, .None) }
+    cx.start(.CreateMeeting(proposal.clone()))
+}
+
+// The server.
+
+/// Makes the server follow the policy.
+priv fn AgentApi.reconcile(mut a: AgentApi, mut cx: AgentsCx) needs { teams.mcp.Hubs, LiveWork, std.sys.Clock } {
+    let policy = a.hub.policy()
+    if policy.enabled {
+        if !(a.status is .Running(port) && port == policy.port) { a.start_server(mut cx) }
+    } else if !(a.status is .Off) {
+        a.generation += 1
+        LiveWork.want_server(.None)
+        a.status = .Off
+        cx.notify()
+    }
+}
+
+priv fn AgentApi.start_server(mut a: AgentApi, mut cx: AgentsCx) needs { teams.mcp.Hubs, LiveWork, std.sys.Clock } {
+    a.generation += 1
+    LiveWork.want_server(.Some(a.generation))
+    a.status = .Starting
+    cx.start(.Serve { generation: a.generation, port: a.hub.policy().port, token: a.token.clone() })
+    cx.notify()
+}
+
+// What comes back.
+
+priv fn AgentApi.unwatch(mut a: AgentApi, conversation_id: str) { if a.watched.find_index({ known => known == conversation_id }) is .Some(at) { let _ = a.watched.try_remove(at) } }
+
+/// One timer per conversation, using the writer's actual last call.
+priv fn AgentApi.watch_listening(mut a: AgentApi, conversation_id: str, mut cx: AgentsCx) needs { teams.mcp.Hubs, std.sys.Clock } {
+    let deadline: Option<u64> = .None
+    if a.hub.revision(conversation_id) is .Some(revision) { deadline = a.hub.revision_deadline(revision) }
+    let .Some(at) = deadline else { return a.unwatch(conversation_id) }
+    if a.watched.contains(conversation_id) { return }
+    a.watched.push(conversation_id.clone())
+    let now = std.sys.Clock.now()
+    cx.after(std.time.Duration { ns: if at > now { (at - now).to_i64() } else { 0 } }, .Listening(conversation_id.clone()))
+}
+
+priv fn AgentApi.mention_labels(a: AgentApi, proposal: teams.mcp.Proposal) -> Vec<str> needs { teams.base.Locale, teams.store.Native } {
+    let ids = proposal.mentions.map { mention => mention.user_id.clone() }
+    let names = (try a.store.display_names(ids)).ok()
+    let labels: Vec<str> = []
+    for mention in proposal.mentions {
+        let known: Option<str> = if names is .Some(found) { found.get_cloned_str(mention.user_id) } else { .None }
+        labels.push(known ?? teams.base.ui_locale.tr_with("agent_api.not_in_contacts", [("name", mention.name.clone())]))
+    }
+    labels
+}
+
+priv fn AgentApi.put_entry(mut a: AgentApi, proposal: teams.mcp.Proposal, images: Vec<ProposalPicture>, status: ProposalStatus) needs { teams.base.Locale, teams.core.LocalTime, teams.store.Native } {
+    let entry = ProposalEntry { proposal: proposal.clone(), body: body_spans(proposal.text, proposal.mentions), mention_labels: a.mention_labels(proposal), images: images.clone(), status: status.clone() }
+    if a.entry_at(proposal.conversation_id) is .Some(at) { let _ = a.proposals.try_remove(at) }
+    a.proposals.push(entry)
+}
+
+priv fn AgentApi.put_reaction(mut a: AgentApi, reaction: teams.mcp.ReactionProposal) needs { teams.base.Locale, teams.core.LocalTime, teams.store.Native } {
+    if reacted_excerpt(a.store, reaction.conversation_id, reaction.message_id) is .Some(text) { a.excerpts.push(Excerpt { proposal_id: reaction.id.clone(), text: text.clone() }) }
+    a.drop_reaction(reaction.conversation_id, reaction.message_id)
+    a.reactions.push(reaction.clone())
+}
+
+priv fn AgentApi.drop_reaction(mut a: AgentApi, conversation_id: str, message_id: str) { if a.reaction_at(conversation_id, message_id) is .Some(at) { let _ = a.reactions.try_remove(at) } }
+
+/// Tells the user about meetings that were not there before.
+priv fn AgentApi.announce_meetings(mut a: AgentApi, mut cx: AgentsCx) needs { teams.base.Locale, teams.mcp.Hubs } {
+    let pending = a.hub.pending_meetings()
+    for proposal in unannounced(a.announced_meetings, pending) {
+        let text = teams.base.ui_locale.tr_with("agent_api.proposes_meeting", [("agent", agent_label(proposal.agent)), ("subject", proposal.draft.subject.clone())])
+        cx.emit(.Notice { text, review: true })
+    }
+    a.announced_meetings = pending.map { proposal => proposal.id.clone() }
+}
+
+/// What the hub has to show. The runs hear about feedback and wake-ups in `Agents.apply`.
+fn AgentApi.apply_hub_event(mut a: AgentApi, event: teams.mcp.UiEvent, pictures: Vec<ProposalPicture>, mut cx: AgentsCx) needs { teams.base.Locale, teams.core.LocalTime, teams.mcp.HubIo } {
+    match event {
+        .ProposalChanged(proposal) => a.put_entry(proposal, pictures, .Pending),
+        .ProposalStale(proposal) => a.put_entry(proposal, pictures, .Stale(std.sys.Clock.wall())),
+        .ProposalRemoved(conversation_id) => if a.entry_at(conversation_id) is .Some(at) { let _ = a.proposals.try_remove(at) },
+        .ReactionProposalChanged(reaction) => a.put_reaction(reaction),
+        .ReactionProposalRemoved { conversation_id, message_id } => a.drop_reaction(conversation_id, message_id),
+        .MeetingProposalsChanged => a.announce_meetings(mut cx),
+        .RevisionRequested(revision) => {
+            a.unwatch(revision.conversation_id)
+            a.watch_listening(revision.conversation_id, mut cx)
+        }
+        .AgentListening(conversation_id) => a.watch_listening(conversation_id, mut cx),
+        .WakeupScheduled(_) => return,
+    }
+    let kept: Vec<Excerpt> = []
+    for excerpt in a.excerpts { if a.reactions.any({ reaction => reaction.id == excerpt.proposal_id }) { kept.push(excerpt.clone()) } }
+    a.excerpts = kept
+    cx.notify()
+}
+
+fn AgentApi.apply(mut a: AgentApi, done: AgentsDone, mut cx: AgentsCx) needs { teams.base.Locale, teams.core.LocalTime, teams.mcp.HubIo } {
+    match done {
+        .Hub { event, pictures } => a.apply_hub_event(event, pictures, mut cx),
+        .Serving { generation, port } => if generation == a.generation { a.set_status(.Running(port), mut cx) },
+        .NotServing { generation, error } => if generation == a.generation { a.set_status(if error is .PortInUse(port) { .PortInUse(port) } else { .Failed(describe_server_error(error)) }, mut cx) },
+        .Reinstalled(problem) => {
+            a.reinstall_note = .None
+            if problem is .Some(failed) { a.reinstall_note = .Some(teams.base.ui_locale.tr_with("agent_api.could_not_update", [("target", failed.target.label()), ("error", describe_install_error(failed.error))])) }
+            cx.notify()
+        }
+        .MeetingCreated { proposal, join_url } => a.hub.resolve_meeting(proposal.id, .Created, join_url),
+        .MeetingFailed { proposal, error } => {
+            a.hub.resolve_meeting(proposal.id, .Failed, .None)
+            cx.emit(.Notice { text: teams.base.ui_locale.tr_with("agent_api.could_not_create", [("subject", proposal.draft.subject.clone()), ("reason", error.clone())]), review: false })
+        }
+        _ => {}
+    }
+}
+
+priv fn AgentApi.set_status(mut a: AgentApi, status: ServerStatus, mut cx: AgentsCx) {
+    a.status = status.clone()
+    cx.notify()
+}
+
+fn AgentApi.on_timer(mut a: AgentApi, timer: AgentsTimer, mut cx: AgentsCx) needs { teams.mcp.HubIo, LiveWork } {
+    match timer {
+        .FreeWritingEnds(conversation_id) => {
+            if a.hub.free_writing(conversation_id).is_none() {
+                a.hub.stop_free_writing(conversation_id)
+                a.reconcile(mut cx)
+            }
+            cx.notify()
+        }
+        .Listening(conversation_id) => {
+            a.unwatch(conversation_id)
+            a.watch_listening(conversation_id, mut cx)
+            cx.notify()
+        }
+        _ => {}
+    }
+}

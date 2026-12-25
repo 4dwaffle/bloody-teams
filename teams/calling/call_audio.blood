@@ -1,0 +1,364 @@
+namespace teams.calling
+
+// Mute, hold, devices and the microphone of the call loop.
+
+priv fn applied_name(devices: Vec<AudioDevice>, applied: Option<AppliedDevice>) -> str {
+    let .Some(known) = applied else { return "none" }
+    match devices.find_index({ device => device.index == known.index }) {
+        .Some(at) => devices[at].name.clone(),
+        .None => "none",
+    }
+}
+
+pub fn record_audio_devices(lists: DeviceLists, input: Option<AppliedDevice>, output: Option<AppliedDevice>) needs { Timeline } {
+    Timeline.record("audio devices", "input=${applied_name(lists.inputs, input)} output=${applied_name(lists.outputs, output)}")
+}
+
+/// Whether the change made the engine select a device, and whether that worked.
+@derive(Copy, Eq, Show)
+pub struct DeviceSwitch { pub asked: bool = false, pub selected: bool = false }
+
+priv fn choice_text(choice: DeviceChoice) -> str {
+    match choice {
+        .SystemDefault => "SystemDefault",
+        .Device(key) => "Device(\"$key\")",
+    }
+}
+
+pub fn follow_device_change(flow: Flow, previous: Vec<AudioDevice>, current: Vec<AudioDevice>, choice: DeviceChoice, mut applied: Option<AppliedDevice>, touched_ids: Vec<str>) -> DeviceSwitch needs { MediaEngine, CallPipe, Timeline } {
+    let fell_back = false
+    let recovering = false
+    let index: u16 = 0
+    match reselect(applied, current, choice, MediaEngine.system_default(flow)) {
+        .Keep => {
+            // On Windows, a Bluetooth headset profile switch or brief disconnect+reconnect
+            // within the debounce window can leave the same endpoint index while the legacy
+            // WASAPI render/capture thread has already died on timeout/invalidation.
+            let .Some(active) = applied else { return DeviceSwitch {} }
+            if !has_id(touched_ids, active.key) { return DeviceSwitch {} }
+            let .Some(at) = current.find_index({ device => lower(device.key()) == lower(active.key) }) else { return DeviceSwitch {} }
+            index = current[at].index
+            recovering = true
+        },
+        .Select(wanted) => { index = wanted },
+        .FallBack(wanted) => {
+            index = wanted
+            fell_back = true
+        },
+    }
+    let selected = MediaEngine.select_device(flow, index)
+    Timeline.record(if recovering { "device recovery" } else { "device change" }, "${bare(flow)} ${choice_text(choice)} -> index $index fallback=$fell_back applied=$selected")
+    let place = current.find_index({ device => device.index == index })
+    if selected {
+        applied = match place {
+            .Some(at) => .Some(AppliedDevice { index, key: current[at].key() }),
+            .None => .None,
+        }
+    } else if flow == .Render {
+        // Selection stopped the previous speaker, even if startup failed.
+        applied = .None
+    }
+    if fell_back && selected {
+        let fallback: Option<AudioDevice> = match place {
+            .Some(at) => .Some(current[at].clone()),
+            .None => .None,
+        }
+        if disconnect_notice(previous, choice, fallback) is .Some(notice) { tell(.Notice(notice)) }
+    }
+    DeviceSwitch { asked: true, selected }
+}
+
+/// A saved microphone that is not present is the system default, silently as in Teams. The
+/// call report still shows it once per change, without the device name.
+pub fn record_missing_input(inputs: Vec<AudioDevice>, previous: DeviceChoice, choice: DeviceChoice) needs { Timeline } {
+    if missing_input_reported(inputs, previous, choice) { Timeline.record("input device", "saved microphone not present, using the system default") }
+}
+
+pub fn apply_mute(mut s: CallLoop, command: MuteCommand) needs { MediaEngine, CallPipe, CallJobs } {
+    let effect = MuteEffect.for_muted(command.target(s.muted))
+    MediaEngine.set_audio_sending(effect.track_enabled)
+    if s.software.is_some() { MediaEngine.set_software_microphone_muted(effect.muted) }
+    tell(.Muted(effect.muted))
+    CallJobs.start(.EndpointState { remote: s.remote.clone(), muted: effect.endpoint_is_muted })
+    s.muted = effect.muted
+}
+
+pub fn silence_for_server_mute(s: CallLoop) needs { MediaEngine, CallPipe } {
+    MediaEngine.set_audio_sending(false)
+    if s.software.is_some() { MediaEngine.set_software_microphone_muted(true) }
+    tell(.Muted(true))
+}
+
+pub fn silence_for_hold(s: CallLoop, on_hold: bool) needs { MediaEngine } {
+    let silent = on_hold || s.muted
+    MediaEngine.set_audio_sending(!silent)
+    if s.software.is_some() { MediaEngine.set_software_microphone_muted(silent) }
+}
+
+pub fn meeting_audio(s: CallLoop, held: bool) needs { MediaEngine } {
+    let silent = held || s.audio_disabled
+    silence_for_hold(s, silent)
+    // Software mute only covers microphone samples, not shared computer sound.
+    if s.software is .Some(software) { MediaEngine.set_track_enabled(software.track, !silent) }
+    for track in s.audio_receivers() { MediaEngine.set_track_enabled(track, !silent) }
+}
+
+pub fn CallLoop.outgoing_track(s: CallLoop) -> u64 { pick_track(match s.software { .Some(software) => .Some(software.track), .None => .None }, s.audio.track) }
+
+pub fn pick_track(software: Option<u64>, device: u64) -> u64 { software ?? device }
+
+pub fn software_wanted(s: CallLoop) -> Option<SoftwareAudioPlan> needs { MediaEngine } {
+    let sharing_sound = s.share_sound_wanted && MediaEngine.local_video().share_live
+    SoftwareAudioPlan.wanted(s.mic_settings, sharing_sound, s.audio.uses_devices)
+}
+
+/// Stops the camera and the microphone for a consent that is not given yet.
+pub fn withhold_media(mut s: CallLoop) needs { MediaEngine, CallPipe, CallJobs } {
+    apply_mute(mut s, .Mute)
+    let video = MediaEngine.local_video()
+    if video.camera_on || video.camera_previewing {
+        MediaEngine.stop_camera()
+        tell(.Camera(false))
+    }
+}
+
+/// Hold has already disabled both tracks. Replace the stopped bridge without
+/// enabling shared ADM recording; `settle_microphone` opens it after Resume.
+pub fn park_share_audio(mut s: CallLoop) needs { MediaEngine, CallPipe, Timeline } {
+    let .Some(running) = s.software else { return }
+    if !running.plan.computer_sound { return }
+    s.software = .None
+    MediaEngine.stop_software_audio()
+    tell(.ShareSound(false))
+    let swapped = try MediaEngine.swap_audio_track(s.current.peer, s.audio.track)
+    if swapped is .Err(error) { Timeline.record("microphone track not swapped", error.text()) }
+}
+
+priv fn restore_device_track(s: CallLoop) needs { MediaEngine, Timeline } {
+    // `settle_microphone` sees a microphone that is still off, tries again and tells the user.
+    if !MediaEngine.microphone().enabled && !MediaEngine.start_microphone(s.input) { MediaEngine.stop_microphone() }
+    let swapped = try MediaEngine.swap_audio_track(s.current.peer, s.audio.track)
+    if swapped is .Err(error) { Timeline.record("microphone track not restored", error.text()) }
+}
+
+priv fn start_software(s: CallLoop, muted: bool, plan: SoftwareAudioPlan) -> SoftwareAudioStarted needs { MediaEngine } fails { Error } {
+    let started = MediaEngine.start_software_audio(SoftwareAudioRequest { input: s.input.clone(), mic: plan.mic, computer_sound: plan.computer_sound, microphone_muted: muted, remote_track: s.remote_audio })?
+    let swapped = try MediaEngine.swap_audio_track(s.current.peer, started.track)
+    if swapped is .Err(error) {
+        MediaEngine.stop_software_audio()
+        fail error.clone()
+    }
+    started
+}
+
+pub fn sync_software_audio(mut s: CallLoop, muted: bool, wanted: Option<SoftwareAudioPlan>, restart: bool) needs { MediaEngine, CallPipe, Timeline } {
+    let running: Option<SoftwareAudioPlan> = match s.software {
+        .Some(software) => .Some(software.plan),
+        .None => .None,
+    }
+    if running == wanted && !restart { return }
+    if running.is_some() {
+        Timeline.record("software audio", "stopping")
+        MediaEngine.stop_software_audio()
+    }
+    s.software = .None
+    let was_sharing_sound = if running is .Some(plan) { plan.computer_sound } else { false }
+    let .Some(plan) = wanted else {
+        restore_device_track(s)
+        tell(.ShareSound(false))
+        return
+    }
+    let started = try start_software(s, muted, plan)
+    match started {
+        .Ok(audio) => {
+            Timeline.record("software audio", "${bare(plan.mic)}, computer sound ${audio.loopback ?? "none"}")
+            if audio.microphone_source is .Some(source) {
+                Timeline.record("mic capture", source)
+                MediaEngine.stop_microphone()
+            }
+            if audio.warning is .Some(warning) { Timeline.record("computer sound warning", warning) }
+            tell(.ShareSound(plan.computer_sound))
+            if audio.microphone_notice is .Some(notice) { tell(.Notice(notice.clone())) }
+            s.software = .Some(SoftwareRun { plan, track: audio.track, has_microphone: audio.microphone_source.is_some() })
+        },
+        .Err(error) => {
+            Timeline.record("software audio failed", error.text())
+            restore_device_track(s)
+            if was_sharing_sound || plan.computer_sound { tell(.ShareSound(false)) }
+            tell(.Notice(if plan.computer_sound { COMPUTER_SOUND_FAILED_NOTICE } else { MIC_PROCESSING_FAILED_NOTICE }))
+        },
+    }
+}
+
+/// Brings our own audio processing in line with the share, the settings and the hold.
+pub fn resync_audio(mut s: CallLoop) needs { MediaEngine, CallPipe, Timeline } {
+    let wanted = software_wanted(s)
+    let muted = s.muted || s.local_hold
+    sync_software_audio(mut s, muted, wanted, false)
+}
+
+/// Brings the sent audio in line with mute and hold, and says whether it is silent. Commands that
+/// still wait and a hold the other side has not answered yet count too.
+pub fn silence_sent_audio(mut s: CallLoop) -> bool needs { MediaEngine, CallPipe } {
+    let waiting = s.control.silence_waits(s.muted)
+    let silent = s.muted || s.local_hold || s.hold_asked() || waiting
+    silence_for_hold(s, silent)
+    silent
+}
+
+/// Whether our own capture runs, and then whether it has a microphone.
+priv fn own_capture_state(s: CallLoop) -> Option<bool> {
+    match s.software {
+        .Some(software) => .Some(software.has_microphone),
+        .None => .None,
+    }
+}
+
+/// A device switch that did not start the microphone. Its recording must not run half open.
+pub fn note_input_switch(mut s: CallLoop, started: bool) needs { MediaEngine, std.sys.Clock } {
+    if !started { MediaEngine.stop_microphone() }
+    s.mic.note_switch(started, clock_now())
+}
+
+priv fn go_live(mut s: CallLoop) -> bool needs { MediaEngine, CallPipe, Timeline } {
+    let software = software_wanted(s)
+    if software.is_none() { return MediaEngine.start_microphone(s.input) }
+    // Music mode. When our capture fails, this falls back to the device track by itself.
+    sync_software_audio(mut s, true, software, false)
+    match s.software {
+        .Some(running) => running.has_microphone,
+        .None => {
+            let microphone = MediaEngine.microphone()
+            microphone.enabled && microphone.initialized
+        },
+    }
+}
+
+/// Runs before every wait of the call loop, so a mute, an unmute, a hold or the opened device
+/// takes effect whichever came first.
+pub fn settle_microphone(mut s: CallLoop) needs { MediaEngine, CallPipe, Timeline, std.sys.Clock } {
+    let now = clock_now()
+    let silent = silence_sent_audio(mut s)
+    let own_capture = own_capture_state(s)
+    let microphone = MediaEngine.microphone()
+    if own_capture.is_some() && s.audio.uses_devices && !microphone.shared && microphone.enabled {
+        // A consult call that ended left it on, or our own capture found no microphone. It would
+        // be sent next to our own capture, whose mute does not reach it. While another call holds
+        // the devices it stays on, because that call may need it.
+        MediaEngine.stop_microphone()
+    }
+    if s.mic.recheck(silent, own_capture, now) && !s.mic.pending() && !s.audio_disabled && s.audio.uses_devices {
+        // Another call switched it off, or it did not start after our own capture ended.
+        if own_capture.is_none() && !MediaEngine.microphone().enabled {
+            if s.mic.may_open_by_itself(now) {
+                s.mic.phase = .Released
+                Timeline.record("microphone lost", "opening it again")
+            } else { Timeline.record("microphone lost", "opened too often, waiting for the user") }
+        }
+    }
+    if (s.mic.phase == .Released || s.mic.phase == .Failed) && own_capture.is_none() {
+        let state = MediaEngine.microphone()
+        if state.enabled && state.initialized {
+            // Another call, or the end of shared computer sound, started the recording.
+            s.mic.phase = .Settled
+            Timeline.record("microphone ready", "already recording")
+        }
+    }
+    let connected = s.state is .Connected { .. }
+    if s.mic.retry_due(silent, own_capture, connected, now) { s.mic.retry(s.input, now) }
+    match s.mic.step(silent, own_capture) {
+        .Wait => (),
+        .Release => {
+            MediaEngine.cool_microphone()
+            s.mic.phase = .Released
+            s.mic.opens_by_itself = 0
+        },
+        .Reopen => {
+            s.mic.retried = false
+            s.mic.open(s.input, now)
+        },
+        .TakenOver => {
+            MediaEngine.cool_microphone()
+            s.mic.phase = .Settled
+            Timeline.record("microphone ready", "recorded by our own capture")
+        },
+        .GoLive => {
+            // Our own capture starts over when the remote voice arrives, so it waits for it.
+            if connected || s.remote_audio.is_some() || software_wanted(s).is_none() { bring_microphone_live(mut s) }
+        },
+    }
+    let capture = own_capture_state(s)
+    s.mic.report(silent, capture, connected, clock_now())
+}
+
+priv fn bring_microphone_live(mut s: CallLoop) needs { MediaEngine, CallPipe, Timeline, std.sys.Clock } {
+    let music = software_wanted(s).is_some()
+    let started = clock_now()
+    // The open can take a while. A mute from that time is applied before anybody hears.
+    silence_for_hold(s, true)
+    let records = go_live(mut s)
+    silence_sent_audio(mut s)
+    let took = elapsed_ms(started, clock_now())
+    let opener = if !music { "go-live on WebRTC's thread" } else if s.software.is_some() { "our own capture" } else { "our own capture and the fallback to WebRTC" }
+    let detail = "warm-up ${s.mic.warm_up_ms} ms, then $opener $took ms"
+    // The held endpoint goes after WebRTC has its own stream.
+    MediaEngine.cool_microphone()
+    if records {
+        s.mic.phase = .Settled
+        s.mic.retried = false
+        s.applied_input = applied_device(s.device_lists.inputs, present_or_default(s.device_lists.inputs, s.input), MediaEngine.system_default(.Capture))
+        Timeline.record("microphone ready", "recording, $detail")
+    } else {
+        MediaEngine.stop_microphone()
+        // This open blocks WebRTC's worker thread and so the remote voice: no retry.
+        s.mic.fail(0, clock_now())
+        Timeline.record("microphone failed", "not recording, $detail")
+    }
+}
+
+/// Device lists are per call, but the actual selection is shared. Force a
+/// fresh selection on Resume even when the device list did not change.
+pub fn prepare_device_refresh(owns_devices: bool, resuming: bool, mut input: Option<AppliedDevice>, mut output: Option<AppliedDevice>) -> bool {
+    if !owns_devices { return false }
+    if resuming {
+        input = .None
+        output = .None
+    }
+    true
+}
+
+/// False only when Resume needs platform playout and could not start it. `notification` holds the endpoints
+/// Windows named, and is `.None` on Resume.
+pub fn refresh_devices(mut s: CallLoop, notification: Option<Vec<str>>) -> bool needs { MediaEngine, CallPipe, Timeline, std.sys.Clock } {
+    let resuming = notification.is_none()
+    let touched_ids: Vec<str> = notification ?? []
+    let previous = s.device_lists.clone()
+    s.device_lists = MediaEngine.devices()
+    tell(.Devices(s.device_lists.clone()))
+    let owns = (resuming || s.playout_enabled()) && s.audio.uses_platform_playout
+    if !prepare_device_refresh(owns, resuming, mut s.applied_input, mut s.applied_output) { return true }
+    // Resume is still parked. Do not open capture if the speaker cannot start.
+    let output_changed = follow_device_change(.Render, previous.outputs, s.device_lists.outputs, s.output, mut s.applied_output, touched_ids).selected
+    if resuming && !output_changed { return false }
+    let input_before = s.applied_input.clone()
+    // Do not start a closed microphone here. The normal warm-up opens it
+    // with this call's choice when the user is ready to be heard.
+    let restore_capture = resuming && s.audio.uses_devices && MediaEngine.microphone().enabled
+    let switched = DeviceSwitch {}
+    if restore_capture || (!resuming && s.audio.uses_devices) {
+        switched = follow_device_change(.Capture, previous.inputs, s.device_lists.inputs, s.input, mut s.applied_input, touched_ids)
+    }
+    note_input_switch(mut s, if switched.asked { switched.selected } else { !restore_capture })
+    // Opening a Bluetooth microphone can itself touch the endpoint. While it opens, only
+    // another device starts a new open, or the open would never finish.
+    if s.applied_input != input_before { s.mic.reopen_changed(s.input, clock_now()) }
+    else if switched.selected { s.mic.retry_failed(s.input, clock_now()) }
+    if switched.selected || output_changed { record_audio_devices(s.device_lists, s.applied_input, s.applied_output) }
+    let wanted = software_wanted(s)
+    // Hold dropped the computer-sound bridge, which may also have run music mode.
+    if ((resuming || switched.selected) && s.software.is_some()) || (resuming && wanted.is_some() && !s.mic.pending()) {
+        let muted = resuming || s.muted || s.local_hold
+        sync_software_audio(mut s, muted, wanted, true)
+    }
+    true
+}

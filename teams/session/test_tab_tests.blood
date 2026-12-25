@@ -1,0 +1,193 @@
+/// Transports for tests. They answer at once, inside `pump`, so the virtual clock stands still.
+namespace teams.session
+
+struct ScriptData {
+    /// What the next evaluations answer. Without a value left an evaluation stays pending, like a
+    /// stuck page, until one is pushed.
+    answers: Vec<std.json.Value> = []
+    expressions: Vec<str> = []
+    stuck: Vec<TabCommand> = []
+    /// Failures for the first evaluations, before any answer.
+    failures: Vec<str> = []
+    opens: u64 = 0
+    wakes: u64 = 0
+    holds: Vec<(App, bool)> = []
+    resting: bool = false
+    fail_open: bool = false
+    on_sign_in: bool = false
+    /// The first evaluation waits until this is set.
+    released: bool = true
+    /// `open` waits until `released`, then has no tab.
+    open_waits: bool = false
+    /// Every protocol call, for `run_browser`.
+    calls: Vec<(str, std.json.Value)> = []
+    /// The answer when `answers` is empty.
+    always: Option<std.json.Value> = .None
+    /// The transport hears of pages: how many came so far.
+    arrivals: Option<u64> = .None
+    sign_ins: u64 = 0
+    tokens_found: u64 = 0
+}
+
+shareable service Script { fn with(body: |mut ScriptData| -> ()) -> () }
+
+layer Script.Live(move start: ScriptData): Script {
+    let data: std.sync.Shared<std.sync.Mutex<ScriptData>> = std.sync.Shared.new_mutex(move start)
+    fn with(body: |mut ScriptData| -> ()) -> () { std.sync.Shared.with_mutex(data, body) }
+}
+
+fn script_of(answers: Vec<str>) -> ScriptData { ScriptData { answers: [json(answer) for answer in answers] } }
+
+fn touch() needs { State } { State.with { mut d => d.changed = true } }
+
+/// Waits until what a test needs has happened. What it looks at must report a change to `State`.
+fn until(happened: || -> bool) needs { State } {
+    loop {
+        let seen = State.generation()
+        if happened() { return }
+        State.wait(seen, .None)
+    }
+}
+
+fn push_answer(answer: str) needs { Script, State } {
+    Script.with { mut s => s.answers.push(json(answer)) }
+    touch()
+}
+
+fn expressions() -> Vec<str> needs { Script } {
+    let seen: Vec<str> = []
+    Script.with { mut s => seen = s.expressions.clone() }
+    seen
+}
+
+fn count(what: |ScriptData| -> u64) -> u64 needs { Script } {
+    let n: u64 = 0
+    Script.with { mut s => n = what(s) }
+    n
+}
+
+fn page_result(status: u32, retry_after: Option<str>) -> str {
+    let after = if retry_after is .Some(value) { "\"$value\"" } else { "null" }
+    "{\"results\": [{\"status\": $status, \"body\": null, \"retryAfter\": $after}]}"
+}
+
+priv fn evaluation(value: std.json.Value) -> Result<std.json.Value, Error> { .Ok(object([("result", object([("value", value.clone())]))])) }
+
+/// Takes the commands of `tab` and answers what the script can. True when it did something.
+priv fn play(tab: u64) -> bool needs { Script, State } {
+    let busy = false
+    let commands = TabCommands { tab }
+    while commands.try_recv() is .Some(command) {
+        busy = true
+        if !command.begin_dispatch() { continue }
+        if command.method != "Runtime.evaluate" {
+            command.clone().respond(.Ok(object([])))
+            continue
+        }
+        Script.with { mut s =>
+            s.expressions.push(text_at(command.params, "expression") ?? "")
+            s.stuck.push(command.clone())
+        }
+        touch()
+    }
+    loop {
+        // An answer goes to the oldest evaluation still waiting.
+        let ready: Option<(TabCommand, Result<std.json.Value, Error>)> = .None
+        Script.with { mut s =>
+            if s.released && !s.stuck.is_empty() {
+                let answer: Option<Result<std.json.Value, Error>> = .None
+                if s.failures.try_remove(0) is .Some(reason) { answer = .Some(.Err(.Cdp { reason: reason.clone() })) }
+                else if s.answers.try_remove(0) is .Some(value) { answer = .Some(evaluation(value)) }
+                else if s.always is .Some(value) { answer = .Some(evaluation(value)) }
+                if answer is .Some(outcome) && s.stuck.try_remove(0) is .Some(oldest) { ready = .Some((oldest.clone(), outcome.clone())) }
+            }
+        }
+        let .Some(pair) = ready else { break }
+        pair.0.clone().respond(pair.1.clone())
+        busy = true
+    }
+    busy
+}
+
+/// A Teams tab that answers each `Runtime.evaluate` with the next scripted value, or none at all with
+/// `has_tab` false.
+layer ScriptedTab(move has_tab: bool): Transport needs { Script, State } {
+    fn check() -> () {}
+
+    fn open(app: App, with_events: bool) -> Option<OpenedTab> fails { Error } {
+        let refuse = false
+        let waits = false
+        Script.with { mut s => s.opens += 1; s.resting = false; refuse = s.fail_open; waits = s.open_waits }
+        if refuse { fail .Cdp { reason: "websocket connect failed" } }
+        while waits {
+            touch()
+            let seen = State.generation()
+            Script.with { mut s => waits = !s.released }
+            if waits { State.wait(seen, .None) }
+        }
+        if !has_tab || !(app is .Teams) { return .None }
+        let channel = TabChannel.new(with_events)
+        .Some(OpenedTab { control: channel.control, events: channel.events })
+    }
+
+    fn wake(_app: App) -> () { Script.with { mut s => s.wakes += 1 } }
+
+    fn diagnose(_apps: Vec<App>) -> Diagnosis {
+        let login_pending = false
+        Script.with { mut s => login_pending = s.on_sign_in }
+        Diagnosis { login_pending, app_tab_open: has_tab }
+    }
+
+    fn pump(tab: u64, _seen: u64, _wait_ms: u64) -> bool { play(tab) }
+
+    fn hold(app: App, held: bool) -> () { Script.with { mut s => s.holds.push((app, held)) } }
+
+    fn arrivals() -> Option<u64> {
+        let arrivals: Option<u64> = .None
+        Script.with { mut s => arrivals = s.arrivals }
+        arrivals
+    }
+
+    fn sign_ins() -> Option<u64> { .Some(count({ s => s.sign_ins })) }
+
+    fn token_found() -> () { Script.with { mut s => s.tokens_found += 1 } }
+
+    fn resting() -> bool {
+        let resting = false
+        Script.with { mut s => resting = s.resting }
+        resting
+    }
+}
+
+/// A tab that OS single sign-on sends to the terms of use of a personal account once loaded.
+layer PersonalTermsPage: Transport needs { Script } {
+    fn check() -> () {}
+    fn open(_app: App, _with_events: bool) -> Option<OpenedTab> { .None }
+    fn wake(_app: App) -> () { Script.with { mut s => s.wakes += 1 } }
+    fn diagnose(_apps: Vec<App>) -> Diagnosis { Diagnosis {} }
+    fn os_sso_took_personal_account() -> bool {
+        let took = false
+        Script.with { mut s => took = s.wakes > 0 }
+        took
+    }
+}
+
+/// No network at all.
+layer Offline: teams.net.Http {
+    fn send(_req: teams.net.Request) -> teams.net.Response fails { teams.net.Error } { fail .Connect }
+}
+
+bundle Quiet = { State.Live, Offline, std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.Log.Null }
+
+test "a scripted tab answers in order and then waits for more" {
+    provide { ScriptedTab(true), Script.Live(script_of(["1"])), Quiet } {
+        let session = Session.connect()?
+        assert session.evaluate_in_allowing(.Teams, "a", std.time.nanos(0), false)? == .Some(json("1"))
+        let (late, _) = all {
+            session.evaluate_in_allowing(.Teams, "b", std.time.nanos(0), false)?,
+            { until({ => expressions().len() == 2 }); push_answer("2") },
+        }
+        assert late == .Some(json("2"))
+        assert expressions() == ["a", "b"]
+    }
+}

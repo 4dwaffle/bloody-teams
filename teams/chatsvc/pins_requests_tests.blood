@@ -1,0 +1,532 @@
+namespace teams.chatsvc
+
+const FOLDER: str = "t~u~Favorites"
+fn folders_answer(version: i64, chat_ids: Vec<str>) -> std.json.Value {
+    let items: Vec<std.json.Value> = chat_ids.map({ id => sorted_object([("conversationId", jv(id))]) })
+    sorted_object([
+        ("folderHierarchyVersion", jv(version)),
+        ("conversationFolders", json_list([
+            sj(r#"{"id": "t~u~Recent", "folderType": "RecentChats", "conversationFolderItems": []}"#),
+            sorted_object([
+                ("id", jv(FOLDER)),
+                ("name", json_text("Team")),
+                ("folderType", json_text("Favorites")),
+                ("conversationFolderItems", json_list(items)),
+            ]),
+        ])),
+    ])
+}
+
+/// Method, address and body of every request.
+fn plain_requests() -> Vec<(str, str, std.json.Value)> needs { Sent } {
+    Sent.requests().map { request => (request.method.as_str(), request.url.clone(), body_of(request)) }
+}
+
+test "reads pinned chats in order from the favorites folder" {
+    provide { CannedCsa([(200, folders_answer(10, ["19:a@thread.v2", "48:notes"]))]) } {
+        let state = Pins.with_transport("emea").pinned_chats()?
+        assert state.chat_ids == ["19:a@thread.v2", "48:notes"]
+        assert state.hierarchy_version == 10
+        let requests = plain_requests()
+        assert requests[0].0 == "GET"
+        assert requests[0].1 == "https://teams.cloud.microsoft/api/csa/emea/api/v1/teams/users/me/conversationFolders?supportsAdditionalSystemGeneratedFolders=true&supportsSliceItems=true"
+    }
+}
+
+test "region is configurable" {
+    provide { CannedCsa([(200, folders_answer(1, []))]) } {
+        Pins.with_transport("amer").pinned_chats()?
+        assert plain_requests()[0].1.contains("/api/csa/amer/api/v1/")
+    }
+}
+
+test "pin at index sends add item with the read version" {
+    provide { CannedCsa([(200, folders_answer(10, ["a"])), (200, folders_answer(11, ["a", "c", "b"]))]) } {
+        let state = Pins.with_transport("emea").pin_chat("b", .Some(2))?
+        assert state.hierarchy_version == 11
+        let write = plain_requests()[1]
+        assert write.0 == "POST"
+        assert write.2 == sorted_object([
+            ("folderHierarchyVersion", json_int(10)),
+            ("supportsAdditionalSystemGeneratedFolders", json_bool(true)),
+            ("supportsSliceItems", json_bool(true)),
+            ("actions", json_list([
+                sorted_object([
+                    ("action", json_text("AddItem")),
+                    ("folderId", jv(FOLDER)),
+                    ("itemId", json_text("b")),
+                    ("itemIndex", json_int(2)),
+                ]),
+            ])),
+        ])
+    }
+}
+
+test "pin without index appends" {
+    provide { CannedCsa([(200, folders_answer(10, [])), (200, folders_answer(11, ["b"]))]) } {
+        Pins.with_transport("emea").pin_chat("b", .None)?
+        let requests = plain_requests()
+        let action = json_at(requests[1].2, "actions/0")
+        assert text_at(action, "action") == .Some("AddItem")
+        assert at(action, "itemIndex").is_none()
+    }
+}
+
+test "unpin and reorder bodies" {
+    provide { CannedCsa([
+            (200, folders_answer(10, ["a", "b"])),
+            (200, folders_answer(11, ["a"])),
+            (200, folders_answer(11, ["a"])),
+            (200, folders_answer(12, ["a"])),
+        ]) } {
+        let pins = Pins.with_transport("emea")
+        pins.unpin_chat("b")?
+        pins.reorder_chats(["b", "a"])?
+        let requests = plain_requests()
+        assert json_at(requests[1].2, "actions/0") == sorted_object([("action", json_text("RemoveItem")), ("folderId", jv(FOLDER)), ("itemId", json_text("b"))])
+        assert json_at(requests[3].2, "actions/0") == sorted_object([
+            ("action", json_text("ReorderItems")),
+            ("folderId", jv(FOLDER)),
+            ("newItemsOrder", sj(r#"["b", "a"]"#)),
+        ])
+        assert i64_at(requests[3].2, "folderHierarchyVersion") == .Some(11)
+    }
+}
+
+test "version mismatch retries once with the state from the 412 body" {
+    provide { CannedCsa([(200, folders_answer(10, ["a"])), (412, folders_answer(15, ["a", "x"])), (200, folders_answer(16, ["a", "x", "b"]))]) } {
+        let state = Pins.with_transport("emea").pin_chat("b", .None)?
+        assert state.chat_ids == ["a", "x", "b"]
+        let requests = plain_requests()
+        assert requests.len() == 3
+        assert i64_at(requests[2].2, "folderHierarchyVersion") == .Some(15)
+    }
+}
+
+test "unparseable 412 body falls back to a fresh read" {
+    provide { CannedCsa([(200, folders_answer(10, [])), (412, json_text("stale")), (200, folders_answer(20, [])), (200, folders_answer(21, ["b"]))]) } {
+        Pins.with_transport("emea").pin_chat("b", .None)?
+        let requests = plain_requests()
+        assert requests[2].0 == "GET"
+        assert i64_at(requests[3].2, "folderHierarchyVersion") == .Some(20)
+    }
+}
+
+test "second version mismatch gives up" {
+    provide { CannedCsa([(200, folders_answer(10, [])), (412, folders_answer(11, [])), (412, folders_answer(12, []))]) } {
+        let .Err(error) = (try Pins.with_transport("emea").pin_chat("b", .None)) else { assert false; return }
+        assert error is .VersionConflict
+        assert plain_requests().len() == 3
+    }
+}
+
+test "already pinned and not pinned are no ops" {
+    for code in ["ConversationAlreadyLinkedWithFolder", "ItemNotFound"] {
+        provide { CannedCsa([
+                (200, folders_answer(10, ["a"])),
+                (400, sorted_object([
+                    ("error", sorted_object([
+                        ("errorCode", jv(code)),
+                        ("httpCode", json_int(400)),
+                        ("errorMessage", json_text("x")),
+                    ])),
+                ])),
+                (200, folders_answer(10, ["a"])),
+            ]) } {
+            let state = Pins.with_transport("emea").pin_chat("a", .None)?
+            assert state.chat_ids == ["a"]
+            assert plain_requests().len() == 3
+        }
+    }
+}
+
+test "other client errors surface with status" {
+    provide { CannedCsa([(200, folders_answer(10, [])), (400, sj(r#"{"error": {"errorCode": "BadThing", "errorMessage": "nope"}}"#))]) } {
+        let .Err(error) = (try Pins.with_transport("emea").pin_chat("a", .None)) else { assert false; return }
+        assert error is .Session { error: .Api { status: 400, .. } }
+    }
+}
+
+test "missing favorites folder blocks writes" {
+    provide { CannedCsa([(200, sj(r#"{"folderHierarchyVersion": 1, "conversationFolders": []}"#))]) } {
+        let .Err(error) = (try Pins.with_transport("emea").pin_chat("a", .None)) else { assert false; return }
+        assert error is .NoFavoritesFolder
+        assert plain_requests().len() == 1
+    }
+}
+
+fn channel_state(version: str, ids: Vec<str>) -> std.json.Value {
+    sorted_object([("orderVersion", jv(version)), ("pinChannelOrder", json_texts(ids))])
+}
+
+test "channel pin sends if match and rereads" {
+    provide { CannedCsa([(200, channel_state("5", ["x"])), (200, .Null), (200, channel_state("6", ["x", "c"]))]) } {
+        let state = Pins.with_transport("emea").pin_channel("c")?
+        assert state.channel_ids == ["x", "c"]
+        assert state.order_version == "6"
+        let requests = Sent.requests()
+        assert requests[1].method.as_str() == "POST"
+        assert requests[1].url.ends_with("/pinnedChannels")
+        assert body_of(requests[1]) == sj(r#"{"newlyPinnedChannels": ["c"]}"#)
+        assert header_of(requests[1].headers, "if-match") == .Some("5")
+    }
+}
+
+test "channel unpin uses delete and reorder uses post" {
+    provide { CannedCsa([
+            (200, channel_state("5", ["x", "y"])),
+            (200, .Null),
+            (200, channel_state("6", ["x"])),
+            (200, channel_state("6", ["x"])),
+            (200, .Null),
+            (200, channel_state("7", ["x"])),
+        ]) } {
+        let pins = Pins.with_transport("emea")
+        pins.unpin_channel("y")?
+        pins.reorder_channels(["x"])?
+        let requests = Sent.requests()
+        assert requests[1].method.as_str() == "DELETE"
+        assert body_of(requests[1]) == sj(r#"{"channelIdsToUnpin": ["y"]}"#)
+        assert requests[4].method.as_str() == "POST"
+        assert body_of(requests[4]) == sj(r#"{"pinnedChannelOrder": ["x"]}"#)
+        assert header_of(requests[4].headers, "if-match") == .Some("6")
+    }
+}
+
+test "channel version mismatch rereads and retries once" {
+    provide { CannedCsa([
+            (200, channel_state("5", [])),
+            (412, sj(r#"{"error": {"errorMessage": "VersionMismatch"}}"#)),
+            (200, channel_state("8", [])),
+            (200, .Null),
+            (200, channel_state("9", ["c"])),
+        ]) } {
+        Pins.with_transport("emea").pin_channel("c")?
+        let requests = Sent.requests()
+        assert header_of(requests[3].headers, "if-match") == .Some("8")
+    }
+}
+
+test "channel second mismatch gives up" {
+    let mismatch = json_text("VersionMismatch")
+    provide { CannedCsa([
+            (200, channel_state("5", [])),
+            (412, mismatch.clone()),
+            (200, channel_state("6", [])),
+            (412, mismatch),
+        ]) } {
+        assert (try Pins.with_transport("emea").pin_channel("c")) is .Err(.VersionConflict)
+    }
+}
+
+test "unpinning a channel that is not pinned is a no op" {
+    provide { CannedCsa([
+            (200, channel_state("5", [])),
+            (412, sj(r#"{"error": {"errorMessage": "User's pin list does not include all requested ids"}}"#)),
+            (200, channel_state("5", [])),
+        ]) } {
+        let state = Pins.with_transport("emea").unpin_channel("c")?
+        assert state.channel_ids.is_empty()
+    }
+}
+
+test "pinning with a non mismatch 412 is an error" {
+    provide { CannedCsa([
+            (200, channel_state("5", [])),
+            (412, sj(r#"{"error": {"errorMessage": "User's pin list does not include all requested ids"}}"#)),
+        ]) } {
+        assert (try Pins.with_transport("emea").pin_channel("c")) is .Err(.Session { error: .Api { status: 412, .. } })
+    }
+}
+
+fn conversation_items(ids: Vec<str>) -> std.json.Value { json_list(ids.map { id => sorted_object([("conversationId", jv(id))]) }) }
+
+fn sections_answer(version: i64, custom: Vec<(str, Vec<str>)>, pinned: Vec<str>) -> std.json.Value {
+    let folders: Vec<std.json.Value> = [
+        sorted_object([
+            ("id", jv(FOLDER)),
+            ("name", json_text("Pins")),
+            ("folderType", json_text("Favorites")),
+            ("conversationFolderItems", conversation_items(pinned)),
+        ]),
+    ]
+    for (id, items) in custom {
+        folders.push(sorted_object([
+            ("id", jv(id)),
+            ("name", jv(id)),
+            ("folderType", json_text("UserCreated")),
+            ("conversationFolderItems", conversation_items(items)),
+        ]))
+    }
+    sorted_object([("folderHierarchyVersion", jv(version)), ("conversationFolders", json_list(folders))])
+}
+
+test "move to folder adds then removes from the current folder in one request" {
+    provide { CannedCsa([
+            (200, sections_answer(10, [("t~u~A", ["c"]), ("t~u~B", [])], [])),
+            (200, sections_answer(11, [("t~u~A", []), ("t~u~B", ["c"])], [])),
+        ]) } {
+        let state = Pins.with_transport("emea").move_to_folder("c", "t~u~B", .None)?
+        assert state.folders[2].conversation_ids == ["c"]
+        let body = plain_requests()[1].2
+        assert i64_at(body, "folderHierarchyVersion") == .Some(10)
+        assert json_at(body, "actions") == sj(r#"
+            [
+                {"action": "AddItem", "folderId": "t~u~B", "itemId": "c"},
+                {"action": "RemoveItem", "folderId": "t~u~A", "itemId": "c"}
+            ]
+        "#)
+    }
+}
+
+test "move to folder without a current folder only adds" {
+    provide { CannedCsa([(200, sections_answer(10, [("t~u~B", [])], [])), (200, sections_answer(11, [("t~u~B", ["c"])], []))]) } {
+        Pins.with_transport("emea").move_to_folder("c", "t~u~B", .None)?
+        assert items_at(plain_requests()[1].2, "actions").len() == 1
+    }
+}
+
+test "move to folder retries once and replans from the 412 state" {
+    provide { CannedCsa([
+            (200, sections_answer(10, [("t~u~B", [])], [])),
+            (412, sections_answer(15, [("t~u~A", ["c"]), ("t~u~B", [])], [])),
+            (200, sections_answer(16, [("t~u~A", []), ("t~u~B", ["c"])], [])),
+        ]) } {
+        Pins.with_transport("emea").move_to_folder("c", "t~u~B", .None)?
+        let retry = plain_requests()[2].2
+        assert i64_at(retry, "folderHierarchyVersion") == .Some(15)
+        assert items_at(retry, "actions").len() == 2
+    }
+}
+
+test "move into the folder it is already in sends nothing" {
+    provide { CannedCsa([(200, sections_answer(10, [("t~u~B", ["c"])], []))]) } {
+        Pins.with_transport("emea").move_to_folder("c", "t~u~B", .None)?
+        assert plain_requests().len() == 1
+    }
+}
+
+test "unknown target folder is typed" {
+    provide { CannedCsa([(200, sections_answer(10, [], []))]) } {
+        let .Err(error) = (try Pins.with_transport("emea").move_to_folder("c", "nope", .None)) else { assert false; return }
+        assert error is .UnknownFolder { .. }
+    }
+}
+
+test "remove from folder sends remove item and skips when absent" {
+    provide { CannedCsa([(200, sections_answer(10, [("t~u~A", ["c"])], [])), (200, sections_answer(11, [("t~u~A", [])], []))]) } {
+        Pins.with_transport("emea").remove_from_folder("c", "t~u~A")?
+        assert json_at(plain_requests()[1].2, "actions") == sj(r#"[{"action": "RemoveItem", "folderId": "t~u~A", "itemId": "c"}]"#)
+    }
+    provide { CannedCsa([(200, sections_answer(10, [("t~u~A", [])], []))]) } {
+        Pins.with_transport("emea").remove_from_folder("c", "t~u~A")?
+        assert plain_requests().len() == 1
+    }
+}
+
+test "collapse puts only the flag and the lock on the folder url" {
+    provide { CannedCsa([(200, folders_answer(10, [])), (200, sorted_object([]))]) } {
+        Pins.with_transport("emea").set_folder_expanded("t~u~MutedChats", false)?
+        let requests = plain_requests()
+        assert requests[1].0 == "PUT"
+        assert requests[1].1 == "https://teams.cloud.microsoft/api/csa/emea/api/v1/teams/users/me/conversationFolders/t~u~MutedChats?supportsAdditionalSystemGeneratedFolders=true&supportsSliceItems=true"
+        assert requests[1].2 == sj(r#"
+            {
+                "folderHierarchyVersion": 10,
+                "supportsAdditionalSystemGeneratedFolders": true,
+                "supportsSliceItems": true,
+                "isExpanded": false
+            }
+        "#)
+    }
+}
+
+test "collapse retries once with the version from the 412 body" {
+    provide { CannedCsa([(200, folders_answer(10, [])), (412, folders_answer(15, [])), (200, sorted_object([]))]) } {
+        Pins.with_transport("emea").set_folder_expanded("t~u~MutedChats", true)?
+        let requests = plain_requests()
+        assert requests.len() == 3
+        assert i64_at(requests[2].2, "folderHierarchyVersion") == .Some(15)
+        assert bool_at(requests[2].2, "isExpanded") == .Some(true)
+    }
+}
+
+test "collapse gives up after a second version mismatch" {
+    provide { CannedCsa([(200, folders_answer(10, [])), (412, folders_answer(11, [])), (412, folders_answer(12, []))]) } {
+        let outcome = (try Pins.with_transport("emea").set_folder_expanded("t~u~MutedChats", true))
+        assert outcome is .Err(.VersionConflict)
+    }
+}
+
+fn ordered_sections(version: i64, order: Vec<str>) -> std.json.Value {
+    let state = sections_answer(version, [("t~u~A", ["c"]), ("t~u~B", [])], [])
+    state = json_set(state, "conversationFolderOrder", json_texts(order))
+    state
+}
+
+const FOLDER_URL_QUERY: str = "?supportsAdditionalSystemGeneratedFolders=true&supportsSliceItems=true"
+const FOLDER_URL: str = "https://teams.cloud.microsoft/api/csa/emea/api/v1/teams/users/me/conversationFolders"
+test "create folder posts add folder with the name" {
+    provide { CannedCsa([
+            (200, sections_answer(10, [], [])),
+            (200, sections_answer(11, [("new", [])], [])),
+            (200, sections_answer(11, [("new", [])], [])),
+        ]) } {
+        let state = Pins.with_transport("emea").create_folder("zz")?
+        assert state.folders.len() == 2
+        assert plain_requests()[2].0 == "GET"
+        let requests = plain_requests()
+        assert requests[1].0 == "POST"
+        assert requests[1].1 == "${FOLDER_URL}${FOLDER_URL_QUERY}"
+        assert requests[1].2 == sj(r#"
+            {
+                "folderHierarchyVersion": 10,
+                "supportsAdditionalSystemGeneratedFolders": true,
+                "supportsSliceItems": true,
+                "folderName": "zz",
+                "actions": [{"action": "AddFolder"}]
+            }
+        "#)
+    }
+}
+
+test "folder create rename delete ignore a trimmed answer and reread" {
+    let trimmed = sj(r#"{"folderHierarchyVersion": 11, "conversationFolders": []}"#)
+    for operation in ["create", "rename", "delete"] {
+        provide { CannedCsa([(200, sections_answer(10, [("t~u~A", []), ("t~u~B", [])], [])), (200, trimmed.clone()), (200, empty_sections(11))]) } {
+            let pins = Pins.with_transport("emea")
+            let state = match operation {
+                "create" => pins.create_folder("zz")?,
+                "rename" => pins.rename_folder("t~u~A", "x")?,
+                _ => pins.delete_folder("t~u~A")?,
+            }
+            assert state.folders.len() == 3
+            assert plain_requests().len() == 3
+        }
+    }
+}
+
+test "folder action posts still take a full answer as state" {
+    let partial = sections_answer(11, [("t~u~B", ["c"])], [])
+    partial = json_set(partial, "isPartialResponse", json_bool(true))
+    provide { CannedCsa([
+            (200, sections_answer(10, [("t~u~B", [])], [])),
+            (200, partial),
+            (200, sections_answer(11, [("t~u~B", ["c"])], [])),
+        ]) } {
+        Pins.with_transport("emea").move_to_folder("c", "t~u~B", .None)?
+        assert plain_requests().len() == 3
+    }
+    provide { CannedCsa([(200, sections_answer(10, [("t~u~B", [])], [])), (200, sections_answer(11, [("t~u~B", ["c"])], []))]) } {
+        Pins.with_transport("emea").move_to_folder("c", "t~u~B", .None)?
+        assert plain_requests().len() == 2
+    }
+}
+
+test "folder move rereads an answer that lacks other folders" {
+    let only_target = sj(r#"
+        {
+            "folderHierarchyVersion": 11,
+            "conversationFolders": [
+                {
+                    "id": "t~u~B",
+                    "name": "t~u~B",
+                    "folderType": "UserCreated",
+                    "conversationFolderItems": [{"conversationId": "c"}]
+                }
+            ]
+        }
+    "#)
+    provide { CannedCsa([(200, empty_sections(10)), (200, only_target), (200, sections_answer(11, [("t~u~A", []), ("t~u~B", ["c"])], []))]) } {
+        let state = Pins.with_transport("emea").move_to_folder("c", "t~u~B", .None)?
+        assert plain_requests().len() == 3
+        let a = state.folders.find({ folder => folder.id == "t~u~A" })
+        let b = state.folders.find({ folder => folder.id == "t~u~B" })
+        assert a.is_some()
+        assert must(b.clone()).conversation_ids == ["c"]
+    }
+}
+
+test "folder move rereads a partial 412 body before the retry" {
+    let partial = sections_answer(11, [("t~u~B", [])], [])
+    partial = json_set(partial, "isPartialResponse", json_bool(true))
+    provide { CannedCsa([
+            (200, empty_sections(10)),
+            (412, partial),
+            (200, empty_sections(11)),
+            (200, sections_answer(12, [("t~u~A", []), ("t~u~B", ["c"])], [])),
+        ]) } {
+        Pins.with_transport("emea").move_to_folder("c", "t~u~B", .None)?
+        let requests = plain_requests()
+        assert requests.len() == 4
+        assert requests[2].0 == "GET"
+    }
+}
+
+test "rename folder puts the name on the folder url" {
+    provide { CannedCsa([
+            (200, sections_answer(10, [("t~u~A", [])], [])),
+            (200, sections_answer(11, [("t~u~A", [])], [])),
+            (200, sections_answer(11, [("t~u~A", [])], [])),
+        ]) } {
+        Pins.with_transport("emea").rename_folder("t~u~A", "Todo")?
+        let requests = plain_requests()
+        assert requests[1].0 == "PUT"
+        assert requests[1].1 == "${FOLDER_URL}/t~u~A${FOLDER_URL_QUERY}"
+        assert text_at(requests[1].2, "folderName") == .Some("Todo")
+        assert i64_at(requests[1].2, "folderHierarchyVersion") == .Some(10)
+    }
+}
+
+test "rename or delete of a system folder sends nothing" {
+    provide { CannedCsa([(200, sections_answer(10, [], [])), (200, sections_answer(10, [], []))]) } {
+        let .Err(rename) = (try Pins.with_transport("emea").rename_folder(FOLDER, "x")) else { assert false; return }
+        let .Err(delete) = (try Pins.with_transport("emea").delete_folder(FOLDER)) else { assert false; return }
+        assert rename is .SystemFolder { .. }
+        assert delete is .SystemFolder { .. }
+        assert plain_requests().len() == 2
+    }
+}
+
+test "delete folder sends delete with only the lock" {
+    provide { CannedCsa([(200, sections_answer(10, [("t~u~A", ["c"])], [])), (200, sorted_object([])), (200, sections_answer(11, [], []))]) } {
+        let state = Pins.with_transport("emea").delete_folder("t~u~A")?
+        assert state.folders.len() == 1
+        let requests = plain_requests()
+        assert requests[1].0 == "DELETE"
+        assert requests[1].1 == "${FOLDER_URL}/t~u~A${FOLDER_URL_QUERY}"
+        assert requests[1].2 == sj(r#"
+            {
+                "folderHierarchyVersion": 10,
+                "supportsAdditionalSystemGeneratedFolders": true,
+                "supportsSliceItems": true
+            }
+        "#)
+    }
+    provide { CannedCsa([(200, sections_answer(10, [], []))]) } {
+        Pins.with_transport("emea").delete_folder("t~u~A")?
+        assert plain_requests().len() == 1
+    }
+}
+
+test "move folder sends the full order with the folder swapped" {
+    let order: Vec<str> = ["q", "t~u~A", FOLDER, "t~u~B", "r"]
+    let swapped: Vec<str> = ["q", FOLDER, "t~u~A", "t~u~B", "r"]
+    provide { CannedCsa([(200, ordered_sections(10, order)), (200, ordered_sections(11, swapped))]) } {
+        let state = Pins.with_transport("emea").move_folder("t~u~A", FOLDER)?
+        assert state.order == swapped
+        let requests = plain_requests()
+        assert requests[1].0 == "POST"
+        assert json_at(requests[1].2, "actions") == json_list([sorted_object([("action", json_text("ReorderFolders")), ("newFoldersOrder", json_texts(swapped))])])
+    }
+}
+
+test "move folder onto itself sends nothing" {
+    provide { CannedCsa([(200, ordered_sections(10, ["t~u~A", "t~u~B"]))]) } {
+        Pins.with_transport("emea").move_folder("t~u~A", "t~u~A")?
+        assert plain_requests().len() == 1
+    }
+}
+
+/// Two folders without a chat.
+fn empty_sections(version: i64) -> std.json.Value { sections_answer(version, [("t~u~A", []), ("t~u~B", [])], []) }

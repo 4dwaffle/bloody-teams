@@ -1,0 +1,332 @@
+/// Calls, meetings, recordings and changes of the members as lines of a conversation.
+namespace teams.state
+
+const MAX_AVATARS: u64 = 4
+const AUTO_STOP: std.time.Duration = std.time.seconds(5)
+const WEEKDAY_STAMP_DAYS: i64 = 6
+
+@derive(Copy, Eq, Show) pub enum CallIcon { Call, Missed, Video, Record, RecordStop, Saved, Roster }
+
+@derive(Eq, Show) pub struct CallParticipant { pub user_id: str, pub name: str }
+
+@derive(Eq, Show)
+pub struct RecordingCard {
+    pub message_id: str
+    pub duration: Option<str>
+    pub url: Option<str>
+    pub thumbnail: Option<teams.core.ImageRef>
+    pub transcript: bool
+    pub expires_in_days: Option<i64>
+}
+
+/// The card Teams puts under the "Meeting ended" line of a meeting with a recording.
+@derive(Eq, Show) pub struct RecapCard { pub title: str, pub date_line: str, pub recording: RecordingCard }
+
+/// A meeting or recording event as Teams draws it: one muted line, icon in the avatar column.
+@derive(Eq, Show) pub struct CallNotice { pub stamp: str, pub text: str, pub emphasis: Option<str> }
+
+@derive(Eq, Show)
+pub struct CallCard {
+    pub title: str
+    pub detail: str
+    pub icon: CallIcon
+    pub missed: bool
+    pub started: bool
+    pub participants: Vec<CallParticipant>
+    pub extra_participants: u64
+    pub notice: CallNotice
+    pub recap: Option<RecapCard>
+}
+
+@derive(Copy, Eq, Show) pub struct MeetingSlot { pub start: std.time.Timestamp, pub end: std.time.Timestamp }
+
+/// What the meeting rows need beyond the messages: the chat topic, the calendar occurrences
+/// and the recording expiry the Recap tab reads, keyed by the saved recording message id.
+pub struct MeetingInfo {
+    pub title: Option<str> = .None
+    pub slots: Vec<MeetingSlot> = []
+    pub expiry_days: std.BTreeMap<str, i64>
+}
+
+pub fn MeetingInfo.empty() -> MeetingInfo { MeetingInfo { expiry_days: std.BTreeMap.new() } }
+
+pub struct CallNames { pub my_user_id: Option<str>, pub names: view std.BTreeMap<str, str> }
+
+fn CallNames.name(n: CallNames, user_id: Option<str>, given: Option<str>) -> Option<str> {
+    if given is .Some(name) && !name.is_empty() { return .Some(name.clone()) }
+    if user_id is .Some(id) { n.names.get_cloned(id) } else { .None }
+}
+
+fn CallNames.roster_name(n: CallNames, user_id: Option<str>, given: Option<str>) -> str needs { teams.base.Locale } {
+    if user_id.is_some() && user_id == n.my_user_id { return teams.base.ui_locale.tr("common.you") }
+    n.name(user_id, given) ?? teams.base.ui_locale.tr("state.unknown_user")
+}
+
+pub struct CallClock { pub offset: teams.base.format.Zone, pub today: std.time.Date, pub meeting: view MeetingInfo }
+
+/// A member added, removed or leaving: one muted line with the people icon, like Teams.
+pub fn roster_card(event: teams.core.roster_event.RosterEvent, created_at: std.time.Timestamp, names: CallNames, clock: CallClock) -> CallCard needs { teams.base.Locale, std.sys.Clock } {
+    CallCard {
+        title: "",
+        detail: "",
+        icon: .Roster,
+        missed: false,
+        started: false,
+        participants: [],
+        extra_participants: 0,
+        notice: CallNotice { stamp: notice_stamp(created_at, clock), text: roster_text(event, names), emphasis: .None },
+        recap: .None,
+    }
+}
+
+struct SavedRecording { message_id: str, event: teams.core.CallEvent }
+
+/// Which call events of a timeline show as rows: Teams keeps one row per recording start and stop,
+/// hides transcript notices and, for calls (not meetings), the start once the call ended.
+pub struct CallTimeline {
+    hidden: Vec<bool>
+    finished: std.BTreeMap<str, bool>
+    transcripts: std.BTreeMap<str, bool>
+    newest_open_start: Option<u64>
+    started_at: std.BTreeMap<str, std.time.Timestamp>
+    ended_at: std.BTreeMap<str, std.time.Timestamp>
+    saved: std.BTreeMap<str, SavedRecording>
+}
+
+pub fn CallTimeline.new(events: Vec<Option<teams.core.CallEvent>>) -> CallTimeline { CallTimeline.with_records(events, []) }
+
+pub fn CallTimeline.with_records(events: Vec<Option<teams.core.CallEvent>>, records: [teams.store.MessageRecord]) -> CallTimeline {
+    let t = CallTimeline {
+        hidden: [],
+        finished: std.BTreeMap.new(),
+        transcripts: std.BTreeMap.new(),
+        newest_open_start: .None,
+        started_at: std.BTreeMap.new(),
+        ended_at: std.BTreeMap.new(),
+        saved: std.BTreeMap.new(),
+    }
+    for entry in events {
+        let .Some(event) = entry else { continue }
+        if event.phase is .Ended { t.finished.insert(event.call_id.clone(), true) }
+        if event.phase is .TranscriptStarted { t.transcripts.insert(event.call_id.clone(), true) }
+    }
+    let shown_once: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for i in 0..events.len() {
+        let .Some(event) = events[i] else {
+            t.hidden.push(false)
+            continue
+        }
+        let id = event.call_id
+        let hides = match event.phase {
+            .TranscriptStarted => true,
+            .RecordingStarted => shown_once.replace("start $id", true).is_some(),
+            .RecordingStopped => shown_once.replace("stop $id", true).is_some(),
+            .Started => event.call_type is .Call && t.finished.contains(id),
+            .Ended | .RecordingSaved => false,
+        }
+        t.hidden.push(hides)
+        if event.phase is .Started && !t.finished.contains(id) { t.newest_open_start = .Some(i) }
+        if i >= records.len() { continue }
+        let created_at = records[i].created_at
+        if event.phase is .Started && !t.started_at.contains(id) { t.started_at.insert(id.clone(), created_at) }
+        if event.phase is .Ended { t.ended_at.insert(id.clone(), created_at) }
+        if event.phase is .RecordingSaved { t.saved.insert(id.clone(), SavedRecording { message_id: records[i].message_id.clone(), event: event.clone() }) }
+    }
+    t
+}
+
+pub fn CallTimeline.hides(t: CallTimeline, index: u64) -> bool { index < t.hidden.len() && t.hidden[index] }
+
+pub fn CallTimeline.is_live_start(t: CallTimeline, index: u64) -> bool { t.newest_open_start == .Some(index) }
+
+pub fn CallTimeline.finished(t: CallTimeline, call_id: str) -> bool { t.finished.contains(call_id) }
+
+pub fn CallTimeline.has_transcript(t: CallTimeline, call_id: str) -> bool { t.transcripts.contains(call_id) }
+
+/// The time between two moments, in either order.
+fn distance(a: std.time.Timestamp, b: std.time.Timestamp) -> i64 { if a.ns > b.ns { a.ns - b.ns } else { b.ns - a.ns } }
+
+/// Whole seconds; the rest is cut off.
+fn seconds_apart(a: std.time.Timestamp, b: std.time.Timestamp) -> i64 { distance(a, b) / 1_000_000_000 }
+
+/// A recording that stops with the meeting end has no one who stopped it; Teams then says
+/// "Recording stopped." instead of naming the recorder.
+fn CallTimeline.stopped_by_meeting_end(t: CallTimeline, event: teams.core.CallEvent, created_at: std.time.Timestamp) -> bool {
+    if t.ended_at.get_cloned(event.call_id) is .Some(ended_at) { seconds_apart(ended_at, created_at) <= AUTO_STOP.ns / 1_000_000_000 } else { false }
+}
+
+fn CallTimeline.recap(t: CallTimeline, ended: teams.core.CallEvent, ended_at: std.time.Timestamp, clock: CallClock) -> Option<RecapCard> needs { teams.base.Locale, std.sys.Clock } {
+    if !(ended.phase is .Ended) || !(ended.call_type is .Meeting) { return .None }
+    let .Some(saved) = t.saved.get_view(ended.call_id) else { return .None }
+    let started_at = ended_at
+    if t.started_at.get_cloned(ended.call_id) is .Some(at) { started_at = at }
+    else if ended.duration_seconds is .Some(seconds) { started_at = time_after(ended_at, std.time.seconds(-seconds.to_i64())) }
+    let .Some(recording) = recording_card(saved.event, saved.message_id, t.has_transcript(ended.call_id), clock.meeting) else { return .None }
+    let title = (clock.meeting.title ?? "").clone()
+    if title.trim().is_empty() {
+        title = teams.base.ui_locale.tr("state.call.meeting")
+        if saved.event.recording is .Some(file) && file.title() is .Some(name) { title = name.clone() }
+    }
+    .Some(RecapCard { title, date_line: recap_date_line(started_at, ended_at, clock), recording })
+}
+
+/// Teams dates the recap card with the scheduled occurrence; without a calendar match the call's
+/// own start and end stand in.
+fn recap_date_line(started_at: std.time.Timestamp, ended_at: std.time.Timestamp, clock: CallClock) -> str needs { teams.base.Locale, std.sys.Clock } {
+    let slot = MeetingSlot { start: started_at, end: ended_at }
+    let nearest: Option<i64> = .None
+    for one in clock.meeting.slots {
+        if one.start > ended_at || one.end < started_at { continue }
+        let away = seconds_apart(one.start, started_at)
+        if away < (nearest ?? std.i64.MAX) {
+            nearest = .Some(away)
+            slot = one
+        }
+    }
+    // "Thursday, 16. November 2026 14:30" in the app language and regional format.
+    let start = clock.offset.at(slot.start)
+    "${teams.base.format.weekday_long_date_label(start.date)} ${teams.base.format.clock_label(start.time)} - ${clock_label(slot.end, clock.offset)}"
+}
+
+/// How many days before `today` the day `date` is.
+pub fn days_before(date: std.time.Date, today: std.time.Date) -> i64 { std.time.days_from_civil(today) - std.time.days_from_civil(date) }
+
+/// Teams writes the weekday in full on these lines ("Thursday 11:45"), unlike message times.
+fn notice_stamp(time: std.time.Timestamp, clock: CallClock) -> str needs { teams.base.Locale, std.sys.Clock } {
+    let local = clock.offset.at(time)
+    let days_ago = days_before(local.date, clock.today)
+    if days_ago < 2 || days_ago > WEEKDAY_STAMP_DAYS { return teams.base.format.post_time_label(time, clock.today, clock.offset) }
+    "${teams.base.format.weekday_name(std.time.weekday(local.date), .Full)} ${teams.base.format.clock_label(local.time)}"
+}
+
+fn participants(event: teams.core.CallEvent, names: CallNames) -> Vec<CallParticipant> {
+    let found: Vec<CallParticipant> = []
+    for i in 0..event.participant_ids.len() {
+        let user_id = event.participant_ids[i]
+        if names.name(.Some(user_id.clone()), event.participant_names.get_cloned(i)) is .Some(name) { found.push(CallParticipant { user_id: user_id.clone(), name: name.clone() }) }
+    }
+    found
+}
+
+fn recording_card(event: teams.core.CallEvent, message_id: str, transcript: bool, meeting: MeetingInfo) -> Option<RecordingCard> needs { teams.base.Locale } {
+    let .Some(recording) = event.recording else { return .None }
+    let duration: Option<str> = .None
+    if event.duration_seconds is .Some(seconds) && seconds > 0 { duration = .Some(duration_text(seconds)) }
+    let thumbnail: Option<teams.core.ImageRef> = .None
+    if recording.thumbnail_url() is .Some(url) { thumbnail = .Some(teams.core.ImageRef { id: "recording-$message_id", url: url.clone(), width: .None, height: .None, alt: .None }) }
+    .Some(RecordingCard { message_id: message_id.clone(), duration, url: recording.url.clone(), thumbnail, transcript, expires_in_days: meeting.expiry_days.get_cloned(message_id) })
+}
+
+/// Same wording as `RosterEvent.text` of `teams.core` (Teams wording), in the UI language.
+fn roster_text(event: teams.core.roster_event.RosterEvent, names: CallNames) -> str needs { teams.base.Locale } {
+    let initiator = names.roster_name(event.initiator_id, event.initiator_name)
+    let initiator_among_others = event.change is .Added && event.member_ids.len() > 1 && event.initiator_id.is_some()
+    let shown: Vec<str> = []
+    for i in 0..std.num.min(event.member_ids.len(), event.member_names.len()) {
+        let user_id = event.member_ids[i]
+        if initiator_among_others && event.initiator_id == .Some(user_id.clone()) { continue }
+        shown.push(names.roster_name(.Some(user_id.clone()), event.member_names[i]))
+    }
+    let targets = match shown.len() {
+        0 => "",
+        1 => shown[0].clone(),
+        2 => teams.base.ui_locale.tr_with("state.roster.join_two", [("first", shown[0].clone()), ("second", shown[1].clone())]),
+        _ => teams.base.ui_locale.tr_with("state.roster.join_others", [("first", shown[0].clone()), ("count", "${shown.len() - 1}")]),
+    }
+    let topic = (event.topic ?? "").clone()
+    let days = if event.history is .Days(n) { n } else { 0 }
+    let key = match event.change {
+        .Left => "left",
+        .Renamed => if event.topic.is_some() { "renamed" } else { "renamed_none" },
+        .Removed => "removed",
+        .Invited => if event.member_ids.len() == 1 { "invited_one" } else { "invited_many" },
+        .MeetingNamed => "meeting_named",
+        .AppAdded => "app_added",
+        .Added => match event.history {
+            .None => "added",
+            .All => "added_all_history",
+            .Days(n) => if n == 1 { "added_history_day" } else { "added_history_days" },
+        },
+    }
+    let app = (event.app_name ?? "").clone()
+    if event.app_name.is_none() { app = teams.base.ui_locale.tr("state.roster.unnamed_app") }
+    // A text uses only the names it has a place for.
+    teams.base.ui_locale.tr_with("state.roster.$key", [("initiator", initiator), ("targets", targets), ("topic", topic), ("app", app), ("days", "$days")])
+}
+
+/// Same wording as `CallEvent.title` of `teams.core`, in the UI language.
+fn event_title(event: teams.core.CallEvent, missed: bool) -> str needs { teams.base.Locale } {
+    let meeting = event.call_type is .Meeting
+    let key = match event.phase {
+        .Started => if meeting { "meeting_started" } else { "call_started" },
+        .Ended => if meeting { "meeting_ended" } else { "call_ended" },
+        .RecordingStarted => "recording_started",
+        .RecordingStopped => "recording_stopped",
+        .RecordingSaved => "recording_ready",
+        .TranscriptStarted => "transcript_started",
+    }
+    teams.base.ui_locale.tr(if missed { "state.call.title_missed" } else { "state.call.title_$key" })
+}
+
+fn notice_text(source: CallSource, missed: bool, stopped_by_meeting_end: bool, names: CallNames, meeting: MeetingInfo) -> str needs { teams.base.Locale } {
+    if missed { return teams.base.ui_locale.tr("state.call.missed") }
+    let event = source.event
+    let title = event_title(event, false)
+    let initiator = names.name(event.initiator_id, event.initiator_name)
+    match event.phase {
+        .Ended => if event.call_type is .Meeting { teams.base.ui_locale.tr_with("state.call.title_colon", [("title", title)]) } else { title },
+        .RecordingStarted => if initiator is .Some(name) { teams.base.ui_locale.tr_with("state.call.started_recording_period", [("name", name.clone())]) } else { title },
+        .RecordingStopped => if initiator is .Some(name) && !stopped_by_meeting_end { teams.base.ui_locale.tr_with("state.call.stopped_recording_period", [("name", name.clone())]) } else { teams.base.ui_locale.tr_with("state.call.title_period", [("title", title)]) },
+        .RecordingSaved => {
+            let saved = saved_to(event, names)
+            if meeting.expiry_days.get_cloned(source.message_id) is .Some(days) { teams.base.ui_locale.tr_with("state.call.saved_and_expires", [("saved", saved), ("days", day_count(days))]) } else { "$saved." }
+        }
+        .Started | .TranscriptStarted => title,
+    }
+}
+
+fn saved_to(event: teams.core.CallEvent, names: CallNames) -> str needs { teams.base.Locale } {
+    let organizer_id: Option<str> = .None
+    if event.recording is .Some(recording) { organizer_id = recording.organizer_id.clone() }
+    if organizer_id.is_some() && organizer_id == names.my_user_id { return teams.base.ui_locale.tr("state.call.recording_saved_yours") }
+    if names.name(organizer_id, .None) is .Some(owner) { teams.base.ui_locale.tr_with("state.call.recording_saved_owner", [("owner", owner.clone())]) } else { teams.base.ui_locale.tr("state.call.recording_saved") }
+}
+
+fn call_title(event: teams.core.CallEvent, missed: bool, names: CallNames) -> str needs { teams.base.Locale } {
+    if event.phase is .RecordingSaved { return saved_to(event, names) }
+    if event.phase is .RecordingStarted && names.name(event.initiator_id, event.initiator_name) is .Some(name) {
+        return teams.base.ui_locale.tr_with("state.call.started_recording", [("name", name.clone())])
+    }
+    event_title(event, missed && !(event.phase is .RecordingStarted))
+}
+
+pub struct CallSource { pub event: view teams.core.CallEvent, pub message_id: str, pub created_at: std.time.Timestamp, pub time: str }
+
+pub fn call_card(source: CallSource, names: CallNames, clock: CallClock, timeline: CallTimeline) -> CallCard needs { teams.base.Locale, std.sys.Clock } {
+    let event = source.event
+    let missed = event.missed(names.my_user_id)
+    let length: Option<str> = .None
+    if event.phase is .Ended && !missed && event.duration_seconds is .Some(seconds) { length = .Some(duration_text(seconds)) }
+    let people: Vec<CallParticipant> = if event.phase is .Ended && event.call_type is .Meeting { participants(event, names) } else { [] }
+    let extra_participants = if people.len() > MAX_AVATARS { people.len() - MAX_AVATARS } else { 0 }
+    people.truncate(MAX_AVATARS)
+    let text = notice_text(source, missed, timeline.stopped_by_meeting_end(event, source.created_at), names, clock.meeting)
+    CallCard {
+        title: call_title(event, missed, names),
+        detail: if length is .Some(shown) { "$shown \u{B7} ${source.time}" } else { source.time.clone() },
+        icon: if missed { .Missed } else {
+            match event.phase {
+                .RecordingStarted => .Record,
+                .RecordingSaved => .Saved,
+                .RecordingStopped | .TranscriptStarted => .RecordStop,
+                .Started | .Ended => if event.call_type is .Meeting { .Video } else { .Call },
+            }
+        },
+        missed,
+        started: event.phase is .Started,
+        participants: people,
+        extra_participants,
+        recap: timeline.recap(event, source.created_at, clock),
+        notice: CallNotice { stamp: notice_stamp(source.created_at, clock), text, emphasis: length },
+    }
+}

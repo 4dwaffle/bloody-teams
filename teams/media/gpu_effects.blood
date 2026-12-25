@@ -1,0 +1,112 @@
+/// Replaces the background on the GPU: the matte, the background estimate and the composite run as
+/// compute shaders, only the small guided filter coefficients stay on the CPU.
+/// `native/gpu_effects.c` does this with Direct3D 11. [[teams.media.matte.refine]] and
+/// [[teams.media.composite.composite]] give the same picture on the CPU.
+///
+/// A device error turns the GPU off for the rest of the call. After a frame that took too long the CPU composes that one,
+/// and only several in a row turn the GPU off.
+namespace teams.media.gpu_effects
+
+/// 500 ms is far more than a frame takes and still ends a wait for a driver that hangs.
+const WAIT_MS: u32 = 500
+const MAX_CONSECUTIVE_TIMEOUTS: u32 = 5
+priv const DONE: i32 = 0
+priv const OPENING: i32 = 1
+priv const TIMEOUT: i32 = 2
+
+@derive(Copy, Eq, Show) pub enum GpuAnswer { Composed, Opening, Timeout, Off }
+/// What a compose call takes besides the frame: made by [[GpuJob.new]].
+pub struct GpuJob {
+    pub sizes: Vec<u32>
+    pub numbers: Vec<f32>
+    pub coefficients: Vec<f32>
+    pub prior: Vec<f32>
+}
+
+/// The compositor of one camera. A plain value: `close` it once.
+@derive(Copy, Eq) pub struct GpuEffects { priv id: u64 }
+
+/// Starts to open the GPU in the background. `.None` without one.
+pub fn GpuEffects.open() -> Option<GpuEffects> needs { teams.media.segmentation.Models } {
+    let id = teams.media.segmentation.Models.open_gpu()
+    if id == 0 { .None } else { .Some(GpuEffects { id }) }
+}
+pub fn GpuEffects.close(g: GpuEffects) needs { teams.media.segmentation.Models } { teams.media.segmentation.Models.close_gpu(g.id) }
+/// The name of the GPU, or why it is not used. `.None` while it opens.
+pub fn GpuEffects.describe(g: GpuEffects) -> Option<str> needs { teams.media.segmentation.Models } { teams.media.segmentation.Models.describe_gpu(g.id) }
+/// The next camera opens the device again.
+pub fn GpuEffects.mark_failed(g: GpuEffects) needs { teams.media.segmentation.Models } { teams.media.segmentation.Models.mark_gpu_failed(g.id) }
+
+fn GpuJob.new(frame: teams.media.webrtc.I420Buffer, mask: teams.media.mask.Mask, picture: bool, wait_ms: u32) -> GpuJob {
+    let width = frame.width.to_u64()
+    let height = frame.height.to_u64()
+    let settings = teams.media.matte.RefineSettings {}
+    let coefficients: Vec<f32> = []
+    let prior = mask.values.clone()
+    let small = (mask.width, mask.height)
+    if !mask.matte {
+        let guide = teams.media.matte.small_guide(frame, teams.media.matte.guide_factor(width, settings))
+        prior = mask.resampled(guide.width, guide.height)
+        let model = teams.media.matte.coefficients(guide, prior)
+        coefficients = Vec.with_capacity(prior.len() * 4)
+        for i in 0..prior.len() {
+            coefficients.push(model.luma[i])
+            coefficients.push(model.blue[i])
+            coefficients.push(model.red[i])
+            coefficients.push(model.offset[i])
+        }
+        small = (guide.width, guide.height)
+    }
+    let (radius, passes) = teams.media.composite.reach(picture)
+    let scale = teams.media.composite.BACKGROUND_SCALE
+    let sizes: Vec<u32> = [
+        frame.width, frame.height, small.0.to_u32(), small.1.to_u32(), if mask.matte { 1u32 } else { 0u32 }
+        teams.media.matte.div_ceil(width, scale).to_u32(), teams.media.matte.div_ceil(height, scale).to_u32()
+        radius.to_u32(), passes.to_u32(), teams.media.composite.WRAP_RADIUS.to_u32(), teams.media.composite.WRAP_PASSES.to_u32(), wait_ms
+    ]
+    let numbers: Vec<f32> = [
+        settings.edge_low, settings.edge_high, settings.sure_person, settings.sure_background, teams.media.matte.CERTAINTY_RAMP, teams.media.matte.CHROMA_WEIGHT
+        teams.media.composite.ESTIMATE_REGULARISER, teams.media.composite.WRAP_STRENGTH, teams.media.composite.MIN_FOREGROUND_ALPHA
+    ]
+    GpuJob { sizes, numbers, coefficients, prior }
+}
+
+/// Composes `frame` in place: over the picture, or over its own blurred background without one or when it has another
+/// size. Any answer but `.Composed` leaves the frame as it was. `picture_id` is another number for every new picture.
+pub fn GpuEffects.compose(g: GpuEffects, mut frame: teams.media.webrtc.I420Buffer, mask: teams.media.mask.Mask, picture: Option<view teams.media.composite.PicturePlanes>, picture_id: u64) -> GpuAnswer needs { teams.media.segmentation.Models } {
+    g.compose_within(mut frame, mask, picture, picture_id, WAIT_MS)
+}
+fn GpuEffects.compose_within(g: GpuEffects, mut frame: teams.media.webrtc.I420Buffer, mask: teams.media.mask.Mask, picture: Option<view teams.media.composite.PicturePlanes>, picture_id: u64, wait_ms: u32) -> GpuAnswer needs { teams.media.segmentation.Models } {
+    // Nothing is measured for a GPU that cannot answer yet.
+    if g.describe().is_none() { return .Opening }
+    if picture is .Some(p) && p.fits(frame.width.to_u64(), frame.height.to_u64()) {
+        return teams.media.segmentation.Models.compose(g.id, GpuJob.new(frame, mask, true, wait_ms), .Some(p), picture_id, mut frame)
+    }
+    teams.media.segmentation.Models.compose(g.id, GpuJob.new(frame, mask, false, wait_ms), .None, 0, mut frame)
+}
+
+fn answer_of(code: i32) -> GpuAnswer {
+    if code == DONE { return .Composed }
+    if code == OPENING { return .Opening }
+    if code == TIMEOUT { .Timeout } else { .Off }
+}
+
+@derive(Copy, Eq, Show) enum GpuStep { Composed, CpuFallback, Disable }
+
+fn handle_gpu_compose_result(mut consecutive_timeouts: u32, result: GpuAnswer) -> GpuStep {
+    match result {
+        .Composed => {
+            consecutive_timeouts = 0
+            .Composed
+        }
+        .Opening => .CpuFallback
+        .Timeout => {
+            consecutive_timeouts += 1
+            if consecutive_timeouts >= MAX_CONSECUTIVE_TIMEOUTS { .Disable } else { .CpuFallback }
+        }
+        .Off => .Disable
+    }
+}
+
+/// The GPU of one [[teams.media.effects.EffectsStage]], opened by the first background that needs it.
+@derive(Copy, Eq) pub enum GpuState { Untried, On { gpu: GpuEffects }, Off }

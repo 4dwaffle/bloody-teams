@@ -1,0 +1,177 @@
+/// Sharing a screen or window: what can be shared, its thumbnails, and the capture.
+///
+/// The system pickers of Wayland and macOS are not here: on Windows the app has a list of its own.
+namespace teams.media.screen
+
+const WINDOW: i32 = 1i32
+const SCREEN: i32 = 0i32
+const POLL_NS: u64 = 4_000_000
+const THUMBNAIL_WAIT_MS: u32 = 300u32
+const THUMBNAIL_FPS: u32 = 25u32
+/// The largest shared picture in macroblocks: 1920 x 1088.
+pub const SHARE_SEND_MAX_FS: u32 = 8160u32
+const MACROBLOCK: u32 = 16u32
+pub const SOURCE_GONE: str = "the shared source is gone"
+const NO_CAPTURE: str = "screen capture is not available"
+
+pub shareable extern service Native {
+    priv fn open(kind: i32, source: u64, fps: u32) -> u64 = "rt_media_screen_open"
+    priv fn set_fps(screen: u64, fps: u32) -> () = "rt_media_screen_set_fps"
+    priv fn next(screen: u64, wait_ms: u32, mut frame: u64, mut info: teams.media.webrtc.RawFrameInfo) -> i32 = "rt_media_screen_next"
+    priv fn close(screen: u64) -> () = "rt_media_screen_close"
+    priv fn running() -> i32 = "rt_media_screen_running"
+    priv fn shareable_window(id: u64) -> i32 = "rt_media_shareable_window"
+    priv fn shareable_style(style: u32) -> i32 = "rt_media_shareable_style"
+}
+
+@derive(Copy, Eq, Show) pub enum ShareKind { Screen, Window }
+@derive(Eq, Show) pub struct ShareSource { pub id: u64, pub kind: ShareKind, pub title: str }
+
+pub fn ShareSource.label(s: ShareSource) -> str {
+    let title = s.title.trim()
+    if title != "" { title } else if s.kind == .Screen { "Entire screen" } else { "Window" }
+}
+
+priv fn sources_of(kind: ShareKind) -> Vec<ShareSource> needs { Native, teams.media.webrtc.Native } {
+    let out: Vec<ShareSource> = []
+    try {
+        let capturer = teams.media.webrtc.DesktopCapturer.new(if kind == .Window { .Window } else { .Screen }, true)?
+        let listed = capturer.get_source_list() ?? []
+        capturer.close()
+        for s in listed { if kind == .Screen || Native.shareable_window(s.id) != 0i32 { out.push(ShareSource { id: s.id, kind, title: s.title.clone() }) } }
+    } catch { teams.media.webrtc.RtcError { .. } => () }
+    out
+}
+/// The screens first, then the windows.
+pub fn list_share_sources() -> Vec<ShareSource> needs { Native, teams.media.webrtc.Native } {
+    let out = sources_of(.Screen)
+    for s in sources_of(.Window) { out.push(s.clone()) }
+    out
+}
+
+/// A picture of a source at most this large, or `None` when it shows nothing.
+pub fn share_thumbnail(wanted: ShareSource, max_width: u32, max_height: u32) -> Option<teams.media.video_frame.VideoPicture> needs { Native, teams.media.webrtc.Native } {
+    let screen = Native.open(if wanted.kind == .Window { WINDOW } else { SCREEN }, wanted.id, THUMBNAIL_FPS)
+    let picture: Option<teams.media.video_frame.VideoPicture> = .None
+    if take(screen, THUMBNAIL_WAIT_MS) is .Frame { frame } {
+        let bgra = frame.to_pixels(false) ?? []
+        picture = scaled_bgra(bgra, frame.width, frame.height, frame.width * 4u32, max_width, max_height)
+        frame.release()
+    }
+    Native.close(screen)
+    picture
+}
+
+enum Taken { Frame { frame: teams.media.webrtc.NativeFrame }, Nothing, Gone, Unavailable }
+priv fn take(screen: u64, wait_ms: u32) -> Taken needs { Native } {
+    let handle: u64 = 0
+    let info = teams.media.webrtc.no_info()
+    let status = Native.next(screen, wait_ms, mut handle, mut info)
+    if status == 1i32 { .Frame { frame: teams.media.webrtc.native_frame(handle, info) } } else if status == 0i32 { .Nothing } else if status == -1i32 { .Gone } else { .Unavailable }
+}
+
+priv fn scaled_bgra(bytes: [u8], width: u32, height: u32, stride: u32, max_width: u32, max_height: u32) -> Option<teams.media.video_frame.VideoPicture> {
+    if width == 0u32 || height == 0u32 || stride < width * 4u32 || bytes.len() < stride.to_u64() * height.to_u64() { return .None }
+    let scale = std.f32.min(std.f32.min(max_width.to_f32() / width.to_f32(), max_height.to_f32() / height.to_f32()), 1.0f32)
+    let to_width = std.num.max((width.to_f32() * scale).to_u32(), 1u32)
+    let to_height = std.num.max((height.to_f32() * scale).to_u32(), 1u32)
+    let bgra: Vec<u8> = Vec.with_capacity(to_width.to_u64() * to_height.to_u64() * 4)
+    for row in 0..to_height.to_u64() {
+        let from = row * height.to_u64() / to_height.to_u64() * stride.to_u64()
+        for column in 0..to_width.to_u64() {
+            let at = from + column * width.to_u64() / to_width.to_u64() * 4
+            bgra.push(bytes[at])
+            bgra.push(bytes[at + 1])
+            bgra.push(bytes[at + 2])
+            bgra.push(255u8)
+        }
+    }
+    .Some(teams.media.video_frame.VideoPicture { width: to_width, height: to_height, bgra })
+}
+
+priv fn blocks(side: u32) -> u32 { (side + MACROBLOCK - 1u32) / MACROBLOCK }
+priv fn macroblocks(width: u32, height: u32) -> u32 { blocks(width) * blocks(height) }
+priv fn even(value: u32) -> u32 { value / 2u32 * 2u32 }
+
+pub fn fit_share_size(full_width: u32, full_height: u32, max_fs: u32) -> (u32, u32) {
+    let width = even(full_width)
+    let height = even(full_height)
+    if width < 2u32 || height < 2u32 || max_fs == 0u32 || macroblocks(width, height) <= max_fs { return (width, height) }
+    let scale = std.f64.sqrt(macroblocks(width, height).to_f64() / max_fs.to_f64())
+    let to_width = std.num.max(even((width.to_f64() / scale).to_u32()), 2u32)
+    let to_height = std.num.max(even((height.to_f64() / scale).to_u32()), 2u32)
+    while macroblocks(to_width, to_height) > max_fs && to_width > 2u32 && to_height > 2u32 {
+        scale = scale * 1.05
+        to_width = std.num.max(even((width.to_f64() / scale).to_u32()), 2u32)
+        to_height = std.num.max(even((height.to_f64() / scale).to_u32()), 2u32)
+    }
+    (to_width, to_height)
+}
+
+/// BGRA rows as a picture for the encoder. An odd last row or column is cut off.
+priv fn share_frame(bytes: [u8], full_width: u32, full_height: u32, stride: u32) -> Option<teams.media.webrtc.I420Buffer> {
+    let width = even(full_width)
+    let height = even(full_height)
+    if width < 2u32 || height < 2u32 || stride < width * 4u32 || bytes.len() < stride.to_u64() * height.to_u64() { return .None }
+    let (to_width, to_height) = fit_share_size(width, height, SHARE_SEND_MAX_FS)
+    if (to_width, to_height) == (width, height) { return .Some(teams.media.yuv.argb_to_i420(bytes, stride.to_u64(), width, height)) }
+    .Some(teams.media.yuv.argb_to_i420(teams.media.yuv.argb_scale(bytes, stride.to_u64(), width, height, to_width, to_height), to_width.to_u64() * 4, to_width, to_height))
+}
+
+/// The same from a captured frame. The library scales and converts it when nothing has to be cut.
+priv fn shared_picture(frame: teams.media.webrtc.NativeFrame) -> Option<teams.media.webrtc.I420Buffer> needs { teams.media.webrtc.Native } {
+    if frame.width % 2u32 != 0u32 || frame.height % 2u32 != 0u32 { return share_frame(frame.to_pixels(false) ?? [], frame.width, frame.height, frame.width * 4u32) }
+    if frame.width < 2u32 || frame.height < 2u32 { return .None }
+    let (width, height) = fit_share_size(frame.width, frame.height, SHARE_SEND_MAX_FS)
+    try {
+        if (width, height) == (frame.width, frame.height) { return .Some(frame.to_i420()?) }
+        let scaled = frame.scale(width, height)?
+        let picture = (try scaled.to_i420()).ok()
+        scaled.release()
+        picture
+    } catch { teams.media.webrtc.RtcError { .. } => Option<teams.media.webrtc.I420Buffer>.None }
+}
+
+/// Captures until another capture replaces this one, or until the share ends on its own: then it gives the reason to
+/// show. `fps` can change while it runs.
+pub fn run_screen_capture(wanted: ShareSource, fps: std.sync.Shared<std.sync.Mutex<u32>>, runs: std.sync.Shared<std.sync.Mutex<u64>>, run: u64, deliver: (teams.media.webrtc.I420Buffer) -> ()) -> Option<str> needs { Native, teams.media.webrtc.Native, std.sys.Clock } {
+    let present = false
+    for s in sources_of(wanted.kind) { if s.id == wanted.id { present = true } }
+    if !present { return .Some(SOURCE_GONE) }
+    capture(if wanted.kind == .Window { WINDOW } else { SCREEN }, wanted.id, fps, runs, run, deliver)
+}
+
+priv fn capture(kind: i32, source: u64, fps: std.sync.Shared<std.sync.Mutex<u32>>, runs: std.sync.Shared<std.sync.Mutex<u64>>, run: u64, deliver: (teams.media.webrtc.I420Buffer) -> ()) -> Option<str> needs { Native, teams.media.webrtc.Native, std.sys.Clock } {
+    let rate = fps.with_mutex() { mut f => f }
+    let screen = Native.open(kind, source, rate)
+    let reason: Option<str> = .None
+    while teams.media.capture.is_current(runs, run) {
+        let wanted = fps.with_mutex() { mut f => f }
+        if wanted != rate {
+            rate = wanted
+            Native.set_fps(screen, rate)
+        }
+        match take(screen, 0u32) {
+            .Frame { frame } => {
+                let picture = shared_picture(frame)
+                frame.release()
+                if picture is .Some(p) && teams.media.capture.is_current(runs, run) { deliver(p) }
+            }
+            .Nothing => teams.media.capture.pause(POLL_NS)
+            .Gone => {
+                reason = .Some(SOURCE_GONE)
+                break
+            }
+            .Unavailable => {
+                reason = .Some(NO_CAPTURE)
+                break
+            }
+        }
+    }
+    Native.close(screen)
+    reason
+}
+
+/// Where the share menu gets its sources. Windows has a list; Wayland and macOS a system dialog.
+@derive(Copy, Eq, Show) pub enum SharePicker { List, Portal }
+pub fn current_share_picker() -> SharePicker { .List }

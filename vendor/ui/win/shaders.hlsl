@@ -235,6 +235,18 @@ float3 ign_dither_srgb(float2 pixel_pos, float4 premul) {
     return max(premul.rgb + d * slope * premul.a, float3(0.0, 0.0, 0.0));
 }
 
+// The render target takes sRGB values as they are, so layers mix as in a browser: half transparent
+// ink over dark ground stays dark. Shading above stays linear; this turns its premultiplied result into sRGB.
+float3 to_srgb(float3 l) {
+    float3 c = saturate(l);
+    return lerp(1.055 * pow(max(c, 0.0031308), 1.0 / 2.4) - 0.055, c * 12.92, step(c, 0.0031308));
+}
+
+float4 target(float4 premul) {
+    float a = saturate(premul.a);
+    return float4(to_srgb(premul.rgb / max(a, 1e-6)) * a, a);
+}
+
 // Corner vid of the two triangles (0,0) (1,0) (0,1) and (1,0) (1,1) (0,1) covering a unit square.
 float2 unit_quad(uint vid) {
     return float2((float)((0x1Au >> vid) & 1u), (float)((0x34u >> vid) & 1u));
@@ -297,7 +309,7 @@ float4 quad_fs(QuadVOut inp) : SV_Target0 {
     if (q.kind == 1u) {
         float vc = fill_cov * clip_cov;
         if (vc <= 0.0005) { discard; }
-        return fill * vc;
+        return target(fill * vc);
     }
     // Radial Gaussian glow (kind 4).
     if (q.kind == 4u) {
@@ -311,7 +323,7 @@ float4 quad_fs(QuadVOut inp) : SV_Target0 {
         float fall = saturate((exp(-k * d2) - edge) / max(1.0 - edge, 1e-5)) * (1.0 - d2);
         float4 out_col = fill * (fall * clip_cov);
         if (out_col.a <= 0.0005) { discard; }
-        return float4(ign_dither_srgb(inp.pos.xy, out_col), out_col.a);
+        return target(float4(ign_dither_srgb(inp.pos.xy, out_col), out_col.a));
     }
     // Glass surface (kind 2) or pill (kind 3).
     if (q.kind == 2u || q.kind == 3u) {
@@ -362,7 +374,7 @@ float4 quad_fs(QuadVOut inp) : SV_Target0 {
         }
         col *= clip_cov;
         if (col.a <= 0.0005) { discard; }
-        return float4(ign_dither_srgb(inp.pos.xy, col), col.a);
+        return target(float4(ign_dither_srgb(inp.pos.xy, col), col.a));
     }
     // Rounded 2-stop linear gradient (kind 5).
     if (q.kind == 5u) {
@@ -380,7 +392,7 @@ float4 quad_fs(QuadVOut inp) : SV_Target0 {
         }
         float4 gcol = (float4(ra, ra, ra, ra) + grad * max(fill_cov - ra, 0.0)) * clip_cov;
         if (gcol.a <= 0.0005) { discard; }
-        return float4(ign_dither_srgb(inp.pos.xy, gcol), gcol.a);
+        return target(float4(ign_dither_srgb(inp.pos.xy, gcol), gcol.a));
     }
     // 1. Wallace analytical Gaussian box shadow.
     float4 out_col = float4(0.0, 0.0, 0.0, 0.0);
@@ -407,7 +419,7 @@ float4 quad_fs(QuadVOut inp) : SV_Target0 {
     if (has_shadow && quad_col.a < 1.0) {
         out_col = float4(ign_dither_srgb(inp.pos.xy, out_col), out_col.a);
     }
-    return out_col;
+    return target(out_col);
 }
 
 // Vibrancy hole punch (kind 1): clears premultiplied RGB and alpha by (1 - fill_cov) under
@@ -498,7 +510,7 @@ float4 tri_fs(QuadVOut inp) : SV_Target0 {
     if (!(all(ink_a == ink_b) && all(ink_a == ink_c))) {
         col = float4(ign_dither_srgb(inp.pos.xy, col), col.a);
     }
-    return col;
+    return target(col);
 }
 
 // -----------------------------------------------------------------------------
@@ -537,37 +549,36 @@ GlyphVOut glyph_vs(uint vid : SV_VertexID, uint inst_id : SV_InstanceID) {
     return outv;
 }
 
-float txb_srgb_encode(float l) {
-    return (l <= 0.0031308) ? (l * 12.92) : (1.055 * pow(max(l, 0.0031308), 1.0 / 2.4) - 0.055);
+// Contrast and gamma of the letters, as DirectWrite does it (MIT, Microsoft Terminal's
+// `dwrite.hlsl`): the ratios are those of gamma 1.8.
+static const float4 TEXT_GAMMA = float4(0.14805, -0.89459, 1.47591, -0.32467);
+static const float CONTRAST_GRAY = 1.0;
+static const float CONTRAST_LCD = 0.5;
+
+float3 text_coverage(float3 cov, float3 ink, float3 brightness, float contrast) {
+    float k = contrast * saturate(4.0 * (0.75 - dot(ink, float3(0.30, 0.59, 0.11))));
+    float3 a = cov * (k + 1.0) / (cov * k + 1.0);
+    float3 correction = (TEXT_GAMMA.x * brightness + TEXT_GAMMA.y) * a + (TEXT_GAMMA.z * brightness + TEXT_GAMMA.w);
+    return a + a * (1.0 - a) * correction;
 }
 
-float txb_srgb_decode(float c) {
-    return (c <= 0.04045) ? (c / 12.92) : pow(max(c + 0.055, 0.09545) / 1.055, 2.4);
+// One pixel of a glyph: the same three times, or one value for each stripe of the screen.
+float3 glyph_pixel(float2 uv, float2 texel, bool lcd) {
+    float mid = atlas.SampleLevel(atlas_samp, uv, 0.0).r;
+    if (!lcd) { return float3(mid, mid, mid); }
+    return float3(atlas.SampleLevel(atlas_samp, uv - float2(texel.x, 0.0), 0.0).r, mid,
+                  atlas.SampleLevel(atlas_samp, uv + float2(texel.x, 0.0), 0.0).r);
 }
 
-float txb_srgb_cov(float a, float ink_lin, float ink_srgb, float bg_srgb) {
-    float bg_lin = txb_srgb_decode(bg_srgb);
-    float denom = ink_lin - bg_lin;
-    if (abs(denom) < 0.02) { return a; }
-    float target_lin = txb_srgb_decode(lerp(bg_srgb, ink_srgb, a));
-    return saturate((target_lin - bg_lin) / denom);
-}
+struct GlyphOut {
+    float4 color : SV_Target0;
+    float4 cover : SV_Target1;
+};
 
-// Linear-light *_sRGB coverage transfer (matches mac/shaders.metal.inc): analytical IEC 61966-2-1
-// sRGB-blend inverse across light backdrops (pol == 1) and dark backdrops (pol == 2).
-float txb_text_coverage(float cov, float luminance, uint pol) {
-    float a = saturate(cov);
-    float ink_lin = saturate(luminance);
-    float ink_srgb = txb_srgb_encode(ink_lin);
-    if (pol == 1u) { return txb_srgb_cov(a, ink_lin, ink_srgb, 0.94); }
-    if (pol == 2u) { return txb_srgb_cov(a, ink_lin, ink_srgb, 0.06); }
-    float t = smoothstep(0.35, 0.65, ink_srgb);
-    return lerp(txb_srgb_cov(a, ink_lin, ink_srgb, 0.94), txb_srgb_cov(a, ink_lin, ink_srgb, 0.06), t);
-}
-
-float4 glyph_fs(GlyphVOut inp) : SV_Target0 {
+GlyphOut glyph_fs(GlyphVOut inp) {
     float coverage_scale = 1.0;
-    uint pol = inp.clip_ix >> 30u;
+    // 0 a picture or an icon, 1 and 2 letters in gray, 3 letters for the stripes of the screen.
+    uint look = inp.clip_ix >> 30u;
     uint slot = inp.clip_ix & 0xFFFFu;
     if (slot < clip_count) {
         ClipRect cr = clips[slot];
@@ -581,27 +592,33 @@ float4 glyph_fs(GlyphVOut inp) : SV_Target0 {
             coverage_scale *= saturate(edge * (64.0 / (float)feather));
         }
     }
-    float cov = atlas.SampleLevel(atlas_samp, inp.uv, 0.0).r;
+    bool lcd = look == 3u;
+    uint aw, ah;
+    atlas.GetDimensions(aw, ah);
+    float2 texel = 1.0 / max(float2((float)aw, (float)ah), float2(1.0, 1.0));
+    float3 cov = glyph_pixel(inp.uv, texel, lcd);
     if (inp.frac_px.x > 0.0 || inp.frac_px.y > 0.0) {
-        uint aw, ah;
-        atlas.GetDimensions(aw, ah);
-        float2 texel = 1.0 / max(float2((float)aw, (float)ah), float2(1.0, 1.0));
+        float2 next = float2(lcd ? 3.0 * texel.x : texel.x, texel.y);
         float2 here = step(inp.cell, inp.size);
         float2 back = step(float2(1.0, 1.0), inp.cell);
-        float c00 = cov * here.x * here.y;
-        float c10 = atlas.SampleLevel(atlas_samp, inp.uv - float2(texel.x, 0.0), 0.0).r * back.x * here.y;
-        float c01 = atlas.SampleLevel(atlas_samp, inp.uv - float2(0.0, texel.y), 0.0).r * here.x * back.y;
-        float c11 = atlas.SampleLevel(atlas_samp, inp.uv - texel, 0.0).r * back.x * back.y;
+        float3 c00 = cov * here.x * here.y;
+        float3 c10 = glyph_pixel(inp.uv - float2(next.x, 0.0), texel, lcd) * back.x * here.y;
+        float3 c01 = glyph_pixel(inp.uv - float2(0.0, next.y), texel, lcd) * here.x * back.y;
+        float3 c11 = glyph_pixel(inp.uv - next, texel, lcd) * back.x * back.y;
         cov = lerp(lerp(c00, c10, inp.frac_px.x), lerp(c01, c11, inp.frac_px.x), inp.frac_px.y);
     }
-    if (cov <= 0.002) { discard; }
-    // Unpremultiply the linear run colour to judge polarity, then apply polarity-aware coverage.
-    float4 lin = inp.color;
-    float alpha = max(lin.a, 1e-6);
-    float luminance = saturate(dot(lin.rgb / alpha, float3(0.2126, 0.7152, 0.0722)));
-    float boosted = txb_text_coverage(cov, luminance, pol) * coverage_scale;
-    if (boosted <= 0.002) { discard; }
-    return lin * boosted;
+    if (max(cov.r, max(cov.g, cov.b)) <= 0.002) { discard; }
+    float alpha = saturate(inp.color.a);
+    float3 ink = to_srgb(inp.color.rgb / max(alpha, 1e-6));
+    if (lcd) { cov = text_coverage(cov, ink, ink, CONTRAST_LCD); }
+    else if (look != 0u) { cov = text_coverage(cov, ink, dot(ink, float3(0.30, 0.59, 0.11)).xxx, CONTRAST_GRAY); }
+    cov = saturate(cov) * (coverage_scale * alpha);
+    GlyphOut o;
+    float most = max(cov.r, max(cov.g, cov.b));
+    if (most <= 0.002) { discard; }
+    o.color = float4(ink * cov, most);
+    o.cover = float4(cov, most);
+    return o;
 }
 
 // -----------------------------------------------------------------------------
@@ -808,7 +825,7 @@ float4 stroke_fs(StrokeVOut inp) : SV_Target0 {
     if (feather > 0.01) {
         out_col = float4(ign_dither_srgb(inp.pos.xy, out_col), a);
     }
-    return out_col;
+    return target(out_col);
 }
 
 // -----------------------------------------------------------------------------
@@ -849,5 +866,5 @@ float4 image_fs(ImageVOut inp) : SV_Target0 {
     float4 premul = ((image_flags & 1u) != 0u) ? c : float4(c.rgb * c.a, c.a);
     float4 out_col = premul * unpack_f16x4(m.tint) * clip_cov;
     if (out_col.a <= 0.0005) { discard; }
-    return out_col;
+    return target(out_col);
 }

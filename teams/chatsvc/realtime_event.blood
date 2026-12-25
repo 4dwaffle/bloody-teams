@@ -1,0 +1,195 @@
+namespace teams.chatsvc
+
+const MAX_FIELD_LENGTH: u64 = 256
+const REALTIME_EVENT_ORGID_PREFIX: str = "8:orgid:"
+const REALTIME_EVENT_LIVE_PREFIX: str = "8:live:"
+const GENERAL_MRI_PREFIX: str = "8:"
+const HTTPS_PREFIX: str = "https://"
+const NOTES_STREAM_PREFIX: str = "19:teamsstream_notes_"
+const REALTIME_EVENT_NOTES_CONVERSATION_ID: str = "48:notes"
+@derive(Show, Copy, Eq) pub enum EventKind {
+    NewMessage
+    MessageUpdate
+    ThreadUpdate
+    Typing
+    ReadReceipt
+    PinsChanged
+    ThreadActivity
+    Control
+    Other
+}
+
+@derive(Show, Eq) pub struct MessageEvent {
+    pub resource_type: str
+    pub kind: EventKind
+    pub conversation_id: Option<str>
+    pub message_id: Option<str>
+    pub received_at: std.time.Timestamp
+}
+
+@derive(Show, Eq) pub struct TypingEvent {
+    pub conversation_id: str
+    pub user_id: str
+    pub display_name: str
+    pub active: bool
+    pub received_at: std.time.Timestamp
+}
+
+@derive(Show, Copy, Eq) pub enum StatusKind {
+    Connected
+    Disconnected
+    MessageLoss
+    Error
+}
+
+@derive(Show, Eq) pub struct StatusEvent {
+    pub kind: StatusKind
+    pub detail: str
+}
+
+/// Start of the detail when Microsoft wants a new sign-in, reconnecting does not help then.
+const TOKEN_REFUSED: str = "token_refused"
+pub fn StatusEvent.needs_sign_in(me: StatusEvent) -> bool {
+    me.kind == StatusKind.Disconnected && me.detail.starts_with(TOKEN_REFUSED)
+}
+
+@derive(Show, Eq) pub struct PresenceUpdate {
+    pub user_id: str
+    pub availability: str
+    pub activity: Option<str>
+}
+
+@derive(Show, Eq) pub struct TrouterEndpoint {
+    pub endpoint_id: str
+    pub trouter_uri: str
+}
+
+@derive(Show, Eq) pub enum RealtimeEvent {
+    Message { value: MessageEvent }
+    Typing { value: TypingEvent }
+    Status { value: StatusEvent }
+    Presence { value: Vec<PresenceUpdate> }
+    Endpoint { value: TrouterEndpoint }
+}
+
+pub const OUT_OF_OFFICE_ACTIVITY: str = "OutOfOffice"
+fn EventKind.from_name(name: str) -> EventKind {
+    match name {
+        "new_message" => .NewMessage,
+        "message_update" => .MessageUpdate,
+        "thread_update" => .ThreadUpdate,
+        "typing" => .Typing,
+        "read_receipt" => .ReadReceipt,
+        "pins_changed" => .PinsChanged,
+        "thread_activity" => .ThreadActivity,
+        "control" => .Control,
+        _ => .Other,
+    }
+}
+
+fn StatusKind.from_name(name: str) -> Option<StatusKind> {
+    match name {
+        "connected" => .Some(.Connected),
+        "disconnected" => .Some(.Disconnected),
+        "message_loss" => .Some(.MessageLoss),
+        "error" => .Some(.Error),
+        _ => .None,
+    }
+}
+
+fn wire_text(wire: std.json.Value, key: str) -> str fails { Error } {
+    text_at(wire, key) ?? fail Error.Decode("no text in `${key}`")
+}
+
+/// Text that may be missing or null; anything else is refused.
+fn wire_opt(wire: std.json.Value, key: str) -> Option<str> fails { Error } {
+    if null_at(wire, key) { .None } else { .Some(wire_text(wire, key)?) }
+}
+
+fn not_empty(text: Option<str>) -> Option<str> { text.clone().filter({ value => !value.is_empty() }) }
+
+pub fn decode_payload(payload: str) -> RealtimeEvent fails { Error } {
+    let wire = json_parse(payload) ?? fail Error.Decode("not JSON")
+    match text_at(wire, "channel") ?? "" {
+        "event" => decode_event(wire)?,
+        "status" => {
+            let kind = StatusKind.from_name(wire_text(wire, "kind")?) ?? fail Error.Decode("unknown status kind")
+            .Status(StatusEvent { kind, detail: bounded(wire_opt(wire, "detail")? ?? "") })
+        },
+        "presence" => .Presence(decode_presence(wire)?),
+        "endpoint" => {
+            let endpoint_id = wire_text(wire, "endpointId")?
+            let trouter_uri = wire_text(wire, "trouterUri")?
+            let rest = strip_prefix(trouter_uri, HTTPS_PREFIX) ?? fail Error.Decode("endpoint rejected")
+            if endpoint_id.is_empty() || !is_trouter_host(without_port(first(rest.split("/")) ?? "")) { fail Error.Decode("endpoint rejected") }
+            .Endpoint(TrouterEndpoint { endpoint_id: bounded(endpoint_id), trouter_uri })
+        },
+        other => fail Error.Decode("unknown channel ${other}"),
+    }
+}
+
+fn decode_event(wire: std.json.Value) -> RealtimeEvent fails { Error } {
+    let resource_type = wire_text(wire, "resourceType")?
+    let kind = EventKind.from_name(wire_text(wire, "eventKind")?)
+    let received_ms = i64_at(wire, "receivedAt") ?? fail Error.Decode("no number in `receivedAt`")
+    let received_at = from_timestamp_millis(received_ms) ?? fail Error.Decode("receivedAt out of range")
+    let conversation_id = not_empty(wire_opt(wire, "conversationId")?).map({ move id => notes_alias(bounded(id)) })
+    let message_id = not_empty(wire_opt(wire, "messageId")?).map({ move id => bounded(id) })
+    let signal = wire_opt(wire, "typing")?
+    let sender_id = wire_opt(wire, "senderId")?
+    let sender_name = wire_opt(wire, "senderName")?
+    if kind == .Typing && typing_event(conversation_id, signal, sender_id, sender_name, received_at) is .Some(event) {
+        return .Typing(event)
+    }
+    .Message(MessageEvent { resource_type: bounded(resource_type), kind, conversation_id, message_id, received_at })
+}
+
+fn decode_presence(wire: std.json.Value) -> Vec<PresenceUpdate> fails { Error } {
+    let out: Vec<PresenceUpdate> = []
+    for entry in list_at(wire, "entries") ?? fail Error.Decode("no list in `entries`") {
+        let mri = wire_text(entry, "mri")?
+        let availability = wire_text(entry, "availability")?
+        let activity = not_empty(wire_opt(entry, "activity")?)
+        if !mri.starts_with(GENERAL_MRI_PREFIX) { continue }
+        out.push(PresenceUpdate {
+            user_id: bounded(bare_id(mri)),
+            availability: bounded(availability),
+            activity: if bool_at(entry, "outOfOffice") ?? false { .Some(OUT_OF_OFFICE_ACTIVITY) } else { activity.map({ move x => bounded(x) }) },
+        })
+    }
+    out
+}
+
+fn notes_alias(conversation_id: str) -> str {
+    if conversation_id.starts_with(NOTES_STREAM_PREFIX) { REALTIME_EVENT_NOTES_CONVERSATION_ID } else { conversation_id.clone() }
+}
+
+fn typing_event(
+    conversation_id: Option<str>,
+    signal: Option<str>,
+    sender_id: Option<str>,
+    sender_name: Option<str>,
+    received_at: std.time.Timestamp,
+) -> Option<TypingEvent> {
+    let signal = signal ?? ""
+    if signal != "start" && signal != "clear" { return .None }
+    let user_id = bounded(sender_id ?? "")
+    if user_id.is_empty() { return .None }
+    .Some(TypingEvent {
+        conversation_id: conversation_id.clone() ?? return .None,
+        user_id,
+        display_name: bounded(sender_name ?? ""),
+        active: signal == "start",
+        received_at,
+    })
+}
+
+fn without_port(authority: str) -> str {
+    let (host, port) = rsplit_once(authority, ":") ?? return authority.clone()
+    if port.is_empty() { return authority.clone() }
+    for i in 0..port.len() { if !std.text.is_ascii_digit(port.byte(i)) { return authority.clone() } }
+    host
+}
+
+fn bounded(value: str) -> str { first_chars(value, MAX_FIELD_LENGTH) }
+

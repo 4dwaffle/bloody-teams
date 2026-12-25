@@ -1,0 +1,154 @@
+/// What sessions, their clones and their tabs share. It lives in
+/// one service, and a `Session` or `TabControl` is a plain value that names its part by id.
+namespace teams.session
+
+pub struct Data {
+    next_id: u64 = 1
+    changed: bool = false
+    counts: [u64; 10] = [0; 10]
+    /// For the diagnostics log (`timeline.blood`), and the services that had a token.
+    time_notes: Vec<TimeNote> = []
+    token_services: Vec<str> = []
+    tabs: Map<u64, Tab> = Map.new()
+    /// The held connection per page queue and app.
+    slots: Map<str, TabControl> = Map.new()
+    cells: Map<u64, Cell> = Map.new()
+    roots: Map<u64, Root> = Map.new()
+    locks: Map<str, Vec<u64>> = Map.new()
+    traces: Map<u64, Attempt> = Map.new()
+    links: Map<u64, Link> = Map.new()
+}
+
+/// What `Session.in_tenant` starts anew.
+priv struct Cell {
+    epoch: u64 = 0
+    /// How many batches currently retry a 401 and need a forced token refresh.
+    force_refresh: u64 = 0
+    /// Scope -> end of the cooldown after a token wait that found nothing.
+    no_token_until: Map<str, u64> = Map.new()
+    native: Native = Native {}
+    /// How many token waits ended with a token.
+    found: u64 = 0
+}
+
+/// What every clone and tenant of one connected session shares.
+priv struct Root {
+    /// Set when a personal account mismatch withdraws this session.
+    revoked: bool = false
+    /// How many calls hold the tab, over all clones.
+    holds: u64 = 0
+}
+
+fn Data.id(mut d: Data) -> u64 {
+    let id = d.next_id
+    d.next_id += 1
+    id
+}
+
+pub shareable service State {
+    /// Runs `body` alone on the shared data. It must not wait or call `State` again.
+    fn with(body: |mut Data| -> ()) -> ()
+    /// Counts the changes so far, for `wait`.
+    fn generation() -> u64
+    /// Waits until something changed after `seen`, the scope is cancelled or the time is up.
+    fn wait(seen: u64, timeout_ns: Option<u64>) -> ()
+}
+
+priv linear struct Shared {
+    data: Data
+    generation: u64
+    flag: std.sync.Shared<std.sync.WaitFlag>
+}
+
+priv fn close_shared(move cell: std.sync.Shared<std.sync.Mutex<Shared>>) {
+    std.sync.Shared.release_mutex_with(move cell) { move last =>
+        let Shared { flag, .. } = move last
+        std.sync.Shared.release(move flag)
+    }
+}
+
+pub layer State.Live(): State {
+    let cell: std.sync.Shared<std.sync.Mutex<Shared>> = std.sync.Shared.new_mutex(
+        Shared { data: Data {}, generation: 0, flag: std.sync.Shared.new(std.sync.WaitFlag.new()) }
+    )
+    defer close_shared(move cell)
+
+    fn with(body: |mut Data| -> ()) -> () {
+        std.sync.Shared.with_mutex(cell) { mut s =>
+            body(mut s.data)
+            if s.data.changed {
+                s.data.changed = false
+                s.generation += 1
+                let old = std.mem.replace(mut s.flag, std.sync.Shared.new(std.sync.WaitFlag.new()))
+                std.sync.Shared.with(old, { flag => flag.notify_all() })
+                std.sync.Shared.release(move old)
+            }
+        }
+    }
+
+    fn generation() -> u64 { std.sync.Shared.with_mutex(cell, { mut s => s.generation }) }
+
+    fn wait(seen: u64, timeout_ns: Option<u64>) -> () {
+        let flag: Option<std.sync.Shared<std.sync.WaitFlag>> = std.sync.Shared.with_mutex(cell, { mut s => if s.generation == seen { .Some(s.flag.share()) } else { .None } })
+        if move flag is .Some(held) {
+            std.sync.Shared.with(held, { flag => flag.wait_cancel(timeout_ns) })
+            std.sync.Shared.release(move held)
+        }
+    }
+}
+
+/// Everything a session needs around it: `needs { Io }`.
+pub bundle Io = { Transport, State, teams.net.Http, std.tasks.Tasks, std.sys.Clock, std.Log }
+
+/// The milliseconds of a duration.
+fn millis_of(d: std.time.Duration) -> u64 { (d.ns / 1_000_000).to_u64() }
+
+/// Takes its turn on a lock that may be held for long, in the order of asking. `.None` when the scope
+/// was cancelled first. The turn ends with `unlock`.
+fn lock(key: str) -> Option<u64> needs { State, std.tasks.Tasks } {
+    let turn: u64 = 0
+    State.with { mut d =>
+        turn = d.id()
+        if !d.locks.contains(key) { d.locks.insert(key.clone(), []) }
+        let _ = d.locks.modify(key, { mut queue => queue.push(turn) })
+    }
+    loop {
+        let seen = State.generation()
+        let mine = false
+        State.with { mut d => mine = d.locks.get_view(key) is .Some(queue) && queue[0] == turn }
+        if mine { return .Some(turn) }
+        if teams.net.cancelled() {
+            unlock(key, turn)
+            return .None
+        }
+        State.wait(seen, .None)
+    }
+}
+
+/// `lock` that does not wait: `.None` when someone else has the turn.
+fn try_lock(key: str) -> Option<u64> needs { State } {
+    let turn: Option<u64> = .None
+    State.with { mut d =>
+        if !d.locks.contains(key) {
+            let id = d.id()
+            d.locks.insert(key.clone(), [id])
+            turn = .Some(id)
+        }
+    }
+    turn
+}
+
+/// True when nobody waits anymore.
+priv fn leave_queue(mut queue: Vec<u64>, turn: u64) -> bool {
+    for i in 0..queue.len() { if queue[i] == turn { let _ = queue.try_remove(i); break } }
+    queue.is_empty()
+}
+
+fn unlock(key: str, turn: u64) needs { State } {
+    State.with { mut d =>
+        let empty = false
+        let _ = d.locks.modify(key, { mut queue => empty = leave_queue(mut queue, turn) })
+        if empty { let _ = d.locks.remove(key) }
+        d.changed = true
+    }
+}

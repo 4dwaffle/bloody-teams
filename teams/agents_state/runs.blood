@@ -1,0 +1,940 @@
+/// The runs of the local agents: starting, queueing, resuming after a restart, waking up and stopping.
+/// A plain value with one owner: methods change it and ask for work in `cx`.
+namespace teams.agents_state
+
+priv const TEXT_STEP_CHARS: u64 = 80
+priv const DONE_STEP_CHARS: u64 = 60
+priv const TICK: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
+priv const PROGRESS_PERSIST_NS: u64 = 5_000_000_000
+priv const RESUME_PARALLEL_LIMIT: u64 = 3
+priv const MCP_POLL: std.time.Duration = std.time.Duration { ns: 100_000_000 }
+priv const MCP_WAIT_LIMIT_NS: i64 = 5_000_000_000
+priv const RESUME_PROMPT: str = "The app was restarted. Continue where you stopped."
+const NOW: std.time.Duration = std.time.Duration { ns: 0 }
+
+/// What the agents tell the rest of the app.
+@derive(Eq)
+pub enum AgentsEvent {
+    Finished { run_id: u64 }
+    /// The start dialog has to ask first.
+    StartRequested { request: StartRequest }
+    OpenSettings
+    /// The server is there, or it did not come: start this run now.
+    StartNow { request: StartRequest, extra: str, options: StartOptions }
+    /// `review` offers the calendar, where a meeting waits for the user.
+    Notice { text: str, review: bool }
+}
+
+/// Work for `run_job`.
+pub enum AgentsJob {
+    Run { run_id: u64, plan: teams.agents.RunPlan, format: teams.agents.OutputFormat }
+    Chat { run_id: u64, profile: teams.agents.AgentProfile, session_id: str, prompt: str, endpoint: Option<teams.agents.McpEndpoint> }
+    /// `run_id` is the run that goes on once the old process is gone.
+    Kill { session_id: str, kill: teams.agents.Invocation, run_id: Option<u64> }
+    Deliver { run_id: u64, session_name: str, environment: teams.agents.Environment, inbox: InboxTarget, prompt: str }
+    OpenSession { invocation: teams.agents.Invocation }
+    /// The MCP server of the app; it goes on until `LiveWork.want_server` names another generation or none.
+    Serve { generation: u64, port: u16, token: str }
+    Reinstall { endpoint: teams.mcp.McpEndpoint, homes: teams.mcp.install.Homes }
+    CreateMeeting { proposal: teams.mcp.MeetingProposal }
+}
+
+/// What came of the work.
+pub enum AgentsDone {
+    Update { run_id: u64, update: teams.agents.RunUpdate }
+    /// Without an outcome the run was cancelled with the app.
+    Ended { run_id: u64, outcome: Option<teams.agents.RunOutcome> }
+    Killed { session_id: str, run_id: Option<u64> }
+    Delivered { run_id: u64, session_name: str, prompt: str, error: Option<teams.agents.DeliveryError> }
+    CouldNotOpen { error: str }
+    Hub { event: teams.mcp.UiEvent, pictures: Vec<ProposalPicture> }
+    Serving { generation: u64, port: u16 }
+    NotServing { generation: u64, error: teams.mcp.ServerError }
+    Reinstalled { problem: Option<FailedInstall> }
+    MeetingCreated { proposal: teams.mcp.MeetingProposal, join_url: Option<str> }
+    MeetingFailed { proposal: teams.mcp.MeetingProposal, error: str }
+}
+
+pub struct FailedInstall { pub target: teams.mcp.install.Target, pub error: teams.mcp.install.InstallError }
+
+@derive(Eq)
+pub enum AgentsTimer {
+    /// Moves the clocks of the running runs.
+    Tick
+    McpWait { waited: std.time.Duration, then: AfterMcp }
+    /// Nothing had to be killed before this run goes on.
+    ResumeReady { run_id: u64, session_id: str }
+    WakeupDue { wakeup: PendingWakeup }
+    FreeWritingEnds { conversation_id: str }
+    Listening { conversation_id: str }
+}
+
+/// What waits for the MCP server, at most five seconds.
+@derive(Eq)
+pub enum AfterMcp { Resume, Wake { wakeup: PendingWakeup }, Start { request: StartRequest, extra: str, options: StartOptions } }
+
+@derive(Eq)
+pub struct StartRequest { pub action_id: str, pub conversation_id: str, pub message_id: str }
+
+@derive(Eq)
+pub struct StartOptions { pub working_dir: Option<str> = .None, pub remember_working_dir: bool = false, pub session: Option<SessionTarget> = .None }
+
+/// Why a run did not start, in the user's language.
+@derive(Eq)
+pub struct NotStarted { pub message: str }
+
+/// Feedback on a draft that waits for the session's running turn to end.
+@derive(Eq)
+pub struct HeldRevision { pub conversation_id: str, pub proposal_id: str, pub prompt: str, pub step: str }
+
+pub fn needs_dialog(action: teams.agents.AgentAction, chat_allowed: bool) -> bool { action.ask_extra_instructions || !chat_allowed }
+
+/// The MCP server as the runs see it.
+pub struct McpLink { pub hub: Option<teams.mcp.AgentHub> = .None, pub endpoint: Option<teams.agents.McpEndpoint> = .None }
+
+/// The address for one session, with a credential that proves it.
+fn McpLink.session_endpoint(l: McpLink, session_id: str) -> Option<teams.agents.McpEndpoint> needs { teams.mcp.Hubs, teams.mcp.CryptoSys } {
+    let .Some(endpoint) = l.endpoint else { return .None }
+    let .Some(hub) = l.hub else { return .None }
+    .Some(teams.agents.McpEndpoint { url: endpoint.url.clone(), token: hub.session_token(session_id) })
+}
+
+/// The feedback the user gave on the draft of this conversation, when it still waits.
+fn McpLink.revision(l: McpLink, conversation_id: str) -> Option<teams.mcp.Revision> needs { teams.mcp.Hubs } { if l.hub is .Some(hub) { hub.revision(conversation_id) } else { .None } }
+
+/// Everything the methods here may use.
+pub bundle RunsIo = { teams.mcp.HubIo, teams.base.Locale, LiveWork, std.sys.Random, std.sys.Env, std.sys.Fs }
+
+priv struct Planned { run_id: u64, plan: teams.agents.RunPlan, format: teams.agents.OutputFormat }
+
+priv struct Resuming { run_id: u64, revisions: Vec<HeldRevision> }
+
+priv struct Held { session_id: str, revisions: Vec<HeldRevision> }
+
+pub struct AgentRuns {
+    pub mcp: McpLink = McpLink {}
+    priv store: teams.store.Store
+    /// Where the MCP settings for a CLI are written while it runs.
+    priv config_dir: Option<str>
+    priv settings: teams.agents.AgentSettings
+    priv runs: Vec<AgentRun>
+    /// Runs with a process or a request that can be stopped.
+    priv live: Vec<u64> = []
+    priv resume_queue: Vec<u64>
+    priv lanes: Lanes
+    priv startup_kills: Vec<SessionKill>
+    priv resuming: Vec<u64> = []
+    /// What a resumed run starts once its old process is gone.
+    priv planned: Vec<Planned> = []
+    priv stopping: Vec<u64> = []
+    priv open_after_stop: Vec<u64> = []
+    priv open_deferred: Vec<u64> = []
+    priv next_id: u64
+    priv ticking: bool = false
+    priv progress_saved_at: Option<u64> = .None
+    priv progress_unsaved: bool = false
+    priv wakeups: Vec<PendingWakeup>
+    priv held_revisions: Vec<Held> = []
+    priv resuming_revisions: Vec<Resuming> = []
+}
+
+priv fn wall() -> std.time.Timestamp needs { std.sys.Clock } { std.sys.Clock.wall() }
+
+priv fn profile_of(settings: teams.agents.AgentSettings, agent_id: str) -> Option<teams.agents.AgentProfile> {
+    for agent in settings.agents { if agent.id == agent_id { return .Some(agent.clone()) } }
+    .None
+}
+
+fn action_of(settings: teams.agents.AgentSettings, action_id: str) -> Option<teams.agents.AgentAction> {
+    for action in settings.actions { if action.id == action_id { return .Some(action.clone()) } }
+    .None
+}
+
+priv fn can_resume(settings: teams.agents.AgentSettings, run: AgentRun) -> bool {
+    settings.resume_interrupted_runs && run.launched && !run.session_id.is_empty() && profile_of(settings, run.agent_id) is .Some(agent) && teams.agents.supports_resume(agent)
+}
+
+/// Settings a run left when the app ended: they hold a token that is no longer valid.
+priv fn remove_stale_mcp_configs(directory: str) needs { std.sys.Fs } {
+    let files = (try std.sys.Fs.list(directory)).ok() ?? return
+    for file in files { let _ = (try std.sys.Fs.remove(std.path.join(directory, file.name))).ok() }
+}
+
+// Ending a process of an earlier start.
+
+priv fn pid_kill(run: AgentRun) -> Option<teams.agents.Invocation> {
+    let .Some(process_id) = run.process_id else { return .None }
+    teams.agents.kill_process_invocation(process_id, run.launch_session_id.clone() ?? run.session_id.clone())
+}
+
+priv fn orphan_stop(run: AgentRun, plan: teams.agents.RunPlan) -> Option<teams.agents.Invocation> { if plan.stop.is_some() { plan.stop.clone() } else { pid_kill(run) } }
+
+priv fn startup_kill(settings: teams.agents.AgentSettings, run: AgentRun) -> Option<teams.agents.Invocation> {
+    if profile_of(settings, run.agent_id) is .Some(agent) {
+        let stop = teams.agents.wsl_stop_invocation(agent.environment, run.launch_session_id.clone() ?? run.session_id.clone())
+        if stop.is_some() { return stop }
+    }
+    pid_kill(run)
+}
+
+priv fn remove_files(paths: Vec<str>) needs { std.sys.Fs } { for path in paths { let _ = (try std.sys.Fs.remove(path)).ok() } }
+
+/// The invocation that ends the old process of a run, under the id it was launched with.
+priv fn AgentRuns.kill_for(s: AgentRuns, run: AgentRun, plan: teams.agents.RunPlan) -> Option<teams.agents.Invocation> needs { RunsIo } {
+    let launched_as = run.launch_session_id.clone() ?? run.session_id.clone()
+    if launched_as == run.session_id { return orphan_stop(run, plan) }
+    let launched = AgentRun { session_id: launched_as, ..run.clone() }
+    let launched_plan = (try s.resume_plan(launched)).ok() ?? return .None
+    remove_files(launched_plan.plan.cleanup)
+    orphan_stop(launched, launched_plan.plan)
+}
+
+/// Loads the runs and goes on with those a restart interrupted. `config_dir` is the folder `agent-mcp` of the
+/// account; everything in it is removed.
+pub fn AgentRuns.new(store: teams.store.Store, config_dir: Option<str>, mcp: McpLink, mut cx: AgentsCx) -> AgentRuns needs { RunsIo } {
+    let settings = load_settings(store)
+    let runs = load_runs(store)
+    let interrupted = runs.any { run => run.is_running() }
+    let infos: Vec<RestoreInfo> = []
+    let resumable: Vec<u64> = []
+    for run in runs {
+        if !run.is_running() { continue }
+        infos.push(RestoreInfo { id: run.id, session_id: run.session_id.clone(), queued: run.is_queued(), kill: startup_kill(settings, run) })
+        if can_resume(settings, run) { resumable.push(run.id) }
+    }
+    let Restored { lanes, resume_queue, interrupted: gone, kills } = Lanes.restore(infos, resumable)
+    let now = wall()
+    let next_id: u64 = 1
+    for i in 0..runs.len() {
+        next_id = std.num.max(next_id, runs[i].id + 1)
+        if resume_queue.contains(runs[i].id) {
+            runs[i].push_step(now, teams.base.ui_locale.tr("agent_run.resumed"))
+        } else if gone.contains(runs[i].id) {
+            runs[i].mark_interrupted(now, teams.base.ui_locale.tr("agent_run.interrupted"))
+        }
+    }
+    if interrupted { save_runs(store, runs) }
+    if config_dir is .Some(directory) { remove_stale_mcp_configs(directory) }
+    let s = AgentRuns { mcp: mcp.clone(), store, config_dir: config_dir.clone(), settings, runs, resume_queue, lanes, startup_kills: kills, next_id, wakeups: load_wakeups(store) }
+    s.tell_app_sessions()
+    s.ensure_ticking(mut cx)
+    s.start_resumes(mut cx)
+    for wakeup in s.wakeups { s.arm(wakeup, mut cx) }
+    s
+}
+
+/// The invented runs of the demo, when there are no others.
+pub fn AgentRuns.show_demo(mut s: AgentRuns, runs: Vec<AgentRun>, mut cx: AgentsCx) needs { RunsIo } {
+    if !s.runs.is_empty() { return }
+    s.runs = runs.clone()
+    for run in runs { s.next_id = std.num.max(s.next_id, run.id + 1) }
+    s.tell_app_sessions()
+    s.ensure_ticking(mut cx)
+    cx.notify()
+}
+
+pub fn AgentRuns.settings(s: AgentRuns) -> teams.agents.AgentSettings { s.settings.clone() }
+
+/// Stores the settings after the user changed them.
+pub fn AgentRuns.set_settings(mut s: AgentRuns, settings: teams.agents.AgentSettings, mut cx: AgentsCx) needs { teams.store.Native } {
+    s.settings = settings.clone()
+    save_settings(s.store, s.settings)
+    cx.notify()
+}
+
+pub fn AgentRuns.get(s: AgentRuns, run_id: u64) -> Option<AgentRun> { if s.at(run_id) is .Some(i) { .Some(s.runs[i].clone()) } else { .None } }
+
+priv fn AgentRuns.at(s: AgentRuns, run_id: u64) -> Option<u64> { s.runs.find_index { run => run.id == run_id } }
+
+/// The newest run of a session.
+pub fn AgentRuns.by_session(s: AgentRuns, session_id: str) -> Option<AgentRun> {
+    let found: Option<AgentRun> = .None
+    for run in s.runs { if run.session_id == session_id { found = .Some(run.clone()) } }
+    found
+}
+
+pub fn AgentRuns.for_conversation(s: AgentRuns, conversation_id: str) -> Vec<AgentRun> { s.runs.filter { run => run.conversation_id == conversation_id && !run.dismissed } }
+
+/// Newest first.
+pub fn AgentRuns.for_agent(s: AgentRuns, agent_id: str) -> Vec<AgentRun> {
+    let runs = s.runs.filter { run => run.agent_id == agent_id }
+    runs.reverse()
+    runs
+}
+
+pub fn AgentRuns.session_ids(s: AgentRuns) -> Vec<str> { s.runs.map { run => run.session_id.clone() } }
+
+pub fn AgentRuns.running_count(s: AgentRuns) -> u64 { s.runs.count { run => run.is_running() } }
+
+/// The newest that were not dismissed, newest first.
+pub fn AgentRuns.recent(s: AgentRuns, limit: u64) -> Vec<AgentRun> {
+    let runs = s.runs.filter { run => !run.dismissed }
+    runs.reverse()
+    runs.truncate(limit)
+    runs
+}
+
+/// True when "Open session" can do something: the run is known and its agent still exists with an open session
+/// command. Codex, Cursor and Antigravity have none.
+pub fn AgentRuns.can_open_session(s: AgentRuns, session_id: str) -> bool { !session_id.is_empty() && s.by_session(session_id) is .Some(run) && s.settings.can_open_session(run.agent_id) }
+
+pub fn AgentRuns.open_session(s: AgentRuns, session_id: str, mut cx: AgentsCx) needs { teams.base.Locale, std.sys.Env } {
+    if s.by_session(session_id) is .Some(run) { s.open_run_session(run, mut cx) } else { cx.emit(.Notice { text: teams.base.ui_locale.tr("agent_run.not_from_app"), review: false }) }
+}
+
+priv fn AgentRuns.open_run_session(s: AgentRuns, run: AgentRun, mut cx: AgentsCx) needs { teams.base.Locale, std.sys.Env } {
+    let .Some(profile) = profile_of(s.settings, run.agent_id) else {
+        cx.emit(.Notice { text: teams.base.ui_locale.tr("agent_run.agent_gone"), review: false })
+        return
+    }
+    let action = teams.agents.AgentAction { working_dir: run.working_dir.clone() }
+    let built: Result<teams.agents.Invocation, teams.agents.InvocationError> = try teams.agents.open_session_invocation(profile, action, run.session_id)
+    match built {
+        .Ok(invocation) => cx.start(.OpenSession(invocation.clone())),
+        .Err(error) => cx.emit(could_not_open(describe_invocation(error))),
+    }
+}
+
+priv fn could_not_open(error: str) -> AgentsEvent needs { teams.base.Locale } { .Notice { text: teams.base.ui_locale.tr_with("agent_run.could_not_open", [("error", error.clone())]), review: false } }
+
+priv fn AgentRuns.persist(mut s: AgentRuns) needs { teams.mcp.HubIo } {
+    save_runs(s.store, s.runs)
+    s.tell_app_sessions()
+    s.progress_saved_at = .Some(std.sys.Clock.now())
+    s.progress_unsaved = false
+}
+
+priv fn AgentRuns.persist_progress(mut s: AgentRuns) needs { teams.mcp.HubIo } {
+    if s.progress_saved_at is .Some(at) && std.sys.Clock.now() - at < PROGRESS_PERSIST_NS {
+        s.progress_unsaved = true
+        return
+    }
+    s.persist()
+}
+
+/// Session id to the agent the app launched in it.
+fn AgentRuns.app_sessions(s: AgentRuns) -> Map<str, Option<str>> {
+    let sessions: Map<str, Option<str>> = Map.new<str, Option<str>>()
+    for run in s.runs { if run.launched { sessions.insert(run.session_id.clone(), launched_agent(run)) } }
+    sessions
+}
+
+priv fn AgentRuns.tell_app_sessions(s: AgentRuns) needs { teams.mcp.Hubs } { if s.mcp.hub is .Some(hub) { hub.set_app_sessions(s.app_sessions()) } }
+
+// Resuming after a restart.
+
+priv fn AgentRuns.start_resumes(s: AgentRuns, mut cx: AgentsCx) {
+    if s.lanes.is_empty() { return }
+    let needs_mcp = s.runs.any { run =>
+        run.is_running() && (s.resume_queue.contains(run.id) || run.is_queued()) && profile_of(s.settings, run.agent_id) is .Some(agent) && !agent.mcp_config_flag.is_empty()
+    }
+    cx.after(NOW, .McpWait { waited: if needs_mcp { NOW } else { std.time.Duration { ns: MCP_WAIT_LIMIT_NS } }, then: .Resume })
+}
+
+priv fn AgentRuns.resume_all(mut s: AgentRuns, mut cx: AgentsCx) needs { RunsIo } {
+    s.resume_next(mut cx)
+    for start in std.mem.replace(mut s.startup_kills, []) { s.run_kill(start.session_id, .Some(start.kill.clone()), mut cx) }
+    for session_id in s.lanes.idle_sessions() { s.release(session_id, mut cx) }
+}
+
+priv fn AgentRuns.resume_next(mut s: AgentRuns, mut cx: AgentsCx) needs { RunsIo } {
+    while s.resuming.len() < RESUME_PARALLEL_LIMIT {
+        let .Some(run_id) = s.resume_queue.try_remove(0) else { return }
+        s.begin_resume(run_id, mut cx)
+    }
+}
+
+priv fn AgentRuns.resume_plan(s: AgentRuns, run: AgentRun) -> Planned needs { RunsIo } fails { NotStarted } {
+    let .Some(action) = action_of(s.settings, run.action_id) else { fail NotStarted { message: teams.base.ui_locale.tr("agent_run.action_gone") } }
+    let .Some(profile) = profile_of(s.settings, run.agent_id) else { fail NotStarted { message: teams.base.ui_locale.tr("agent_run.agent_gone") } }
+    let here = teams.agents.AgentAction { working_dir: run.working_dir.clone(), ..action }
+    let endpoint = s.mcp.session_endpoint(run.session_id)
+    let plan = try { teams.agents.resume_invocation(profile, here, RESUME_PROMPT, run.session_id, endpoint, s.config_dir)? } catch { error => fail NotStarted { message: describe_invocation(error) } }
+    Planned { run_id: run.id, plan, format: profile.output }
+}
+
+fn AgentRuns.begin_resume(mut s: AgentRuns, run_id: u64, mut cx: AgentsCx) needs { RunsIo } {
+    let .Some(run) = s.get(run_id) else { return }
+    if !run.is_running() {
+        s.finish_kill(run.session_id, mut cx)
+        return
+    }
+    s.resuming.push(run_id)
+    let planned: Result<Planned, NotStarted> = try s.resume_plan(run)
+    match move planned {
+        .Ok(next) => {
+            let stop = s.kill_for(run, next.plan)
+            s.planned.push(next)
+            if stop is .Some(kill) { cx.start(.Kill { session_id: run.session_id.clone(), kill: kill.clone(), run_id: .Some(run_id) }) } else { cx.after(NOW, .ResumeReady { run_id, session_id: run.session_id.clone() }) }
+        }
+        .Err(refused) => {
+            let stop = startup_kill(s.settings, run)
+            s.finish(run_id, failed_outcome(teams.base.ui_locale.tr_with("agent_run.could_not_resume", [("reason", refused.message.clone())])), mut cx)
+            s.run_kill(run.session_id, stop, mut cx)
+        }
+    }
+}
+
+priv fn failed_outcome(message: str) -> Option<teams.agents.RunOutcome> { .Some(teams.agents.RunOutcome { status: .Failed { message: message.clone(), stderr_tail: [] }, exit_code: .None }) }
+
+priv fn stopped_outcome() -> Option<teams.agents.RunOutcome> { .Some(teams.agents.RunOutcome { status: .Stopped, exit_code: .None }) }
+
+/// The old process of a session is gone; `run_id` goes on in it.
+priv fn AgentRuns.killed(mut s: AgentRuns, session_id: str, run_id: Option<u64>, mut cx: AgentsCx) needs { RunsIo } {
+    let .Some(resumed) = run_id else { return s.finish_kill(session_id, mut cx) }
+    let still_resuming = s.resuming.contains(resumed) && s.get(resumed) is .Some(run) && run.is_running()
+    s.finish_kill(session_id, mut cx)
+    let .Some(at) = s.planned.find_index({ planned => planned.run_id == resumed }) else { return }
+    let .Some(planned) = s.planned.try_remove(at) else { return }
+    if still_resuming { s.spawn(resumed, planned.plan, planned.format, mut cx) } else { remove_files(planned.plan.cleanup) }
+}
+
+// Starting.
+
+/// Starts a run on a message. `context` is what the message says; `None` when it is gone.
+pub fn AgentRuns.start_with(
+    mut s: AgentRuns,
+    request: StartRequest,
+    extra: str,
+    options: StartOptions,
+    context: Option<teams.agents.MessageContext>,
+    mut cx: AgentsCx,
+) -> u64 needs { RunsIo } fails { NotStarted } {
+    let .Some(action) = action_of(s.settings, request.action_id) else { fail NotStarted { message: teams.base.ui_locale.tr("agent_run.action_gone") } }
+    let .Some(profile) = profile_of(s.settings, action.agent_id) else { fail NotStarted { message: teams.base.ui_locale.tr("agent_run.action_agent_gone") } }
+    let .Some(message) = context else { fail NotStarted { message: teams.base.ui_locale.tr("agent_run.message_gone") } }
+    let session_id = ""
+    let prompt = ""
+    let inbox: Option<InboxTarget> = .None
+    if options.session is .Some(target) {
+        action.working_dir = target.working_dir.clone()
+        session_id = target.session_id.clone()
+        prompt = teams.agents.build_session_prompt(message, extra, session_id, profile.id)
+        inbox = target.inbox.clone()
+    } else {
+        if options.working_dir is .Some(working_dir) { action.working_dir = working_dir.clone() }
+        session_id = try { teams.agents.new_session_id()? } catch { error => fail NotStarted { message: "$error" } }
+        prompt = teams.agents.build_prompt(action, message, extra, session_id, profile.id)
+        action.working_dir = action.working_dir_for_session(session_id)
+    }
+    let run_id = s.next_id
+    s.next_id += 1
+    let run = AgentRun {
+        id: run_id
+        action_id: action.id.clone()
+        action_label: display_action_label(action.label)
+        agent_id: profile.id.clone()
+        agent_name: profile.name.clone()
+        conversation_id: request.conversation_id.clone()
+        message_id: request.message_id.clone()
+        chat_title: message.chat.clone()
+        sender_name: message.sender.clone()
+        session_id
+        working_dir: action.working_dir.clone()
+        extra: extra.clone()
+        current_step: teams.base.ui_locale.tr("agent_run.starting")
+        started_at: wall()
+        pending_prompt: if inbox.is_none() { .Some(prompt.clone()) } else { .None }
+        sent_to: options.session.clone()
+    }
+    if s.mcp.endpoint.is_none() { run.push_step(wall(), teams.base.ui_locale.tr("agent_run.mcp_off")) }
+    s.runs.push(run)
+    if inbox is .Some(target) {
+        let session_name = target.session.name.clone() ?? target.session.session_id.clone()
+        cx.start(.Deliver { run_id, session_name, environment: profile.environment.clone(), inbox: target.clone(), prompt: prompt.clone() })
+    } else {
+        s.dispatch(run_id, mut cx)
+    }
+    if options.session.is_none() && options.remember_working_dir && options.working_dir is .Some(chosen) {
+        let settings = s.settings()
+        settings.remember_working_dir(profile.id, chosen)
+        s.set_settings(settings, mut cx)
+    }
+    s.persist()
+    s.ensure_ticking(mut cx)
+    cx.notify()
+    run_id
+}
+
+priv fn AgentRuns.delivered(mut s: AgentRuns, run_id: u64, session_name: str, prompt: str, error: Option<teams.agents.DeliveryError>, mut cx: AgentsCx) needs { RunsIo } {
+    if error is .Some(problem) {
+        if problem is .SessionGone {
+            // Resumed in place, as if nobody had it open.
+            let .Some(i) = s.at(run_id) else { return }
+            if !s.runs[i].is_running() { return }
+            s.runs[i].pending_prompt = .Some(prompt.clone())
+            s.runs[i].push_step(wall(), teams.base.ui_locale.tr("agent_run.resuming"))
+            s.dispatch(run_id, mut cx)
+            s.persist()
+            cx.notify()
+            return
+        }
+        return s.finish(run_id, failed_outcome("$problem"), mut cx)
+    }
+    s.finish(run_id, .Some(teams.agents.RunOutcome { status: .Completed(teams.base.ui_locale.tr("agent_run.delivered_text")), exit_code: .None }), mut cx)
+    if s.at(run_id) is .Some(i) {
+        s.runs[i].current_step = teams.base.ui_locale.tr_with("agent_run.delivered_to", [("name", session_name.clone())])
+        s.persist()
+    }
+}
+
+priv fn AgentRuns.dispatch(mut s: AgentRuns, run_id: u64, mut cx: AgentsCx) needs { RunsIo } {
+    let .Some(run) = s.get(run_id) else { return }
+    if s.lanes.admit(run.session_id, run_id) == .Launch { return s.launch(run_id, mut cx) }
+    if s.at(run_id) is .Some(i) { s.runs[i].push_step(wall(), QUEUED_STEP) }
+}
+
+priv fn AgentRuns.release(mut s: AgentRuns, session_id: str, mut cx: AgentsCx) needs { RunsIo } {
+    let queued: Vec<u64> = []
+    for run in s.runs { if run.is_queued() { queued.push(run.id) } }
+    if s.lanes.next(session_id, { run_id => queued.contains(run_id) }) is .Some(next) { s.launch(next, mut cx) }
+}
+
+priv fn AgentRuns.finish_kill(mut s: AgentRuns, session_id: str, mut cx: AgentsCx) needs { RunsIo } {
+    let now = s.lanes.resolve(session_id)
+    s.lanes.kill_done(now)
+    s.open_deferred_for(now, mut cx)
+    s.release(now, mut cx)
+}
+
+priv fn AgentRuns.open_deferred_for(mut s: AgentRuns, session_id: str, mut cx: AgentsCx) needs { RunsIo } {
+    if s.lanes.has_kills_pending(session_id) { return }
+    for run_id in s.open_deferred.clone() {
+        let .Some(run) = s.get(run_id) else { continue }
+        if run.session_id != session_id { continue }
+        s.open_deferred = without(s.open_deferred, run_id)
+        s.open_and_cancel(run, mut cx)
+    }
+}
+
+priv fn AgentRuns.run_kill(mut s: AgentRuns, session_id: str, stop: Option<teams.agents.Invocation>, mut cx: AgentsCx) needs { RunsIo } {
+    if stop is .Some(kill) { cx.start(.Kill { session_id: session_id.clone(), kill: kill.clone(), run_id: .None }) } else { s.finish_kill(session_id, mut cx) }
+}
+
+/// Opens the session in a terminal; what waited for it is not sent any more.
+priv fn AgentRuns.open_and_cancel(mut s: AgentRuns, run: AgentRun, mut cx: AgentsCx) needs { RunsIo } {
+    s.open_run_session(run, mut cx)
+    let notice = teams.base.ui_locale.tr("agent_run.opened_in_terminal")
+    let waiting = s.lanes.drain_waiting(run.session_id)
+    for run_id in waiting {
+        if s.at(run_id) is .Some(i) { s.runs[i].pending_prompt = .None }
+        s.finish(run_id, stopped_outcome(), mut cx)
+        if s.at(run_id) is .Some(i) { s.runs[i].current_step = notice.clone() }
+    }
+    if !waiting.is_empty() {
+        s.persist()
+        cx.emit(.Notice { text: notice, review: false })
+    }
+    s.release(run.session_id, mut cx)
+}
+
+priv fn AgentRuns.launch(mut s: AgentRuns, run_id: u64, mut cx: AgentsCx) needs { RunsIo } {
+    let .Some(run) = s.get(run_id) else { return }
+    let prompt = run.pending_prompt.clone() ?? ""
+    if s.resuming_revisions.find_index({ resuming => resuming.run_id == run_id }) is .Some(at) {
+        // Feedback the user withdrew or the agent has heard meanwhile is not sent.
+        let outstanding = s.resuming_revisions[at].revisions.filter { held => s.mcp.revision(held.conversation_id) is .Some(waiting) && waiting.proposal_id == held.proposal_id && !waiting.delivered }
+        s.resuming_revisions[at].revisions = outstanding.clone()
+        if outstanding.is_empty() { return s.finish(run_id, stopped_outcome(), mut cx) }
+        prompt = std.text.join(outstanding.map({ held => held.prompt.clone() }), "\n\n")
+    }
+    if profile_of(s.settings, run.agent_id) is .Some(profile) && profile.is_chat() {
+        s.mark_launching(run_id)
+        s.live.push(run_id)
+        if s.at(run_id) is .Some(i) {
+            s.runs[i].launch_session_id = .Some(run.session_id.clone())
+            s.runs[i].launched = true
+        }
+        cx.start(.Chat { run_id, profile: profile.clone(), session_id: run.session_id.clone(), prompt, endpoint: s.mcp.session_endpoint(run.session_id) })
+        s.forget_resumed_revision_outcomes(run_id)
+        s.persist()
+        return
+    }
+    let planned: Result<Planned, NotStarted> = try s.launch_plan(run, prompt)
+    s.mark_launching(run_id)
+    match move planned {
+        .Ok(next) => {
+            s.spawn(run_id, next.plan, next.format, mut cx)
+            s.forget_resumed_revision_outcomes(run_id)
+        }
+        .Err(refused) => s.finish(run_id, failed_outcome(refused.message), mut cx),
+    }
+    s.persist()
+}
+
+priv fn AgentRuns.launch_plan(s: AgentRuns, run: AgentRun, prompt: str) -> Planned needs { RunsIo } fails { NotStarted } {
+    let .Some(action) = action_of(s.settings, run.action_id) else { fail NotStarted { message: teams.base.ui_locale.tr("agent_run.action_gone") } }
+    let .Some(profile) = profile_of(s.settings, run.agent_id) else { fail NotStarted { message: teams.base.ui_locale.tr("agent_run.agent_gone") } }
+    let here = teams.agents.AgentAction { working_dir: run.working_dir.clone(), ..action }
+    let endpoint = s.mcp.session_endpoint(run.session_id)
+    let plan = try {
+        if run.sent_to.is_some() {
+            teams.agents.resume_invocation(profile, here, prompt, run.session_id, endpoint, s.config_dir)?
+        } else {
+            teams.agents.build_invocation(profile, here, prompt, run.session_id, endpoint, s.config_dir)?
+        }
+    } catch { error => fail NotStarted { message: describe_invocation(error) } }
+    Planned { run_id: run.id, plan, format: profile.output }
+}
+
+priv fn AgentRuns.mark_launching(mut s: AgentRuns, run_id: u64) needs { teams.base.Locale, std.sys.Clock } {
+    let .Some(i) = s.at(run_id) else { return }
+    s.runs[i].pending_prompt = .None
+    if s.runs[i].current_step == QUEUED_STEP {
+        s.runs[i].started_at = wall()
+        s.runs[i].push_step(wall(), teams.base.ui_locale.tr("agent_run.starting"))
+    }
+}
+
+/// The resumed prompt already carries the revision feedback. Drop the matching unseen outcomes only after the
+/// process actually started, so a failed launch can still deliver them on the next tool call.
+priv fn AgentRuns.forget_resumed_revision_outcomes(s: AgentRuns, run_id: u64) needs { teams.mcp.HubIo } {
+    let .Some(run) = s.get(run_id) else { return }
+    let .Some(hub) = s.mcp.hub else { return }
+    for resuming in s.resuming_revisions {
+        if resuming.run_id == run_id { hub.forget_unseen_outcomes(resuming.revisions.map({ held => held.proposal_id.clone() }), ["session:${run.session_id}"]) }
+    }
+}
+
+priv fn AgentRuns.spawn(mut s: AgentRuns, run_id: u64, plan: teams.agents.RunPlan, format: teams.agents.OutputFormat, mut cx: AgentsCx) {
+    s.live.push(run_id)
+    if s.at(run_id) is .Some(i) { s.runs[i].launch_session_id = .Some(s.runs[i].session_id.clone()) }
+    cx.start(.Run { run_id, plan: plan.clone(), format })
+}
+
+// While it runs.
+
+fn first_line(text: str) -> str {
+    for line in text.lines() { if !line.trim().is_empty() { return "${line.trim()}" } }
+    ""
+}
+
+priv fn api_retry_text(message: str, retry_in: Option<std.time.Duration>) -> str needs { teams.base.Locale } {
+    let .Some(wait) = retry_in else { return teams.base.ui_locale.tr_with("agent_run.api_retry_message", [("message", message.clone())]) }
+    let seconds = wait.ns / 1_000_000_000
+    if seconds >= 60 { return teams.base.ui_locale.tr_with("agent_run.api_retry_minutes", [("count", "${(seconds + 59) / 60}")]) }
+    teams.base.ui_locale.tr_with("agent_run.api_retry_seconds", [("count", "$seconds")])
+}
+
+priv fn AgentRuns.apply_update(mut s: AgentRuns, run_id: u64, update: teams.agents.RunUpdate, mut cx: AgentsCx) needs { RunsIo } {
+    let .Some(i) = s.at(run_id) else { return }
+    match update {
+        .Stderr(_) => return,
+        .Started(process_id) => {
+            s.runs[i].process_id = .Some(process_id)
+            s.runs[i].launched = true
+            s.persist()
+            return
+        }
+        .Event(event) => match event {
+            .Step(text) => {
+                s.runs[i].push_step(wall(), text)
+                s.persist_progress()
+            }
+            .Text(text) => s.runs[i].current_step = teams.ui_kit.own(teams.state.truncated(first_line(text), TEXT_STEP_CHARS)),
+            .ApiRetry { message, retry_in } => s.runs[i].current_step = api_retry_text(message, retry_in),
+            .SessionId(id) => {
+                let previous = s.runs[i].session_id.clone()
+                if previous == id { return }
+                s.runs[i].session_id = id.clone()
+                s.move_lane(previous, id)
+                if s.mcp.hub is .Some(hub) { hub.rename_session_tokens(previous, id) }
+                save_wakeups(s.store, s.wakeups)
+                s.persist()
+            }
+            .Final(_) | .Failed(_) => return,
+        },
+    }
+    cx.notify()
+}
+
+priv fn AgentRuns.move_lane(mut s: AgentRuns, from: str, to: str) {
+    for run_id in s.lanes.rename(from, to) {
+        let .Some(i) = s.at(run_id) else { continue }
+        s.runs[i].session_id = to.clone()
+        if s.runs[i].sent_to is .Some(target) { s.runs[i].sent_to = .Some(SessionTarget { session_id: to.clone(), ..target.clone() }) }
+    }
+    for i in 0..s.wakeups.len() { if s.wakeups[i].session_id == from { s.wakeups[i].session_id = to.clone() } }
+}
+
+priv fn AgentRuns.finish(mut s: AgentRuns, run_id: u64, outcome: Option<teams.agents.RunOutcome>, mut cx: AgentsCx) needs { RunsIo } {
+    s.live = without(s.live, run_id)
+    LiveWork.forget_run(run_id)
+    s.stopping = without(s.stopping, run_id)
+    let was_resuming = s.resuming.contains(run_id)
+    s.resuming = without(s.resuming, run_id)
+    let .Some(i) = s.at(run_id) else { return }
+    if !s.runs[i].is_running() { return }
+    let wakeup_step = s.wakeup_step(s.runs[i].session_id)
+    s.runs[i].ended_at = .Some(wall())
+    s.runs[i].process_id = .None
+    let status: teams.agents.RunStatus = if outcome is .Some(known) { known.status.clone() } else { .Failed { message: teams.base.ui_locale.tr("agent_run.cancelled"), stderr_tail: [] } }
+    match status {
+        .Completed(final_text) => {
+            let line = teams.ui_kit.own(teams.state.truncated(first_line(final_text), DONE_STEP_CHARS))
+            s.runs[i].current_step = if wakeup_step is .Some(step) { step.clone() } else if line.is_empty() { teams.base.ui_locale.tr("agent_run.done") } else { teams.base.ui_locale.tr_with("agent_run.done_line", [("line", line)]) }
+            s.runs[i].final_text = final_text.clone()
+            s.runs[i].state = .Done
+        }
+        .Failed { message, stderr_tail } => {
+            let shown = localize_agent_message(message)
+            if was_resuming && message.starts_with("cannot start") { shown = teams.base.ui_locale.tr_with("agent_run.could_not_resume", [("reason", shown)]) }
+            s.runs[i].current_step = shown.clone()
+            s.runs[i].state = .Failed { message: shown, log: stderr_tail.clone() }
+        }
+        .Stopped => {
+            s.runs[i].current_step = teams.base.ui_locale.tr("agents.run.stopped")
+            s.runs[i].state = .Stopped
+        }
+    }
+    let run = s.runs[i].clone()
+    let stopped = run.state is .Stopped
+    if s.resuming_revisions.find_index({ resuming => resuming.run_id == run_id }) is .Some(at) && s.resuming_revisions.try_remove(at) is .Some(resumed) && run.state is .Done && s.mcp.hub is .Some(hub) {
+        for held in resumed.revisions { hub.mark_revision_delivered(held.conversation_id, held.proposal_id) }
+    }
+    s.runs = recent_history(s.runs)
+    s.persist()
+    if !stopped { cx.emit(.Finished(run_id)) }
+    let was_active = s.lanes.finished(run.session_id, run_id)
+    if was_active && s.lanes.get(run.session_id) is .Some(lane) && lane.active.is_empty() && s.mcp.hub is .Some(hub) {
+        hub.revoke_session_token(run.session_id)
+        if run.launch_session_id is .Some(launched_as) { hub.revoke_session_token(launched_as) }
+    }
+    if s.open_after_stop.contains(run_id) {
+        s.open_after_stop = without(s.open_after_stop, run_id)
+        if s.lanes.has_kills_pending(run.session_id) { s.open_deferred.push(run_id) } else { s.open_and_cancel(run, mut cx) }
+    }
+    if was_resuming { s.resume_next(mut cx) }
+    if was_active { s.release(run.session_id, mut cx) }
+    if s.held_revisions.find_index({ held => held.session_id == run.session_id }) is .Some(at) && s.held_revisions.try_remove(at) is .Some(held) && !stopped {
+        s.resume_with_revisions(run.session_id, held.revisions, mut cx)
+    }
+    cx.notify()
+}
+
+priv fn AgentRuns.ensure_ticking(mut s: AgentRuns, mut cx: AgentsCx) {
+    if s.ticking || s.running_count() == 0 { return }
+    s.ticking = true
+    cx.after(TICK, .Tick)
+}
+
+// What the user does.
+
+pub fn AgentRuns.stop(mut s: AgentRuns, run_id: u64, mut cx: AgentsCx) needs { RunsIo } {
+    if s.stopping.contains(run_id) { return }
+    let .Some(run) = s.get(run_id) else { return }
+    s.cancel_wakeup(run.session_id)
+    if s.live.contains(run_id) {
+        s.live = without(s.live, run_id)
+        s.stopping.push(run_id)
+        LiveWork.stop_run(run_id)
+        if s.at(run_id) is .Some(i) { s.runs[i].current_step = teams.base.ui_locale.tr("agent_run.stopping") }
+        cx.notify()
+    } else if run.is_queued() {
+        s.lanes.remove_waiting(run.session_id, run_id)
+        if s.at(run_id) is .Some(i) { s.runs[i].pending_prompt = .None }
+        s.finish(run_id, stopped_outcome(), mut cx)
+    } else if s.resume_queue.contains(run_id) {
+        let orphan_stop: Option<teams.agents.Invocation> = .None
+        if (try s.resume_plan(run)).ok() is .Some(planned) {
+            remove_files(planned.plan.cleanup)
+            orphan_stop = s.kill_for(run, planned.plan)
+        }
+        s.resume_queue = without(s.resume_queue, run_id)
+        s.finish(run_id, stopped_outcome(), mut cx)
+        s.run_kill(run.session_id, orphan_stop, mut cx)
+    } else if s.resuming.contains(run_id) {
+        s.finish(run_id, stopped_outcome(), mut cx)
+    }
+}
+
+pub fn AgentRuns.stop_and_open_session(mut s: AgentRuns, run_id: u64, mut cx: AgentsCx) needs { RunsIo } {
+    let .Some(run) = s.get(run_id) else { return }
+    if run.is_finished() {
+        if s.lanes.has_kills_pending(run.session_id) { s.open_deferred.push(run_id) } else { s.open_and_cancel(run, mut cx) }
+        return
+    }
+    if !run.is_queued() { s.open_after_stop.push(run_id) }
+    s.stop(run_id, mut cx)
+}
+
+/// The request a run was started with, to build its context again.
+pub fn AgentRun.request(r: AgentRun) -> StartRequest { StartRequest { action_id: r.action_id.clone(), conversation_id: r.conversation_id.clone(), message_id: r.message_id.clone() } }
+
+pub fn AgentRuns.retry(mut s: AgentRuns, run_id: u64, context: Option<teams.agents.MessageContext>, mut cx: AgentsCx) -> u64 needs { RunsIo } fails { NotStarted } {
+    let .Some(run) = s.get(run_id) else { fail NotStarted { message: teams.base.ui_locale.tr("agent_run.run_gone") } }
+    let options = StartOptions { working_dir: .Some(run.working_dir.clone()) }
+    if run.sent_to is .Some(target) { options = StartOptions { session: .Some(SessionTarget { session_id: run.session_id.clone(), ..target.clone() }) } }
+    let started = s.start_with(run.request(), run.extra, options, context, mut cx)?
+    s.dismiss(run_id, mut cx)
+    started
+}
+
+pub fn AgentRuns.dismiss(mut s: AgentRuns, run_id: u64, mut cx: AgentsCx) needs { teams.mcp.HubIo } {
+    let .Some(i) = s.at(run_id) else { return }
+    if !s.runs[i].is_finished() { return }
+    s.runs[i].dismissed = true
+    s.cancel_wakeup(s.runs[i].session_id.clone())
+    s.persist()
+    cx.notify()
+}
+
+pub fn AgentRuns.toggle_expanded(mut s: AgentRuns, run_id: u64, mut cx: AgentsCx) {
+    let .Some(i) = s.at(run_id) else { return }
+    s.runs[i].expanded = !s.runs[i].expanded
+    cx.notify()
+}
+
+// Waking up later, and going on after feedback.
+
+priv fn PendingWakeup.step(w: PendingWakeup) -> str needs { teams.base.Locale, std.sys.Clock } {
+    let time = teams.base.format.clock_label(teams.base.format.Zone.at(.Local, w.due_at).time)
+    teams.base.ui_locale.tr_with("agent_run.wakes_up", [("time", time), ("reason", w.reason.clone())])
+}
+
+pub fn AgentRuns.schedule_wakeup(mut s: AgentRuns, wakeup: teams.mcp.Wakeup, mut cx: AgentsCx) needs { RunsIo } {
+    let pending = PendingWakeup { session_id: wakeup.session_id.clone(), due_at: wakeup.due_at, prompt: wakeup.prompt.clone(), reason: wakeup.reason.clone() }
+    s.wakeups = s.wakeups.filter { known => known.session_id != pending.session_id }
+    s.wakeups.push(pending.clone())
+    save_wakeups(s.store, s.wakeups)
+    if s.latest_run_of(pending.session_id) is .Some(i) { s.runs[i].push_step(wall(), pending.step()) }
+    s.arm(pending, mut cx)
+    s.persist()
+    cx.notify()
+}
+
+pub fn AgentRuns.wakeup_of(s: AgentRuns, session_id: str) -> Option<PendingWakeup> {
+    for wakeup in s.wakeups { if wakeup.session_id == session_id { return .Some(wakeup.clone()) } }
+    .None
+}
+
+priv fn AgentRuns.wakeup_step(s: AgentRuns, session_id: str) -> Option<str> needs { teams.base.Locale, std.sys.Clock } { if s.wakeup_of(session_id) is .Some(wakeup) { .Some(wakeup.step()) } else { .None } }
+
+priv fn AgentRuns.cancel_wakeup(mut s: AgentRuns, session_id: str) needs { teams.store.Native } {
+    let left = s.wakeups.filter { wakeup => wakeup.session_id != session_id }
+    if left.len() == s.wakeups.len() { return }
+    s.wakeups = left
+    save_wakeups(s.store, s.wakeups)
+}
+
+priv fn AgentRuns.arm(s: AgentRuns, wakeup: PendingWakeup, mut cx: AgentsCx) needs { std.sys.Clock } {
+    cx.after(std.time.Duration { ns: std.num.max(wakeup.due_at.ns - wall().ns, 0) }, .WakeupDue(wakeup.clone()))
+}
+
+priv fn AgentRuns.fire(mut s: AgentRuns, wakeup: PendingWakeup, mut cx: AgentsCx) needs { RunsIo } {
+    if !s.wakeups.contains(wakeup) { return }
+    s.cancel_wakeup(wakeup.session_id)
+    let step = teams.base.ui_locale.tr_with("agent_run.woke_up", [("reason", wakeup.reason.clone())])
+    s.resume_session(wakeup.session_id, teams.agents.build_wakeup_prompt(wakeup.reason, wakeup.prompt), step, [], mut cx)
+}
+
+/// Continues a session bloody-teams started now, or once its running turn ends.
+pub fn AgentRuns.resume_when_idle(mut s: AgentRuns, session_id: str, revision: HeldRevision, mut cx: AgentsCx) needs { RunsIo } {
+    if !s.app_sessions().contains(session_id) { return }
+    let .Some(i) = s.latest_run_of(session_id) else { return }
+    if s.runs[i].is_running() || s.runs[i].is_queued() {
+        if s.held_revisions.find_index({ held => held.session_id == session_id }) is .Some(at) {
+            let kept = s.held_revisions[at].revisions.filter { known => known.conversation_id != revision.conversation_id }
+            kept.push(revision.clone())
+            s.held_revisions[at].revisions = kept
+        } else {
+            s.held_revisions.push(Held { session_id: session_id.clone(), revisions: [revision.clone()] })
+        }
+        return
+    }
+    s.resume_with_revisions(session_id, [revision.clone()], mut cx)
+}
+
+priv fn AgentRuns.resume_with_revisions(mut s: AgentRuns, session_id: str, held: Vec<HeldRevision>, mut cx: AgentsCx) needs { RunsIo } {
+    let outstanding = held.filter { revision => s.mcp.revision(revision.conversation_id) is .Some(waiting) && waiting.proposal_id == revision.proposal_id }
+    if outstanding.is_empty() { return }
+    let step = outstanding[outstanding.len() - 1].step.clone()
+    s.resume_session(session_id, std.text.join(outstanding.map({ revision => revision.prompt.clone() }), "\n\n"), step, outstanding, mut cx)
+}
+
+priv fn AgentRuns.resume_session(mut s: AgentRuns, session_id: str, prompt: str, step: str, revisions: Vec<HeldRevision>, mut cx: AgentsCx) needs { RunsIo } {
+    let .Some(at) = s.latest_run_of(session_id) else { return }
+    let origin = s.runs[at].clone()
+    let run_id = s.next_id
+    s.next_id += 1
+    let run = AgentRun {
+        id: run_id
+        action_id: origin.action_id.clone()
+        action_label: origin.action_label.clone()
+        agent_id: origin.agent_id.clone()
+        agent_name: origin.agent_name.clone()
+        conversation_id: origin.conversation_id.clone()
+        message_id: origin.message_id.clone()
+        chat_title: origin.chat_title.clone()
+        sender_name: origin.sender_name.clone()
+        session_id: origin.session_id.clone()
+        working_dir: origin.working_dir.clone()
+        extra: origin.extra.clone()
+        started_at: wall()
+        pending_prompt: .Some(prompt.clone())
+        sent_to: .Some(SessionTarget { session_id: origin.session_id.clone(), working_dir: origin.working_dir.clone() })
+    }
+    run.push_step(wall(), step)
+    s.runs.push(run)
+    if !revisions.is_empty() { s.resuming_revisions.push(Resuming { run_id, revisions: revisions.clone() }) }
+    s.dispatch(run_id, mut cx)
+    s.persist()
+    s.ensure_ticking(mut cx)
+    cx.notify()
+}
+
+priv fn AgentRuns.uses_mcp(s: AgentRuns, session_id: str) -> bool {
+    s.latest_run_of(session_id) is .Some(i) && profile_of(s.settings, s.runs[i].agent_id) is .Some(agent) && !agent.mcp_config_flag.is_empty()
+}
+
+/// The place of the newest run of a session.
+priv fn AgentRuns.latest_run_of(s: AgentRuns, session_id: str) -> Option<u64> {
+    let latest: Option<u64> = .None
+    for i in 0..s.runs.len() { if s.runs[i].session_id == session_id && (latest is .None || latest is .Some(known) && s.runs[i].id > s.runs[known].id) { latest = .Some(i) } }
+    latest
+}
+
+// What comes back.
+
+/// Takes the result of a job of the runs. Anything else is for `AgentApi`.
+pub fn AgentRuns.apply(mut s: AgentRuns, done: AgentsDone, mut cx: AgentsCx) needs { RunsIo } {
+    match done {
+        .Update { run_id, update } => s.apply_update(run_id, update, mut cx),
+        .Ended { run_id, outcome } => s.finish(run_id, outcome, mut cx),
+        .Killed { session_id, run_id } => s.killed(session_id, run_id, mut cx),
+        .Delivered { run_id, session_name, prompt, error } => s.delivered(run_id, session_name, prompt, error, mut cx),
+        .CouldNotOpen(error) => cx.emit(could_not_open(error)),
+        _ => {}
+    }
+}
+
+/// Takes a timer of the runs. Anything else is for `AgentApi`.
+pub fn AgentRuns.on_timer(mut s: AgentRuns, timer: AgentsTimer, mut cx: AgentsCx) needs { RunsIo } {
+    match timer {
+        .Tick => {
+            s.ticking = s.running_count() > 0
+            if s.progress_unsaved { s.persist_progress() }
+            if s.ticking {
+                cx.notify()
+                cx.after(TICK, .Tick)
+            }
+        }
+        .McpWait { waited, then } => {
+            if s.mcp.endpoint.is_none() && waited.ns < MCP_WAIT_LIMIT_NS { return cx.after(MCP_POLL, .McpWait { waited: std.time.Duration { ns: waited.ns + MCP_POLL.ns }, then: then.clone() }) }
+            match then {
+                .Resume => s.resume_all(mut cx),
+                .Wake(wakeup) => s.fire(wakeup, mut cx),
+                .Start { request, extra, options } => {
+                    if s.mcp.endpoint.is_none() { cx.emit(.Notice { text: teams.base.ui_locale.tr("agent_run.mcp_unavailable"), review: false }) }
+                    cx.emit(.StartNow { request: request.clone(), extra: extra.clone(), options: options.clone() })
+                }
+            }
+        }
+        .ResumeReady { run_id, session_id } => s.killed(session_id, .Some(run_id), mut cx),
+        .WakeupDue(wakeup) => {
+            let wait = s.uses_mcp(wakeup.session_id)
+            cx.after(NOW, .McpWait { waited: if wait { NOW } else { std.time.Duration { ns: MCP_WAIT_LIMIT_NS } }, then: .Wake(wakeup.clone()) })
+        }
+        _ => {}
+    }
+}

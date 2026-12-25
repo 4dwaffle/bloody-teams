@@ -1,0 +1,176 @@
+/// Meetings from a link, a meeting id, a meeting chat, and "Meet now".
+namespace teams.state
+
+const DEMO_GUEST_COUNT: u64 = 4
+const DEMO_CODE_THREAD: str = "19:meeting_demo@thread.v2"
+
+fn meeting_target(meeting: teams.core.ThreadMeeting) -> teams.calling.MeetingTarget {
+    teams.calling.MeetingTarget {
+        thread_id: meeting.thread_id.clone(), message_id: meeting.message_id.clone(), tenant_id: meeting.tenant_id.clone(), organizer_id: meeting.organizer_id.clone(), meeting_data: .None,
+    }
+}
+
+/// `Direct` joins without the window for camera and microphone.
+@derive(Copy, Eq, Show) pub enum JoinMode { Prejoin, Direct }
+
+fn AppState.join_resolved_meeting(mut s: AppState, target: teams.calling.MeetingTarget, mode: JoinMode, mut cx: Cx) needs { Ui } {
+    if mode == .Direct && s.call.is_some() {
+        s.show_call(true, mut cx)
+        return
+    }
+    let title = if selection_for(s.sidebar, target.thread_id) is .Some(selection) { selection_title(s.sidebar, selection) } else { tr("calls.model.meeting") }
+    let organizer = if s.directory.me is .Some(me) { std.text.eq_ignore_ascii_case(me.user_id, target.organizer_id) } else { false }
+    let join = MeetingJoin {
+        conversation_id: .Some(target.thread_id.clone()), target: target.clone(), title, organizer,
+        demo: DemoMeeting { guests: DEMO_GUEST_COUNT, lobby: false, organizer: false },
+    }
+    if mode == .Prejoin {
+        s.stage_meeting_join(join, mut cx)
+        return
+    }
+    let options = s.join_options
+    s.connect_meeting(join, options, .None, if options.camera_on { .Saved } else { .Off }, mut cx)
+}
+
+fn AppState.not_connected(mut s: AppState, mut cx: Cx) needs { teams.base.Locale } { s.raise_notice(tr("calls.notice.not_connected"), .None, mut cx) }
+
+fn AppState.join_meeting_code(mut s: AppState, code: teams.core.MeetingCode, mode: JoinMode, mut cx: Cx) needs { Ui } {
+    if mode == .Direct && s.call.is_some() {
+        s.show_call(true, mut cx)
+        return
+    }
+    let meeting_data = code.meeting_data()
+    if s.mode.demo {
+        let target = demo_target(DEMO_CODE_THREAD, "demo-organizer")
+        target.meeting_data = .Some(meeting_data)
+        s.join_resolved_meeting(target, mode, mut cx)
+        return
+    }
+    if !s.calls_ready {
+        s.not_connected(mut cx)
+        return
+    }
+    s.ask_calls(.ResolveMeeting { meeting_data }, .ResolvedCode { mode }, mut cx)
+}
+
+fn AppState.finish_resolved_code(mut s: AppState, mode: JoinMode, answer: Answer, mut cx: Cx) needs { Ui } {
+    if answer is .MeetingTarget { target } {
+        s.join_resolved_meeting(target, mode, mut cx)
+        return
+    }
+    let reason = answer.failure() ?? ""
+    if reason == sign_in_needed() { s.raise_sign_in_notice(mut cx) }
+    else { s.raise_notice(if reason == not_ready() { reason } else { tr("calls.notice.not_found") }, .None, mut cx) }
+}
+
+/// Teams offers Join in every meeting chat; without a running call the meeting starts from its join link.
+pub fn AppState.join_chat_meeting(mut s: AppState, chat_id: str, mut cx: Cx) needs { Ui } {
+    if s.mode.demo || s.running_meeting(chat_id).is_some() {
+        s.join_meeting_call(chat_id, mut cx)
+        return
+    }
+    let .Some(engine) = s.engine else {
+        s.not_connected(mut cx)
+        return
+    }
+    cx.call(engine, .MeetingJoin { chat_id: chat_id.clone() }, .Calls { then: .ChatMeeting })
+}
+
+fn AppState.finish_chat_meeting(mut s: AppState, answer: Answer, mut cx: Cx) needs { Ui } {
+    if answer is .ChatMeeting { meeting } && meeting is .Some(found) {
+        if found.url is .Some(url) {
+            s.join_link(url, .Prejoin, mut cx)
+            return
+        }
+        if found.target is .Some(target) {
+            s.join_resolved_meeting(meeting_target(target), .Prejoin, mut cx)
+            return
+        }
+    }
+    s.raise_notice(tr("calls.notice.meeting_unavailable"), .None, mut cx)
+}
+
+pub fn AppState.join_meeting_link(mut s: AppState, text: str, mut cx: Cx) needs { Ui } { s.join_link(text, .Prejoin, mut cx) }
+
+fn AppState.join_link(mut s: AppState, text: str, mode: JoinMode, mut cx: Cx) needs { Ui } {
+    match teams.core.parse_meeting_link(text) {
+        .Some(link) => match link {
+            .Thread(meeting) => s.join_resolved_meeting(meeting_target(meeting), mode, mut cx),
+            .Code(code) => s.join_meeting_code(code, mode, mut cx),
+        },
+        .None => s.raise_notice(tr("calls.notice.meeting_unavailable"), .None, mut cx),
+    }
+}
+
+/// "Meet now" in a channel header. The meeting has no post yet: the call joins the channel
+/// without one and the calling service posts the "Meeting started" root of the thread, as
+/// for the Teams web client.
+pub fn AppState.start_channel_meeting(mut s: AppState, channel_id: str, mut cx: Cx) needs { Ui } {
+    if s.call.is_some() {
+        s.show_call(true, mut cx)
+        return
+    }
+    // A second click while the tenant lookup runs must not stage the prejoin twice.
+    if s.meet_now_pending { return }
+    if s.mode.demo {
+        s.join_resolved_meeting(demo_target(channel_id, "demo-organizer"), .Prejoin, mut cx)
+        return
+    }
+    if s.engine is .Some(engine) && s.directory.me is .Some(me) {
+        let then: CallThen = .ChannelMeeting { thread_id: channel_id.clone(), organizer_id: me.user_id.clone(), generation: (s.prejoin_count, s.call_count) }
+        s.meet_now_pending = true
+        cx.call(engine, .MyTenantId, .Calls { then })
+        return
+    }
+    s.not_connected(mut cx)
+}
+
+/// The tenant lookup of "Meet now" in a channel ended. A call or another prejoin that
+/// started meanwhile wins: the lookup is dropped instead of replacing it.
+fn AppState.finish_channel_meeting_lookup(mut s: AppState, generation: (u64, u64), target: Option<teams.calling.MeetingTarget>, mut cx: Cx) needs { Ui } {
+    s.meet_now_pending = false
+    // A call that started and ended meanwhile counts too: its end screen stays.
+    if s.call.is_some() || (s.prejoin_count, s.call_count) != generation {
+        cx.notify()
+        return
+    }
+    if target is .Some(place) { s.join_resolved_meeting(place, .Prejoin, mut cx) } else { s.raise_notice(tr("calls.notice.meet_now_failed"), .None, mut cx) }
+}
+
+pub fn AppState.start_meet_now(mut s: AppState, mut cx: Cx) needs { Ui } {
+    if s.call.is_some() && !s.can_join_another_meeting() {
+        s.show_call(true, mut cx)
+        return
+    }
+    if s.meet_now_pending { return }
+    if s.mode.demo {
+        s.join_resolved_meeting(demo_target(DEMO_CODE_THREAD, "demo-organizer"), .Prejoin, mut cx)
+        return
+    }
+    if !s.calls_ready {
+        s.not_connected(mut cx)
+        return
+    }
+    s.meet_now_pending = true
+    cx.notify()
+    s.ask_calls(.CreateMeetNow { subject: tr("calls.chrome.meet_now") }, .MeetNow, mut cx)
+}
+
+fn AppState.finish_meet_now(mut s: AppState, answer: Answer, mut cx: Cx) needs { Ui } {
+    s.meet_now_pending = false
+    if answer is .Text { text } { s.join_link(text, .Prejoin, mut cx) }
+    else if (answer.failure() ?? "") == sign_in_needed() { s.raise_sign_in_notice(mut cx) }
+    else { s.raise_notice(tr("calls.notice.meet_now_failed"), .None, mut cx) }
+    cx.notify()
+}
+
+/// Gives the text for the form when the id cannot be one.
+pub fn AppState.join_meeting_by_id(mut s: AppState, meeting_id: str, passcode: str, mut cx: Cx) -> Option<str> needs { Ui } {
+    if teams.core.find_meeting_link(meeting_id) is .Some(found) {
+        s.join_meeting_link(found.0, mut cx)
+        return .None
+    }
+    let .Some(code) = teams.core.meeting_code_from_id(meeting_id, passcode) else { return .Some(tr("calls.notice.bad_meeting_id")) }
+    s.join_meeting_code(code, .Prejoin, mut cx)
+    .None
+}

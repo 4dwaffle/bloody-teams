@@ -1,0 +1,494 @@
+/// What a user does on an adaptive card.
+/// The input widgets hold no value of their own: they show `cards.input_value(key)` and report each change.
+namespace teams.state
+
+const DIALOG_MESSAGE_HOLD: std.time.Duration = std.time.millis(2200)
+const DEMO_CARD_DELAY: std.time.Duration = std.time.millis(700)
+/// How long a search field of a card waits after the last key.
+pub const SEARCH_DEBOUNCE: std.time.Duration = std.time.millis(300)
+const INLINE_ACTION_SUFFIX: str = "inline"
+
+@derive(Eq, Show) pub enum CardTask { Action(teams.core.CardAction), Submit(teams.core.SubmitAction) }
+
+/// Who waits for the answer of an app.
+@derive(Eq, Show)
+pub enum CardWork {
+    Action { scope: CardScope, action_key: str },
+    /// A page in a dialog sent its result. `valid_domains` are those of the app that opened it.
+    UrlDialog { scope: CardScope, valid_domains: Vec<str> },
+    Refresh { scope: CardScope },
+}
+
+/// A card shown in a dialog.
+@derive(Eq)
+pub struct TaskDialogState {
+    pub title: str
+    pub card: teams.core.AdaptiveCard
+    pub scope: CardScope
+    pub width: u32
+    pub height: u32
+    /// The app and bot that opened the dialog; its actions go to them.
+    pub recipient: Option<teams.core.CardRecipient>
+}
+
+/// A page of an app in a dialog. The shell shows it in a web view, or opens `fallback_url` outside when it has none.
+@derive(Eq, Show)
+pub struct UrlDialog {
+    pub title: str
+    pub url: str
+    pub fallback_url: str
+    pub width: u32
+    pub height: u32
+    pub app_id: str
+    pub bot_id: str
+    pub scope: CardScope
+    pub web_application_resource: Option<str>
+    pub valid_domains: Vec<str>
+    /// The app and bot that opened the dialog; its submit goes to them.
+    pub recipient: Option<teams.core.CardRecipient>
+}
+
+@derive(Eq, Show) pub enum UrlDialogNext { Close, Navigate { url: str, width: u32, height: u32 } }
+
+pub fn AppState.card_source_name(s: AppState, conversation_id: str, card: teams.core.AdaptiveCard) -> Option<str> needs { teams.base.Locale } {
+    let .Some(apps) = s.bot_apps.get_cloned(conversation_id) else { return .None }
+    let .Some(id) = card.teams_app_id.clone() else { return .None }
+    for app in apps { if std.text.eq_ignore_ascii_case(app.app_id, id) { return .Some(app.name.clone()) } }
+    .Some(teams.base.ui_locale.tr("card.unknown_app"))
+}
+
+pub fn AppState.run_card_action(mut s: AppState, scope: CardScope, action_key: str, action: teams.core.CardAction, inputs: Vec<teams.core.CardInput>, mut cx: Cx) needs { Ui } {
+    if s.cards.is_busy(action_key) { return }
+    let .Some(task) = s.card_task(scope, action, inputs, mut cx) else { return }
+    s.cards.set_phase(action_key, .Busy)
+    s.cards.clear_note(scope.card_key())
+    s.announce_cards(scope, mut cx)
+    // An action in a card dialog goes to the app that opened the dialog.
+    let recipient: Option<teams.core.CardRecipient> = .None
+    if scope.surface is .Dialog && s.task_dialog is .Some(dialog) { recipient = dialog.recipient.clone() }
+    s.ask_app(.Action { scope: scope.clone(), action_key: action_key.clone() }, task, recipient, mut cx)
+}
+
+fn CardWork.scope(w: CardWork) -> CardScope { match w { .Action { scope, .. } => scope.clone(), .UrlDialog { scope, .. } => scope.clone(), .Refresh { scope } => scope.clone() } }
+
+/// Without a `recipient` the card's app is read once, and the same app gets the request
+/// and decides which urls its answer may open.
+fn AppState.ask_app(mut s: AppState, work: CardWork, task: CardTask, recipient: Option<teams.core.CardRecipient>, mut cx: Cx) needs { Ui } {
+    if s.mode.demo {
+        cx.after(DEMO_CARD_DELAY, .DemoCard { work: work.clone(), task: .Some(task.clone()) })
+        return
+    }
+    if s.mode.read_only {
+        s.finish_card_work(work, .Failed { reason: teams.base.ui_locale.tr("state.card.read_only") }, mut cx)
+        return
+    }
+    let .Some(engine) = s.engine else {
+        s.finish_card_work(work, .Failed { reason: teams.base.ui_locale.tr("state.card.not_connected") }, mut cx)
+        return
+    }
+    let scope = work.scope()
+    let call: EngineCall = .CardTask { conversation_id: scope.conversation_id.clone(), message_id: scope.message_id.clone(), card_index: scope.card_index, recipient: recipient.clone(), task: task.clone() }
+    cx.call(engine, call, .Card { work: work.clone() })
+}
+
+fn card_failure(answer: Answer) -> str needs { teams.base.Locale } {
+    if answer is .Cancelled { return teams.base.ui_locale.tr("state.card.cancelled") }
+    let reason = answer.failure() ?? ""
+    short_reason(reason).clone()
+}
+
+fn AppState.finish_card_work(mut s: AppState, work: CardWork, answer: Answer, mut cx: Cx) needs { Ui } {
+    let outcome: teams.core.CardActionOutcome = .Failed(card_failure(answer))
+    let app: Option<teams.core.CardRecipient> = .None
+    if answer is .Card { outcome: found, recipient } {
+        outcome = found.clone()
+        app = recipient.clone()
+    }
+    match work {
+        .Action { scope, action_key } => s.finish_card_action(scope, action_key, outcome, app, mut cx),
+        .Refresh { scope } => s.finish_card_refresh(scope, outcome, mut cx),
+        .UrlDialog { scope, valid_domains } => {
+            let next = s.finish_url_dialog_submit(scope, outcome, app, mut cx)
+            if next is .Navigate { url, .. } && !teams.chatsvc.task_url_allowed(valid_domains, url) {
+                teams.base.diagnostics.record("task dialog: refused a url outside the app's domains")
+                next = .Close
+            }
+            cx.ask(.UrlDialogNext { next })
+        }
+    }
+}
+
+fn AppState.finish_card_action(mut s: AppState, scope: CardScope, action_key: str, outcome: teams.core.CardActionOutcome, app: Option<teams.core.CardRecipient>, mut cx: Cx) needs { Ui } {
+    let in_dialog = scope.surface is .Dialog
+    match outcome {
+        .Sent => {
+            s.mark_card_done(scope, action_key, mut cx)
+            if in_dialog { s.close_task_dialog(mut cx) }
+        }
+        .ReplaceCard(json) => {
+            if s.replace_card(scope, json, mut cx) { s.mark_card_done(scope, action_key, mut cx) }
+            else { s.fail_card_action(scope, action_key, teams.base.ui_locale.tr("state.card.unreadable"), mut cx) }
+        }
+        .Message(text) => {
+            s.mark_card_done(scope, action_key, mut cx)
+            s.note_card(scope, text, mut cx)
+            if in_dialog { cx.after(DIALOG_MESSAGE_HOLD, .CloseTaskDialog) }
+        }
+        .Dialog(dialog) => {
+            s.mark_card_done(scope, action_key, mut cx)
+            s.open_task_dialog(scope, dialog, app, mut cx)
+        }
+        .Failed(reason) => s.fail_card_action(scope, action_key, reason, mut cx),
+    }
+}
+
+/// The page in a dialog sent `result`. What the dialog does next comes back as `ShellRequest.UrlDialogNext`.
+pub fn AppState.submit_url_dialog(mut s: AppState, dialog: UrlDialog, result: std.json.Value, mut cx: Cx) needs { Ui } {
+    let work: CardWork = .UrlDialog { scope: dialog.scope.clone(), valid_domains: dialog.valid_domains.clone() }
+    s.ask_app(work, .Submit(teams.core.SubmitAction { data: result.clone() }), dialog.recipient, mut cx)
+}
+
+fn AppState.finish_url_dialog_submit(mut s: AppState, scope: CardScope, outcome: teams.core.CardActionOutcome, app: Option<teams.core.CardRecipient>, mut cx: Cx) -> UrlDialogNext needs { Ui } {
+    match outcome {
+        .Sent => {}
+        .ReplaceCard(json) => { let _ = s.replace_card(scope, json, mut cx) }
+        .Message(text) => s.note_card(scope, text, mut cx),
+        .Failed(reason) => s.note_card(scope, short_reason(reason).clone(), mut cx),
+        .Dialog(dialog) => {
+            if dialog.kind is .Url { url, .. } {
+                let allowed = if app is .Some(known) { known.app.allows_task_url(url) } else { false }
+                if !allowed {
+                    teams.base.diagnostics.record("task dialog: refused an unknown app or URL outside its domains")
+                    return .Close
+                }
+                return .Navigate { url: url.clone(), width: dialog.width, height: dialog.height }
+            }
+            s.open_task_dialog(scope, dialog, app, mut cx)
+        }
+    }
+    .Close
+}
+
+fn AppState.note_card(mut s: AppState, scope: CardScope, text: str, mut cx: Cx) {
+    s.cards.set_note(scope.card_key(), text)
+    s.announce_cards(scope, mut cx)
+}
+
+fn AppState.fail_card_action(mut s: AppState, scope: CardScope, action_key: str, reason: str, mut cx: Cx) {
+    s.cards.set_phase(action_key, .Failed { reason: short_reason(reason).clone() })
+    s.announce_cards(scope, mut cx)
+}
+
+fn AppState.mark_card_done(mut s: AppState, scope: CardScope, action_key: str, mut cx: Cx) {
+    s.cards.set_phase(action_key, .Done)
+    s.announce_cards(scope, mut cx)
+    cx.after(DONE_HOLD, .CardDone { scope: scope.clone(), action_key: action_key.clone() })
+}
+
+pub fn AppState.announce_cards(s: AppState, scope: CardScope, mut cx: Cx) {
+    cx.emit(.Cards { conversation_id: scope.conversation_id.clone() })
+    cx.notify()
+}
+
+/// Shows the card in `json` in place of the one at `scope`. False when it cannot be read or its message is gone.
+pub fn AppState.replace_card(mut s: AppState, scope: CardScope, json: str, mut cx: Cx) -> bool needs { Ui } {
+    let .Some(card) = teams.core.AdaptiveCard.parse(json) else { return false }
+    s.cards.clear_card(scope.card_key())
+    if scope.surface is .Dialog {
+        if s.task_dialog.clone() is .Some(dialog) {
+            s.request_card_images([card.clone()], mut cx)
+            card.teams_app_id = dialog.card.teams_app_id.clone()
+            s.task_dialog = .Some(TaskDialogState { card, ..dialog.clone() })
+        }
+        s.announce_cards(scope, mut cx)
+        return true
+    }
+    let records = s.store.messages_by_id(scope.conversation_id, [scope.message_id.clone()]) ?? return false
+    let .Some(record) = records.get_cloned(scope.message_id) else { return false }
+    let cards = teams.core.adaptive_cards(record)
+    if scope.card_index < cards.len() {
+        card.teams_app_id = cards[scope.card_index].teams_app_id.clone()
+        cards[scope.card_index] = card
+    } else {
+        cards.push(card)
+    }
+    s.cards.set_override(scope.conversation_id, scope.message_id, CardOverride { basis: record.attachments_json.clone(), cards })
+    s.announce_cards(scope, mut cx)
+    true
+}
+
+fn AppState.open_task_dialog(mut s: AppState, scope: CardScope, dialog: teams.core.TaskDialog, recipient: Option<teams.core.CardRecipient>, mut cx: Cx) needs { Ui } {
+    let app_name = if recipient is .Some(known) { known.app.name.clone() } else { "" }
+    let title = (dialog.title ?? app_name).clone()
+    match dialog.kind {
+        .Card(json) => {
+            let .Some(card) = teams.core.AdaptiveCard.parse(json) else { return }
+            card.teams_app_id = if recipient is .Some(known) { .Some(known.app.app_id.clone()) } else { .None }
+            s.cards.clear_card(CardScope.dialog_key())
+            s.request_card_images([card.clone()], mut cx)
+            let inside_scope = scope.clone()
+            inside_scope.surface = .Dialog
+            s.task_dialog = .Some(TaskDialogState { title, card, scope: inside_scope, width: dialog.width, height: dialog.height, recipient: recipient.clone() })
+            cx.emit(.TaskDialog)
+            cx.notify()
+        }
+        .Url { url, fallback_url } => {
+            let .Some(known) = recipient else {
+                teams.base.diagnostics.record("task dialog: refused an unknown app")
+                return
+            }
+            if !known.app.allows_task_url(url) {
+                teams.base.diagnostics.record("task dialog: refused a url outside the app's domains")
+                return
+            }
+            cx.ask(.OpenUrlDialog { dialog: UrlDialog {
+                title,
+                url: url.clone(),
+                fallback_url: allowed_fallback(known.app, url, fallback_url),
+                width: dialog.width,
+                height: dialog.height,
+                app_id: known.app.app_id.clone(),
+                bot_id: known.bot_id.clone(),
+                scope: scope.clone(),
+                web_application_resource: known.app.own_sso_resource(url),
+                valid_domains: known.app.valid_domains.clone(),
+                recipient: .Some(known.clone()),
+            } })
+            if scope.surface is .Dialog { s.close_task_dialog(mut cx) }
+        }
+    }
+}
+
+/// The fallback is what opens outside a web view, so it meets the same domains as the url.
+fn allowed_fallback(app: teams.chatsvc.ChatApp, url: str, fallback_url: str) -> str { if app.allows_task_url(fallback_url) { fallback_url.clone() } else { url.clone() } }
+
+pub fn AppState.close_task_dialog(mut s: AppState, mut cx: Cx) {
+    if s.task_dialog.is_none() { return }
+    s.task_dialog = .None
+    s.cards.clear_card(CardScope.dialog_key())
+    cx.emit(.TaskDialog)
+    cx.notify()
+}
+
+/// An element to show or hide: its id, whether the card shows it at first, and what the action wants.
+@derive(Eq, Show) pub struct ToggledElement { pub element_id: str, pub initial: bool, pub forced: Option<bool> }
+
+pub fn AppState.toggle_card_elements(mut s: AppState, scope: CardScope, root_key: str, elements: Vec<ToggledElement>, mut cx: Cx) {
+    for element in elements { s.cards.toggle_visibility("$root_key/${element.element_id}", element.initial, element.forced) }
+    s.announce_cards(scope, mut cx)
+}
+
+pub fn AppState.toggle_show_card(mut s: AppState, scope: CardScope, actions_key: str, index: u64, mut cx: Cx) {
+    s.cards.toggle_open_card(actions_key, index)
+    s.announce_cards(scope, mut cx)
+}
+
+pub fn AppState.set_card_slot(mut s: AppState, scope: CardScope, slot_key: str, value: u64, mut cx: Cx) {
+    s.cards.set_slot(slot_key, value)
+    s.announce_cards(scope, mut cx)
+}
+
+pub fn AppState.bot_identity(s: AppState, conversation_id: str, application_id: str) -> Option<BotIdentity> {
+    let .Some(apps) = s.bot_apps.get_cloned(conversation_id) else { return .None }
+    if s.user_apps is .Some(mine) { for app in mine { apps.push(app.clone()) } }
+    for app in apps {
+        if !app.has_bot(application_id) && app.app_id != application_id { continue }
+        // An AMS icon needs the account; without one the stored bot avatar, fetched with it, shows.
+        let icon_url = app.small_image_url.clone()
+        if icon_url is .Some(url) && teams.chatsvc.is_ams_object_url(url) { icon_url = .None }
+        return .Some(BotIdentity { name: app.name.clone(), icon_url })
+    }
+    .None
+}
+
+/// A call for a chat whose apps are in means the bot is not among them.
+pub fn AppState.request_chat_apps(mut s: AppState, conversation_id: str, mut cx: Cx) {
+    let .Some(engine) = s.engine else { return }
+    if s.bot_apps.contains(conversation_id) {
+        if s.user_apps.is_some() { return }
+        s.user_apps = .Some([])
+        cx.call(engine, .UserApps, .UserApps)
+        return
+    }
+    if s.bot_apps_pending.insert(conversation_id) { cx.call(engine, .ChatApps { conversation_id: conversation_id.clone() }, .ChatApps { conversation_id: conversation_id.clone() }) }
+}
+
+fn AppState.finish_chat_apps(mut s: AppState, conversation_id: str, answer: Answer, mut cx: Cx) {
+    let _ = s.bot_apps_pending.remove(conversation_id)
+    s.bot_apps.insert(conversation_id.clone(), if answer is .Apps { apps } { apps.clone() } else { [] })
+    s.apply_bot_titles()
+    cx.emit(.Sidebar)
+    cx.emit(.Directory)
+    cx.notify()
+}
+
+/// Gives every input of a card its first value.
+pub fn AppState.ensure_card_inputs(mut s: AppState, scope: CardScope, card: teams.core.AdaptiveCard) {
+    for input in card.all_inputs() {
+        let key = scope.input_key(input.id)
+        if !s.cards.has_input(key) { s.cards.seed_input(key, input.initial_value()) }
+    }
+}
+
+pub fn uses_select(choice: teams.core.ChoiceInput) -> bool { choice.query.is_some() || (!choice.multi && !(choice.style is .Expanded)) }
+
+/// The rows of a list field: what its last search found, else its own choices. A searched list also names the value
+/// it has, even when no choice does.
+pub fn CardState.choice_list(c: CardState, choice: teams.core.ChoiceInput, key: str) -> Vec<teams.core.InputChoice> {
+    if c.found_choices.get_cloned(key) is .Some(found) { return found.clone() }
+    let choices = choice.choices.clone()
+    if choice.query.is_some() && !choice.value.is_empty() && !choices.any({ known => known.value == choice.value }) { choices.push(teams.core.InputChoice { title: choice.value.clone(), value: choice.value.clone() }) }
+    choices
+}
+
+pub fn inline_action_key(input_key: str) -> str { "$input_key-$INLINE_ACTION_SUFFIX" }
+
+/// Whether a number field takes this text (`^-?\d*\.?\d*$$`).
+pub fn is_number_text(text: str) -> bool {
+    let dot = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '-' && i == 0 { continue }
+        if b == '.' && !dot { dot = true } else if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+pub fn AppState.validate_card_input(mut s: AppState, scope: CardScope, key: str, input: teams.core.CardInput, mut cx: Cx) needs { teams.base.Locale } {
+    if input.validate(s.cards.input_value(key)) is .Some(message) { s.cards.set_input_error(key, message) } else { s.cards.clear_input_errors([key.clone()]) }
+    s.announce_cards(scope, mut cx)
+}
+
+pub fn AppState.run_inline_action(mut s: AppState, scope: CardScope, action_key: str, action: teams.core.CardAction, inputs: Vec<teams.core.CardInput>, mut cx: Cx) needs { Ui } {
+    if action.kind is .OpenUrl(url) { open_url(url, mut cx) } else { s.run_card_action(scope, action_key, action, inputs, mut cx) }
+}
+
+/// Searches the list behind an input. The screen calls it `SEARCH_DEBOUNCE` after the last key; an empty query is no search.
+pub fn AppState.card_choice_search(mut s: AppState, scope: CardScope, key: str, query: teams.core.ChoiceQuery, query_text: str, mut cx: Cx) needs { teams.base.Locale } {
+    if query_text.is_empty() { return }
+    if s.mode.demo {
+        let found: Vec<teams.core.InputChoice> = [teams.core.InputChoice { title: one.title.clone(), value: one.value.clone() } for one in teams.demo.search(query.dataset, query_text)]
+        s.show_choice_results(scope, key, .Choices { choices: found }, mut cx)
+        return
+    }
+    let .Some(engine) = s.engine else {
+        s.show_choice_results(scope, key, .Cancelled, mut cx)
+        return
+    }
+    if s.mode.read_only {
+        s.show_choice_results(scope, key, .Cancelled, mut cx)
+        return
+    }
+    let call: EngineCall = .CardSearch { conversation_id: scope.conversation_id.clone(), message_id: scope.message_id.clone(), card_index: scope.card_index, query: query.clone(), query_text: query_text.clone() }
+    cx.call(engine, call, .CardChoices { scope: scope.clone(), key: key.clone() })
+}
+
+fn AppState.show_choice_results(mut s: AppState, scope: CardScope, key: str, answer: Answer, mut cx: Cx) needs { teams.base.Locale } {
+    let failed = teams.base.ui_locale.tr("state.card.search_failed")
+    if answer is .Choices { choices } {
+        if s.cards.input_error(key) == .Some(failed) {
+            s.cards.clear_input_errors([key.clone()])
+            s.announce_cards(scope, mut cx)
+        }
+        s.cards.found_choices.insert(key.clone(), choices.clone())
+        s.changed(mut cx)
+    } else {
+        s.cards.set_input_error(key, failed)
+        s.announce_cards(scope, mut cx)
+    }
+}
+
+/// A key typed in an input. `max_length` counts characters.
+pub fn AppState.edit_card_input(mut s: AppState, scope: CardScope, key: str, value: str, max_length: Option<u64>, mut cx: Cx) {
+    let kept = if max_length is .Some(limit) { first_chars(value, limit).clone() } else { value.clone() }
+    if s.cards.set_input_value(key, kept) { s.announce_cards(scope, mut cx) }
+}
+
+pub fn AppState.pick_card_input(mut s: AppState, scope: CardScope, key: str, value: str, mut cx: Cx) {
+    let _ = s.cards.set_input_value(key, value)
+    s.announce_cards(scope, mut cx)
+}
+
+/// The action with the values of the inputs. `None` when one of them is not valid; the inputs then say so.
+pub fn AppState.card_task(mut s: AppState, scope: CardScope, action: teams.core.CardAction, inputs: Vec<teams.core.CardInput>, mut cx: Cx) -> Option<CardTask> needs { teams.base.Locale } {
+    let values = teams.core.object_of([])
+    if action.kind is .Submit(_) | .Execute(_) && action.collects_inputs {
+        s.cards.clear_input_errors([scope.input_key(input.id) for input in inputs])
+        let typed: Vec<str> = [s.cards.input_value(scope.input_key(input.id)) for input in inputs]
+        let ids: Vec<str> = [input.id.clone() for input in inputs]
+        let collected = try teams.core.collect_input_values(inputs, { input => typed_value(ids, typed, input.id) })
+        match collected {
+            .Ok(found) => { values = found.clone() }
+            .Err(problems) => {
+                for problem in problems.errors { s.cards.set_input_error(scope.input_key(problem.id), problem.message) }
+                s.announce_cards(scope, mut cx)
+                return .None
+            }
+        }
+    }
+    let ready = action.with_inputs(values)
+    if scope.surface is .Dialog && ready.kind is .Submit(submit) { return .Some(.Submit(submit.clone())) }
+    .Some(.Action(ready))
+}
+
+fn typed_value(ids: Vec<str>, typed: Vec<str>, id: str) -> str {
+    for i in 0..ids.len() { if ids[i] == id { return typed[i].clone() } }
+    ""
+}
+
+pub fn AppState.request_card_refreshes(mut s: AppState, conversation_id: str, message_id: str, cards: Vec<teams.core.AdaptiveCard>, mut cx: Cx) needs { Ui } {
+    if s.mode.read_only { return }
+    for index in 0..cards.len() {
+        let .Some(refresh) = cards[index].refresh.clone() else { continue }
+        let member_count: Option<u64> = .None
+        if s.chat_record(conversation_id) is .Some(chat) { member_count = .Some(chat.members.len()) }
+        let me: Option<str> = .None
+        if s.directory.me is .Some(person) { me = .Some(person.user_id.clone()) }
+        if refresh.runs_automatically(member_count, me) { s.start_card_refresh(CardScope.message(conversation_id, message_id, index), refresh.action, .Automatic, mut cx) }
+        return
+    }
+}
+
+pub fn AppState.refresh_card_manually(mut s: AppState, scope: CardScope, action: teams.core.ExecuteAction, mut cx: Cx) needs { Ui } { s.start_card_refresh(scope, action, .Manual, mut cx) }
+
+fn AppState.start_card_refresh(mut s: AppState, scope: CardScope, action: teams.core.ExecuteAction, trigger: teams.core.ExecuteTrigger, mut cx: Cx) needs { Ui } {
+    if !s.cards.begin_refresh(scope.conversation_id, scope.message_id, trigger is .Manual) { return }
+    let work: CardWork = .Refresh { scope: scope.clone() }
+    if s.mode.demo {
+        cx.after(DEMO_CARD_DELAY, .DemoCard { work, task: .None })
+        return
+    }
+    let .Some(engine) = s.engine else {
+        s.cards.cancel_refresh(scope.conversation_id, scope.message_id)
+        return
+    }
+    cx.call(engine, .CardRefresh { conversation_id: scope.conversation_id.clone(), message_id: scope.message_id.clone(), card_index: scope.card_index, action: action.clone(), trigger }, .Card { work })
+}
+
+fn AppState.finish_card_refresh(mut s: AppState, scope: CardScope, outcome: teams.core.CardActionOutcome, mut cx: Cx) needs { Ui } {
+    let was_full = s.cards.finish_refresh()
+    let replaced = false
+    if outcome is .ReplaceCard(json) { replaced = s.replace_card(scope, json, mut cx) }
+    if outcome is .Failed(reason) { teams.base.diagnostics.record("card refresh failed: $reason") }
+    if was_full && !replaced { s.announce_cards(scope, mut cx) }
+}
+
+/// What the demo's bot answers.
+fn AppState.answer_demo_card(mut s: AppState, work: CardWork, task: Option<CardTask>, mut cx: Cx) needs { Ui } {
+    let outcome: teams.core.CardActionOutcome = .Sent
+    let asked = task ?? CardTask.Submit(teams.core.SubmitAction { data: teams.core.object_of([]) })
+    if work is .Refresh { .. } { outcome = .ReplaceCard(teams.demo.refreshed_card(teams.base.format.clock_label(teams.base.format.Zone.Local.at(now_utc()).time))) }
+    else if asked is .Action(action) {
+        if action.invoke_payload() is .Some(payload) {
+            let kind = teams.core.dig(payload.value, "data/type").as_str() ?? ""
+            let verb = teams.core.dig(payload.value, "action").as_str() ?? ""
+            if kind == "task/fetch" { outcome = .Dialog(teams.core.TaskDialog { title: .None, width: 520, height: 300, kind: .Card(SETTINGS_CARD) }) }
+            else if verb == "unwatch" { outcome = .Failed("The app answered 500: demo failure") }
+        } else {
+            outcome = .Failed("Not supported")
+        }
+    } else {
+        outcome = .Message("Settings saved")
+    }
+    s.finish_card_work(work, .Card { outcome, recipient: .Some(teams.core.CardRecipient { app: demo_bot_app(), bot_id: BOT_ID }) }, mut cx)
+}

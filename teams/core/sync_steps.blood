@@ -1,0 +1,237 @@
+/// How far a read of the sidebar is, for its tasks that wait for each other, when the window hears of it, and how many requests it
+/// has on their way.
+///
+/// The first read of an account shows what it has step by step. For the first picture to stay as it is, it waits for what decides about
+/// places: the sections with the pinned chats, which chats are hidden and the own notes. Teams come once with their order, their hidden
+/// channels and their unread marks.
+namespace teams.core
+
+/// The chat service gets no more requests than this at once from the reads of the sidebar, as many as `teams.session` sends of one batch.
+const REQUESTS_AT_ONCE: u64 = 6
+/// How long the first rows wait for the sections and for pinned chats that are on a later page.
+const FIRST_ROWS_WAIT: std.time.Duration = std.time.seconds(1)
+/// Held while rows of listed chats are stored, so a row with names is never replaced by one without.
+const CHAT_ROWS_LOCK: str = "chat rows"
+
+/// What a task of a read can wait for.
+@derive(Copy, Eq) enum Step {
+    /// The account is known, so the sign-in works.
+    Me
+    /// `chat_states` is new, or could not be read.
+    States
+    /// `SyncState.read_marks` has what the channels need.
+    Marks
+    /// The sections, the pins and the settings of the list are stored, or could not be read.
+    Sections
+    /// A page of chats is stored.
+    Rows
+}
+
+/// What the channels need besides their names.
+struct ChannelMarks { states: Option<Vec<teams.chatsvc.ConversationState>> = .None, mentions: Result<Vec<teams.chatsvc.MentionActivity>, Error> = .Ok([]), horizon_ms: i64 = 0 }
+
+struct SidebarRead {
+    /// The first one of this account: rows are stored before their names are known.
+    first: bool = false
+    /// Whether the sections are read beside it.
+    with_sections: bool = false
+    done: Vec<Step> = []
+    /// How many pages of chats are stored, and whether no more will come.
+    pages: u64 = 0
+    all_listed: bool = false
+    /// The window may show the list. Until then a change waits in `changed`.
+    shown: bool = false
+    changed: bool = false
+    /// Rows that belong together are being stored.
+    held: u64 = 0
+}
+
+/// The requests of the sidebar on their way to the chat service.
+@derive(Copy) struct RequestSlots {
+    taken: u64 = 0
+    /// Reads that go through the pages now. Each keeps a place free, so a page never waits for a lookup.
+    listing: u64 = 0
+    /// Requests that go before the lookups of members.
+    waiting: u64 = 0
+}
+
+fn RequestSlots.has_room(slots: RequestSlots, lookup: bool) -> bool { slots.taken + std.num.min(slots.listing, 1) < REQUESTS_AT_ONCE && !(lookup && slots.waiting > 0) }
+
+fn SyncEngine.begin_read(e: SyncEngine, first: bool, with_sections: bool) -> u64 needs { EngineState } {
+    let read: u64 = 0
+    EngineState.with(e.id) { mut s =>
+        read = s.next_read
+        s.next_read += 1
+        s.reads.insert(read, SidebarRead { first, with_sections, shown: !first })
+    }
+    read
+}
+
+/// Ends the waits for this read.
+fn SyncEngine.end_read(e: SyncEngine, read: u64) needs { EngineState } {
+    EngineState.with(e.id) { mut s =>
+        let _ = s.reads.remove(read)
+        let _ = s.read_marks.remove(read)
+    }
+}
+
+fn SyncEngine.change_read(e: SyncEngine, read: u64, change: |mut SidebarRead| -> ()) needs { EngineState } {
+    EngineState.with(e.id) { mut s =>
+        if s.reads.get_cloned(read) is .Some(found) {
+            let now = found.clone()
+            change(mut now)
+            s.reads.insert(read, now)
+        }
+    }
+}
+
+/// How far the read is; `None` when it ended or the engine closed.
+fn SyncEngine.look_at_read(e: SyncEngine, read: u64) -> Option<SidebarRead> needs { EngineState } {
+    let found: Option<SidebarRead> = .None
+    EngineState.look(e.id) { s => found = s.reads.get_cloned(read) }
+    found
+}
+
+fn SyncEngine.step_done(e: SyncEngine, read: u64, step: Step) needs { EngineState } { e.change_read(read) { mut r => r.done.push(step) } }
+
+/// Waits until `step` is done. False when it will not be any more: the read ended, or the task is cancelled.
+fn SyncEngine.wait_step(e: SyncEngine, read: u64, step: Step) -> bool needs { EngineState } {
+    loop {
+        let seen = EngineState.generation()
+        let gone = true
+        let done = false
+        EngineState.look(e.id) { s =>
+            if s.reads.get_cloned(read) is .Some(found) {
+                gone = false
+                done = found.done.contains(step)
+            }
+        }
+        if done { return true }
+        if gone || std.tasks.scope_cancelled() { return false }
+        EngineState.wait(seen, std.time.seconds(1))
+    }
+}
+
+/// Waits for a place for a request to the chat service; `free_slot` gives it back. The lookups of members come last.
+fn SyncEngine.take_slot(e: SyncEngine, lookup: bool) needs { EngineState } {
+    if !lookup { EngineState.with(e.id) { mut s => s.slots.waiting += 1 } }
+    loop {
+        let seen = EngineState.generation()
+        let free = false
+        EngineState.look(e.id) { s => free = s.slots.has_room(lookup) }
+        // Nobody waits for the answer of a cancelled task, and its request ends at once.
+        let last = std.tasks.scope_cancelled() || !EngineState.is_open(e.id)
+        if free || last {
+            let mine = false
+            EngineState.with(e.id) { mut s =>
+                if last || s.slots.has_room(lookup) {
+                    s.slots.taken += 1
+                    if !lookup && s.slots.waiting > 0 { s.slots.waiting -= 1 }
+                    mine = true
+                }
+            }
+            if mine { return () }
+            continue
+        }
+        EngineState.wait(seen, std.time.seconds(1))
+    }
+}
+
+fn SyncEngine.free_slot(e: SyncEngine) needs { EngineState } { EngineState.with(e.id) { mut s => if s.slots.taken > 0 { s.slots.taken -= 1 } } }
+
+/// Pages are read from here until `end_listing`.
+fn SyncEngine.begin_listing(e: SyncEngine) needs { EngineState } { EngineState.with(e.id) { mut s => s.slots.listing += 1 } }
+
+fn SyncEngine.end_listing(e: SyncEngine) needs { EngineState } { EngineState.with(e.id) { mut s => if s.slots.listing > 0 { s.slots.listing -= 1 } } }
+
+/// Tells the window that the list changed, once this read may.
+fn SyncEngine.emit_rows(e: SyncEngine, read: u64) needs { EngineState } {
+    EngineState.with(e.id) { mut s =>
+        if s.reads.get_cloned(read) is .Some(found) {
+            if found.shown && found.held == 0 { s.publish(.SidebarChanged) } else {
+                let now = found.clone()
+                now.changed = true
+                s.reads.insert(read, now)
+            }
+        }
+    }
+}
+
+/// Holds `emit_rows` back while several tables of one part of the list are written; `release_rows` lets it go on.
+fn SyncEngine.hold_rows(e: SyncEngine, read: u64) needs { EngineState } { e.change_read(read) { mut r => r.held += 1 } }
+
+fn SyncEngine.release_rows(e: SyncEngine, read: u64) needs { EngineState } {
+    let changed = false
+    e.change_read(read) { mut r =>
+        r.held -= 1
+        changed = r.changed && r.held == 0 && r.shown
+        if changed { r.changed = false }
+    }
+    if changed { e.emit(.SidebarChanged) }
+}
+
+/// Lets the window show the list as soon as a page of chats is stored and nothing is missing that would push its rows down.
+/// Waits no longer than `FIRST_ROWS_WAIT` for that. For a later read there is nothing to do: the list is on screen.
+fn SyncEngine.show_first_rows(e: SyncEngine, read: u64) needs { EngineState, teams.store.Native, std.sys.Clock } {
+    let is_first = if e.look_at_read(read) is .Some(now) { now.first } else { false }
+    if !is_first || !e.wait_step(read, .Rows) { return () }
+    let deadline = std.sys.Clock.now() + FIRST_ROWS_WAIT.ns.to_u64()
+    // The pages stored when the pinned chats were last looked for.
+    let looked: u64 = 0
+    let pinned_missing = true
+    loop {
+        let seen = EngineState.generation()
+        let .Some(now) = e.look_at_read(read) else { return () }
+        let placed = now.done.contains(.States) && (!now.with_sections || now.done.contains(.Sections))
+        if placed && looked != now.pages {
+            looked = now.pages
+            pinned_missing = !(e.missing_folder_chats() ?? []).is_empty()
+        }
+        let time = std.sys.Clock.now()
+        if placed && (!pinned_missing || now.all_listed) || time >= deadline || std.tasks.scope_cancelled() { break }
+        EngineState.wait(seen, std.time.Duration { ns: (deadline - time).to_i64() })
+    }
+    e.change_read(read) { mut r => r.shown = true }
+    e.emit_rows(read)
+    e.step("the first rows are on their way to the window")
+}
+
+/// The first read of an account, from `begin_first_sync` until `first_sync` ends.
+@derive(Copy, Eq) pub struct FirstSync { read: u64 }
+
+/// Begins the first read of the list. `None` when the account has been read completely before: then the list is on screen already.
+pub fn SyncEngine.begin_first_sync(e: SyncEngine) -> Option<FirstSync> needs { EngineState, teams.store.Native } {
+    if !e.is_never_read() { return .None }
+    .Some(FirstSync { read: e.begin_read(true, e.folders) })
+}
+
+/// Waits until the first rows can be shown. False when the read ended without any.
+pub fn SyncEngine.first_rows(e: SyncEngine, first: FirstSync) -> bool needs { EngineState } {
+    loop {
+        let seen = EngineState.generation()
+        let .Some(now) = e.look_at_read(first.read) else { return false }
+        if now.shown && now.pages > 0 { return true }
+        if std.tasks.scope_cancelled() { return false }
+        EngineState.wait(seen, std.time.seconds(1))
+    }
+}
+
+/// Waits until every page of chats is stored and on its way to the window; the members and names of some still come. False when the read ended before.
+pub fn SyncEngine.all_listed(e: SyncEngine, first: FirstSync) -> bool needs { EngineState } {
+    loop {
+        let seen = EngineState.generation()
+        let .Some(now) = e.look_at_read(first.read) else { return false }
+        if now.shown && now.all_listed { return true }
+        if std.tasks.scope_cancelled() { return false }
+        EngineState.wait(seen, std.time.seconds(1))
+    }
+}
+
+/// The first read still runs: the list is not complete.
+pub fn SyncEngine.is_first_sync(e: SyncEngine) -> bool needs { EngineState } {
+    let running = false
+    EngineState.look(e.id) { s =>
+        for entry in s.reads.entries_cloned() { if entry.1.first { running = true } }
+    }
+    running
+}

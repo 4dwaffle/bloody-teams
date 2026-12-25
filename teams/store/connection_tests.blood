@@ -1,0 +1,285 @@
+/// The connections behind a store, their locks and the end of a store.
+namespace teams.store
+
+test "a read does not wait for a held write lock" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let directory = std.r#test.TempDir.with_prefix("teams-store")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let store = Store.open(std.path.join(directory.path(), "cache.sqlite3"))?
+        defer store.close()
+        store.set_meta("key", "before")?
+        {
+            let writer = store.lock("test")?
+            defer Conn.unlock(move writer)
+            writer.execute_batch("BEGIN IMMEDIATE; UPDATE meta SET value = 'during' WHERE key = 'key';")?
+            assert store.meta("key")? == Option.Some("before")
+            writer.execute_batch("COMMIT;")?
+        }
+        assert store.meta("key")? == Option.Some("during")
+    }
+}
+
+test "writer and reader connections apply tuning pragmas" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let directory = std.r#test.TempDir.with_prefix("teams-store")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let store = Store.open(std.path.join(directory.path(), "cache.sqlite3"))?
+        defer store.close()
+        {
+            let writer = store.lock("test")?
+            defer Conn.unlock(move writer)
+            assert writer.query_int("PRAGMA busy_timeout")? == 5000
+            assert writer.query_int("PRAGMA temp_store")? == 2
+            assert writer.query_int("PRAGMA cache_size")? == -16000
+            assert writer.query_int("PRAGMA journal_size_limit")? == 67108864
+            assert writer.query_int("PRAGMA foreign_keys")? == 1
+            assert writer.query_int("PRAGMA synchronous")? == 1
+        }
+        {
+            let reader = store.read("test")?
+            defer Conn.unlock(move reader)
+            assert reader.query_int("PRAGMA busy_timeout")? == 5000
+            assert reader.query_int("PRAGMA temp_store")? == 2
+            assert reader.query_int("PRAGMA cache_size")? == -8000
+        }
+        let memory = Store.open_in_memory()?
+        defer memory.close()
+        let conn = memory.lock("test")?
+        defer Conn.unlock(move conn)
+        assert conn.query_int("PRAGMA busy_timeout")? == 5000
+        assert conn.query_int("PRAGMA temp_store")? == 2
+        assert conn.query_int("PRAGMA cache_size")? == -16000
+    }
+}
+
+fn write_or_read(store: Store, thread: u64) -> u64 needs { Native } fails { Error } {
+    let seen = 0u64
+    for iter in 0..40 {
+        if thread == 0 && iter % 4 == 0 {
+            store.set_meta("k", "v-$iter")?
+            seen += 1
+        } else if store.meta("k")?.is_some() {
+            seen += 1
+        }
+    }
+    seen
+}
+
+test "reader pool avoids head of line blocking and handles concurrency" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let directory = std.r#test.TempDir.with_prefix("teams-store")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let store = Store.open(std.path.join(directory.path(), "cache.sqlite3"))?
+        defer store.close()
+        store.set_meta("k", "v")?
+
+        // Hold all three readers; release only the second while the first and third stay held.
+        // A waiting reader must take the freed connection instead of blocking behind the first.
+        {
+            let r1 = store.read("r1")?
+            defer Conn.unlock(move r1)
+            let r3 = store.read("r3")?
+            defer Conn.unlock(move r3)
+            let r2 = store.read("r2")?
+            scope {
+                let waiter = fork { store.meta("k")? }
+                Conn.unlock(move r2)
+                assert (std.tasks.Task.join(move waiter)).ok() == Option.Some(Option.Some("v"))
+            }
+        }
+
+        // Concurrent readers and writers share the pool cleanly without deadlocking.
+        let threads: Vec<u64> = Vec.from_fn(12) { i => i }
+        let seen = std.tasks.par_map(threads, { thread => write_or_read(store, thread) ?? 0 })
+        assert seen == Vec.filled(12, 40u64)
+    }
+}
+
+// The tests below check what the C shim adds.
+
+test "a closed store fails and a shared one stays open" {
+    provide { Native } {
+        let store = Store.open_in_memory()?
+        let owner = store.share()?
+        store.close()
+        owner.set_meta("k", "v")?
+        assert store.meta("k")? == Option.Some("v")
+        owner.close()
+        assert (try store.meta("k")).is_err()
+        assert (try store.share()).is_err()
+        store.close()
+        let next = Store.open_in_memory()?
+        defer next.close()
+        // The place in the table is used again, the old handle stays dead.
+        assert (try store.meta("k")).is_err()
+        assert next.meta("k")? == .None
+    }
+}
+
+test "a guest store keeps the home store open" {
+    provide { Native } {
+        let home = Store.open_in_memory()?
+        let guest = Store.open_in_memory()?
+        guest.take_app_settings_from(home)
+        home.take_app_settings_from(guest)
+        home.close()
+        guest.set_meta("appearance.settings", "dark")?
+        assert guest.meta("appearance.settings")? == Option.Some("dark")
+        guest.close()
+        assert (try home.meta("appearance.settings")).is_err()
+    }
+}
+
+test "a transaction that was not committed is rolled back with the lock" {
+    provide { Native } {
+        let store = Store.open_in_memory()?
+        defer store.close()
+        {
+            let c = store.lock("test")?
+            defer Conn.unlock(move c)
+            c.begin()?
+            c.execute_batch("INSERT INTO meta (key, value) VALUES ('k', 'v')")?
+        }
+        assert store.meta("k")? == .None
+    }
+}
+
+test "a value of the wrong type is an error and leaves the statement usable" {
+    provide { Native } {
+        let store = Store.open_in_memory()?
+        defer store.close()
+        store.batch("INSERT INTO meta (key, value) VALUES ('bad', X'FF'), ('good', 'v')")?
+        assert (try store.meta("bad")).is_err()
+        assert store.meta("good")? == Option.Some("v")
+        assert (try store.batch("SELECT * FROM missing")).is_err()
+    }
+}
+
+test "empty text and an embedded zero survive" {
+    provide { Native } {
+        let store = Store.open_in_memory()?
+        defer store.close()
+        store.set_meta("empty", "")?
+        store.set_meta("zero", "a\u{0}b")?
+        assert store.meta("empty")? == Option.Some("")
+        assert store.meta("zero")? == Option.Some("a\u{0}b")
+    }
+}
+
+/// Writes 40 values of one organization and reads each back, as a sync task does.
+fn fill(store: Store, org: str) -> u64 needs { Native } fails { Error } {
+    let same = 0u64
+    for i in 0..40 {
+        store.set_meta("org", "$org-$i")?
+        store.upsert_teams([TeamRecord { id: "$org-$i", name: org.clone() }])?
+        if store.meta("org")? == Option.Some("$org-$i") { same += 1 }
+    }
+    same
+}
+
+test "two organizations are open at once and each task sees only its own" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let directory = std.r#test.TempDir.with_prefix("teams-store")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let home = Store.open(std.path.join(directory.path(), "home.sqlite3"))?
+        defer home.close()
+        let guest = Store.open(std.path.join(directory.path(), "guest.sqlite3"))?
+        defer guest.close()
+        assert home != guest
+
+        // Two tasks per store, all four at once: a handle is copied into each task.
+        let (a, b, c, d) = all { fill(home, "home")?, fill(guest, "guest")?, home.sidebar()?.chats.len(), guest.sidebar()?.chats.len() }
+        assert a == 40 && b == 40 && c == 0 && d == 0
+        assert home.meta("org")? == Option.Some("home-39")
+        assert guest.meta("org")? == Option.Some("guest-39")
+        assert home.sidebar()?.teams.len() == 40
+        assert some(home.team("home-0")?).name == "home"
+        assert home.team("guest-0")?.is_none()
+
+        // Closing one organization leaves the other open.
+        guest.close()
+        assert (try guest.meta("org")).is_err()
+        assert home.meta("org")? == Option.Some("home-39")
+    }
+}
+
+test "neither a long write nor long reads hold up a read" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let directory = std.r#test.TempDir.with_prefix("teams-store")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let store = Store.open(std.path.join(directory.path(), "cache.sqlite3"))?
+        defer store.close()
+        store.set_meta("key", "before")?
+        // One thread holds the writer in the middle of a write and all three first readers in the middle of a read:
+        // a read that waited for any of them would never come back.
+        let writer = store.lock("writer")?
+        defer Conn.unlock(move writer)
+        writer.execute_batch("BEGIN IMMEDIATE; UPDATE meta SET value = 'during' WHERE key = 'key';")?
+        let r1 = store.read("r1")?
+        defer Conn.unlock(move r1)
+        r1.execute_batch("BEGIN; SELECT * FROM meta;")?
+        let r2 = store.read("r2")?
+        defer Conn.unlock(move r2)
+        r2.execute_batch("BEGIN; SELECT * FROM meta;")?
+        let r3 = store.read("r3")?
+        defer Conn.unlock(move r3)
+        r3.execute_batch("BEGIN; SELECT * FROM meta;")?
+        assert store.meta("key")? == Option.Some("before")
+        assert store.sidebar()?.chats.is_empty()
+        assert store.search_messages("word", .None, 5)?.is_empty()
+        writer.execute_batch("COMMIT")?
+        assert store.meta("key")? == Option.Some("during")
+    }
+}
+
+/// Writes until the copy of the WAL has run a few times.
+fn write_long_wal(store: Store) needs { Native } fails { Error } {
+    let text = std.text.repeat("x", 200_000)
+    for i in 0..300 { store.set_meta("long${i % 30}", "$i$text")? }
+}
+
+test "the wal is copied in the background and nothing is lost" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let directory = std.r#test.TempDir.with_prefix("teams-store")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let path = std.path.join(directory.path(), "cache.sqlite3")
+        let store = Store.open(path)?
+        write_long_wal(store)?
+        {
+            let c = store.lock("test")?
+            defer Conn.unlock(move c)
+            Native.wait_copy(c.raw)
+        }
+        // `wait_copy` ends a copy that runs, so not everything needs to be here. Without any copy only the empty schema would be, which is far smaller.
+        assert std.sys.Fs.read(path)?.len() > 2_000_000
+        // What a program that ends without closing leaves behind is a whole database.
+        store.set_meta("last", "word")?
+        let crashed = std.path.join(directory.path(), "crashed.sqlite3")
+        for suffix in ["", "-wal"] { std.sys.Fs.write("$crashed$suffix", std.sys.Fs.read("$path$suffix")?)? }
+        let again = Store.open(crashed)?
+        defer again.close()
+        assert again.pragma("SELECT COUNT(*) FROM pragma_integrity_check WHERE integrity_check = 'ok'")? == 1
+        assert again.meta("last")? == Option.Some("word")
+        assert some(again.meta("long29")?).starts_with("299x")
+        // Closing ends a copy that runs, so the files are free at once.
+        write_long_wal(store)?
+        store.close()
+        assert !std.sys.Fs.exists("$path-wal")?
+        std.sys.Fs.remove(path)?
+    }
+}
+
+test "a new file gets the whole schema or nothing" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let directory = std.r#test.TempDir.with_prefix("teams-store")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let path = std.path.join(directory.path(), "cache.sqlite3")
+        // Step 12 fails, because its table is there.
+        raw_batch(path, "CREATE TABLE outbox (id TEXT)")?
+        assert (try Store.open(path)).is_err()
+        let raw = raw_open(path)?
+        defer raw.close()
+        assert raw.pragma("PRAGMA user_version")? == 0
+        assert raw.pragma("SELECT COUNT(*) FROM sqlite_master WHERE name = 'chats'")? == 0
+    }
+}

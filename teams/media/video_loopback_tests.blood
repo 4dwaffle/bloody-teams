@@ -1,0 +1,216 @@
+/// Generated pictures through a real encoder, two local peers and a real decoder to the UI's
+/// pixels. No camera, no network.
+namespace teams.media.video_receive
+
+bundle Needs = { teams.media.webrtc.Native, teams.media.win_timer.Native, std.sys.Clock, std.tasks.Tasks }
+
+const PEOPLE_KEY: str = "8:orgid:loopback"
+
+/// What goes out: small pictures, or small, large and small again as the far side sees each.
+@derive(Copy, Eq) enum Size { Small, Large }
+
+fn feed(source: teams.media.webrtc.NativeVideoSource, size: std.sync.Shared<std.sync.Mutex<Size>>, runs: std.sync.Shared<std.sync.Mutex<u64>>) needs { teams.media.webrtc.Native, teams.media.win_timer.Native, std.sys.Clock } {
+    // Drawn before: a test build draws slower than the camera it stands for.
+    let small: Vec<teams.media.webrtc.I420Buffer> = [teams.media.video_pattern.pattern_frame(.Camera, i) for i in 0u32..8u32]
+    let large: Vec<teams.media.webrtc.I420Buffer> = [teams.media.video_pattern.pattern_frame(.Screen, i) for i in 0u32..8u32]
+    let tick: u64 = 0
+    while teams.media.capture.is_current(runs, 0) {
+        let now = size.with_mutex() { mut s => s }
+        let _ = source.capture_i420(if now == .Large { large[tick % 8] } else { small[tick % 8] }, 0i64) ?? false
+        tick += 1
+        teams.media.capture.pause(30_000_000)
+    }
+}
+
+struct Outcome { pictures: u64 = 0, last: Option<(u32, u32)> = .None, phase: u64 = 0, bright: u64 = 0, bytes: u64 = 0, stats: str = "", counters: VideoCounters = VideoCounters {} }
+
+fn bright_pixels(bgra: [u8]) -> u64 {
+    let count: u64 = 0
+    for i in 0..bgra.len() / 4 { if bgra[i * 4] > 150u8 && bgra[i * 4 + 1] > 150u8 && bgra[i * 4 + 2] > 150u8 { count += 1 } }
+    count
+}
+
+fn relay(from: teams.media.webrtc.PeerConnection, to: teams.media.webrtc.PeerConnection, mut tracks: Vec<teams.media.webrtc.MediaStreamTrack>) needs { teams.media.webrtc.Native } fails { teams.media.webrtc.RtcError } {
+    while from.next_event(1i32)? is .Some(event) {
+        match event {
+            .IceCandidate { candidate } => to.add_ice_candidate(candidate)?
+            .Track { transceiver } => if transceiver.receiver().track() is .Some(t) { tracks.push(t) }
+            _ => ()
+        }
+    }
+}
+
+/// Until `enough` pictures came, or with `resize` until the picture grew and shrank again.
+fn run(mime: str, enough: u64, resize: bool) -> Outcome needs { Needs } fails { teams.media.webrtc.RtcError } {
+    let out = Outcome {}
+    teams.media.webrtc.load_built()?
+    let factory = teams.media.webrtc.PeerConnectionFactory.new()?
+    let config = teams.media.webrtc.RtcConfiguration { ice_servers: [] }
+    let left = factory.create_peer_connection(config)?
+    let right = factory.create_peer_connection(config)?
+    let source = teams.media.webrtc.NativeVideoSource.new(teams.media.webrtc.VideoResolution { width: 1280u32, height: 720u32 }, false)?
+    let track = factory.create_video_track("camera", source)?
+    let line = left.add_transceiver(track, teams.media.webrtc.RtpTransceiverInit { direction: .SendOnly, stream_ids: ["camera"] })?
+    line.set_codec_preferences(factory, teams.media.video_lines.codec_only(factory.get_rtp_sender_capabilities(.Video)?.codecs, mime))?
+    let offer = left.create_offer(teams.media.webrtc.OfferOptions {})?
+    left.set_local_description(offer)?
+    right.set_remote_description(offer)?
+    let answer = right.create_answer(teams.media.webrtc.AnswerOptions {})?
+    right.set_local_description(answer)?
+    left.set_remote_description(answer)?
+    // A busy computer must not make the encoder shrink the picture by itself.
+    let parameters = line.sender().parameters()
+    parameters.degradation_preference = .Some(.MaintainResolution)
+    line.sender().set_parameters(parameters)?
+    let tracks: Vec<teams.media.webrtc.MediaStreamTrack> = []
+    for _ in 0..1000u64 {
+        relay(left, right, mut tracks)?
+        relay(right, left, mut tracks)?
+        if !tracks.is_empty() && right.connection_state() == .Connected { break }
+    }
+    if tracks.is_empty() { fail teams.media.webrtc.RtcError { error_type: .Internal, message: "no video track" } }
+    let remote = tracks[0]
+    let updates = std.sync.Channel.unbounded<teams.media.video_frame.VideoUpdate>()
+    let stop = std.sync.Channel.new<()>(1)
+    let counters = VideoCounters.shared()
+    let size = std.sync.Shared.new_mutex(Size.Small)
+    let runs = teams.media.capture.runs()
+    let hub_state = teams.media.video_frame.hub_state()
+    let hub = teams.media.video_frame.VideoHub.over(hub_state)
+    let key: teams.media.video_frame.VideoKey = if resize { .Screen } else { .Person { mri: PEOPLE_KEY } }
+    hub.route("0", .Some(key.clone()))
+    scope {
+        let feeding = fork { feed(source, size, runs) }
+        let pumping = fork { run_video_pump(remote, "0", hub_state, updates, counters, stop) }
+        let deadline = std.sys.Clock.now() + 20_000_000_000
+        while std.sys.Clock.now() < deadline {
+            let _ = updates.recv_timeout(50_000_000)
+            for (shown, picture) in hub.drain() {
+                if shown != key { continue }
+                out.pictures += 1
+                out.bytes = picture.bgra.len()
+                out.bright = bright_pixels(picture.bgra)
+                let now = (picture.width, picture.height)
+                out.last = .Some(now)
+                // The next size only after the far side has seen this one; the encoder may pass
+                // through others.
+                if resize && now == (if out.phase == 1 { (1280u32, 720u32) } else { (640u32, 360u32) }) {
+                    out.phase += 1
+                    size.with_mutex() { mut s => s = if out.phase == 1 { .Large } else { .Small } }
+                    if out.phase == 3 { break }
+                }
+            }
+            if out.pictures >= enough && (!resize || out.phase == 3) { break }
+        }
+        out.stats = right.get_stats_json() ?? ""
+        teams.media.capture.stop(runs)
+        std.sync.Channel.close(stop)
+        std.tasks.Task.join_ok(move feeding)
+        std.tasks.Task.join_ok(move pumping)
+    }
+    out.counters = counters.with_mutex() { mut c => c }
+    std.sync.Shared.release_mutex(move hub_state)
+    std.sync.Shared.release_mutex(move runs)
+    std.sync.Shared.release_mutex(move size)
+    std.sync.Shared.release_mutex(move counters)
+    std.sync.Channel.release(move stop)
+    std.sync.Channel.release(move updates)
+    left.close()
+    right.close()
+    left.release()
+    right.release()
+    track.release()
+    source.release()
+    factory.close()
+    out
+}
+
+fn arrives(mime: str, frames: u64) needs { Needs, std.test.Asserts } fails { teams.media.webrtc.RtcError } {
+    let seen = run(mime, frames, false)?
+    assert seen.pictures >= frames
+    assert seen.last == .Some((640u32, 360u32))
+    assert seen.bytes == 640 * 360 * 4
+    // The moving square is visible.
+    assert seen.bright > 1000
+    assert seen.counters.received >= frames && seen.counters.published >= frames
+    assert seen.stats.contains("decoderImplementation")
+    assert teams.media.webrtc.live_objects() == 0
+}
+
+test "a generated h264 stream survives the pipeline to bgra pictures" { provide { teams.media.webrtc.Native, teams.media.win_timer.Native, std.sys.Clock.Live, std.tasks.PoolTasks } { arrives("video/h264", 20)? } }
+test "a generated av1 stream survives the pipeline to bgra pictures" { provide { teams.media.webrtc.Native, teams.media.win_timer.Native, std.sys.Clock.Live, std.tasks.PoolTasks } { arrives("video/av1", 10)? } }
+test "a generated vp9 stream survives the pipeline to bgra pictures" { provide { teams.media.webrtc.Native, teams.media.win_timer.Native, std.sys.Clock.Live, std.tasks.PoolTasks } { arrives("video/vp9", 10)? } }
+
+test "the h264 decoder handles a resolution change in the stream" {
+    provide { teams.media.webrtc.Native, teams.media.win_timer.Native, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let seen = run("video/h264", 1, true)?
+        assert seen.phase == 3
+        assert teams.media.webrtc.live_objects() == 0
+    }
+}
+
+test "key frame requests survive repeated setup and teardown" {
+    provide { teams.media.webrtc.Native } {
+        teams.media.webrtc.load_built()?
+        for _ in 0..9u64 {
+            let factory = teams.media.webrtc.PeerConnectionFactory.new()?
+            let peer = factory.create_peer_connection(teams.media.webrtc.RtcConfiguration { ice_servers: [] })?
+            let sender = peer.add_transceiver_for_media(.Video, teams.media.webrtc.RtpTransceiverInit { direction: .SendOnly })?.sender()
+            assert (try sender.generate_key_frame([])).is_ok()
+            peer.set_local_description(peer.create_offer(teams.media.webrtc.OfferOptions {})?)?
+            assert (try sender.generate_key_frame([])).is_ok()
+            assert (try sender.generate_key_frame(["not-configured"])).is_err()
+            peer.close()
+            assert (try sender.generate_key_frame([])).is_ok()
+            peer.release()
+            factory.close()
+            assert teams.media.webrtc.live_objects() == 0
+        }
+    }
+}
+
+fn offer_with(one_to_one: bool) -> str needs { teams.media.webrtc.Native } fails { teams.media.webrtc.RtcError } {
+    teams.media.webrtc.load_built()?
+    let factory = teams.media.webrtc.PeerConnectionFactory.new()?
+    let peer = factory.create_peer_connection(teams.media.webrtc.RtcConfiguration { ice_servers: [] })?
+    let _ = peer.add_transceiver_for_media(.Audio, teams.media.webrtc.RtpTransceiverInit { direction: .SendRecv, stream_ids: ["microphone"] })?
+    let _ = if one_to_one { teams.media.video_lines.add_one_to_one_lines(peer, factory)? } else { teams.media.video_lines.add_video_lines(peer, factory)? }
+    let offer = peer.create_offer(teams.media.webrtc.OfferOptions { offer_to_receive_audio: true, offer_to_receive_video: true })?
+    peer.close()
+    peer.release()
+    factory.close()
+    offer.sdp
+}
+/// The m-lines of an offer.
+fn sections(sdp: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in sdp.split("\r\nm=") { out.push(part.clone()) }
+    out
+}
+fn count_of(text: str, needle: str) -> u64 { text.split(needle).len() - 1 }
+
+test "the meeting camera offers three simulcast layers and only h264" {
+    provide { teams.media.webrtc.Native } {
+        let lines = sections(offer_with(false)?)
+        // The session, the audio line, the camera, nine receivers and the share.
+        assert lines.len() == 13
+        let camera = lines[2]
+        for rid in ["1", "2", "3"] { assert camera.contains("a=rid:$rid send") }
+        assert camera.contains("a=simulcast:send 1;2;3")
+        assert !camera.contains("a=ssrc:")
+        assert camera.contains("a=sendrecv")
+        for i in 3..12u64 { assert lines[i].contains("a=recvonly") }
+        assert lines[12].contains("a=sendrecv") && !lines[12].contains("a=rid:")
+        for i in 2..13u64 { for codec in ["VP8", "VP9", "AV1", "H265"] { assert !lines[i].contains(codec) } }
+        assert camera.contains("H264/90000") && camera.contains("rtx/90000")
+    }
+}
+
+test "a one to one camera and the share line stay single layer" {
+    provide { teams.media.webrtc.Native } {
+        let direct = offer_with(true)?
+        assert !direct.contains("a=rid:") && !direct.contains("a=simulcast")
+        assert sections(direct).len() == 4
+        assert count_of(offer_with(false)?, "a=rid:") == 3
+    }
+}

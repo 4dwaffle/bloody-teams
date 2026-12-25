@@ -1,0 +1,474 @@
+/// `Remote` over Graph and the chat service.
+namespace teams.core
+
+/// The emotion that stops the repeated notifications of an urgent message, as Teams' `ackUrgentMessage` sends it.
+priv const URGENT_ACK_EMOTION: str = "acks"
+
+/// What `Remote.Live` stands on.
+pub bundle LiveIo = { SessionCalls, EngineState, std.sys.Random }
+
+fn conversation_of(target: teams.graph.MessageTarget) -> teams.chatsvc.ConversationRef from {} {
+    match target {
+        .Chat { chat_id, .. } => teams.chatsvc.ConversationRef.chat(chat_id),
+        .Channel { channel_id, root_id, .. } => if root_id is .Some(root) { teams.chatsvc.ConversationRef.channel_reply(channel_id, root) } else { teams.chatsvc.ConversationRef.channel_root(channel_id) },
+    }
+}
+
+priv fn message_page(page: teams.graph.Page<teams.graph.Message>) -> RemotePage from {} { RemotePage { items: page.items.clone(), next_link: page.next_link.clone() } }
+
+priv fn delta_page(page: teams.graph.Page<teams.graph.Message>) -> DeltaPage from {} { DeltaPage { items: page.items.clone(), next_link: page.next_link.clone(), delta_link: page.delta_link.clone() } }
+
+/// The answers of a batch with their errors as those of the engine.
+priv fn graph_answers<T>(move answers: Vec<Result<T, teams.graph.Error>>) -> Vec<Result<T, Error>> {
+    let shaped: Vec<Result<T, Error>> = []
+    for answer in move answers {
+        match move answer {
+            .Ok(value) => shaped.push(.Ok(value)),
+            .Err(error) => shaped.push(.Err(Error.Graph { error })),
+        }
+    }
+    shaped
+}
+
+/// The two ids in the order a 1:1 chat's id has them.
+priv fn sorted_pair(first: str, second: str) -> Vec<str> from {} { if std.text.cmp(first, second) is .Greater { [second.clone(), first.clone()] } else { [first.clone(), second.clone()] } }
+
+/// HTTP 400 and 404 on a mail lookup mean the address is not in the directory.
+/// A 401, a 5xx, or a transport failure is a real search error.
+fn directory_address_unknown(error: Error) -> bool { error.status() == .Some(400) || error.status() == .Some(404) }
+
+priv fn found_in_directory(c: Connection, query: str) -> Vec<teams.graph.User> needs { LiveIo } fails { Error } { sent(try c.live()?.search_people(query))? }
+
+priv fn profile_details(graph: teams.graph.Graph, user_id: str) -> teams.graph.ProfileDetails needs { LiveIo } fails { Error } { sent(try graph.user_profile(user_id))? }
+
+priv fn external_people_found(c: Connection, email: str) -> Vec<teams.chatsvc.UserProfile> needs { LiveIo } fails { Error } {
+    provide { teams.chatsvc.CsaTransport = AggregatorOf(c.live()?.session(), teams.chatsvc.UserProfiles.scope_()) } { answered(try teams.chatsvc.UserProfiles.new().search_external(email))? }
+}
+
+/// The own directory first; a complete address it does not know is looked up in other organizations.
+priv fn people_found(c: Connection, query: str) -> Vec<teams.graph.User> needs { LiveIo } fails { Error } {
+    let email = teams.core.native.is_email_address(query)
+    let users: Vec<teams.graph.User> = []
+    let directory_error: Option<Error> = .None
+    match (try found_in_directory(c, query)) {
+        .Ok(found) => users = found,
+        .Err(error) => {
+            if !email { fail error }
+            if !directory_address_unknown(error) { directory_error = .Some(error) }
+        }
+    }
+    if !email || users.any({ user => teams.core.native.user_has_address(user.mail, user.user_principal_name, query) }) { return users }
+    let external = try external_people_found(c, query)
+    if external is .Err(error) { fail directory_error.clone() ?? error.clone() }
+    let found: Vec<teams.graph.User> = []
+    let profiles = external?
+    EngineState.with(c.engine) { mut s => found = s.people.remember_external(profiles) }
+    if directory_error is .Some(error) {
+        found.retain { user => teams.core.native.user_has_address(user.mail, user.user_principal_name, query) }
+        if found.is_empty() { fail error.clone() }
+    }
+    users.append_cloned(found)
+    users
+}
+
+priv fn hosted_picture(c: Connection, given: str) -> teams.graph.Photo needs { LiveIo } fails { Error } {
+    let url = teams.chatsvc.hosted_content_image_url(given) ?? given.clone()
+    let media = c.live()?.media_session()
+    let image = if teams.chatsvc.is_ams_image_url(url) {
+        provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(media.clone(), media) } { answered(try teams.chatsvc.Ams.new().download_image(url))? }
+    } else if teams.chatsvc.is_link_image_url(url) {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(media) } { answered(try teams.chatsvc.Messages.new().link_image(url))? }
+    } else {
+        return sent(try c.live()?.download_hosted_content(url))?
+    }
+    teams.graph.Photo { bytes: image.bytes.clone(), content_type: image.content_type.clone() }
+}
+
+/// People from other organizations are not in this directory. Like Teams, their card
+/// still shows what presence knows: availability, status note and out of office.
+priv fn loaded_profile(c: Connection, user_id: str) -> PersonProfile needs { LiveIo } fails { Error } {
+    let graph = c.live()?
+    let details = match (try profile_details(graph, user_id)) {
+        .Ok(found) => found,
+        .Err(error) => {
+            if error.status() != .Some(404) { fail error }
+            teams.graph.ProfileDetails { user: teams.graph.UserProfile { id: user_id.clone() }, manager: .None, direct_reports: [] }
+        }
+    }
+    let mail = details.user.mail.clone()
+    if mail.is_none() { mail = details.user.user_principal_name.clone() }
+    let (time_zone, presence) = all { zone_name(graph, mail), try presence_status(graph.session(), user_id) }
+    PersonProfile.from_remote(details, time_zone, if presence is .Ok(status) { Option<teams.chatsvc.PresenceStatus>.Some(status.clone()) } else { Option<teams.chatsvc.PresenceStatus>.None })
+}
+
+priv fn zone_name(graph: teams.graph.Graph, mail: Option<str>) -> Option<str> from {} needs { LiveIo } { if mail is .Some(address) { graph.time_zone_name(address) ?? .None } else { .None } }
+
+priv fn presence_status(session: teams.session.Session, user_id: str) -> teams.chatsvc.PresenceStatus from {} needs { LiveIo } fails { Error } {
+    provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(session.clone(), session.clone()) } {
+        provide { teams.chatsvc.CardTransport = CardsOf(session.clone()) } { answered(try teams.chatsvc.PresenceService.new().status(user_id))? }
+    }
+}
+
+priv fn home_tenant_id(c: Connection) -> str needs { LiveIo } fails { Error } {
+    let session = c.live()?.session()
+    if session.tenant() is .Some(tenant) { return tenant.clone() }
+    let tenants = provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(session, c.long()?) } { answered(try teams.chatsvc.list_tenants())? }
+    // A member of several tenants: the home one knows the account under its home id. A
+    // failed read is an error, not a guess: the engine keeps the answer for good.
+    let home_user_id: Option<str> = .None
+    if teams.chatsvc.home_is_ambiguous(tenants) { home_user_id = .Some(sent(try c.live()?.me())?.id) }
+    for tenant in teams.chatsvc.settle_home(tenants, home_user_id) {
+        if tenant.home { return tenant.id.clone() }
+    }
+    fail .Unsupported { what: "an account without a home tenant" }
+}
+
+/// The services of Microsoft 365. Requests go through the session of the connection.
+pub layer Remote.Live(): Remote needs { LiveIo } {
+    fn me(c: Connection) -> teams.graph.User fails { Error } { sent(try c.live()?.me())? }
+    fn chats_page(c: Connection, top: u64) -> ChatsPage fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()), teams.chatsvc.CsaTransport = AggregatorOf(c.live()?.session(), teams.chatsvc.UserProfiles.scope_()) } { teams.core.native.chats_first_page(c.engine, top)? }
+    }
+    fn chats_at(c: Connection, next_link: str) -> ChatsPage fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()), teams.chatsvc.CsaTransport = AggregatorOf(c.live()?.session(), teams.chatsvc.UserProfiles.scope_()) } { teams.core.native.chats_page(c.engine, next_link)? }
+    }
+    fn listed_chats(c: Connection, next_link: Option<str>, top: u64) -> ListedPage fails { Error } {
+        let url = next_link.clone() ?? teams.chatsvc.ChatListing.new().first_page_url(top)
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()), teams.chatsvc.CsaTransport = AggregatorOf(c.live()?.session(), teams.chatsvc.UserProfiles.scope_()) } { teams.core.native.listed_page(c.engine, url)? }
+    }
+    fn listed_roster(c: Connection, conversation: std.json.Value) -> Vec<teams.core.native.NativeMember> {
+        let .Ok(graph) = (try c.live()) else { return [] }
+        provide { teams.chatsvc.MessageTransport = MessagesOf(graph.session()) } { teams.core.native.listed_roster(c.engine, conversation) }
+    }
+    fn learn_people(c: Connection, user_ids: Vec<str>) -> () {
+        let .Ok(graph) = (try c.live()) else { return }
+        provide { teams.chatsvc.CsaTransport = AggregatorOf(graph.session(), teams.chatsvc.UserProfiles.scope_()) } { teams.core.native.learn_people(c.engine, user_ids) }
+    }
+    fn chat(c: Connection, chat_id: str) -> teams.graph.Chat fails { Error } {
+        let answer = provide { teams.chatsvc.CsaTransport = AggregatorOf(c.live()?.session(), teams.chatsvc.csa_scope()) } { answered(try teams.chatsvc.aggregator_chat(chat_id))? }
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()), teams.chatsvc.CsaTransport = AggregatorOf(c.live()?.session(), teams.chatsvc.UserProfiles.scope_()) } { teams.core.native.described_chat(c.engine, chat_id, answer)? }
+    }
+    fn chat_members(c: Connection, chat_id: str) -> Vec<teams.graph.Member> fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()), teams.chatsvc.CsaTransport = AggregatorOf(c.live()?.session(), teams.chatsvc.UserProfiles.scope_()) } { teams.core.native.chat_members(c.engine, chat_id)? }
+    }
+    fn channel_roster(c: Connection, channel_id: str) -> Vec<teams.graph.Member> fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()), teams.chatsvc.CsaTransport = AggregatorOf(c.live()?.session(), teams.chatsvc.UserProfiles.scope_()) } { teams.core.native.channel_members(c.engine, channel_id)? }
+    }
+    fn joined_teams(c: Connection) -> Vec<teams.graph.Team> fails { Error } { sent(try c.live()?.joined_teams())? }
+    fn channels_for_teams(c: Connection, team_ids: Vec<str>) -> Vec<Result<Vec<teams.graph.Channel>, Error>> fails { Error } { graph_answers(sent(try c.live()?.channels_for_teams(team_ids))?) }
+    fn chat_messages(c: Connection, chat_id: str, older_link: Option<str>, top: u64) -> RemotePage fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { teams.core.native.chat_messages(chat_id, older_link, top)? }
+    }
+    fn chat_message(c: Connection, chat_id: str, message_id: str) -> teams.graph.Message fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { teams.core.native.chat_message(chat_id, message_id)? }
+    }
+    fn channel_messages(c: Connection, team_id: str, channel_id: str, top: u64) -> RemotePage fails { Error } { message_page(sent(try c.live()?.channel_messages(team_id, channel_id, top))?) }
+    fn channel_messages_at(c: Connection, next_link: str) -> RemotePage fails { Error } { message_page(sent(try c.live()?.channel_messages_at(next_link))?) }
+    fn channel_message(c: Connection, team_id: str, channel_id: str, message_id: str) -> teams.graph.Message fails { Error } { sent(try c.live()?.channel_message(team_id, channel_id, message_id))? }
+    fn channel_reply(c: Connection, team_id: str, channel_id: str, message_id: str, reply_id: str) -> teams.graph.Message fails { Error } { sent(try c.live()?.channel_reply(team_id, channel_id, message_id, reply_id))? }
+    fn channel_delta(c: Connection, team_id: str, channel_id: str, modified_after: Option<std.time.Timestamp>) -> DeltaPage fails { Error } { delta_page(sent(try c.live()?.channel_delta(team_id, channel_id, modified_after))?) }
+    fn channel_delta_at(c: Connection, link: str) -> DeltaPage fails { Error } { delta_page(sent(try c.live()?.channel_delta_at(link))?) }
+    fn channel_replies(c: Connection, team_id: str, channel_id: str, root_ids: Vec<str>) -> Vec<Result<Vec<teams.graph.Message>, Error>> fails { Error } {
+        graph_answers(sent(try c.live()?.channel_replies(team_id, channel_id, root_ids))?)
+    }
+    fn send_channel_message(c: Connection, team_id: str, channel_id: str, html: str, subject: Option<str>, mentions: Vec<teams.graph.OutgoingMention>, extras: teams.graph.MessageExtras) -> teams.graph.Message fails { Error } {
+        sent(try c.live()?.send_channel_message(team_id, channel_id, html, subject, mentions, extras))?
+    }
+    fn reply_to_channel_message(c: Connection, team_id: str, channel_id: str, message_id: str, html: str, mentions: Vec<teams.graph.OutgoingMention>, extras: teams.graph.MessageExtras) -> teams.graph.Message fails { Error } {
+        sent(try c.live()?.reply_to_channel_message(team_id, channel_id, message_id, html, mentions, extras))?
+    }
+    fn post_chatsvc_message(c: Connection, conversation: teams.chatsvc.ConversationRef, html: str, display_name: str, properties: std.json.Value) -> str fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.Messages.new().post_message(conversation, html, display_name, properties))? }
+    }
+    fn upload_ams_image(c: Connection, conversation_id: str, bytes: Vec<u8>, filename: str) -> teams.chatsvc.AmsImage fails { Error } {
+        provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(c.live()?.session(), c.long()?) } { answered(try teams.chatsvc.Ams.new().upload_image(conversation_id, bytes, filename))? }
+    }
+    fn set_message_cards(c: Connection, conversation: teams.chatsvc.ConversationRef, message_id: str, cards: str) -> () fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.Messages.new().set_cards(conversation, message_id, cards))? }
+    }
+    fn remove_chat_member(c: Connection, chat_id: str, user_id: str) -> () fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.ThreadMembers.new().remove(chat_id, user_id))? }
+    }
+    fn add_chat_members(c: Connection, chat_id: str, user_ids: Vec<str>, share: teams.chatsvc.HistoryShare) -> () fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.ThreadMembers.new().add(chat_id, user_ids, share, millis_of(std.sys.Clock.wall())))? }
+    }
+    fn chat_states(c: Connection) -> Vec<teams.chatsvc.ConversationState> fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.Conversations.new().conversation_states())? }
+    }
+    fn clear_chat_history(c: Connection, chat_id: str, cleared_until_ms: i64) -> () fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.Conversations.new().clear_history(chat_id, cleared_until_ms))? }
+    }
+    fn set_chat_topic(c: Connection, chat_id: str, topic: str) -> () fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.ThreadMembers.new().set_topic(chat_id, topic))? }
+    }
+    fn set_chat_picture(c: Connection, chat_id: str, jpeg: Vec<u8>) -> str fails { Error } {
+        let picture = provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(c.live()?.session(), c.long()?) } { answered(try teams.chatsvc.Ams.new().upload_group_picture(chat_id, jpeg))? }
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.ThreadMembers.new().set_picture(chat_id, picture.url))? }
+        picture.url.clone()
+    }
+    fn set_chat_muted(c: Connection, chat_id: str, muted: bool) -> () fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.Conversations.new().set_alerts(chat_id, !muted))? }
+    }
+    fn set_read_horizon(c: Connection, conversation_id: str, horizon: str) -> () fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.Conversations.new().set_read_horizon(conversation_id, horizon))? }
+    }
+    fn set_read_bookmark(c: Connection, conversation_id: str, bookmark: str) -> () fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.Conversations.new().set_read_bookmark(conversation_id, bookmark))? }
+    }
+    fn set_chat_hidden_at(c: Connection, chat_id: str, hidden_at_ms: Option<i64>) -> () fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.Conversations.new().set_hidden_at(chat_id, hidden_at_ms))? }
+    }
+    fn set_channel_notifications(c: Connection, channel_id: str, notifications: teams.store.ChannelNotifications) -> () fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.Conversations.new().set_channel_notifications(channel_id, chatsvc_notifications(notifications)))? }
+    }
+    fn send_typing(c: Connection, conversation: teams.chatsvc.ConversationRef, active: bool) -> () fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.Messages.new().send_typing(conversation, active))? }
+    }
+    fn set_reaction(c: Connection, target: teams.graph.MessageTarget, reaction_type: str) -> () fails { Error } {
+        if teams.chatsvc.reaction_key(reaction_type) is .Some(key) { return provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.Messages.new().set_emotion(conversation_of(target), target.message_id(), key))? } }
+        if target is .Chat { .. } { fail .Unsupported { what: "this reaction in a chat" } }
+        sent(try c.live()?.set_reaction(target, reaction_type))?
+    }
+    fn unset_reaction(c: Connection, target: teams.graph.MessageTarget, reaction_type: str) -> () fails { Error } {
+        let keys = teams.chatsvc.reaction_keys(reaction_type)
+        if !keys.is_empty() { return provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.Messages.new().unset_emotions(conversation_of(target), target.message_id(), keys))? } }
+        if target is .Chat { .. } { fail .Unsupported { what: "this reaction in a chat" } }
+        sent(try c.live()?.unset_reaction(target, reaction_type))?
+    }
+    fn edit_message(c: Connection, target: teams.graph.MessageTarget, html: str, mentions: Vec<teams.graph.OutgoingMention>, extras: teams.graph.MessageExtras, subject: Option<str>) -> () fails { Error } {
+        let conversation = conversation_of(target)
+        let .Some(entries) = mention_entries(mentions) else {
+            if target is .Chat { .. } { fail .Unsupported { what: "editing in a team or tag mention" } }
+            return sent(try c.live()?.edit_message(target, html, mentions, extras, subject))?
+        }
+        let mentions_json: Option<str> = .None
+        let body = html.clone()
+        if !entries.is_empty() {
+            body = chatsvc_mention_html(html, mentions)
+            mentions_json = .Some(json_list(entries).encode())
+        }
+        let (content, qtd_msgs) = chatsvc_kept_html(extras.kept, body, { user => prefixed_mri(user, ORGID_PREFIX) })
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.Messages.new().edit_message_with_mentions(conversation, target.message_id(), "$content${extras.files_html()}", mentions_json, subject, qtd_msgs))? }
+    }
+    fn soft_delete_message(c: Connection, user_id: str, target: teams.graph.MessageTarget) -> () fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.Messages.new().soft_delete_message(conversation_of(target), target.message_id()))? }
+    }
+    fn undo_soft_delete_message(c: Connection, user_id: str, target: teams.graph.MessageTarget) -> () fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.Messages.new().undelete_message(conversation_of(target), target.message_id()))? }
+    }
+    fn create_one_on_one(c: Connection, my_user_id: str, user_id: str) -> teams.graph.Chat fails { Error } {
+        let chat_id = provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.ThreadMembers.new().one_to_one_id(my_user_id, user_id))? }
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()), teams.chatsvc.CsaTransport = AggregatorOf(c.live()?.session(), teams.chatsvc.UserProfiles.scope_()) } { teams.core.native.created_chat(c.engine, chat_id, "oneOnOne", .None, sorted_pair(my_user_id, user_id))? }
+    }
+    fn ensure_one_on_one(c: Connection, my_user_id: str, user_id: str) -> teams.graph.Chat fails { Error } {
+        let chat_id = provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.ThreadMembers.new().ensure_one_to_one(my_user_id, user_id))? }
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()), teams.chatsvc.CsaTransport = AggregatorOf(c.live()?.session(), teams.chatsvc.UserProfiles.scope_()) } { teams.core.native.created_chat(c.engine, chat_id, "oneOnOne", .None, sorted_pair(my_user_id, user_id))? }
+    }
+    fn create_group(c: Connection, my_user_id: str, user_ids: Vec<str>, topic: Option<str>) -> teams.graph.Chat fails { Error } {
+        let members = [my_user_id.clone()].to_vec()
+        for user_id in user_ids {
+            if user_id != my_user_id { members.push(user_id.clone()) }
+        }
+        let chat_id = provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.ThreadMembers.new().create_group(members, topic))? }
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()), teams.chatsvc.CsaTransport = AggregatorOf(c.live()?.session(), teams.chatsvc.UserProfiles.scope_()) } { teams.core.native.created_chat(c.engine, chat_id, "group", topic, members)? }
+    }
+    fn search_people(c: Connection, query: str) -> Vec<teams.graph.User> fails { Error } { people_found(c, query)? }
+    fn team_tags(c: Connection, team_id: str) -> Vec<teams.graph.Tag> fails { Error } { sent(try c.live()?.team_tags(team_id))? }
+    fn team_tag_cards(c: Connection, thread: str) -> Vec<teams.chatsvc.TagCard> fails { Error } {
+        provide { teams.chatsvc.CsaTransport = AggregatorOf(c.live()?.session(), teams.chatsvc.csa_scope()) } { answered(try teams.chatsvc.Pins.new().tag_cards(thread))? }
+    }
+    fn channel_description(c: Connection, team_id: str, channel_id: str) -> str fails { Error } { sent(try c.live()?.channel_description(team_id, channel_id))? }
+    fn channel_files_folder(c: Connection, team_id: str, channel_id: str) -> teams.graph.DriveFolder fails { Error } { sent(try c.live()?.channel_files_folder(team_id, channel_id))? }
+    fn channel_files_root(c: Connection, team_id: str, channel_id: str) -> teams.graph.DriveEntry fails { Error } { sent(try c.live()?.channel_files_root(team_id, channel_id))? }
+    fn channel_tab_web_url(c: Connection, team_id: str, channel_id: str, tab_id: str) -> Option<str> fails { Error } { sent(try c.live()?.channel_tab_web_url(team_id, channel_id, tab_id))? }
+    fn channel_member_count(c: Connection, team_id: str, channel_id: str) -> u64 fails { Error } { sent(try c.live()?.channel_member_count(team_id, channel_id))? }
+    fn channel_members(c: Connection, team_id: str, channel_id: str) -> Vec<teams.graph.Member> fails { Error } { sent(try c.live()?.channel_member_list(team_id, channel_id))? }
+    fn list_children(c: Connection, folder: teams.graph.DriveFolder) -> Vec<teams.graph.DriveEntry> fails { Error } { sent(try c.live()?.list_children(folder))? }
+    fn create_folder(c: Connection, parent: teams.graph.DriveFolder, name: str) -> teams.graph.DriveEntry fails { Error } { sent(try c.live()?.create_folder(parent, name))? }
+    fn upload_file(c: Connection, destination: teams.graph.UploadDestination, file_name: str, bytes: Vec<u8>, progress: |u8| -> ()) -> teams.graph.UploadedFile fails { Error } {
+        sent(try c.live()?.upload_file(destination, file_name, bytes, progress))?
+    }
+    fn share_file(c: Connection, file: teams.graph.UploadedFile, recipients: Vec<teams.graph.Recipient>) -> Option<str> fails { Error } { sent(try c.live()?.share_item(file, recipients))? }
+    fn recent_files(c: Connection, top: u64) -> Vec<teams.graph.CloudFile> fails { Error } { sent(try c.live()?.recent_files(top))? }
+    fn recent_files_with_owners(c: Connection, top: u64) -> (Vec<teams.graph.CloudFile>, Vec<(str, str)>) fails { Error } { sent(try c.live()?.recent_files_with_owners(top))? }
+    fn shared_with_me(c: Connection) -> Vec<teams.graph.DriveEntry> fails { Error } { sent(try c.live()?.shared_with_me())? }
+    fn quick_access_sites(c: Connection) -> Vec<teams.graph.QuickSite> fails { Error } { sent(try c.live()?.quick_access_sites())? }
+    fn drive_root(c: Connection, site_id: Option<str>) -> teams.graph.DriveFolder fails { Error } { sent(try c.live()?.drive_root(site_id))? }
+    fn cloud_file_reference(c: Connection, file: teams.graph.CloudFile) -> teams.graph.UploadedFile fails { Error } { sent(try c.live()?.cloud_file_reference(file))? }
+    fn delete_file(c: Connection, file: teams.store.DiscardedUpload) -> () fails { Error } { sent(try c.live()?.delete_uploaded(file.drive_id, file.item_id, file.etag))? }
+    fn resolve_share(c: Connection, open_url: str) -> teams.graph.SharedFile fails { Error } { sent(try c.live()?.resolve_share(open_url))? }
+    fn resolve_drive_item(c: Connection, drive_id: str, item_id: str) -> teams.graph.SharedFile fails { Error } { sent(try c.live()?.resolve_drive_item(drive_id, item_id))? }
+    fn download_range(c: Connection, download_url: str, start: u64, end: Option<u64>) -> Vec<u8> fails { Error } { sent(try c.live()?.download_range(download_url, start, end))? }
+    fn hosted_content(c: Connection, url: str) -> teams.graph.Photo fails { Error } { hosted_picture(c, url)? }
+    fn external_image(c: Connection, url: str) -> teams.graph.Photo fails { Error } { sent(try c.live()?.download_external_image(url))? }
+    fn user_photos(c: Connection, user_ids: Vec<str>) -> Vec<Result<Option<teams.graph.Photo>, Error>> fails { Error } { graph_answers(sent(try c.live()?.user_photos(user_ids))?) }
+    fn team_photos(c: Connection, team_ids: Vec<str>) -> Vec<Result<Option<teams.graph.Photo>, Error>> fails { Error } { graph_answers(sent(try c.live()?.team_photos(team_ids))?) }
+    fn presences(c: Connection, user_ids: Vec<str>) -> Vec<teams.graph.Presence> fails { Error } {
+        let found = provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(c.live()?.session(), c.long()?) } { answered(try teams.chatsvc.PresenceLookup.new().presences(user_ids))? }
+        found.map { presence => teams.graph.Presence { user_id: presence.user_id.clone(), availability: presence.availability.clone(), activity: presence.activity.clone() } }
+    }
+    fn person_profile(c: Connection, user_id: str) -> PersonProfile fails { Error } { loaded_profile(c, user_id)? }
+    fn bot_profiles(c: Connection, bot_ids: Vec<str>) -> Vec<teams.chatsvc.BotProfile> fails { Error } {
+        provide { teams.chatsvc.CsaTransport = AggregatorOf(c.live()?.session(), teams.chatsvc.BotProfiles.scope_()) } { answered(try teams.chatsvc.BotProfiles.new().fetch(bot_ids))? }
+    }
+    fn subscribe_presence(c: Connection, endpoint_id: str, trouter_uri: str, user_ids: Vec<str>, purge: bool) -> () fails { Error } {
+        provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(c.live()?.session(), c.long()?) } { answered(try teams.chatsvc.PresenceLookup.new().subscribe(endpoint_id, trouter_uri, user_ids, purge))? }
+    }
+    fn own_status(c: Connection, user_id: str) -> teams.chatsvc.PresenceStatus fails { Error } {
+        provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(c.live()?.session(), c.long()?) } { provide { teams.chatsvc.CardTransport = CardsOf(c.live()?.session()) } { answered(try teams.chatsvc.PresenceService.new().status(user_id))? } }
+    }
+    fn set_availability(c: Connection, forced: Option<teams.chatsvc.ForcedAvailability>) -> () fails { Error } {
+        provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(c.live()?.session(), c.long()?) } { provide { teams.chatsvc.CardTransport = CardsOf(c.live()?.session()) } { answered(try teams.chatsvc.PresenceService.new().set_availability(forced))? } }
+    }
+    fn set_status_note(c: Connection, note: Option<teams.chatsvc.StatusNote>) -> () fails { Error } {
+        provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(c.live()?.session(), c.long()?) } { provide { teams.chatsvc.CardTransport = CardsOf(c.live()?.session()) } { answered(try teams.chatsvc.PresenceService.new().set_note(note))? } }
+    }
+    fn set_work_location(c: Connection, location: Option<(teams.chatsvc.WorkLocationKind, std.time.Timestamp)>) -> () fails { Error } {
+        provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(c.live()?.session(), c.long()?) } { provide { teams.chatsvc.CardTransport = CardsOf(c.live()?.session()) } { answered(try teams.chatsvc.PresenceService.new().set_work_location(location))? } }
+    }
+    fn consumption_horizons(c: Connection, conversation_id: str) -> Vec<teams.chatsvc.MemberHorizon> fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.Receipts.new().consumption_horizons(conversation_id))? }
+    }
+    fn forward_messages(c: Connection, source_conversation_id: str, target_conversation_id: str, message_ids: Vec<str>, comment_html: str) -> teams.chatsvc.ForwardResult fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.Messages.new().forward_messages(source_conversation_id, target_conversation_id, message_ids, comment_html))? }
+    }
+    fn set_saved(c: Connection, conversation_id: str, root_id: str, message_id: str, saved: bool) -> () fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.Messages.new().set_saved(conversation_id, root_id, message_id, saved))? }
+    }
+    fn list_saved(c: Connection) -> Vec<teams.chatsvc.SavedMessage> fails { Error } { provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.Messages.new().list_saved())? } }
+    fn set_post_followed(c: Connection, user_id: str, channel_id: str, root_id: str, followed: bool) -> Option<str> fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.Messages.new().set_post_followed(user_id, channel_id, root_id, followed))? }
+    }
+    fn post_follow_states(c: Connection, channel_id: str, root_ids: Vec<str>) -> std.BTreeMap<str, teams.chatsvc.PostFollowState> fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.Messages.new().post_follow_states(channel_id, root_ids))? }
+    }
+    fn list_call_logs(c: Connection) -> Vec<teams.chatsvc.CallLogEntry> fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.Messages.new().list_call_logs())? }
+    }
+    fn chat_message_window(c: Connection, chat_id: str, anchor_id: str, direction: teams.chatsvc.WindowDirection, page_size: u64) -> teams.chatsvc.MessageWindow fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.Messages.new().message_window(chat_id, anchor_id, direction, page_size))? }
+    }
+    fn chat_thread_activities(c: Connection, chat_id: str) -> Vec<teams.chatsvc.ThreadActivity> fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.Messages.new().thread_activities(chat_id))? }
+    }
+    fn chat_messages_by_id(c: Connection, chat_id: str, message_ids: Vec<str>) -> Vec<Result<teams.graph.Message, Error>> fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { std.tasks.par_map(message_ids, { message_id => try teams.core.native.chat_message(chat_id, message_id) }) }
+    }
+    fn chat_pins(c: Connection, chat_id: str) -> Vec<teams.chatsvc.PinnedMessage> fails { Error } {
+        provide { teams.chatsvc.CsaTransport = AggregatorOf(c.live()?.session(), teams.chatsvc.csa_scope()) } { answered(try teams.chatsvc.Pins.new().chat_pins(chat_id))? }
+    }
+    fn pin_message(c: Connection, chat_id: str, message_id: str) -> () fails { Error } {
+        provide { teams.chatsvc.CsaTransport = AggregatorOf(c.live()?.session(), teams.chatsvc.csa_scope()) } { answered(try teams.chatsvc.Pins.new().pin_message(chat_id, message_id))? }
+    }
+    fn unpin_message(c: Connection, chat_id: str, message_id: str, parent_id: Option<str>) -> () fails { Error } {
+        provide { teams.chatsvc.CsaTransport = AggregatorOf(c.live()?.session(), teams.chatsvc.csa_scope()) } { answered(try teams.chatsvc.Pins.new().unpin_message(chat_id, message_id, parent_id))? }
+    }
+    fn channel_pinned_posts(c: Connection, team_thread_id: str, channel_id: str) -> Vec<teams.chatsvc.PinnedMessage> fails { Error } {
+        provide { teams.chatsvc.CsaTransport = PinnedPostsOf(c.live()?.session()) } { answered(try teams.chatsvc.Pins.with_skype_token().channel_pinned_posts(team_thread_id, channel_id))? }
+    }
+    fn set_post_pinned(c: Connection, team_thread_id: str, channel_id: str, post_id: str, pinned: bool) -> () fails { Error } {
+        provide { teams.chatsvc.CsaTransport = PinnedPostsOf(c.live()?.session()) } { answered(try teams.chatsvc.Pins.with_skype_token().set_post_pinned(team_thread_id, channel_id, post_id, pinned))? }
+    }
+    fn activity_feed(c: Connection) -> teams.chatsvc.ActivitySnapshot fails { Error } { provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.ActivityFeed.new().snapshot())? } }
+    fn mark_activity_read(c: Connection, message_id: str) -> () fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.ActivityFeed.new().mark_read(message_id))? }
+    }
+    fn mark_all_activity_read(c: Connection, now_ms: i64) -> () fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.ActivityFeed.new().mark_all_read(now_ms))? }
+    }
+    fn app_consumption_horizon(c: Connection) -> teams.chatsvc.AppConsumptionHorizon fails { Error } {
+        teams.chatsvc.parse_app_consumption_horizon(provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.UserSettings.new().properties())? })
+    }
+    fn mark_all_channels_read(c: Connection, now_ms: i64) -> teams.chatsvc.AppConsumptionHorizon fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.UserSettings.new().mark_all_channels_read(now_ms))? }
+    }
+    fn chat_apps(c: Connection, chat_id: str) -> Vec<teams.chatsvc.ChatApp> fails { Error } {
+        provide { teams.chatsvc.CardTransport = CardsOf(c.live()?.session()) } { answered(try teams.chatsvc.CardActions.new().chat_apps(chat_id))? }
+    }
+    fn user_apps(c: Connection) -> Vec<teams.chatsvc.ChatApp> fails { Error } { provide { teams.chatsvc.CardTransport = CardsOf(c.live()?.session()) } { answered(try teams.chatsvc.CardActions.new().user_apps())? } }
+    fn invoke_card(c: Connection, invoke: teams.chatsvc.InvokeRequest) -> teams.chatsvc.InvokeResponse fails { Error } {
+        provide { teams.chatsvc.CardTransport = CardsOf(c.live()?.session()) } { answered(try teams.chatsvc.CardActions.new().invoke(invoke))? }
+    }
+    fn message_links(c: Connection, conversation: teams.chatsvc.ConversationRef, page_size: u64) -> Vec<teams.chatsvc.MessageLinks> fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.Messages.new().list_message_links(conversation, page_size))? }
+    }
+    fn message_emotions(c: Connection, conversation: teams.chatsvc.ConversationRef, newest_message_id: str, page_size: u64) -> Vec<teams.chatsvc.MessageEmotions> fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.Messages.new().message_emotions(conversation.conversation_id(), newest_message_id, page_size))? }
+    }
+    fn set_message_links(c: Connection, target: teams.graph.MessageTarget, links_json: str) -> () fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.Messages.new().set_links(conversation_of(target), target.message_id(), links_json))? }
+    }
+    fn link_info(c: Connection, url: str) -> teams.chatsvc.LinkInfo fails { Error } { provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.Messages.new().link_info(url))? } }
+    fn message_languages(c: Connection, conversation: teams.chatsvc.ConversationRef, page_size: u64) -> Vec<teams.chatsvc.MessageLanguage> fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.Messages.new().list_language_stamps(conversation, page_size))? }
+    }
+    fn ask_copilot(c: Connection, ask: teams.chatsvc.CopilotAsk) -> str fails { Error } {
+        provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(c.live()?.session(), c.long()?) } { answered(try teams.chatsvc.Copilot.new().ask(ask))? }
+    }
+    fn rewrite_draft(c: Connection, rewrite: teams.chatsvc.ComposeRewrite) -> str fails { Error } {
+        provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(c.live()?.session(), c.long()?) } { answered(try teams.chatsvc.ComposeCopilot.new().rewrite(rewrite))? }
+    }
+    fn translate_chat_messages(c: Connection, chat_id: str, to_language: str, messages: Vec<teams.chatsvc.TranslateRequest>, trigger: teams.chatsvc.TranslationTrigger) -> Vec<teams.chatsvc.Translation> fails { Error } {
+        provide { teams.chatsvc.CsaTransport = AggregatorOf(c.live()?.session(), teams.chatsvc.csa_scope()) } { answered(try teams.chatsvc.Translator.new().translate_chat(chat_id, to_language, messages, trigger))? }
+    }
+    fn translate_channel_messages(c: Connection, team_id: str, channel_id: str, root_id: str, to_language: str, messages: Vec<teams.chatsvc.TranslateRequest>, trigger: teams.chatsvc.TranslationTrigger) -> Vec<teams.chatsvc.Translation> fails { Error } {
+        provide { teams.chatsvc.CsaTransport = AggregatorOf(c.live()?.session(), teams.chatsvc.csa_scope()) } { answered(try teams.chatsvc.Translator.new().translate_channel(team_id, channel_id, root_id, to_language, messages, trigger))? }
+    }
+    fn translation_languages(c: Connection, locale: str) -> Vec<teams.chatsvc.Language> fails { Error } {
+        provide { teams.chatsvc.CsaTransport = AggregatorOf(c.live()?.session(), teams.chatsvc.csa_scope()) } { answered(try teams.chatsvc.Translator.new().languages(locale))? }
+    }
+    fn language_settings(c: Connection) -> teams.chatsvc.LanguageSettings fails { Error } {
+        provide { teams.chatsvc.CsaTransport = AggregatorOf(c.live()?.session(), teams.chatsvc.LanguageSettingsClient.scope_()) } { answered(try teams.chatsvc.LanguageSettingsClient.new().read())? }
+    }
+    fn patch_language_settings(c: Connection, patch: std.json.Value) -> () fails { Error } {
+        provide { teams.chatsvc.CsaTransport = AggregatorOf(c.live()?.session(), teams.chatsvc.LanguageSettingsClient.scope_()) } { answered(try teams.chatsvc.LanguageSettingsClient.new().patch(patch))? }
+    }
+    fn recording_policy(c: Connection) -> teams.chatsvc.RecordingPolicy fails { Error } {
+        provide { teams.chatsvc.CsaTransport = AggregatorOf(c.live()?.session(), teams.chatsvc.LanguageSettingsClient.scope_()) } { answered(try teams.chatsvc.LanguageSettingsClient.new().read_recording_policy())? }
+    }
+    fn allow_priority_messages(c: Connection) -> bool fails { Error } {
+        provide { teams.chatsvc.CsaTransport = AggregatorOf(c.live()?.session(), teams.chatsvc.LanguageSettingsClient.scope_()) } { answered(try teams.chatsvc.LanguageSettingsClient.new().read_allow_priority_messages())? }
+    }
+    fn allow_paste_internet_image(c: Connection) -> bool fails { Error } {
+        provide { teams.chatsvc.CsaTransport = AggregatorOf(c.live()?.session(), teams.chatsvc.LanguageSettingsClient.scope_()) } { answered(try teams.chatsvc.LanguageSettingsClient.new().read_allow_paste_internet_image())? }
+    }
+    fn ack_urgent_message(c: Connection, chat_id: str, message_id: str) -> () fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.Messages.new().set_emotion(teams.chatsvc.ConversationRef.chat(chat_id), message_id, URGENT_ACK_EMOTION))? }
+    }
+    fn sound_settings(c: Connection) -> teams.chatsvc.SoundSettings fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()), teams.chatsvc.CsaTransport = AggregatorOf(c.live()?.session(), teams.chatsvc.SoundSettingsClient.scope_()) } { answered(try teams.chatsvc.SoundSettingsClient.new().read())? }
+    }
+    fn chat_settings(c: Connection) -> teams.chatsvc.ChatSettingsDocument fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.ChatSettingsClient.new().read())? }
+    }
+    fn save_chat_setting(c: Connection, change: teams.chatsvc.ChatSettingChange) -> teams.chatsvc.ChatSettingsDocument fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.ChatSettingsClient.new().write(change))? }
+    }
+    fn set_chat_notifications(c: Connection, chat_id: str, current_settings: Option<str>, mode: teams.chatsvc.ChatNotificationMode, desktop: teams.chatsvc.DesktopNotifications) -> teams.chatsvc.ChatNotificationWrite fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.Conversations.new().set_chat_notifications(chat_id, current_settings, mode, desktop))? }
+    }
+    fn save_sound_settings(c: Connection, user_mri: str, previous: teams.chatsvc.SoundSettings, updated: teams.chatsvc.SoundSettings) -> () fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()), teams.chatsvc.CsaTransport = AggregatorOf(c.live()?.session(), teams.chatsvc.SoundSettingsClient.scope_()) } { answered(try teams.chatsvc.SoundSettingsClient.new().write(user_mri, previous, updated))? }
+    }
+    fn search_gifs(c: Connection, query: str) -> Vec<teams.chatsvc.Gif> fails { Error } { provide { teams.chatsvc.CardTransport = CardsOf(c.live()?.session()) } { answered(try teams.chatsvc.Gifs.new().search(query))? } }
+    fn my_tenant_id(c: Connection) -> str fails { Error } { home_tenant_id(c)? }
+    fn server_search_init(c: Connection, identity: teams.chatsvc.SearchIdentity, search_session: teams.chatsvc.SearchSession) -> () fails { Error } {
+        provide { teams.chatsvc.CsaTransport = AggregatorOf(c.live()?.session(), teams.chatsvc.SubstrateSearch.scope_()) } { answered(try teams.chatsvc.SubstrateSearch.new(identity).init(search_session))? }
+    }
+    fn server_suggestions(c: Connection, identity: teams.chatsvc.SearchIdentity, search_session: teams.chatsvc.SearchSession, text: str) -> teams.chatsvc.Suggestions fails { Error } {
+        provide { teams.chatsvc.CsaTransport = AggregatorOf(c.live()?.session(), teams.chatsvc.SubstrateSearch.scope_()) } { answered(try teams.chatsvc.SubstrateSearch.new(identity).suggestions(search_session, text))? }
+    }
+    fn server_query(c: Connection, identity: teams.chatsvc.SearchIdentity, search_session: teams.chatsvc.SearchSession, request: teams.chatsvc.QueryRequest) -> teams.chatsvc.QueryResults fails { Error } {
+        provide { teams.chatsvc.CsaTransport = AggregatorOf(c.live()?.session(), teams.chatsvc.SubstrateSearch.scope_()) } { answered(try teams.chatsvc.SubstrateSearch.new(identity).query(search_session, request))? }
+    }
+    fn create_scheduled(c: Connection, inner_thread_id: str, html: str, send_at: std.time.Timestamp, display_name: str) -> teams.chatsvc.ScheduledDraft fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.ScheduledDrafts.new().create(inner_thread_id, html, send_at, display_name))? }
+    }
+    fn scheduled_drafts(c: Connection) -> Vec<teams.chatsvc.ScheduledDraft> fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.ScheduledDrafts.new().list())? }
+    }
+    fn update_scheduled(c: Connection, draft: teams.chatsvc.ScheduledDraft, html: str, display_name: str) -> teams.chatsvc.ScheduledDraft fails { Error } {
+        provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.ScheduledDrafts.new().update(draft, html, display_name))? }
+    }
+    fn cancel_scheduled(c: Connection, draft_id: str) -> () fails { Error } { provide { teams.chatsvc.MessageTransport = MessagesOf(c.live()?.session()) } { answered(try teams.chatsvc.ScheduledDrafts.new().cancel(draft_id))? } }
+}

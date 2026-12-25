@@ -1,0 +1,299 @@
+namespace teams.chatsvc
+
+pub const DEFAULT_MT_REGION: str = "emea"
+pub const FALLBACK_INVOKE_REGION: str = "de"
+const SPACES_SCOPE: str = "user_impersonation"
+const CARDS_TOKEN_PLACEHOLDER: str = "@@bloody-teams-user-aad-token@@"
+const CARDS_BOT_MRI_PREFIX: str = "28:"
+const CARD_MESSAGE_TYPE: str = "RichText/Media_Card"
+const ADAPTIVE_CARD_TYPE: str = "application/vnd.microsoft.card.adaptive"
+const MESSAGE_TYPE: str = "application/vnd.microsoft.activity.message"
+const SEARCH_RESPONSE_TYPE: str = "application/vnd.microsoft.search.searchResponse"
+const ERROR_STATUS_FLOOR: u64 = 400
+pub fn spaces_scope() -> teams.session.Scope {
+    teams.session.Scope.new(teams.session.SPACES, SPACES_SCOPE)
+}
+
+pub fn bot_mri(bot_id: str) -> str {
+    if bot_id.starts_with(CARDS_BOT_MRI_PREFIX) {
+        bot_id.clone()
+    } else {
+        "${CARDS_BOT_MRI_PREFIX}${bot_id}"
+    }
+}
+
+pub fn bot_guid(bot_id: str) -> str {
+    strip_prefix(bot_id, CARDS_BOT_MRI_PREFIX) ?? bot_id
+}
+@derive(Eq) pub struct InvokeRequest {
+    pub bot_id: str
+    pub app_id: str
+    /// `None` only for a Microsoft Forms poll vote: a Teams web capture shows that invoke without
+    /// a `name`, and the bot ignores the vote when one is set. Every other invoke has a name.
+    pub name: Option<str>
+    pub value: std.json.Value
+    pub display_name: str
+    pub server_message_id: str
+    pub client_message_id: Option<str>
+    pub conversation_id: str
+}
+
+@derive(Eq) pub enum InvokeResponse {
+    Empty
+    Card { value: std.json.Value }
+    Message { value: str }
+    Search { value: std.json.Value }
+    Task { value: TaskResponse }
+    Failed { status_code: u32, message: str }
+}
+
+@derive(Eq) pub enum TaskResponse {
+    Continue { value: TaskContinue }
+    Message { value: str }
+}
+
+@derive(Eq) pub struct TaskContinue {
+    pub title: Option<str>
+    pub width: Option<u32>
+    pub height: Option<u32>
+    pub content: TaskContent
+}
+
+@derive(Eq) pub enum TaskContent {
+    Url { url: str, fallback_url: Option<str> }
+    Card { value: std.json.Value }
+}
+
+@derive(Show, Eq) pub struct ChatApp {
+    pub app_id: str
+    pub name: str
+    pub short_description: Option<str>
+    pub bot_ids: Vec<str>
+    pub small_image_url: Option<str>
+    pub accent_color: Option<str>
+    pub web_application_resource: Option<str>
+    pub valid_domains: Vec<str>
+}
+
+/// Teams loads a task dialog page only over https and, when the manifest lists them, only from its valid domains.
+pub fn ChatApp.allows_task_url(me: ChatApp, url: str) -> bool {
+    task_url_allowed(me.valid_domains, url)
+}
+
+/// The manifest's SSO resource, only when it names this app: its own bot (`api://botid-<id>`) or
+/// the host of the dialog page or one of its valid domains (`api://<host>/…`). Another app's
+/// resource would hand that app's token to this app's page.
+pub fn ChatApp.own_sso_resource(me: ChatApp, task_url: str) -> Option<str> {
+    let resource = me.web_application_resource.clone() ?? return .None
+    let rest = strip_prefix(resource, "api://") ?? return .None
+    if strip_prefix(rest, "botid-") is .Some(bot) {
+        return if me.has_bot(trim_end_matches(bot, "/")) { .Some(resource) } else { .None }
+    }
+    let host = std.text.ascii_lower_str((std.url.parse(resource) ?? return .None).host)
+    if host.is_empty() { return .None }
+    let page = std.url.parse(task_url) ?? std.url.parse("about:blank") ?? return .None
+    if std.text.ascii_lower_str(page.host) == host || me.valid_domains.any({ domain => domain_allows(domain, host) }) {
+        .Some(resource)
+    } else {
+        .None
+    }
+}
+
+pub fn ChatApp.has_bot(me: ChatApp, bot_id: str) -> bool {
+    me.bot_ids.any({ known => std.text.eq_ignore_ascii_case(bot_guid(known), bot_guid(bot_id)) })
+}
+
+pub struct CardActions {
+    chatsvc_base: str
+    fallback_chatsvc_base: str
+    mt_base: str
+}
+
+pub fn CardActions.new() -> CardActions {
+    CardActions.with_transport(DEFAULT_REGION, DEFAULT_MT_REGION)
+}
+
+pub fn CardActions.with_transport(region_: str, mt_region: str) -> CardActions {
+    CardActions {
+        chatsvc_base: chatsvc_base(region_),
+        fallback_chatsvc_base: chatsvc_base(FALLBACK_INVOKE_REGION),
+        mt_base: "https://teams.cloud.microsoft/api/mt/${mt_region}/beta",
+    }
+}
+
+pub fn CardActions.invoke_url(me: CardActions, bot_id: str) -> str {
+    base_invoke_url(me.chatsvc_base, bot_id)
+}
+
+pub fn CardActions.entitlements_url(me: CardActions, chat_id: str) -> str {
+    "${me.mt_base}/chats/${encode(chat_id)}/apps/chatentitlements"
+}
+
+pub fn CardActions.user_apps_url(me: CardActions) -> str {
+    "${me.mt_base}/users/apps/aggregatedEntitlements"
+}
+
+pub fn CardActions.invoke(
+    me: CardActions,
+    invoke: InvokeRequest,
+) -> InvokeResponse needs { CardTransport } fails { Error } {
+    let body = invoke_body(invoke)
+    let answer = me.post(me.invoke_url(invoke.bot_id), body)?
+    if answer.status == 404 && me.fallback_chatsvc_base != me.chatsvc_base {
+        let url = base_invoke_url(me.fallback_chatsvc_base, invoke.bot_id)
+        answer = me.post(url, body)?
+    }
+    if !answer.is_success() {
+        fail api_error(answer.status, "chatsvc", answer.body)
+    }
+    parse_invoke_response(answer.body)
+}
+
+pub fn CardActions.chat_apps(me: CardActions, chat_id: str) -> Vec<ChatApp> needs { CardTransport } fails { Error } {
+    let body = me.read_apps(teams.session.Request.get(me.entitlements_url(chat_id)), "chatentitlements")?
+    parse_chat_apps(body)?
+}
+
+/// Apps installed for the user, such as a bot an admin installed in personal scope: the chat's own list leaves those out.
+pub fn CardActions.user_apps(me: CardActions) -> Vec<ChatApp> needs { CardTransport } fails { Error } {
+    let request = teams.session.Request.with_body(.Post, me.user_apps_url(), json_list([]))
+    let body = me.read_apps(request, "aggregatedEntitlements")?
+    parse_user_apps(body)?
+}
+
+fn CardActions.read_apps(
+    me: CardActions,
+    request: teams.session.Request,
+    endpoint: str,
+) -> std.json.Value needs { CardTransport } fails { Error } {
+    let answer = CardTransport.send(request, spaces_scope())?
+    if !answer.is_success() {
+        fail api_error(answer.status, endpoint, answer.body)
+    }
+    answer.body
+}
+
+fn CardActions.post(
+    me: CardActions,
+    url: str,
+    body: std.json.Value,
+) -> teams.session.ApiResponse needs { CardTransport } fails { Error } {
+    let request = teams.session.Request.with_body(.Post, url, body)
+    request = request.with_body_token(teams.session.SPACES, SPACES_SCOPE, CARDS_TOKEN_PLACEHOLDER)
+    request.headers = [("x-ms-migration", "True"), ("behavioroverride", "redirectAs404"), ("content-type", "application/json")]
+    CardTransport.send(request, messages_scope())?
+}
+
+fn chatsvc_base(region_: str) -> str {
+    "https://teams.cloud.microsoft/api/chatsvc/${region_}/v1/agents"
+}
+
+fn base_invoke_url(base: str, bot_id: str) -> str {
+    "${base}/${encode(bot_mri(bot_id))}/invoke"
+}
+
+pub fn invoke_body(invoke: InvokeRequest) -> std.json.Value {
+    let body = json_object([])
+    // `name` stays the first key of a named invoke.
+    if invoke.name is .Some(name) {
+        body = json_with(body, "name", jv(name))
+    }
+    let rest = json_object([
+        ("appId", jv(invoke.app_id)),
+        ("messageType", jv(CARD_MESSAGE_TYPE)),
+        ("value", jv(invoke.value)),
+        ("imdisplayname", jv(invoke.display_name)),
+        ("userAadToken", jv(CARDS_TOKEN_PLACEHOLDER)),
+        ("serverMessageId", jv(invoke.server_message_id)),
+        ("conversation", json_object([("id", jv(invoke.conversation_id))])),
+    ])
+    for (key, value) in fields_of(rest) { body = json_with(body, key, value.clone()) }
+    if invoke.client_message_id is .Some(client_message_id) {
+        body = json_with(body, "clientMessageId", jv(client_message_id))
+    }
+    body
+}
+
+pub fn parse_invoke_response(body: std.json.Value) -> InvokeResponse {
+    if !body.is_object() { return .Empty }
+    if at(body, "task") is .Some(task) { return parse_task(task) }
+    let value = json_at(body, "value")
+    let status_code = u64_at(body, "statusCode") ?? 0
+    if status_code >= ERROR_STATUS_FLOOR {
+        return .Failed { status_code: (status_code % 65536).to_u32(), message: cards_text_of(body, "value") }
+    }
+    match text_at(body, "type") ?? "" {
+        "application/vnd.microsoft.card.adaptive" => if at(body, "value").is_some() { InvokeResponse.Card(value) } else { InvokeResponse.Empty },
+        "application/vnd.microsoft.activity.message" => .Message(cards_text_of(body, "value")),
+        "application/vnd.microsoft.search.searchResponse" => .Search(value),
+        _ => .Empty,
+    }
+}
+
+fn parse_task(task: std.json.Value) -> InvokeResponse {
+    let kind = text_at(task, "type") ?? ""
+    if kind == "message" { return .Task(TaskResponse.Message(cards_text_of(task, "value"))) }
+    if kind != "continue" { return .Empty }
+    let content = if at(task, "value/card") is .Some(card) {
+        TaskContent.Card(card_content(card))
+    } else {
+        TaskContent.Url { url: text_at(task, "value/url") ?? return InvokeResponse.Empty, fallback_url: text_at(task, "value/fallbackUrl") }
+    }
+    .Task(TaskResponse.Continue(TaskContinue {
+        title: text_at(task, "value/title"),
+        width: size_at(task, "value/width"),
+        height: size_at(task, "value/height"),
+        content,
+    }))
+}
+
+fn card_content(card: std.json.Value) -> std.json.Value {
+    let content = at(card, "content") ?? return card.clone()
+    if content.as_str() is .Some(text) { json_parse(text) ?? card.clone() } else { content.to_owned() }
+}
+
+/// The text at `path`, or its JSON when it is something else.
+fn cards_text_of(v: std.json.Value, path: str) -> str {
+    let value = at(v, path) ?? return ""
+    value.as_str() ?? value.encode()
+}
+
+pub fn task_url_allowed(valid_domains: Vec<str>, url: str) -> bool {
+    let parsed = std.url.parse(url) ?? return false
+    parsed.scheme == "https" && !parsed.host.is_empty() && valid_domains.any({ domain => domain_allows(domain, parsed.host) })
+}
+
+fn domain_allows(domain: str, host: str) -> bool {
+    let written = trim_start_matches(domain.trim(), "https://")
+    let domain = std.text.ascii_lower_str(first((first(written.split("/")) ?? "").split(":")) ?? "")
+    if strip_prefix(domain, "*.") is .Some(parent) {
+        let prefix = strip_suffix(host, parent) ?? return false
+        return prefix.len() > 1 && prefix.ends_with(".")
+    }
+    !domain.is_empty() && host == domain
+}
+
+pub fn parse_chat_apps(body: std.json.Value) -> Vec<ChatApp> fails { Error } {
+    let definitions = list_at(body, "value/definitions") ?? fail Error.UnexpectedAnswer("no app definitions")
+    filter_map(definitions, { x => parse_app(x) })
+}
+
+/// The user's apps arrive keyed by app id instead of as a list.
+pub fn parse_user_apps(body: std.json.Value) -> Vec<ChatApp> fails { Error } {
+    let definitions = object_values_at(body, "value/definitions") ?? fail Error.UnexpectedAnswer("no app definitions")
+    filter_map(definitions, { x => parse_app(x) })
+}
+
+fn parse_app(definition: std.json.Value) -> Option<ChatApp> {
+    .Some(ChatApp {
+        app_id: full_text_at(definition, "id") ?? return .None,
+        name: full_text_at(definition, "name") ?? return .None,
+        short_description: full_text_at(definition, "shortDescription"),
+        bot_ids: filter_map(items_at(definition, "bots"), { bot => text_at(bot, "id") }),
+        small_image_url: full_text_at(definition, "smallImageUrl"),
+        accent_color: full_text_at(definition, "accentColor"),
+        web_application_resource: text_at(definition, "webApplicationInfo/resource"),
+        valid_domains: filter_map(items_at(definition, "validDomains"), { domain => domain.as_str() }),
+    })
+}
+

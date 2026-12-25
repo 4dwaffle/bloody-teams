@@ -182,6 +182,11 @@ priv fn present_slot<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, kind: ui
         // `Cmds.after` timers wake via poll timeout + synthetic `EV_TICK`, not the display link.
         let _ = lw.sh.flush_with_anim(bytes, kind, active, active, flags)
     }
+    let _ = lw.sh.set_cursor(lw.session.scene.pointer_cursor())
+    if !lw.session.scene.window_ops.is_empty() {
+        for op in lw.session.scene.window_ops { let _ = lw.sh.op(op) }
+        lw.session.scene.window_ops.clear()
+    }
     if lw.pending_reveal && kind_visible(lw.spec.kind) && !lw.sh.has_pending_submit() {
         lw.sh.set_visible(true)
         lw.pending_reveal = false
@@ -380,6 +385,7 @@ pub struct Runner<WinId, Msg> {
     priv open_errs: Vec<ui.app.OpenError<WinId>>
     priv quit_policy: ui.app.QuitPolicy = .LastWindowClosed
     priv idle_wait_ms: u64 = ui.app.DEFAULT_IDLE_WAIT_MS
+    priv waited_ns: u64 = 0u64
     priv next_win_seq: u64 = 1u64
     priv last_now_ns: u64 = 0u64
     priv host_clock_ns: u64 = 0u64
@@ -582,9 +588,26 @@ pub fn Runner.set_fonts<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, move fonts
     }
 }
 
+/// How long the runner has waited for events since the last call, so an app can tell its own work from idling.
+pub fn Runner.take_waited_ns<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> u64 {
+    let waited = r.waited_ns
+    r.waited_ns = 0u64
+    waited
+}
+
 /// Requests that the next `Runner.next` return without sleeping after presenting.
 @budget(max_heap_allocs: 0)
 pub fn Runner.wake_now<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) { r.wake_now_flag = true }
+
+/// Delivers `msg` to `update` on the next turn, with or without an open window, after messages posted
+/// before it. For results that arrive from another thread: drain them here, wake the loop there with
+/// `ui.Waker.wake()`.
+pub fn Runner.post<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, move msg: Msg) {
+    let id = r.next_later_id
+    r.next_later_id += 1u64
+    r.windowless_later.push(WindowlessLater<Msg> { id, due_ns: 0u64, msg: move msg })
+    r.wake_now_flag = true
+}
 
 /// Signals `Runner.next` to return `false` on its next exit check.
 @budget(max_heap_allocs: 0)
@@ -697,6 +720,14 @@ pub fn Runner.window_handle<WinId: std.Eq, Msg>(r: ui.app.Runner<WinId, Msg>, id
     }
 }
 
+/// The HWND of an open window, 0 when headless: for the Win32 calls of the app itself.
+pub fn Runner.native_window<WinId: std.Eq, Msg>(r: ui.app.Runner<WinId, Msg>, id: WinId) -> u64 needs { ui.WindowHost } {
+    match find_live(r, id) {
+        .Some(ix) => r.live[ix].sh.native_window()
+        .None => 0u64
+    }
+}
+
 pub fn Runner.window<WinId: std.Eq, Msg>(r: ui.app.Runner<WinId, Msg>, id: WinId) -> Option<ui.WindowInfo> needs { ui.WindowHost } {
     match find_live(r, id) {
         .Some(ix) => .Some(slot_window_info(r, ix))
@@ -737,7 +768,8 @@ priv fn slot_window_info<WinId, Msg>(r: ui.app.Runner<WinId, Msg>, ix: u64) -> u
     } else {
         fallback
     }
-    ui.WindowInfo { w, h, scale, focused: r.live[ix].focused }
+    let st = r.live[ix].sh.state()
+    ui.WindowInfo { w, h, scale, focused: r.live[ix].focused, maximized: st.maximized, fullscreen: st.fullscreen }
 }
 
 @budget(max_heap_allocs: 0)
@@ -755,6 +787,44 @@ pub fn Runner.invalidate<WinId: std.Eq, Msg>(mut r: ui.app.Runner<WinId, Msg>, i
     if find_live(r, id) is .Some(ix) {
         r.live[ix].session.invalidate()
     }
+}
+
+/// The `View.note`s of the frame window `slot` (below `open_count`) shows.
+pub fn Runner.slot_notes<WinId, Msg>(r: ui.app.Runner<WinId, Msg>, slot: u64) -> Vec<str> {
+    if slot >= r.live.len() { [] } else { r.live[slot].session.scene.slab.v.decl.notes.clone() }
+}
+
+/// The `View.hint` under the pointer in window `slot`.
+pub fn Runner.slot_hint<WinId, Msg>(r: ui.app.Runner<WinId, Msg>, slot: u64) -> Option<ui.Hint> {
+    if slot >= r.live.len() { .None } else { r.live[slot].session.scene.hint() }
+}
+
+/// Whether the keyboard writes text in window `slot`: a field, or a node that drew an `ime_caret`, has the focus.
+pub fn Runner.slot_typing<WinId, Msg>(r: ui.app.Runner<WinId, Msg>, slot: u64) -> bool {
+    if slot >= r.live.len() { return false }
+    r.live[slot].session.scene.is_typing()
+}
+
+/// The keys and modifiers let go in window `slot` since the last time.
+pub fn Runner.slot_key_releases<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: u64) -> Vec<ui.KeyRelease> {
+    if slot >= r.live.len() { [] } else { r.live[slot].session.scene.take_key_releases() }
+}
+
+/// The host handle of window `slot`, 0 when headless.
+pub fn Runner.slot_handle<WinId, Msg>(r: ui.app.Runner<WinId, Msg>, slot: u64) -> u64 {
+    if slot >= r.live.len() { 0u64 } else { r.live[slot].sh.host_handle() }
+}
+
+/// Puts straight-alpha RGBA8 texels under image `id` (1..=1024) of window `slot` and draws it again.
+pub fn Runner.slot_image<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: u64, id: u32, rgba: [u8], w: u64, h: u64) -> bool needs { ui.WindowHost } {
+    if slot >= r.live.len() { return false }
+    let got = r.live[slot].sh.replace_image(ui.ImageId { raw: id }, rgba, w, h)
+    r.live[slot].session.invalidate()
+    !got.is_none()
+}
+
+pub fn Runner.slot_release_image<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: u64, id: u32) needs { ui.WindowHost } {
+    if slot < r.live.len() { r.live[slot].sh.release_image(ui.ImageId { raw: id }) }
 }
 
 @budget(max_heap_allocs: 0)
@@ -2194,6 +2264,7 @@ pub fn Runner.poll_and_begin_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut
     r.ev_n = 0u64
     if use_host_clock { let _ = sample_host_clock(mut r) }
     let wait_ms = compute_wait_ms(r)
+    let wait_from = ui.WindowHost.now_ns()
     r.wake_now_flag = false
     let wn = r.live.len()
     if wn > 0u64 {
@@ -2257,6 +2328,8 @@ pub fn Runner.poll_and_begin_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut
     } else if !r.headless && wait_ms > 0u64 {
         ui.WindowHost.wait(wait_ms)
     }
+    let wait_until = ui.WindowHost.now_ns()
+    if wait_until > wait_from { r.waited_ns += wait_until - wait_from }
     // On hosts without watch_fd (or before any window opens), surface unattached FD wakes so
     // shell fd callbacks continue making progress.
     surface_degraded_wakes(mut r)

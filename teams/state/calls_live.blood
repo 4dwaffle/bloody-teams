@@ -1,0 +1,252 @@
+/// `Calls` over the engine of `run_home`, and what the window does with `AppState.take_call_work` (the methods of
+/// `CallLauncher` that the app calls).
+namespace teams.state
+
+/// How long an answered ring may take until Teams gave the call. The ring itself ends sooner.
+const ACCEPT_WAIT: std.time.Duration = std.time.seconds(60)
+/// The request behind it has a time limit of its own.
+const RESOLVE_WAIT: std.time.Duration = std.time.seconds(120)
+
+/// Gives the work of one organization to its engine, in this order. What only the window can do comes back:
+/// `SoundOutput` and `ReleasePreview`.
+pub fn run_call_work(id: BackendId, work: Vec<CallWork>) -> Vec<CallWork> needs { Backends, teams.calling.Rings, std.sys.Clock } {
+    let left: Vec<CallWork> = []
+    for item in work {
+        match item {
+            .Start { call_id, start } => {
+                let now = instant_now()
+                id.desk({ mut d => d.start(id, call_id, start, now) })
+            }
+            .Command { call_id, command } => id.desk({ mut d => d.command(id, call_id, command) }),
+            .DeclineRing { ring_id } => teams.calling.Rings.command(ring_id, .Decline),
+            .DropRing { ring_id } => teams.calling.Rings.command(ring_id, .Drop),
+            .DefaultCamera { choice } => id.look_desk({ mut d => d.default_camera = .Some(choice.clone()) }),
+            .DefaultMic { settings } => id.look_desk({ mut d => d.default_mic = .Some(settings) }),
+            .Presence { presence } => set_call_presence(id, presence),
+            .SoundOutput { .. } | .ReleasePreview { .. } => left.push(item.clone()),
+        }
+    }
+    left
+}
+
+bundle CallsNeeds = {
+    Backends, teams.base.Locale, teams.calling.Rings, teams.session.Io, teams.chatsvc.SessionCache, teams.store.Native, std.sys.Random,
+}
+
+pub layer Calls.Live: Calls needs { CallsNeeds } {
+    fn take_pictures(call_id: u64) -> Vec<(teams.calling.VideoKey, teams.calling.VideoPicture)> {
+        let taken: Vec<(teams.calling.VideoKey, teams.calling.VideoPicture)> = []
+        let home = calls_home() ?? return taken
+        home.look_desk({ mut d => if d.newest(call_id) is .Some(at) { taken = std.mem.replace(mut d.lines[at].pictures, []) } })
+        taken
+    }
+    fn forget_picture(call_id: u64, key: teams.calling.VideoKey) -> () {
+        let home = calls_home() ?? return ()
+        home.look_desk({ mut d => if d.newest(call_id) is .Some(at) { d.lines[at].forget_picture(key) } })
+    }
+    fn queue_camera_pick(call_id: u64) -> () {
+        let home = calls_home() ?? return ()
+        home.look_desk { mut d =>
+            if d.newest(call_id) is .Some(at) {
+                d.lines[at].pick_queued = true
+                d.lines[at].pick_pending = true
+            }
+        }
+    }
+    fn camera_pick_pending(call_id: u64) -> bool {
+        let pending = false
+        let home = calls_home() ?? return false
+        home.look_desk({ mut d => if d.newest(call_id) is .Some(at) { pending = d.lines[at].pick_pending } })
+        pending
+    }
+    fn asks_for_sign_in() -> bool {
+        let asks = false
+        let home = calls_home() ?? return false
+        home.look_desk({ mut d => if d.starts.refused is .Some(refused) { asks = refused.teams_asks } })
+        asks
+    }
+    fn ask(ask: CallAsk) -> Answer fails { EngineError } { answer_call_ask(ask)? }
+}
+
+fn failed(reason: str) -> EngineError { EngineError { reason: reason.clone() } }
+
+fn chat_answer<T>(move result: Result<T, teams.chatsvc.Error>) -> T fails { EngineError } {
+    match move result {
+        .Ok(value) => value,
+        .Err(error) => fail failed("$error"),
+    }
+}
+
+fn graph_answer<T>(move result: Result<T, teams.graph.Error>) -> T fails { EngineError } {
+    match move result {
+        .Ok(value) => value,
+        .Err(error) => fail failed("$error"),
+    }
+}
+
+fn calling_answer<T>(move result: Result<T, teams.calling.Error>) -> T fails { EngineError } {
+    match move result {
+        .Ok(value) => value,
+        .Err(error) => fail failed(error.text()),
+    }
+}
+
+/// The sessions of an engine that runs, without a wait.
+fn engine_now(home: BackendId) -> CallSessions needs { Backends, teams.base.Locale } fails { EngineError } {
+    let found: Option<CallSessions> = .None
+    home.look_desk({ mut d => found = d.ready.clone() })
+    found ?? fail failed(not_ready())
+}
+
+fn answer_call_ask(ask: CallAsk) -> Answer needs { CallsNeeds } fails { EngineError } {
+    if ask is .LiveMeeting { engine, conversation_id } { return live_meeting_answer(engine, conversation_id)? }
+    let home = calls_home() ?? fail failed(not_ready())
+    // These two never wait for the engine.
+    let sessions = if ask is .TimeZoneName { .. } || ask is .ReminderView { .. } { engine_now(home)? } else {
+        match (try wait_until_ready(home)) {
+            .Ok(ready) => ready.clone(),
+            .Err(why) => fail failed(why.text()),
+        }
+    }
+    let session = sessions.main.clone()
+    if ask is .AcceptRing { ring_id, mode } { return accept_answer(home, ring_id, mode)? }
+    provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(session.clone(), session.clone()) } {
+        provide { teams.chatsvc.CardTransport = teams.chatsvc.SessionCardTransport } {
+            let graph = teams.graph.Graph.new(session)
+            defer graph.close()
+            let calendar = teams.chatsvc.Calendar.new()
+            match ask {
+                .ResolveMeeting { meeting_data } => .MeetingTarget { target: resolved_meeting(home, meeting_data)? },
+                .CreateMeetNow { subject } => .Text { text: chat_answer(try calendar.create_meet_now(subject))? },
+                .MeetingRooms => .Rooms { rooms: graph_answer(try graph.meeting_rooms())? },
+                .RoomStatuses { addresses, start, end } => .RoomStatuses { statuses: room_answers(calendar, addresses, start, end) },
+                .TimeZoneName { mail } => {
+                    let zone: Option<str> = graph_answer(try graph.time_zone_name(mail))?
+                    if zone is .Some(name) { .Text { text: name.clone() } } else { .MaybeText { text: .None } }
+                }
+                .ResolveNewEvent { draft } => .NewEvent { event: resolved_event(graph, draft)? },
+                .CreateMeeting { draft } => .CreatedMeeting { event: chat_answer(try calendar.create_event(resolved_event(graph, draft)?))?, warning: .None },
+                .CreateMeetingWithJoin { event, join_url } => .CreatedMeeting { event: chat_answer(try calendar.create_event_with_join(event, join_url))?, warning: .None },
+                .ReminderView { span } => .Reminders { reminders: chat_answer(try calendar.reminder_view(span.start, span.end))? },
+                .WriteReminder { event_id, write } => {
+                    match write {
+                        .Snooze { until } => chat_answer(try calendar.snooze_reminder(event_id, until))?,
+                        .Dismiss => chat_answer(try calendar.dismiss_reminder(event_id))?,
+                    }
+                    .Done
+                }
+                .ForwardEvent { event_id, ical_uid, people, comment } => {
+                    chat_answer(try calendar.forward(event_id, ical_uid, attendees_of(graph, people)?, comment))?
+                    .Done
+                }
+                .LiveMeeting { .. } | .AcceptRing { .. } => fail failed(not_ready()),
+            }
+        }
+    }
+}
+
+fn attendees_of(graph: teams.graph.Graph, people: Vec<Invitee>) -> Vec<teams.chatsvc.Attendee> needs { teams.session.Io, teams.base.Locale } fails { EngineError } {
+    let attendees: Vec<teams.chatsvc.Attendee> = []
+    for invitee in people {
+        let looked_up: Option<str> = .None
+        if invitee.mail.is_none() && (try graph.user_mail(invitee.user_id)) is .Ok(mail) { looked_up = mail.clone() }
+        match (try attendee_for(invitee, looked_up)) {
+            .Ok(attendee) => attendees.push(attendee.clone()),
+            .Err(error) => fail failed(error.message),
+        }
+    }
+    attendees
+}
+
+fn resolved_event(graph: teams.graph.Graph, draft: MeetingDraft) -> teams.chatsvc.NewEvent needs { teams.session.Io, teams.base.Locale } fails { EngineError } {
+    teams.chatsvc.NewEvent {
+        subject: draft.subject.clone(),
+        start: draft.start,
+        end: draft.end,
+        local_start: draft.local_start,
+        local_end: draft.local_end,
+        time_zone_name: draft.time_zone_name.clone(),
+        day_shift: draft.day_shift,
+        attendees: attendees_of(graph, draft.people)?,
+        repeat: draft.repeat,
+        details: draft.details.clone(),
+        show_as: draft.show_as,
+        rooms: [teams.chatsvc.Attendee { name: room.name.clone(), address: room.address.clone() } for room in draft.rooms],
+        location: draft.location.clone(),
+    }
+}
+
+/// Rooms whose request failed are missing.
+fn room_answers(calendar: teams.chatsvc.Calendar, addresses: Vec<str>, start: std.time.Timestamp, end: std.time.Timestamp) -> Vec<RoomStatusOf> needs { teams.chatsvc.CardTransport } {
+    let statuses: Vec<RoomStatusOf> = []
+    let asked_end = asked_room_end(start, end)
+    let at: u64 = 0
+    while at < addresses.len() {
+        let last = std.num.min(at + SCHEDULE_CHUNK, addresses.len())
+        let chunk = [addresses[i].clone() for i in at..last]
+        if (try calendar.schedules(chunk, start, asked_end)) is .Ok(schedules) { statuses.append_cloned(room_statuses_of(schedules, start, end)) }
+        at = last
+    }
+    statuses
+}
+
+/// The running engine asks, with its own identity and callback address.
+fn resolved_meeting(home: BackendId, meeting_data: std.json.Value) -> teams.calling.MeetingTarget needs { Backends, teams.base.Locale, std.sys.Clock, std.tasks.Tasks } fails { EngineError } {
+    let id: u64 = 0
+    home.desk { mut d =>
+        d.last_question += 1
+        id = d.last_question
+        d.questions.push(MeetingQuestion { id, data: meeting_data.clone() })
+    }
+    let found: Option<MeetingAnswer> = .None
+    let _ = home.wait_until(RESOLVE_WAIT) { mut s =>
+        found = s.desk.take_answer(id)
+        found.is_some()
+    }
+    let .Some(answer) = found else { fail failed(not_ready()) }
+    match answer.target {
+        .Ok(target) => target.clone(),
+        .Err(reason) => fail failed(reason),
+    }
+}
+
+/// The meeting that runs in a conversation, asked with the session of the conversation's own organization.
+fn live_meeting_answer(engine_of: EngineId, conversation_id: str) -> Answer needs { CallsNeeds } fails { EngineError } {
+    let engine = Backends.engine(engine_of) ?? fail failed(not_ready())
+    let .Some(graph) = engine.connection.graph else { fail failed(not_ready()) }
+    let session = graph.session()
+    provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(session.clone(), session.clone()), teams.calling.Timeline = teams.calling.Timeline.Live(std.sys.Clock.now()) } {
+        provide { teams.chatsvc.MessageTransport = teams.chatsvc.SessionMessageTransport(teams.chatsvc.messages_scope()), teams.calling.SessionWire = teams.calling.SessionWire.Live(session.clone(), session.clone()) } {
+            provide { teams.calling.ChatDirectory = teams.calling.ChatDirectory.Live } {
+                let found: Option<teams.calling.LiveMeeting> = calling_answer(try teams.calling.fetch_live_meeting(conversation_id))?
+                if found is .Some(running) {
+                    let meeting = running.clone()
+                    complete_live_meeting(mut meeting, engine.store, conversation_id)
+                    return .LiveMeeting { meeting: .Some(meeting) }
+                }
+                .LiveMeeting { meeting: .None }
+            }
+        }
+    }
+}
+
+/// Takes a ring. `CallStart.Ring` then runs the call.
+fn accept_answer(home: BackendId, ring_id: u64, mode: teams.calling.AcceptMode) -> Answer needs { Backends, teams.base.Locale, teams.calling.Rings, std.sys.Clock, std.tasks.Tasks } fails { EngineError } {
+    if !teams.calling.Rings.is_ringing(ring_id) { fail failed(not_ready()) }
+    teams.calling.Rings.command(ring_id, .Accept { mode })
+    let deadline = instant_after(instant_now(), ACCEPT_WAIT)
+    let gone = false
+    while instant_now() < deadline {
+        let taken = false
+        let ended = home.wait_until(std.time.millis(200)) { mut s =>
+            taken = s.desk.has_accepted(ring_id)
+            taken
+        }
+        if taken { return .Done }
+        if ended is .Stopped { break }
+        // The ring ends just before its call is on the desk, so one more look follows.
+        if gone { break }
+        gone = !teams.calling.Rings.is_ringing(ring_id)
+    }
+    fail failed(not_ready())
+}

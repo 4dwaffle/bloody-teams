@@ -1,0 +1,119 @@
+namespace teams.store
+
+const TEMP_EXTENSION: str = "part"
+
+struct Entry { path: str, size: u64, last_used: std.time.Timestamp }
+
+/// Image files in one directory, evicted least recently used first once the total exceeds the cap.
+/// One owner: put it behind `std.sync.Shared` when several tasks use it.
+pub struct ImageFileCache {
+    priv directory: str
+    priv max_total_bytes: u64
+    /// By file stem, which is a hash of the key.
+    priv entries: Map<str, Entry>
+}
+
+fn file_error(e: std.sys.IoError) -> Error { Error.ImageFiles { source: "${e.kind}: ${e.path}" } }
+
+/// Indexes the files already in `directory`, so the cache survives restarts.
+pub fn ImageFileCache.open(directory: str, max_total_bytes: u64) -> ImageFileCache needs { std.sys.Fs } fails { Error } {
+    let found = try {
+        std.sys.Fs.make_dir_all(directory)?
+        std.sys.Fs.list(directory)?
+    } catch { std.sys.IoError { kind, path } => fail file_error(std.sys.IoError { kind, path }) }
+    let entries: Map<str, Entry> = Map.new()
+    for file in found {
+        let path = join_path(directory, file.name)
+        let (stem, extension) = split_extension(file.name)
+        if extension == TEMP_EXTENSION {
+            std.sys.Fs.remove(path) ?? ()
+            continue
+        }
+        let stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => continue }
+        entries.insert(stem, Entry { path, size: stat.len, last_used: stat.modified })
+    }
+    ImageFileCache { directory: directory.clone(), max_total_bytes, entries }
+}
+
+/// `a.png` is ("a", "png"); a name without a dot, or with only a leading one, has no extension.
+fn split_extension(name: str) -> (str, str) {
+    let dot = 0u64
+    for i in 0..name.len() {
+        if name.byte(i) == '.' { dot = i }
+    }
+    if dot == 0 { return (name.clone(), "") }
+    (name[0..dot].clone(), name[dot + 1..name.len()].clone())
+}
+
+/// Marks the file as used.
+pub fn ImageFileCache.path(mut c: ImageFileCache, key: str) -> Option<str> needs { Native, std.sys.Fs, std.sys.Clock } {
+    let stem = file_stem(key)
+    let .Some(entry) = c.entries.lookup(stem) else { return .None }
+    let path = entry.path.clone()
+    if !exists(path) {
+        let _ = c.entries.remove(stem)
+        return .None
+    }
+    let now = std.sys.Clock.wall()
+    let _ = Native.touch(path, now.ns)
+    c.entries.insert(stem, Entry { path: path.clone(), size: entry.size, last_used: now })
+    .Some(path)
+}
+
+pub fn ImageFileCache.contains(c: ImageFileCache, key: str) -> bool { c.entries.contains(file_stem(key)) }
+
+/// `extension` without the dot, e.g. `png`.
+pub fn ImageFileCache.put(mut c: ImageFileCache, key: str, bytes: [u8], extension: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let stem = file_stem(key)
+    let path = join_path(c.directory, "$stem.$extension")
+    let temporary = join_path(c.directory, "$stem.$TEMP_EXTENSION")
+    try {
+        std.sys.Fs.write(temporary, bytes.to_vec())?
+        std.sys.Fs.rename(temporary, path)?
+    } catch { std.sys.IoError { kind, path } => fail file_error(std.sys.IoError { kind, path }) }
+    if c.entries.lookup(stem) is .Some(previous) {
+        if previous.path != path { std.sys.Fs.remove(previous.path) ?? () }
+    }
+    c.entries.insert(stem.clone(), Entry { path: path.clone(), size: bytes.len(), last_used: std.sys.Clock.wall() })
+    evict(mut c, stem)
+    path
+}
+
+pub fn ImageFileCache.total_bytes(c: ImageFileCache) -> u64 {
+    let total = 0u64
+    for entry in c.entries.values_view() { total += entry.size }
+    total
+}
+
+fn evict(mut c: ImageFileCache, keep: str) needs { std.sys.Fs } {
+    let total = c.total_bytes()
+    if total <= c.max_total_bytes { return }
+    let oldest: Vec<(str, std.time.Timestamp)> = []
+    for stem in c.entries.keys() {
+        let .Some(entry) = c.entries.lookup(stem) else { continue }
+        if stem != keep { oldest.push((stem.clone(), entry.last_used)) }
+    }
+    oldest.sort_by { a, b => if a.1 == b.1 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    for item in oldest {
+        if total <= c.max_total_bytes { break }
+        if c.entries.remove(item.0) is .Some(entry) {
+            std.sys.Fs.remove(entry.path) ?? ()
+            total -= entry.size
+        }
+    }
+}
+
+/// FNV-1a with 128 bits, so files that were saved before are found again.
+@overflow(wrap)
+fn file_stem(key: str) -> str {
+    // The offset basis and the prime 2^88 + 0x13b, in halves.
+    let hi = 0x6c62272e07bb0142u64
+    let lo = 0x62b821756295c58du64
+    for i in 0..key.len() {
+        lo = lo ^ key.byte(i).to_u64()
+        let carry = lo.mul_hi(0x13b)
+        hi = hi * 0x13b + carry + (lo << 24)
+        lo = lo * 0x13b
+    }
+    "${std.text.fmt_hex_u64(hi, 16)}${std.text.fmt_hex_u64(lo, 16)}"
+}

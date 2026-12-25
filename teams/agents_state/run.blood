@@ -1,0 +1,280 @@
+/// One run of an agent as the app shows and stores it.
+namespace teams.agents_state
+
+priv const STEP_LIMIT: u64 = 50
+priv const VISIBLE_STEPS: u64 = 6
+priv const VISIBLE_LOG_LINES: u64 = 20
+/// Stored as is: the step is saved with the run, so it must not depend on the UI language.
+priv const QUEUED_STEP: str = "Queued"
+
+@derive(Eq, Show, std.Json)
+pub enum RunState { Running, Done, Failed { message: str, log: Vec<str> }, Stopped }
+
+/// `after` is the time since the start of the run.
+@derive(Eq)
+pub struct RunStep { pub after: std.time.Duration, pub text: str }
+
+@derive(Eq, std.Json)
+pub struct InboxTarget { pub session: teams.agents.RunningSession, pub sessions_dir: str }
+
+/// The session a message goes to instead of a new one.
+@derive(Eq, std.Json)
+pub struct SessionTarget { pub session_id: str, pub working_dir: str, pub inbox: Option<InboxTarget> = .None }
+
+@derive(Eq)
+pub struct AgentRun {
+    pub id: u64
+    pub action_id: str
+    pub action_label: str
+    pub agent_id: str
+    pub agent_name: str
+    pub conversation_id: str
+    pub message_id: str
+    pub chat_title: str
+    pub sender_name: str
+    pub session_id: str
+    pub working_dir: str
+    pub extra: str = ""
+    pub state: RunState = RunState.Running
+    pub current_step: str = ""
+    pub steps: Vec<RunStep> = []
+    pub final_text: str = ""
+    pub started_at: std.time.Timestamp
+    pub ended_at: Option<std.time.Timestamp> = .None
+    /// Not stored.
+    pub expanded: bool = false
+    pub dismissed: bool = false
+    pub process_id: Option<u32> = .None
+    pub pending_prompt: Option<str> = .None
+    pub sent_to: Option<SessionTarget> = .None
+    pub launch_session_id: Option<str> = .None
+    pub launched: bool = false
+}
+
+pub fn AgentRun.is_running(r: AgentRun) -> bool { r.state is .Running }
+
+pub fn AgentRun.is_queued(r: AgentRun) -> bool { r.pending_prompt.is_some() }
+
+pub fn AgentRun.is_finished(r: AgentRun) -> bool { !r.is_running() }
+
+/// The current step as shown: the stored queued marker is translated here.
+pub fn AgentRun.shown_step(r: AgentRun, s: teams.ui_kit.Strings) -> str { if r.current_step == QUEUED_STEP { s.tr("agent_run.queued") } else { r.current_step.clone() } }
+
+/// How long it ran, or runs at `now`.
+pub fn AgentRun.elapsed(r: AgentRun, now: std.time.Timestamp) -> std.time.Duration {
+    let end = r.ended_at ?? now
+    std.time.Duration { ns: std.num.max(end.ns - r.started_at.ns, 0) }
+}
+
+pub fn AgentRun.elapsed_text(r: AgentRun, now: std.time.Timestamp) -> str { format_elapsed(r.elapsed(now)) }
+
+pub fn format_elapsed(duration: std.time.Duration) -> str {
+    let seconds = duration.ns / 1_000_000_000
+    let rest = seconds % 60
+    "${seconds / 60}:${if rest < 10 { "0" } else { "" }}$rest"
+}
+
+pub fn AgentRun.visible_steps(r: AgentRun) -> Vec<RunStep> {
+    let from = if r.steps.len() > VISIBLE_STEPS { r.steps.len() - VISIBLE_STEPS } else { 0 }
+    r.steps[from..].to_vec()
+}
+
+pub fn AgentRun.log_lines(r: AgentRun) -> Vec<str> {
+    if r.state is .Failed { log, .. } {
+        let from = if log.len() > VISIBLE_LOG_LINES { log.len() - VISIBLE_LOG_LINES } else { 0 }
+        return log[from..].to_vec()
+    }
+    []
+}
+
+/// The rows of the open details, and whether it runs.
+pub fn AgentRun.layout_key(r: AgentRun) -> (u64, bool) {
+    let rows = if !r.expanded { 0 } else if r.state is .Failed { .. } { std.num.max(r.log_lines().len(), 1) } else { std.num.max(r.visible_steps().len(), 1) }
+    (rows, r.is_running())
+}
+
+fn AgentRun.mark_interrupted(mut r: AgentRun, now: std.time.Timestamp, message: str) {
+    r.current_step = message.clone()
+    r.state = .Failed { message: message.clone(), log: [] }
+    r.ended_at = .Some(now)
+}
+
+fn AgentRun.push_step(mut r: AgentRun, now: std.time.Timestamp, text: str) {
+    r.steps.push(RunStep { after: std.time.Duration { ns: std.num.max(now.ns - r.started_at.ns, 0) }, text: text.clone() })
+    if r.steps.len() > STEP_LIMIT { let _ = r.steps.try_remove(0) }
+    r.current_step = text.clone()
+}
+
+/// The agent family of a run, from the user's own profile, for the name on its draft cards.
+fn launched_agent(run: AgentRun) -> Option<str> {
+    let profile = std.text.ascii_lower_str("${run.agent_id} ${run.agent_name}")
+    for family in ["claude", "codex", "copilot"] { if profile.contains(family) { return .Some(family.clone()) } }
+    .None
+}
+
+// The stored form.
+
+@derive(std.Json)
+priv struct SavedRun {
+    id: u64
+    action_id: str
+    action_label: str
+    agent_id: str
+    agent_name: str
+    conversation_id: str
+    message_id: str
+    chat_title: str
+    sender_name: str
+    session_id: str
+    working_dir: str
+    extra: str
+    state: RunState
+    current_step: str
+    /// `[{"secs":3,"nanos":0},"text"]` for each.
+    steps: std.json.Value
+    final_text: str
+    started_at: str
+    ended_at: Option<str>
+    dismissed: bool
+    process_id: Option<u32> = .None
+    pending_prompt: Option<str> = .None
+    sent_to: Option<SessionTarget> = .None
+    launch_session_id: Option<str> = .None
+    launched: bool = true
+}
+
+priv fn saved_run(r: AgentRun) -> SavedRun {
+    let rows = r.steps.map { step => "[{\"secs\":${step.after.ns / 1_000_000_000},\"nanos\":${step.after.ns % 1_000_000_000}},${std.json.encode(step.text)}]" }
+    let steps = std.json.Value.parse("[${std.text.join(rows, ",")}]") ?? std.json.Value.Null
+    let ended_at: Option<str> = .None
+    if r.ended_at is .Some(at) { ended_at = .Some(teams.mcp.json_time(at)) }
+    SavedRun {
+        id: r.id
+        action_id: r.action_id.clone()
+        action_label: r.action_label.clone()
+        agent_id: r.agent_id.clone()
+        agent_name: r.agent_name.clone()
+        conversation_id: r.conversation_id.clone()
+        message_id: r.message_id.clone()
+        chat_title: r.chat_title.clone()
+        sender_name: r.sender_name.clone()
+        session_id: r.session_id.clone()
+        working_dir: r.working_dir.clone()
+        extra: r.extra.clone()
+        state: r.state.clone()
+        current_step: r.current_step.clone()
+        steps
+        final_text: r.final_text.clone()
+        started_at: teams.mcp.json_time(r.started_at)
+        ended_at
+        dismissed: r.dismissed
+        process_id: r.process_id
+        pending_prompt: r.pending_prompt.clone()
+        sent_to: r.sent_to.clone()
+        launch_session_id: r.launch_session_id.clone()
+        launched: r.launched
+    }
+}
+
+priv fn step_of(row: std.json.Value) -> RunStep {
+    let after = row.at(0) ?? std.json.Value.Null
+    let secs = (after.get("secs") ?? std.json.Value.Null).as_i64() ?? 0
+    let nanos = (after.get("nanos") ?? std.json.Value.Null).as_i64() ?? 0
+    RunStep { after: std.time.Duration { ns: secs * 1_000_000_000 + nanos }, text: (row.at(1) ?? std.json.Value.Null).as_str() ?? "" }
+}
+
+priv fn run_of(saved: SavedRun) -> AgentRun fails { std.Malformed } {
+    let steps: Vec<RunStep> = []
+    for i in 0..saved.steps.len() { steps.push(step_of(saved.steps.at(i) ?? std.json.Value.Null)) }
+    let ended_at: Option<std.time.Timestamp> = .None
+    if saved.ended_at is .Some(text) { ended_at = .Some(std.time.parse_rfc3339(text)?) }
+    AgentRun {
+        id: saved.id
+        action_id: saved.action_id.clone()
+        action_label: saved.action_label.clone()
+        agent_id: saved.agent_id.clone()
+        agent_name: saved.agent_name.clone()
+        conversation_id: saved.conversation_id.clone()
+        message_id: saved.message_id.clone()
+        chat_title: saved.chat_title.clone()
+        sender_name: saved.sender_name.clone()
+        session_id: saved.session_id.clone()
+        working_dir: saved.working_dir.clone()
+        extra: saved.extra.clone()
+        state: saved.state.clone()
+        current_step: saved.current_step.clone()
+        steps
+        final_text: saved.final_text.clone()
+        started_at: std.time.parse_rfc3339(saved.started_at)?
+        ended_at
+        dismissed: saved.dismissed
+        process_id: saved.process_id
+        pending_prompt: saved.pending_prompt.clone()
+        sent_to: saved.sent_to.clone()
+        launch_session_id: saved.launch_session_id.clone()
+        launched: saved.launched
+    }
+}
+
+fn runs_to_json(runs: Vec<AgentRun>) -> str { std.json.encode(runs.map { run => saved_run(run) }) }
+
+/// One run that cannot be read leaves none.
+fn runs_from_json(text: str) -> Vec<AgentRun> {
+    let saved: Vec<SavedRun> = (try std.json.decode<Vec<SavedRun>>(text)).ok() ?? []
+    let runs: Vec<AgentRun> = []
+    for run in saved { runs.push((try run_of(run)).ok() ?? return []) }
+    runs
+}
+
+// What the store keeps.
+
+priv const RUNS_KEY: str = "agents.runs"
+priv const WAKEUPS_KEY: str = "agents.wakeups"
+pub const RUNS_HISTORY_LIMIT: u64 = 50
+
+/// `None` also when the store cannot be read.
+fn stored_text(store: teams.store.Store, key: str) -> Option<str> needs { teams.store.Native } { (try store.meta(key)).ok() ?? Option<str>.None }
+
+pub fn load_settings(store: teams.store.Store) -> teams.agents.AgentSettings needs { teams.store.Native } {
+    let text = stored_text(store, teams.agents.SETTINGS_KEY) ?? ""
+    (try teams.agents.AgentSettings.from_json(text)).ok() ?? teams.agents.AgentSettings.default()
+}
+
+pub fn save_settings(store: teams.store.Store, settings: teams.agents.AgentSettings) needs { teams.store.Native } {
+    let _ = (try store.set_meta(teams.agents.SETTINGS_KEY, settings.to_json())).ok()
+}
+
+pub fn load_runs(store: teams.store.Store) -> Vec<AgentRun> needs { teams.store.Native } { runs_from_json(stored_text(store, RUNS_KEY) ?? "") }
+
+/// The runs without the oldest finished ones over the limit.
+fn recent_history(runs: Vec<AgentRun>) -> Vec<AgentRun> {
+    let finished = runs.count { run => run.is_finished() }
+    let excess = if finished > RUNS_HISTORY_LIMIT { finished - RUNS_HISTORY_LIMIT } else { 0 }
+    let kept: Vec<AgentRun> = []
+    for run in runs { if excess > 0 && run.is_finished() { excess -= 1 } else { kept.push(run.clone()) } }
+    kept
+}
+
+pub fn save_runs(store: teams.store.Store, runs: Vec<AgentRun>) needs { teams.store.Native } { let _ = (try store.set_meta(RUNS_KEY, runs_to_json(recent_history(runs)))).ok() }
+
+/// A session that asked to be resumed later.
+@derive(Eq)
+pub struct PendingWakeup { pub session_id: str, pub due_at: std.time.Timestamp, pub prompt: str, pub reason: str }
+
+@derive(std.Json)
+priv struct SavedWakeup { session_id: str, due_at: str, prompt: str, reason: str }
+
+fn load_wakeups(store: teams.store.Store) -> Vec<PendingWakeup> needs { teams.store.Native } {
+    let saved: Vec<SavedWakeup> = (try std.json.decode<Vec<SavedWakeup>>(stored_text(store, WAKEUPS_KEY) ?? "")).ok() ?? []
+    let wakeups: Vec<PendingWakeup> = []
+    for w in saved {
+        let due_at = (try std.time.parse_rfc3339(w.due_at)).ok() ?? return []
+        wakeups.push(PendingWakeup { session_id: w.session_id.clone(), due_at, prompt: w.prompt.clone(), reason: w.reason.clone() })
+    }
+    wakeups
+}
+
+fn save_wakeups(store: teams.store.Store, wakeups: Vec<PendingWakeup>) needs { teams.store.Native } {
+    let saved = wakeups.map { w => SavedWakeup { session_id: w.session_id.clone(), due_at: teams.mcp.json_time(w.due_at), prompt: w.prompt.clone(), reason: w.reason.clone() } }
+    let _ = (try store.set_meta(WAKEUPS_KEY, std.json.encode(saved))).ok()
+}

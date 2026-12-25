@@ -1,0 +1,586 @@
+namespace teams.calling
+
+// These tests drive `MediaEngine.Fake`, which keeps lines and descriptions the same way as libwebrtc.
+
+/// The data line Teams adds in a re-offer (synthetic values).
+const DATA_LINE: str = "m=x-data 3480 RTP/SAVP 127\nc=IN IP4 192.0.2.1\na=x-data-protocol:sctp\na=x-ssrc-range:60300-60300\na=rtpmap:127 x-data/90000\na=setup:actpass\na=mid:data_2\na=sendrecv\na=ice-ufrag:abcd\na=ice-pwd:abcdefghijklmnopqrstuvwx\na=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99\na=rtcp-mux\na=label:data\na=sctp-port:5000\n"
+
+/// The caller's sharing line, on and then off (synthetic values).
+const REMOTE_SHARE: str = "m=video 1234 RTP/SAVP 107 99\nc=IN IP4 192.0.2.1\na=mid:video_2\na=sendonly\na=label:applicationsharing-video\na=rtpmap:107 H264/90000\na=rtpmap:99 rtx/90000\na=fmtp:99 apt=107\na=ssrc:99001 cname:remote-share\n"
+
+fn with_line(offer: str, mid: str, section: str) -> str {
+    "${offer.trim_end().replace("a=group:BUNDLE audio_0 video_1", "a=group:BUNDLE audio_0 video_1 $mid")}\n$section"
+}
+
+fn with_data() -> str { with_line(TEAMS_P2P_OFFER_FIXTURE, "data_2", DATA_LINE) }
+
+fn video_section() -> str { "m=video${before("${(split_once(TEAMS_P2P_OFFER_FIXTURE, "m=video") ?? ("", "")).1}", "m=nothing")}" }
+
+/// The fixture's video line again, as a second (screen share) video line.
+fn with_second_video_line(offer: str) -> str {
+    let second = video_section().replace("a=mid:video_1", "a=mid:video_2").replace("main-video", "applicationsharing-video").replace("60083-60182", "60400-60499").replace("FID 60083 60133", "FID 60400 60450")
+    with_line(offer, "video_2", second)
+}
+
+fn with_moved_camera(offer: str) -> str {
+    let moved = video_section().replace("a=mid:video_1", "a=mid:video_2\na=sendrecv").replace("60083-60182", "60400-60499").replace("FID 60083 60133", "FID 60400 60450")
+    with_line(offer.replace("a=mid:video_1", "a=mid:video_1\na=inactive"), "video_2", moved)
+}
+
+fn line_directions(sdp: str, kind: str) -> Vec<(str, str)> {
+    let found: Vec<(str, str)> = []
+    for line in (try_parse_sdp(sdp) ?? SessionDescription { session: SdpSession {}, media: [] }).media {
+        if kind.is_empty() || line.kind == kind { found.push((line.mid() ?? "", line.direction() ?? "none")) }
+    }
+    found
+}
+
+fn directions_labelled(sdp: str, label: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for line in (try_parse_sdp(sdp) ?? SessionDescription { session: SdpSession {}, media: [] }).media {
+        if holds(line.value("label"), label) { found.push(line.direction() ?? "none") }
+    }
+    found
+}
+
+fn no_relay() -> IceServer { IceServer { urls: [], username: "", password: "" } }
+
+struct AnsweredTwice { local: str, teams_answer: str, camera_mid: Option<str>, camera_track: Option<u64>, moved: Option<str> }
+
+bundle PeerTest = { MediaEngine, MediaScript, CallPipe, Timeline, std.sys.Clock, std.sys.Random }
+
+/// Answers the fixture with the camera on, then `re_offer` on the same peer.
+fn answer_twice(re_offer: str, hold: bool) -> AnsweredTwice needs { PeerTest } fails { Error } {
+    let session = open_session(no_relay(), false)?
+    let camera = MediaEngine.local_track(.Camera)
+    let first = answer_offer_with(mut session, TEAMS_P2P_OFFER_FIXTURE, AnswerWish { track: .Some(FAKE_AUDIO_TRACK), camera: .Some(camera), camera_on: true })?
+    let again = answer_offer_with(mut session, re_offer, AnswerWish { previous: .Some(first.remote.plan()), camera: .Some(camera), camera_on: true, hold })?
+    let camera_track: Option<u64> = .None
+    if again.camera_mid is .Some(mid) && peer_line(session.peer, mid) is .Some(line) { camera_track = MediaScript.line_track(line.line) }
+    let moved: Option<str> = .None
+    if moved_camera_line(session.peer, first.camera_mid, again.camera_mid) is .Some(line) { moved = .Some(line.0.clone()) }
+    AnsweredTwice { local: MediaEngine.peer_state(session.peer).local_sdp ?? "", teams_answer: again.answer_sdp.clone(), camera_mid: again.camera_mid.clone(), camera_track, moved }
+}
+
+test "answers and rejections match the offer by tag" {
+    let tags: Vec<str> = ["aaaa1111", "bbbb2222"]
+    assert answers_offer("callAgent/c/aaaa1111/call/mediaAnswer/", tags)
+    assert answers_offer("callAgent/c/bbbb2222/call/rejection/", tags)
+    assert !answers_offer("callAgent/c/cccc3333/call/mediaAnswer/", tags)
+    assert answers_offer("callAgent/c/cccc3333/call/mediaAnswer/", [])
+}
+
+test "an offer names both reply tags" {
+    let body = jp(r#"{"mediaNegotiation": {"links": {"mediaAnswer": "https://t.example/callAgent/c/aaaa1111/call/mediaAnswer/", "rejection": "https://t.example/callAgent/c/bbbb2222/call/rejection/"}}}"#)
+    assert offer_reply_tags(body) == ["aaaa1111", "bbbb2222"]
+}
+
+test "a re-offer while the camera sends keeps one camera sender" {
+    let cases: Vec<(str, u64)> = [(TEAMS_P2P_OFFER_FIXTURE, 2), (with_data(), 3), (with_second_video_line(TEAMS_P2P_OFFER_FIXTURE), 3)]
+    for case in cases {
+        provide { MediaEngine.Fake(), CallPipe.Live(), std.sys.Clock.Fixed, Timeline.Live(0), std.sys.Random.Fixed } {
+            let answered = answer_twice(case.0, false)?
+            assert line_directions(answered.local, "").len() == case.1
+            let sending = [line.0.clone() for line in line_directions(answered.local, "video") if line.1 == "sendrecv" || line.1 == "sendonly"]
+            // Only the camera line sends video.
+            assert sending == [answered.camera_mid ?? "none"]
+            assert answered.camera_track == .Some(FAKE_CAMERA_TRACK)
+            assert answered.moved == .None
+        }
+    }
+}
+
+test "a re-offer that moves the main video moves the camera line" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), std.sys.Clock.Fixed, Timeline.Live(0), std.sys.Random.Fixed } {
+        let answered = answer_twice(with_moved_camera(TEAMS_P2P_OFFER_FIXTURE), false)?
+        assert answered.camera_mid == .Some("video_2")
+        assert answered.moved == .Some("video_2")
+        assert answered.camera_track == .Some(FAKE_CAMERA_TRACK)
+    }
+}
+
+test "a re-offer during local hold signals hold and keeps local media" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), std.sys.Clock.Fixed, Timeline.Live(0), std.sys.Random.Fixed } {
+        let answered = answer_twice(TEAMS_P2P_OFFER_FIXTURE, true)?
+        // libwebrtc never restarts a send stream an inactive local answer stopped:
+        // the mic must keep running locally, like after our own hold offer.
+        assert line_directions(answered.local, "audio").all({ line => line.1 == "sendrecv" })
+        // Teams still sees the call held.
+        let signaled = line_directions(answered.teams_answer, "")
+        assert !signaled.is_empty() && signaled.all({ line => line.1 == "inactive" })
+    }
+}
+
+struct DirectCall { session: PeerSession, plan: OfferPlan, camera_mid: str }
+
+fn direct_call() -> DirectCall needs { PeerTest } fails { Error } {
+    let session = open_session(no_relay(), false)?
+    answer_offer_with(mut session, TEAMS_P2P_OFFER_FIXTURE, AnswerWish { track: .Some(FAKE_AUDIO_TRACK), keep_receive_slots: true })?
+    let answered = answer_offer_with(mut session, with_data(), AnswerWish { keep_receive_slots: true })?
+    DirectCall { session, plan: answered.remote.plan(), camera_mid: answered.camera_mid ?? "video_1" }
+}
+
+fn a_screen() -> ShareSource { ShareSource { id: 1, kind: .Screen, title: "Synthetic screen" } }
+
+fn DirectCall.start_share(mut call: DirectCall) needs { PeerTest } fails { Error } {
+    if !MediaEngine.local_video().has_share_line { attach_share_line(call.session.peer, call.plan, .Some(call.camera_mid.clone()))? }
+    MediaEngine.start_share(a_screen())?
+}
+
+fn DirectCall.offer(mut call: DirectCall, wanted: Wanted) -> SamePeerOffer needs { PeerTest } fails { Error } {
+    let own = MediaEngine.local_video().share_mid
+    let (browser_offer, signaled) = build_same_peer_offer(mut call.session, call.plan, .OneToOne, wanted, call.camera_mid, own, false)?
+    MediaEngine.settle_share_parameters()?
+    SamePeerOffer { browser_offer, signaled, change: .Share(true), reply_tags: [] }
+}
+
+fn DirectCall.share(mut call: DirectCall) -> SamePeerOffer needs { PeerTest } fails { Error } {
+    call.start_share()?
+    call.offer(Wanted { share: true })?
+}
+
+fn DirectCall.reject_share(call: DirectCall) needs { PeerTest } {
+    rollback_offer(call.session.peer)
+    undo_change(.Share(true))
+}
+
+/// The far side's answer to our offer: its directions mirrored, the share refused with port 0 when asked.
+fn mirrored_answer(signaled: str, refuse_share: bool) -> str fails { Error } {
+    let answer = parse_sdp(signaled)?
+    for at in 0..answer.media.len() {
+        for own in 0..answer.media[at].attributes.len() {
+            let name = answer.media[at].attributes[own].name.clone()
+            if name == "setup" { answer.media[at].attributes[own].value = .Some("passive") }
+            else if name == "recvonly" { answer.media[at].attributes[own].name = "sendonly" }
+            else if name == "sendonly" { answer.media[at].attributes[own].name = "recvonly" }
+        }
+        if refuse_share && holds(answer.media[at].value("label"), "applicationsharing-video") { answer.media[at].port = "0" }
+    }
+    write_sdp(answer)
+}
+
+fn DirectCall.accept(call: DirectCall, offer: SamePeerOffer) needs { PeerTest } fails { Error } {
+    apply_answer(call.session.peer, mirrored_answer(offer.signaled.sdp, false)?, offer.signaled, offer.browser_offer)?
+}
+
+fn DirectCall.receive(mut call: DirectCall, offer: str, hold: bool) needs { PeerTest } fails { Error } {
+    let video = MediaEngine.local_video()
+    let wish = AnswerWish { previous: .Some(call.plan.clone()), hold }
+    if video.share_live {
+        wish.sending_share_mid = video.share_mid.clone()
+        wish.share_track = .Some(MediaEngine.local_track(.Share))
+    }
+    let answered = answer_offer_with(mut call.session, offer, wish)?
+    remember_share_mids(mut call.plan, answered.remote)
+    adopt_negotiated_share(call.session.peer, answered.remote)?
+}
+
+fn check_sharing() needs { PeerTest } { assert MediaEngine.local_video().share_sending }
+
+fn refuse_with_port_zero(mut call: DirectCall) needs { PeerTest } fails { Error } {
+    let offer = call.share()?
+    apply_answer(call.session.peer, mirrored_answer(offer.signaled.sdp, true)?, offer.signaled, offer.browser_offer)?
+    assert !MediaEngine.local_video().share_sending
+    assert finish_share_answer(.Share(true), false) == .Some(SHARE_REFUSED_NOTICE)
+}
+
+test "a share on an incoming direct call offers teams codecs and can retry after a rejection" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), std.sys.Clock.Fixed, Timeline.Live(0), std.sys.Random.Fixed } {
+        let call = direct_call()?
+        let offer = call.share()?
+        // The caller's camera keeps coming.
+        assert directions_labelled(offer.signaled.sdp, "main-video") == ["recvonly"]
+        let videos = [line.clone() for line in parse_sdp(offer.signaled.sdp)?.media if line.kind == "video"]
+        assert videos.len() == 2
+        for line in videos {
+            let codecs = [lower(before((split_once(value, " ") ?? ("", "")).1, "/")) for value in line.values("rtpmap")]
+            assert codecs.contains("h264") && codecs.all({ codec => codec == "h264" || codec == "av1" || codec == "rtx" })
+        }
+        call.reject_share()
+        let again = call.share()?
+        assert directions_labelled(again.signaled.sdp, "applicationsharing-video") == ["sendonly"]
+    }
+}
+
+test "a share refused in the answer can start again" {
+    for rejected_before in [false, true] {
+        provide { MediaEngine.Fake(), CallPipe.Live(), std.sys.Clock.Fixed, Timeline.Live(0), std.sys.Random.Fixed } {
+            let call = direct_call()?
+            if rejected_before {
+                call.share()?
+                call.reject_share()
+            }
+            refuse_with_port_zero(mut call)?
+            let offer = call.share()?
+            // One live sharing line in the new offer.
+            assert [direction.clone() for direction in directions_labelled(offer.signaled.sdp, "applicationsharing-video") if direction != "inactive"] == ["sendonly"]
+        }
+    }
+}
+
+test "a ranged screen reoffer keeps the negotiated carrier and data line" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), std.sys.Clock.Fixed, Timeline.Live(0), std.sys.Random.Fixed } {
+        let call = direct_call()?
+        let offer = with_line(with_data(), "video_2", "${REMOTE_SHARE}a=x-multi-stream:2 1 1 1\n")
+        call.receive(offer, false)?
+        call.receive(offer.replace("2 1 1 1", "2 5000 80 40"), false)?
+        assert (MediaEngine.peer_state(call.session.peer).remote_sdp ?? "").contains("a=ssrc-group:FID 5000 5040")
+        assert call.plan.screen_share_mids == ["video_2"]
+    }
+}
+
+test "a share teams rejected sends when teams accepts the next one" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), std.sys.Clock.Fixed, Timeline.Live(0), std.sys.Random.Fixed } {
+        let call = direct_call()?
+        call.share()?
+        call.reject_share()
+        let offer = call.share()?
+        call.accept(offer)?
+        check_sharing()
+    }
+    provide { MediaEngine.Fake(), CallPipe.Live(), std.sys.Clock.Fixed, Timeline.Live(0), std.sys.Random.Fixed } {
+        let call = direct_call()?
+        call.receive(with_line(with_data(), "video_2", REMOTE_SHARE), false)?
+        call.receive(with_line(with_data(), "video_2", REMOTE_SHARE.replace("a=sendonly", "a=inactive")), false)?
+        call.share()?
+        assert MediaEngine.local_video().share_mid == .Some("video_2")
+        call.reject_share()
+        let offer = call.share()?
+        call.accept(offer)?
+        check_sharing()
+    }
+}
+
+fn camera_offer(direction: str) -> str { with_data().replace("a=mid:video_1", "a=mid:video_1\na=$direction") }
+
+fn DirectCall.collide_hold(mut call: DirectCall, change: Change, collision: str) -> Change needs { PeerTest } fails { Error } {
+    let pending = call.offer(Wanted { hold: true })?
+    pending.change = change.clone()
+    let resend = pending.rollback_for_glare(call.session.peer, call.camera_mid, moment())
+    call.receive(camera_offer(collision), false)?
+    resend.change.remember_hold_camera(call.session.peer, call.camera_mid)
+    resend.change.clone()
+}
+
+fn DirectCall.accept_hold(mut call: DirectCall, change: Change, camera: bool) needs { PeerTest } fails { Error } {
+    let held = call.offer(Wanted { hold: true, camera })?
+    held.change = change.clone()
+    assert directions_labelled(held.signaled.sdp, "main-video") == [INACTIVE]
+    apply_hold_answer(mut call.session, held.signaled.sdp.replace("a=setup:actpass", "a=setup:passive"), held, .Some(call.camera_mid.clone()))?
+}
+
+test "meeting hold and resume renegotiate all streams on the same peer" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), std.sys.Clock.Fixed, Timeline.Live(0), std.sys.Random.Fixed } {
+        let session = open_session(no_relay(), true)?
+        let initial = create_offer(mut session, FAKE_AUDIO_TRACK, .Conference, false)?
+        apply_answer(session.peer, mirrored_answer(initial.signaled.sdp, false)?, initial.signaled, initial.browser_offer)?
+        for hold in [true, false, true, false] {
+            let wanted = Wanted { hold }
+            let (browser_offer, signaled) = build_same_peer_offer(mut session, initial.plan, .Conference, wanted, CAMERA_MID, .None, false)?
+            let wire = parse_sdp(signaled.sdp)?
+            assert wire.media.any({ line => line.kind == "x-data" })
+            assert wire.media.any({ line => holds(line.value("label"), "applicationsharing-video") })
+            if hold {
+                assert renegotiation_modalities(.Conference, wanted).is_empty()
+                assert wire.media.all({ line => holds(line.direction(), INACTIVE) })
+            } else {
+                assert renegotiation_modalities(.Conference, wanted) == ["Audio", "ScreenViewer"]
+                assert directions_labelled(signaled.sdp, "main-audio") == ["sendrecv"]
+            }
+            assert !is_hold(browser_offer)?
+            let answer = mirrored_answer(signaled.sdp, false)?
+            apply_hold_answer(mut session, answer, SamePeerOffer { browser_offer, signaled, change: change_to(hold), reply_tags: [] }, .None)?
+            assert MediaEngine.peer_state(session.peer).stable
+        }
+    }
+}
+
+test "hold glare preserves only a previously sending camera" {
+    let cases: Vec<(str, str, str)> = [("sendrecv", INACTIVE, "recvonly"), ("sendonly", INACTIVE, "recvonly"), ("recvonly", INACTIVE, INACTIVE), (INACTIVE, INACTIVE, INACTIVE), ("sendrecv", "recvonly", INACTIVE)]
+    for case in cases {
+        provide { MediaEngine.Fake(), CallPipe.Live(), std.sys.Clock.Fixed, Timeline.Live(0), std.sys.Random.Fixed } {
+            let call = direct_call()?
+            call.receive(camera_offer(case.0), false)?
+            let change = call.collide_hold(Change.hold(), case.1)?
+            call.accept_hold(change, false)?
+            assert directions_labelled(call.offer(Wanted {})?.signaled.sdp, "main-video") == [case.2.clone()]
+        }
+    }
+}
+
+test "hold glare tracks camera changes before and during retry" {
+    let cases: Vec<(str, str, str)> = [("sendrecv", "recvonly", INACTIVE), ("recvonly", "sendrecv", "recvonly"), ("sendrecv", INACTIVE, "recvonly")]
+    for case in cases {
+        for retry in [false, true] {
+            provide { MediaEngine.Fake(), CallPipe.Live(), std.sys.Clock.Fixed, Timeline.Live(0), std.sys.Random.Fixed } {
+                let call = direct_call()?
+                call.receive(camera_offer(case.0), false)?
+                let change = call.collide_hold(Change.hold(), case.1)?
+                if retry { change = call.collide_hold(change, INACTIVE)? }
+                else {
+                    call.receive(camera_offer(INACTIVE), false)?
+                    change.remember_hold_camera(call.session.peer, call.camera_mid)
+                }
+                call.accept_hold(change, false)?
+                let resumed = call.offer(Wanted {})?
+                resumed.change = .Resume
+                assert directions_labelled(resumed.signaled.sdp, "main-video") == [case.2.clone()]
+                let declined = resumed.signaled.sdp.replace("a=setup:actpass", "a=setup:passive").replace("a=recvonly", "a=inactive")
+                apply_hold_answer(mut call.session, declined, resumed, .Some(call.camera_mid.clone()))?
+                assert directions_labelled(call.offer(Wanted {})?.signaled.sdp, "main-video") == [INACTIVE]
+            }
+        }
+    }
+}
+
+test "rejected hold after glare does not restore video on the next hold" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), std.sys.Clock.Fixed, Timeline.Live(0), std.sys.Random.Fixed } {
+        let call = direct_call()?
+        call.receive(camera_offer("sendrecv"), false)?
+        let change = call.collide_hold(Change.hold(), INACTIVE)?
+        call.offer(Wanted { hold: true })?
+        rollback_offer(call.session.peer)
+        undo_change(change)
+        assert directions_labelled(call.offer(Wanted {})?.signaled.sdp, "main-video") == [INACTIVE]
+        rollback_offer(call.session.peer)
+        call.accept_hold(Change.hold(), false)?
+        assert directions_labelled(call.offer(Wanted {})?.signaled.sdp, "main-video") == [INACTIVE]
+    }
+}
+
+struct ResumeCase { remote: str, camera_before: bool, camera_after: bool, expected: str }
+
+test "resume restores only a previously sending camera" {
+    let cases: Vec<ResumeCase> = [
+        ResumeCase { remote: "sendrecv", camera_before: false, camera_after: false, expected: "recvonly" },
+        ResumeCase { remote: "sendrecv", camera_before: true, camera_after: false, expected: "recvonly" },
+        ResumeCase { remote: "sendonly", camera_before: false, camera_after: false, expected: "recvonly" },
+        ResumeCase { remote: "recvonly", camera_before: true, camera_after: false, expected: "inactive" },
+        ResumeCase { remote: "inactive", camera_before: false, camera_after: false, expected: "inactive" },
+        ResumeCase { remote: "sendrecv", camera_before: true, camera_after: true, expected: "sendrecv" },
+    ]
+    for case in cases {
+        for re_offer in [true, false] {
+            provide { MediaEngine.Fake(), CallPipe.Live(), std.sys.Clock.Fixed, Timeline.Live(0), std.sys.Random.Fixed } {
+                let call = direct_call()?
+                call.receive(camera_offer(case.remote), false)?
+                call.accept_hold(Change.hold(), case.camera_before)?
+                if re_offer { call.receive(camera_offer(INACTIVE), true)? }
+                let resumed = call.offer(Wanted { camera: case.camera_after })?
+                resumed.change = .Resume
+                assert directions_labelled(resumed.signaled.sdp, "main-video") == [case.expected.clone()]
+                assert direction_of(resumed.browser_offer, call.camera_mid) == .Some(case.expected.clone())
+                let answer = resumed.signaled.sdp.replace("a=setup:actpass", "a=setup:passive")
+                if re_offer { answer = answer.replace("a=recvonly", "a=sendonly") }
+                else {
+                    let camera_direction = if case.camera_after { "recvonly" } else { INACTIVE }
+                    answer = rewrite_directions(answer) { line => if line.kind == "video" { .Some(camera_direction.clone()) } else { .None } }
+                }
+                apply_hold_answer(mut call.session, answer, resumed, .Some(call.camera_mid.clone()))?
+                if re_offer { call.receive(camera_offer(INACTIVE), false)? }
+                assert directions_labelled(call.offer(Wanted {})?.signaled.sdp, "main-video") == [INACTIVE]
+                rollback_offer(call.session.peer)
+                call.accept_hold(Change.hold(), false)?
+                assert directions_labelled(call.offer(Wanted {})?.signaled.sdp, "main-video") == [INACTIVE]
+            }
+        }
+    }
+}
+
+fn check_active_share_reused(mut call: DirectCall) needs { PeerTest } fails { Error } {
+    call.receive(with_line(with_data(), "video_2", REMOTE_SHARE), false)?
+    let offer = call.share()?
+    assert directions_labelled(offer.signaled.sdp, "applicationsharing-video") == ["sendrecv"]
+    call.accept(offer)?
+    assert MediaEngine.local_video().share_mid == .Some("video_2")
+    check_sharing()
+}
+
+test "a first share reuses the callers active line" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), std.sys.Clock.Fixed, Timeline.Live(0), std.sys.Random.Fixed } {
+        let call = direct_call()?
+        check_active_share_reused(mut call)?
+    }
+}
+
+test "a share after port zero reuses the callers active line" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), std.sys.Clock.Fixed, Timeline.Live(0), std.sys.Random.Fixed } {
+        let call = direct_call()?
+        refuse_with_port_zero(mut call)?
+        call.receive(with_line(with_data(), "video_2", REMOTE_SHARE), false)?
+        let offer = call.share()?
+        assert [direction.clone() for direction in directions_labelled(offer.signaled.sdp, "applicationsharing-video") if direction != "inactive"] == ["sendrecv"]
+        call.accept(offer)?
+        assert MediaEngine.local_video().share_mid == .Some("video_2")
+        check_sharing()
+    }
+}
+
+test "removing the shared line stops capture and notifies once" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), std.sys.Clock.Fixed, Timeline.Live(0), std.sys.Random.Fixed } {
+        let call = direct_call()?
+        let offer = with_line(with_data(), "video_2", REMOTE_SHARE)
+        call.receive(offer, false)?
+        let first = call.share()?
+        call.accept(first)?
+        check_sharing()
+        assert stop_removed_share() == .None
+        call.receive(offer.replace("m=video 1234 ", "m=video 0 "), false)?
+        assert stop_removed_share() == .Some(SHARE_REFUSED_NOTICE)
+        assert !MediaEngine.local_video().sharing
+        assert stop_removed_share() == .None
+        call.receive(offer.replace("video_2", "video_3"), false)?
+        let second = call.share()?
+        assert [direction.clone() for direction in directions_labelled(second.signaled.sdp, "applicationsharing-video") if direction != "inactive"] == ["sendrecv"]
+        call.accept(second)?
+        check_sharing()
+    }
+}
+
+test "a mixer parameter failure stops an inactive share and notifies once" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), std.sys.Clock.Fixed, Timeline.Live(0), std.sys.Random.Fixed } {
+        let call = direct_call()?
+        call.start_share()?
+        MediaScript.fail_next("settle_share_parameters")
+        // A failed restart must not leave the presenter sharing.
+        assert (finish_share_answer(.IceRestart, true) ?? "").starts_with(SHARING_START_NOTICE)
+        assert !MediaEngine.local_video().sharing
+        assert mixer_share_description(MediaEngine.local_video()) == MediaDescription.share(false)
+        assert finish_share_answer(.IceRestart, true) == .None
+        let offer = call.share()?
+        call.accept(offer)?
+        check_sharing()
+    }
+}
+
+test "a mixer answer reactivates a restarted share when the sender unlocks" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), std.sys.Clock.Fixed, Timeline.Live(0), std.sys.Random.Fixed } {
+        let call = direct_call()?
+        call.start_share()?
+        let (browser_offer, signaled) = build_same_peer_offer(mut call.session, call.plan, .Conference, Wanted { share: true }, call.camera_mid, .None, false)?
+        call.accept(SamePeerOffer { browser_offer, signaled, change: .IceRestart, reply_tags: [] })?
+        let mid = MediaEngine.local_video().share_mid ?? "none"
+        assert finish_share_answer(.IceRestart, true) == .None
+        assert MediaEngine.local_video().share_live
+        assert mixer_share_description(MediaEngine.local_video()) == MediaDescription.share_line(mid, true)
+        assert mixer_share_update(MediaEngine.local_video()) == .Some(MediaDescription.share_line(mid, true))
+        MediaEngine.stop_share()
+        assert mixer_share_description(MediaEngine.local_video()) == MediaDescription.share_line(mid, false)
+        assert mixer_share_update(MediaEngine.local_video()) == .Some(MediaDescription.share_line(mid, false))
+    }
+}
+
+test "a share on the mixers receive only share line is not described" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), std.sys.Clock.Fixed, Timeline.Live(0), std.sys.Random.Fixed } {
+        let session = open_session(no_relay(), false)?
+        let answered = answer_offer_with(mut session, with_second_video_line(TEAMS_P2P_OFFER_FIXTURE), AnswerWish { keep_receive_slots: true, mixer: true })?
+        let lines = video_lines_from_answer(session.peer, answered) ?? VideoLines { camera: 0, share: .None }
+        assert lines.share.is_some()
+        assert !line_sends(session.peer, lines.share)
+        MediaEngine.bind_lines(session.peer, lines)?
+        MediaEngine.start_share(a_screen())?
+        assert MediaEngine.local_video().share_live
+        assert !MediaEngine.local_video().share_sending
+        assert mixer_share_update(MediaEngine.local_video()) == .None
+    }
+}
+
+test "a refused share reuses the callers new sharing line" {
+    for active in [true, false] {
+        provide { MediaEngine.Fake(), CallPipe.Live(), std.sys.Clock.Fixed, Timeline.Live(0), std.sys.Random.Fixed } {
+            let call = direct_call()?
+            call.share()?
+            call.reject_share()
+            let offer = with_line(with_data(), "video_2", REMOTE_SHARE)
+            call.receive(offer, false)?
+            if !active { call.receive(offer.replace("a=sendonly", "a=inactive"), false)? }
+            let ours = call.share()?
+            assert [direction.clone() for direction in directions_labelled(ours.signaled.sdp, "applicationsharing-video") if direction != "inactive"] == [if active { "sendrecv" } else { "sendonly" }]
+            call.accept(ours)?
+            assert MediaEngine.local_video().share_mid == .Some("video_2")
+            check_sharing()
+        }
+    }
+}
+
+test "a share resent after glare uses the callers new line" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), std.sys.Clock.Fixed, Timeline.Live(0), std.sys.Random.Fixed } {
+        let call = direct_call()?
+        call.share()?
+        rollback_offer(call.session.peer)
+        MediaEngine.share_offer_rolled_back()
+        call.receive(with_line(with_data(), "video_2", REMOTE_SHARE), false)?
+        let offer = call.offer(Wanted { share: true })?
+        assert [direction.clone() for direction in directions_labelled(offer.signaled.sdp, "applicationsharing-video") if direction != "inactive"] == ["sendrecv"]
+        call.accept(offer)?
+        check_sharing()
+        assert MediaScript.line_track(MediaEngine.local_video().share_line ?? 0).is_some()
+    }
+}
+
+test "a persistent parameter failure stops the capture and reports it" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), std.sys.Clock.Fixed, Timeline.Live(0), std.sys.Random.Fixed } {
+        let call = direct_call()?
+        call.share()?
+        call.reject_share()
+        call.start_share()?
+        MediaScript.fail_next("settle_share_parameters")
+        // The sender is still locked.
+        assert (finish_share_answer(.Camera(true), false) ?? "").starts_with(SHARING_START_NOTICE)
+        assert !MediaEngine.local_video().sharing
+        let offer = call.share()?
+        call.accept(offer)?
+        check_sharing()
+    }
+}
+
+test "a share offer sent again after glare keeps its share parameters" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), std.sys.Clock.Fixed, Timeline.Live(0), std.sys.Random.Fixed } {
+        let call = direct_call()?
+        call.share()?
+        rollback_offer(call.session.peer)
+        MediaEngine.share_offer_rolled_back()
+        let offer = call.offer(Wanted { share: true })?
+        call.accept(offer)?
+        check_sharing()
+        assert MediaScript.calls().contains("share_offer_rolled_back")
+    }
+}
+
+test "a share starts on a new line after teams stops the kept one" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), std.sys.Clock.Fixed, Timeline.Live(0), std.sys.Random.Fixed } {
+        let call = direct_call()?
+        call.share()?
+        call.reject_share()
+        start_camera_line(call.session.peer, .Some(call.camera_mid.clone()), .SystemDefault)?
+        let offer = call.offer(Wanted { camera: true })?
+        apply_answer(call.session.peer, mirrored_answer(offer.signaled.sdp, true)?, offer.signaled, offer.browser_offer)?
+        MediaEngine.settle_share_parameters()?
+        let next = call.share()?
+        call.accept(next)?
+        check_sharing()
+    }
+}
+
+test "a kept sharing line stays when the caller moves their camera" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), std.sys.Clock.Fixed, Timeline.Live(0), std.sys.Random.Fixed } {
+        let call = direct_call()?
+        call.share()?
+        call.reject_share()
+        let answered = answer_offer_with(mut call.session, with_moved_camera(with_data()), AnswerWish { previous: .Some(call.plan.clone()) })?
+        let moved = moved_camera_line(call.session.peer, .Some(call.camera_mid.clone()), answered.camera_mid) ?? ("none", 0)
+        assert moved.0 == "video_2"
+        let share = MediaEngine.local_video().share_line
+        // The rolled-back line is kept.
+        assert share.is_some()
+        call.camera_mid = moved.0.clone()
+        MediaEngine.bind_lines(call.session.peer, VideoLines { camera: moved.1, share })?
+        call.plan = answered.remote.plan()
+        let offer = call.share()?
+        assert directions_labelled(offer.signaled.sdp, "applicationsharing-video") == ["sendonly"]
+        // No orphaned line.
+        assert line_directions(offer.signaled.sdp, "video").len() == 3
+        call.accept(offer)?
+        check_sharing()
+    }
+}

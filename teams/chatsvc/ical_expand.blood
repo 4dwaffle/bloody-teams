@@ -1,0 +1,243 @@
+namespace teams.chatsvc
+
+/// Occurrences one series may step through from its DTSTART. The expansion walks every
+/// occurrence before the window, so `FREQ=SECONDLY` from 1970 would take minutes per load. An
+/// hourly series of 110 years and one every minute for almost two years still fit.
+const MAX_SERIES_STEPS: u64 = 1_000_000
+/// Time that expanding all series of one calendar or feed may take together. Counting occurrences
+/// is not enough: a rule that matches no date, such as February 30, searches long without one.
+@derive(Copy)
+pub struct ExpansionBudget {
+    time_left: std.time.Duration
+}
+
+impl std.Default for ExpansionBudget {
+    fn default() -> ExpansionBudget { ExpansionBudget { time_left: std.time.seconds(1) } }
+}
+
+fn ExpansionBudget.is_spent(me: ExpansionBudget) -> bool { me.time_left.ns <= 0 }
+
+/// Expand masters with RRULE into the window; apply EXDATE and RECURRENCE-ID overrides.
+/// All calls for one calendar share one `budget`.
+pub fn expand_events(
+    events: Vec<ParsedEvent>,
+    window_start: std.time.Timestamp,
+    window_end: std.time.Timestamp,
+    mut budget: ExpansionBudget,
+) -> Vec<ParsedEvent> needs { std.sys.Clock, std.Log } {
+    let overrides = events.filter { event => event.recurrence_id.is_some() }
+    let out: Vec<ParsedEvent> = []
+    for master in events {
+        if master.recurrence_id.is_some() { continue }
+        if master.rrule.is_none() && master.rdates.is_empty() {
+            if in_window(master, window_start, window_end) { out.push(master.clone()) }
+            continue
+        }
+        let seconds = seconds_of(master.end) - seconds_of(master.start)
+        for start in occurrence_starts(master, overrides, window_start, window_end, mut budget) {
+            let occurrence = ParsedEvent { start, end: plus_seconds(start, seconds) ?? start, ..master.clone() }
+            occurrence.rrule = .None
+            occurrence.rdates.clear()
+            occurrence.exdates.clear()
+            out.push(occurrence)
+        }
+    }
+    for over in overrides {
+        if in_window(over, window_start, window_end) && !over.cancelled { out.push(over.clone()) }
+    }
+    out.sort_by_key { event => (event.start.ns, event.end.ns, event.uid.clone()) }
+    out
+}
+
+fn in_window(event: ParsedEvent, start: std.time.Timestamp, end: std.time.Timestamp) -> bool {
+    event.start.ns < end.ns && event.end.ns > start.ns
+}
+
+/// Whether neither an EXDATE nor an override takes the place of this occurrence.
+fn is_included(master: ParsedEvent, overrides: Vec<ParsedEvent>, slot: OccurrenceSlot) -> bool {
+    for ex in master.exdates { if slot.is_targeted_by(ex) { return false } }
+    for over in overrides {
+        if over.uid == master.uid && over.recurrence_id is .Some(id) && slot.is_targeted_by(id) { return false }
+    }
+    true
+}
+
+fn occurrence_starts(
+    master: ParsedEvent,
+    overrides: Vec<ParsedEvent>,
+    window_start: std.time.Timestamp,
+    window_end: std.time.Timestamp,
+    mut budget: ExpansionBudget,
+) -> Vec<std.time.Timestamp> needs { std.sys.Clock, std.Log } {
+    let starts: Vec<i64> = []
+    if master.rrule is .Some(rrule) {
+        let slots = match master.start_zone {
+            .Some(zone) => zoned_rule_starts(master, zone, rrule, window_start, window_end, mut budget),
+            .None => utc_rule_starts(master.start, rrule, window_start, window_end, mut budget).map({ at => OccurrenceSlot.absolute(at) }),
+        }
+        for slot in slots { if is_included(master, overrides, slot) { starts.push(slot.instant.ns) } }
+        starts = sorted_once(starts)
+        starts.truncate(MAX_OCCURRENCES)
+    } else {
+        let slot = OccurrenceSlot { instant: master.start, wall_time: .None }
+        if master.start_zone is .Some(zone) && master.start_wall_time is .Some(wall) { slot.wall_time = .Some((zone, wall)) }
+        if in_window(master, window_start, window_end) && is_included(master, overrides, slot) { starts.push(slot.instant.ns) }
+    }
+    for slot in master.rdates {
+        if slot.instant.ns >= window_start.ns && slot.instant.ns < window_end.ns && is_included(master, overrides, slot) {
+            starts.push(slot.instant.ns)
+        }
+    }
+    sorted_once(starts).map({ ns => std.time.Timestamp { ns } })
+}
+
+/// Starts of a series without a zone, expanded in UTC.
+fn utc_rule_starts(
+    start: std.time.Timestamp,
+    rrule: str,
+    window_start: std.time.Timestamp,
+    window_end: std.time.Timestamp,
+    mut budget: ExpansionBudget,
+) -> Vec<std.time.Timestamp> needs { std.sys.Clock, std.Log } {
+    rule_dates(seconds_of(start), rrule, window_start.ns, window_end.ns, MAX_OCCURRENCES, mut budget)
+        .map({ at => std.time.Timestamp { ns: at * 1000000000 } })
+}
+
+/// Most occurrences of one series in a window.
+const MAX_OCCURRENCES: u64 = 512
+/// Up to `limit` dates of `DTSTART:start` + `rrule` in `[from_ns, to_ns)`, in UTC
+/// seconds.
+fn rule_dates(
+    start: i64,
+    rrule: str,
+    from_ns: i64,
+    to_ns: i64,
+    limit: u64,
+    mut budget: ExpansionBudget,
+) -> Vec<i64> needs { std.sys.Clock, std.Log } {
+    let found: Vec<i64> = []
+    let dates = rule_dates_from(start, with_exact_until(rrule)) ?? return found
+    if budget.is_spent() { return found }
+    let began = std.sys.Clock.now()
+    // The first second at or after each bound.
+    let after = floor_div(from_ns + 999999999, 1000000000)
+    let before = floor_div(to_ns + 999999999, 1000000000)
+    // The rule steps through every occurrence before the window: a series stops after
+    // MAX_SERIES_STEPS and a calendar after its time.
+    let steps: u64 = 0
+    loop {
+        let date = dates.next() ?? break
+        if date >= before || found.len() == limit { break }
+        if steps == MAX_SERIES_STEPS || (std.sys.Clock.now() - began).to_i64() >= budget.time_left.ns {
+            std.Log.warn("a recurring event stopped expanding after ${steps} occurrences")
+            break
+        }
+        if date >= after { found.push(date) }
+        steps += 1
+    }
+    let left = budget.time_left.ns - (std.sys.Clock.now() - began).to_i64()
+    budget.time_left = std.time.Duration { ns: if left > 0 { left } else { 0 } }
+    found
+}
+
+/// Starts of a series with a DTSTART zone, which repeats on that zone's wall clock across DST
+/// changes. rrule expands the local times as if they were UTC, so a time the clocks repeat or
+/// skip never drops an occurrence; each local time then becomes an instant in the zone.
+fn zoned_rule_starts(
+    master: ParsedEvent,
+    zone: Tz,
+    rrule: str,
+    window_start: std.time.Timestamp,
+    window_end: std.time.Timestamp,
+    mut budget: ExpansionBudget,
+) -> Vec<OccurrenceSlot> needs { std.sys.Clock, std.Log } {
+    let local_start = match master.start_wall_time {
+        .Some(wall) => seconds_of(wall),
+        .None => zone.local_at(seconds_of(master.start)),
+    }
+    // UNTIL is an instant. Its wall-clock time is only a loose bound (the clocks may be turned
+    // back before it), so the expansion runs a day past it and the instant is checked below.
+    let until: Option<i64> = .None
+    let parts: Vec<str> = []
+    for part in rrule.split(";") {
+        let (key, instant) = utc_until(part) ?? {
+            parts.push(part.clone())
+            continue
+        }
+        until = .Some(instant)
+        parts.push("${key}=${ical_utc(zone.local_at(instant) + DAY_SECS)}")
+    }
+    // The window is in instants and the expansion in local times. An occurrence at instant `t`
+    // sits at `t` plus the zone's offset there, or the offset of the day before when its time
+    // is skipped, so the local window spans the window shifted by the smallest and largest
+    // offsets in effect from a day before it to its end; that also covers a zone moving across
+    // the date line. Only the occurrences whose instant falls inside the window are kept, and
+    // only then is the cap applied, so the margin cannot use it up.
+    let (earliest, latest) = offset_range(zone, seconds_of(window_start) - DAY_SECS, seconds_of(window_end))
+    let locals = rule_dates(
+        local_start,
+        std.text.join(parts, ";"),
+        window_start.ns + earliest * 1000000000,
+        window_end.ns + (latest + 1) * 1000000000,
+        MAX_OCCURRENCES * 4,
+        mut budget,
+    )
+    let slots: Vec<OccurrenceSlot> = []
+    for seconds in locals {
+        let local = from_seconds(seconds) ?? continue
+        let instant = zoned_instant(zone, local) ?? continue
+        if instant.ns < window_start.ns || instant.ns >= window_end.ns { continue }
+        if until is .Some(until) && seconds_of(instant) > until { continue }
+        slots.push(OccurrenceSlot { instant, wall_time: .Some((zone, local)) })
+    }
+    slots
+}
+
+/// `%Y%m%dT%H%M%SZ` of UTC seconds, also in years a `Timestamp` does not hold. Past the year 9999 it is the last
+/// second of that year: a rule could not read a longer one.
+fn ical_utc(seconds: i64) -> str {
+    let at = std.num.min(seconds, 253402300799)
+    let (year, month, day) = rule_civil(floor_div(at, DAY_SECS))
+    let time = floor_mod(at, DAY_SECS)
+    let date = "${pad0(year.to_u64(), 4)}${pad0(month.to_u64(), 2)}${pad0(day.to_u64(), 2)}"
+    "${date}T${pad0((time / 3600).to_u64(), 2)}${pad0((time / 60 % 60).to_u64(), 2)}${pad0((time % 60).to_u64(), 2)}Z"
+}
+
+/// The smallest and largest offsets of `zone` from `from_` to `to`, in seconds, read from the changes of the zone.
+fn offset_range(zone: Tz, from_: i64, to: i64) -> (i64, i64) {
+    let count = zone.changes_until(from_)
+    let last_count = zone.changes_until(to)
+    let earliest = zone.offset_after(count)
+    let latest = earliest
+    while count < last_count {
+        count += 1
+        earliest = std.num.min(earliest, zone.offset_after(count))
+        latest = std.num.max(latest, zone.offset_after(count))
+    }
+    (earliest, latest)
+}
+
+/// The rule with an `UNTIL` without a UTC time as RFC 5545 3.3.10 means it: such a time is one of the clock the series
+/// repeats on, which is what the expansion counts in, and a day counts to its end.
+fn with_exact_until(rrule: str) -> str {
+    let parts: Vec<str> = []
+    for part in rrule.split(";") { parts.push(exact_until(part) ?? part.clone()) }
+    std.text.join(parts, ";")
+}
+
+/// The `UNTIL` part with a UTC time, `.None` for one that has it already and for any other part.
+fn exact_until(part: str) -> Option<str> {
+    let (key, value) = split_once(part, "=") ?? return .None
+    if !std.text.eq_ignore_ascii_case(key, "UNTIL") { return .None }
+    let (until, zulu) = ical_seconds(value) ?? return .None
+    if zulu { return .None }
+    .Some("${key}=${ical_utc(if value.len() == 8 { until + DAY_SECS - 1 } else { until })}")
+}
+
+/// An `UNTIL=…Z` rule part as its key and instant in seconds; `None` for any other part.
+fn utc_until(part: str) -> Option<(str, i64)> {
+    let (key, value) = split_once(part, "=") ?? return .None
+    if !std.text.eq_ignore_ascii_case(key, "UNTIL") { return .None }
+    let (until, zulu) = ical_seconds(value) ?? return .None
+    if zulu { .Some((key, until)) } else { .None }
+}

@@ -1,0 +1,393 @@
+namespace teams.chatsvc
+
+fn only_request() -> (teams.session.Request, teams.session.Scope) needs { Sent } {
+    assert Sent.requests().len() == 1
+    (Sent.requests()[0].clone(), Sent.scopes()[0].clone())
+}
+
+fn presence_at(hour: u32, minute: u32) -> std.time.Timestamp {
+    utc_at(2026, 10, 9, hour, minute, 0)
+}
+
+test "busy with expiry puts availability and desired expiration" {
+    provide { CannedCards([(200, .Null)]), std.sys.Clock.Live, CannedSession([]), SessionCache.Memory, std.sys.Random.Live } {
+        let service_ = PresenceService.with_transport()
+        let forced = ForcedAvailability { kind: ForcedKind.Busy, expires_at: .Some(presence_at(15, 30)) }
+        service_.set_availability(.Some(forced))?
+        let (request, scope_) = only_request()
+        assert request.method is .Put
+        assert request.url == "https://presence.teams.microsoft.com/v1/me/forceavailability/"
+        assert request.body == .Some(sj(r#"{"availability": "Busy", "desiredExpirationTime": "2026-10-09T15:30:00.000Z"}"#))
+        assert scope_ == teams.session.Scope.new(teams.session.PRESENCE, "user_impersonation")
+        let names: Vec<str> = request.headers.map({ pair => { let (name, _) = pair; name.clone() } })
+        assert names == ["x-ms-client-user-agent", "x-ms-correlation-id", "x-ms-client-version"]
+    }
+}
+
+fn header_pairs(request: teams.session.Request) -> Vec<(str, str)> {
+    request.headers.filter({ pair => { let (name, _) = pair; name != "x-ms-correlation-id" } }).map({ pair => { let (name, value) = pair; (name.clone(), value.clone()) } })
+}
+
+test "register endpoint puts the transport endpoint as web" {
+    provide { CannedCards([(200, .Null)]), std.sys.Clock.Live, CannedSession([]), SessionCache.Memory, std.sys.Random.Live } {
+        let service_ = PresenceService.with_transport()
+        service_.register_endpoint("epid-1", ActivityReporting.Transport)?
+        let (request, scope_) = only_request()
+        assert request.method is .Put
+        assert request.url == "https://presence.teams.microsoft.com/v1/me/endpoints/"
+        assert request.body == .Some(sj(r#"
+            {
+                "id": "epid-1",
+                "availability": "Available",
+                "activity": "Available",
+                "activityReporting": "Transport",
+                "deviceType": "Web"
+            }
+        "#))
+        assert scope_ == teams.session.Scope.new(teams.session.PRESENCE, "user_impersonation")
+        assert header_pairs(request) == [
+            ("x-ms-client-user-agent", "Teams-V2-Web"),
+            ("x-ms-endpoint-id", "epid-1"),
+            ("x-ms-client-version", CLIENT_VERSION),
+        ]
+    }
+}
+
+test "register endpoint can switch to direct reporting" {
+    provide { CannedCards([(200, .Null)]), std.sys.Clock.Live, CannedSession([]), SessionCache.Memory, std.sys.Random.Live } {
+        let service_ = PresenceService.with_transport()
+        service_.register_endpoint("epid-1", ActivityReporting.Direct)?
+        let (request, _) = only_request()
+        assert text_at(body_of(request), "activityReporting") == .Some("Direct")
+    }
+}
+
+test "register endpoint with presence publishes call and presenting states" {
+    for (presence, availability, activity) in [
+        (EndpointPresence.Available, "Available", "Available"),
+        (EndpointPresence.InACall, "Busy", "InACall"),
+        (EndpointPresence.InAConferenceCall, "Busy", "InAConferenceCall"),
+        (EndpointPresence.Presenting, "DoNotDisturb", "Presenting"),
+    ] {
+        provide { CannedCards([(200, .Null)]), std.sys.Clock.Live, CannedSession([]), SessionCache.Memory, std.sys.Random.Live } {
+            let service_ = PresenceService.with_transport()
+            service_.register_endpoint_with_presence("epid-1", ActivityReporting.Transport, presence)?
+            let (request, _) = only_request()
+            assert request.body == .Some(sorted_object([
+                ("id", json_text("epid-1")),
+                ("availability", jv(availability)),
+                ("activity", jv(activity)),
+                ("activityReporting", json_text("Transport")),
+                ("deviceType", json_text("Web")),
+            ]))
+        }
+    }
+}
+
+test "unregister endpoint deletes by id without body" {
+    provide { CannedCards([(200, .Null)]), std.sys.Clock.Live, CannedSession([]), SessionCache.Memory, std.sys.Random.Live } {
+        let service_ = PresenceService.with_transport()
+        service_.unregister_endpoint("epid-1")?
+        let (request, _) = only_request()
+        assert request.method is .Delete
+        assert request.url == "https://presence.teams.microsoft.com/v1/me/endpoints/epid-1"
+        assert request.body is .None
+        assert header_pairs(request).contains(("x-ms-endpoint-id", "epid-1"))
+    }
+}
+
+test "report activity posts the state for the endpoint" {
+    provide { CannedCards([(200, .Null)]), std.sys.Clock.Live, CannedSession([]), SessionCache.Memory, std.sys.Random.Live } {
+        let service_ = PresenceService.with_transport()
+        service_.report_activity("epid-1", false)?
+        let (request, _) = only_request()
+        assert request.method is .Post
+        assert request.url == "https://presence.teams.microsoft.com/v1/me/reportmyactivity/"
+        assert request.body == .Some(sj(r#"{"endpointId": "epid-1", "isActive": false}"#))
+        assert header_pairs(request).contains(("x-ms-endpoint-id", "epid-1"))
+    }
+}
+
+test "not found marks the endpoint as missing" {
+    provide { CannedCards([(404, .Null)]), std.sys.Clock.Live, CannedSession([]), SessionCache.Memory, std.sys.Random.Live } {
+        let service_ = PresenceService.with_transport()
+        let error = (try service_.report_activity("epid-1", true)).error()?
+        assert is_endpoint_missing(error)
+    }
+    provide { CannedCards([(500, .Null)]), std.sys.Clock.Live, std.sys.Random.Live, CannedSession([]), SessionCache.Memory } {
+        let service_ = PresenceService.with_transport()
+        let error = (try service_.report_activity("epid-1", true)).error()?
+        assert !is_endpoint_missing(error)
+    }
+}
+
+test "offline carries the off work activity and no expiry when open" {
+    provide { CannedCards([(200, .Null)]), std.sys.Clock.Live, CannedSession([]), SessionCache.Memory, std.sys.Random.Live } {
+        let service_ = PresenceService.with_transport()
+        let forced = ForcedAvailability { kind: ForcedKind.Offline, expires_at: .None }
+        service_.set_availability(.Some(forced))?
+        let (request, _) = only_request()
+        assert request.body == .Some(sj(r#"{"availability": "Offline", "activity": "OffWork"}"#))
+    }
+}
+
+test "reset is a put without body" {
+    provide { CannedCards([(200, .Null)]), std.sys.Clock.Live, CannedSession([]), SessionCache.Memory, std.sys.Random.Live } {
+        let service_ = PresenceService.with_transport()
+        service_.set_availability(.None)?
+        let (request, _) = only_request()
+        assert request.method is .Put
+        assert request.body is .None
+        assert request.url.ends_with("/v1/me/forceavailability/")
+    }
+}
+
+test "note with pin marker and escaped text" {
+    provide { CannedCards([(200, .Null)]), std.sys.Clock.Live, CannedSession([]), SessionCache.Memory, std.sys.Random.Live } {
+        let service_ = PresenceService.with_transport()
+        let note = StatusNote { text: "Out <b> & about", show_when_messaged: true, expires_at: .Some(presence_at(18, 0)) }
+        service_.set_note(.Some(note.clone()))?
+        let (request, _) = only_request()
+        assert request.method is .Put
+        assert request.url == "https://presence.teams.microsoft.com/v1/me/publishnote"
+        assert request.body == .Some(sj(r#"
+            {
+                "message": "Out &lt;b&gt; &amp; about<pinnednote></pinnednote>",
+                "expiry": "2026-10-09T18:00:00.000Z"
+            }
+        "#))
+    }
+}
+
+test "note without pin and never expiring" {
+    provide { CannedCards([(200, .Null)]), std.sys.Clock.Live, CannedSession([]), SessionCache.Memory, std.sys.Random.Live } {
+        let service_ = PresenceService.with_transport()
+        let note = StatusNote { text: "Focus", show_when_messaged: false, expires_at: .None }
+        service_.set_note(.Some(note))?
+        let (request, _) = only_request()
+        assert request.body == .Some(sj(r#"{"message": "Focus", "expiry": "9999-12-31T23:59:59.999Z"}"#))
+    }
+}
+
+test "clearing the note sends an empty message only" {
+    provide { CannedCards([(200, .Null)]), std.sys.Clock.Live, CannedSession([]), SessionCache.Memory, std.sys.Random.Live } {
+        let service_ = PresenceService.with_transport()
+        service_.set_note(.None)?
+        let (request, _) = only_request()
+        assert request.body == .Some(sj(r#"{"message": ""}"#))
+    }
+}
+
+test "failures surface as errors" {
+    provide { CannedCards([(400, sj(r#"{"message": "bad"}"#))]), std.sys.Clock.Live, CannedSession([]), SessionCache.Memory, std.sys.Random.Live } {
+        let service_ = PresenceService.with_transport()
+        assert (try service_.set_note(.None)).is_err()
+    }
+}
+
+test "reads own presence by mri" {
+    let body = sj(r#"[{"mri": "8:orgid:me", "presence": {"availability": "Available", "activity": "Available"}}]"#)
+    provide { CannedCards([(200, body)]), std.sys.Clock.Live, CannedSession([]), SessionCache.Memory, std.sys.Random.Live } {
+        let service_ = PresenceService.with_transport()
+        let status = service_.status("me")?
+        assert status.availability == "Available"
+        let (request, _) = only_request()
+        assert request.method is .Post
+        assert request.url == "https://presence.teams.microsoft.com/v1/presence/getpresence/"
+        assert request.body == .Some(sj(r#"[{"mri": "8:orgid:me"}]"#))
+    }
+}
+
+test "parses forced note and out of office" {
+    let body = sj(r#"
+        [
+            {
+                "mri": "8:orgid:me",
+                "presence": {
+                    "availability": "Busy",
+                    "activity": "Busy",
+                    "forcedAvailability": {
+                        "availability": "Busy",
+                        "expiry": "2026-10-09T15:30:00Z",
+                        "publishTime": "2026-10-09T15:00:00Z"
+                    },
+                    "note": {
+                        "message": "In &lt;focus&gt;<pinnednote></pinnednote>",
+                        "expiry": "2026-10-09T18:00:00Z"
+                    },
+                    "calendarData": {"isOutOfOffice": true}
+                }
+            }
+        ]
+    "#)
+    let status = parse_status(body, "8:orgid:me", presence_at(12, 0))?
+    assert status.availability == "Busy"
+    assert status.forced == .Some(ForcedAvailability { kind: ForcedKind.Busy, expires_at: .Some(presence_at(15, 30)) })
+    assert status.note == .Some(StatusNote { text: "In <focus>", show_when_messaged: true, expires_at: .Some(presence_at(18, 0)) })
+    assert status.out_of_office
+}
+
+test "never expiry reads back as none" {
+    let body = sj(r#"
+        [
+            {
+                "mri": "8:orgid:me",
+                "presence": {
+                    "availability": "Available",
+                    "note": {"message": "Hi", "expiry": "9999-12-31T23:59:59.9999999Z"}
+                }
+            }
+        ]
+    "#)
+    let status = parse_status(body, "8:orgid:me", presence_at(12, 0))?
+    let note = must(status.note.clone())
+    assert note.expires_at is .None
+    assert !note.show_when_messaged
+}
+
+test "expired and empty notes are dropped" {
+    let expired = sj(r#"
+        [
+            {
+                "mri": "m",
+                "presence": {"availability": "Available", "note": {"message": "Old", "expiry": "2026-10-09T08:00:00Z"}}
+            }
+        ]
+    "#)
+    let empty = sj(r#"
+        [
+            {
+                "mri": "m",
+                "presence": {
+                    "availability": "Available",
+                    "note": {"message": "", "expiry": "9999-12-31T23:59:59.9999999Z"}
+                }
+            }
+        ]
+    "#)
+    assert parse_status(expired, "m", presence_at(12, 0))?.note is .None
+    assert parse_status(empty, "m", presence_at(12, 0))?.note is .None
+}
+
+test "pin marker at the start does not count" {
+    let (text, pinned) = split_pinned("<pinnednote></pinnednote>")
+    assert text == ""
+    assert !pinned
+}
+
+test "unknown forced availability is ignored" {
+    let body = sj(r#"
+        [
+            {
+                "mri": "m",
+                "presence": {"availability": "Away", "forcedAvailability": {"availability": "Mystery"}}
+            }
+        ]
+    "#)
+    assert parse_status(body, "m", presence_at(12, 0))?.forced is .None
+}
+
+test "missing presence is unexpected" {
+    assert (try parse_status(sorted_object([]), "m", presence_at(12, 0))) is .Err(.UnexpectedAnswer(_))
+}
+
+test "work location puts numbers and end of day expiry" {
+    provide { CannedCards([(200, .Null)]), std.sys.Clock.Live, CannedSession([]), SessionCache.Memory, std.sys.Random.Live } {
+        let service_ = PresenceService.with_transport()
+        service_.set_work_location(.Some((WorkLocationKind.Remote, presence_at(21, 59))))?
+        let (request, scope_) = only_request()
+        assert request.method is .Put
+        assert request.url == "https://presence.teams.microsoft.com/v1/me/workLocation/"
+        assert request.body == .Some(sj(r#"{"location": 2, "expirationTime": "2026-10-09T21:59:00.000Z"}"#))
+        assert scope_ == teams.session.Scope.new(teams.session.PRESENCE, "user_impersonation")
+        service_.set_work_location(.Some((WorkLocationKind.Office, presence_at(21, 59))))?
+        let request = Sent.requests()[1].clone()
+        assert json_at(body_of(request), "location") == json_int(1)
+    }
+}
+
+test "clearing the work location sends zero without expiry" {
+    provide { CannedCards([(200, .Null)]), std.sys.Clock.Live, CannedSession([]), SessionCache.Memory, std.sys.Random.Live } {
+        let service_ = PresenceService.with_transport()
+        service_.set_work_location(.None)?
+        let (request, _) = only_request()
+        assert request.body == .Some(sj(r#"{"location": 0}"#))
+    }
+}
+
+fn read_location(location: std.json.Value) -> Option<WorkLocation> fails { Error } {
+    let body = json_list([
+        sorted_object([
+            ("mri", json_text("m")),
+            ("presence", sorted_object([("availability", json_text("Available")), ("workLocation", jv(location))])),
+        ]),
+    ])
+    parse_status(body, "m", presence_at(12, 0))?.work_location
+}
+
+test "parses work location and hides unknown or expired" {
+    assert read_location(
+        sj(r#"
+            {
+                "location": "Remote",
+                "expiry": "2026-10-09T21:59:59.9999999Z",
+                "isForced": true,
+                "locationSource": "ForcedLocation"
+            }
+        "#),
+    )? == .Some(WorkLocation { kind: WorkLocationKind.Remote, source: WorkLocationSource.Set })
+    assert read_location(
+        sj(r#"{"location": "Office", "locationSource": "ScheduledLocation", "expiry": "2026-10-09T21:59:59Z"}"#),
+    )? == .Some(WorkLocation { kind: WorkLocationKind.Office, source: WorkLocationSource.Scheduled })
+    assert read_location(sj(r#"{"location": "Office", "locationSource": "VerifiedLocation"}"#))?.map({ move found => found.source }) == .Some(WorkLocationSource.Verified)
+    assert read_location(sj(r#"{"location": "Unknown"}"#))? is .None
+    assert read_location(sj(r#"{"location": "TimeOff"}"#))? is .None
+    assert read_location(sj(r#"{"location": "Office", "expiry": "2026-10-09T08:00:00Z"}"#))? is .None
+}
+
+test "note text is unescaped and the pin marker stripped" {
+    let body = sj(r#"
+        [
+            {
+                "mri": "m",
+                "presence": {
+                    "availability": "Busy",
+                    "note": {
+                        "message": "Back at 3 &amp; later<pinnednote></pinnednote>",
+                        "expiry": "9999-12-31T23:59:59.9999999Z"
+                    },
+                    "calendarData": {"isOutOfOffice": false}
+                }
+            }
+        ]
+    "#)
+    let status = parse_status(body, "m", presence_at(12, 0))?
+    assert must(status.note.clone()).text == "Back at 3 & later"
+    assert !status.out_of_office
+    assert status.out_of_office_note is .None
+}
+
+fn read_calendar(calendar: std.json.Value) -> PresenceStatus fails { Error } {
+    let body = json_list([
+        sorted_object([
+            ("mri", json_text("m")),
+            ("presence", sorted_object([("availability", json_text("Away")), ("calendarData", jv(calendar))])),
+        ]),
+    ])
+    parse_status(body, "m", presence_at(12, 0))?
+}
+
+test "out of office carries its plain text" {
+    let with_text = read_calendar(sj(r#"{"isOutOfOffice": true, "outOfOfficeNote": {"message": "<p>On &amp; leave</p>"}}"#))?
+    assert with_text.out_of_office
+    assert with_text.out_of_office_note == .Some("On & leave")
+    let bare = read_calendar(sj(r#"{"isOutOfOffice": true}"#))?
+    assert bare.out_of_office
+    assert bare.out_of_office_note is .None
+}
+
+test "expiry formats to milliseconds utc" {
+    assert format_expiry(.Some(presence_at(15, 30))) == "2026-10-09T15:30:00.000Z"
+    assert format_expiry(.None) == "9999-12-31T23:59:59.999Z"
+}
+

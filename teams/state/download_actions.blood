@@ -1,0 +1,191 @@
+/// Files saved from chats, their list and the button in the title bar.
+namespace teams.state
+
+const DOWNLOADS_TITLE_LINGER: std.time.Duration = std.time.seconds(10)
+const DOWNLOADS_PEEK_TIME: std.time.Duration = std.time.seconds(3)
+const DOWNLOADS_META_KEY: str = "downloads_history"
+const DEMO_DOWNLOAD_STEPS: u8 = 10
+const DEMO_DOWNLOAD_STEP: std.time.Duration = std.time.millis(100)
+
+/// A file of a channel's library. `cached_url` is a download link that ends soon.
+@derive(Eq, Show) pub struct LibraryFile { pub drive_id: str, pub item_id: str, pub name: str, pub size: u64, pub cached_url: Option<str> }
+
+@derive(Eq, Show) pub enum DownloadSource { Share, Library { file: LibraryFile } }
+
+/// What a file download was started from, so it can run again after a failure.
+@derive(Eq, Show) pub struct DownloadRequest { pub card: teams.core.FileCard, pub source: DownloadSource }
+
+struct KnownDownload { key: teams.base.downloads.DownloadKey, request: DownloadRequest }
+
+/// A download that runs. `id` names it in progress reports.
+@derive(Eq, Show) pub struct RunningDownload { pub id: u64, pub key: teams.base.downloads.DownloadKey, pub target: str, pub replace: bool }
+
+/// The downloads of one org.
+pub struct DownloadState {
+    pub list: teams.base.downloads.Downloads
+    /// False when the stored history could not be read: it must not be overwritten with a part of it.
+    history_loaded: bool
+    requests: Vec<KnownDownload> = []
+    running: Vec<RunningDownload> = []
+    next_id: u64 = 0
+    pub open: bool = false
+    open_in_title: bool = false
+    in_title: bool = false
+    /// The list shows itself for a moment when a download starts.
+    pub peek: bool = false
+    peek_generation: u64 = 0
+    title_generation: u64 = 0
+}
+
+pub fn load_saved_downloads(store: teams.store.Store) -> DownloadState needs { teams.store.Native } {
+    let state = DownloadState { list: teams.base.downloads.Downloads.new(), history_loaded: true }
+    let stored = store.meta(DOWNLOADS_META_KEY) ?? { state.history_loaded = false; .None }
+    let .Some(json) = stored else { return state }
+    if teams.base.downloads.entries_from_json(json) is .Some(entries) { state.list.restore_saved(entries) } else { state.history_loaded = false }
+    state
+}
+
+pub fn AppState.download_request(s: AppState, key: teams.base.downloads.DownloadKey) -> Option<DownloadRequest> {
+    let .Some(known) = s.downloads.requests.find({ one => one.key == key }) else { return .None }
+    let request = known.request.clone()
+    if request.source is .Library { file } { request.source = .Library { file: LibraryFile { cached_url: .None, ..file.clone() } } }
+    .Some(request)
+}
+
+/// Where a download goes.
+@derive(Eq, Show) pub struct DownloadTarget { pub path: str, pub replace: bool }
+
+pub fn AppState.start_download(mut s: AppState, key: teams.base.downloads.DownloadKey, card: teams.core.FileCard, source: DownloadSource, to: DownloadTarget, mut cx: Cx) -> bool needs { Ui } {
+    let title = if selection_for(s.sidebar, key.conversation_id) is .Some(selection) { selection_title(s.sidebar, selection) } else { teams.base.ui_locale.tr("common.chat") }
+    if !s.downloads.list.begin(key, card.name, title) { return false }
+    s.show_downloads_in_title(mut cx)
+    s.prune_download_requests()
+    let request = DownloadRequest { card: card.clone(), source: source.clone() }
+    s.downloads.requests.retain({ one => one.key != key })
+    s.downloads.requests.push(KnownDownload { key: key.clone(), request })
+    notify_downloads(mut cx)
+    s.downloads.next_id = s.downloads.next_id + 1
+    let download = RunningDownload { id: s.downloads.next_id, key: key.clone(), target: to.path.clone(), replace: to.replace }
+    if s.mode.demo {
+        s.downloads.running.push(download.clone())
+        cx.after(DEMO_DOWNLOAD_STEP, .DemoDownload { id: download.id, step: 1 })
+        return true
+    }
+    let .Some(engine) = s.sender() else {
+        s.finish_download(key, .Err(teams.base.ui_locale.tr("conversation.notice.not_connected")), mut cx)
+        return true
+    }
+    s.downloads.running.push(download.clone())
+    cx.start(.Download { engine, download, open_url: card.open_url.clone(), source: source.clone() })
+    true
+}
+
+/// Saves the file for `Job.Download`: into a part file first, which takes the target's place once it is whole.
+fn save_file(engine: EngineId, download: RunningDownload, open_url: str, source: DownloadSource) -> Answer needs { Engines, teams.base.Native, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let replacement: Option<teams.base.downloads.Replacement> = if download.replace { teams.base.downloads.Replacement.confirm(download.target) } else { .None }
+    let created = try teams.base.downloads.PartFile.create_at(download.target, move replacement)
+    match move created {
+        .Err(error) => .Failed { reason: short_error(error.message).clone() },
+        .Ok(part) => {
+            let sent = try Engines.download(engine, open_url, source, { bytes => if (try part.write(bytes)) is .Err(error) { .Some(error.message.clone()) } else { .None } }, { percent => Engines.progress(engine, download.id, percent) })
+            if sent is .Err(error) {
+                part.discard()
+                return .Failed { reason: error.reason.clone() }
+            }
+            let saved = try (move part).finish_from(.Some(open_url.clone()))
+            match saved { .Ok(path) => .Text { text: path.clone() }, .Err(error) => .Failed { reason: short_error(error.message).clone() } }
+        }
+    }
+}
+
+fn AppState.demo_download_step(mut s: AppState, id: u64, step: u8, mut cx: Cx) needs { Ui } {
+    let .Some(download) = s.downloads.running.find({ one => one.id == id }) else { return }
+    s.set_download_progress(download.key, (step.to_u32() * 100 / DEMO_DOWNLOAD_STEPS.to_u32()).to_u8(), mut cx)
+    if step < DEMO_DOWNLOAD_STEPS {
+        cx.after(DEMO_DOWNLOAD_STEP, .DemoDownload { id, step: step + 1 })
+        return
+    }
+    let replacement: Option<teams.base.downloads.Replacement> = if download.replace { teams.base.downloads.Replacement.confirm(download.target) } else { .None }
+    let written = try teams.base.downloads.write_demo_file(download.target, move replacement)
+    s.finish_download(download.key, match written { .Ok(path) => .Ok(path.clone()), .Err(error) => .Err(short_error(error.message).clone()) }, mut cx)
+}
+
+/// Progress of a download or an upload, reported from its job.
+fn AppState.take_progress(mut s: AppState, id: u64, percent: u8, mut cx: Cx) {
+    if s.downloads.running.find({ one => one.id == id }) is .Some(download) { s.set_download_progress(download.key, percent, mut cx) } else { cx.emit(.Progress { id, percent }) }
+}
+
+pub fn AppState.set_downloads_open(mut s: AppState, open: bool, mut cx: Cx) {
+    if open { s.downloads.peek = false }
+    if s.downloads.open == open { return }
+    if open { s.downloads.open_in_title = s.downloads.in_title }
+    s.downloads.open = open
+    cx.notify()
+}
+
+/// Whether the title bar shows Downloads. The open list keeps the place it opened from, so a
+/// download starting or the 10 s timer ending does not move it.
+pub fn AppState.downloads_button_shown(s: AppState) -> bool { if s.downloads.open { s.downloads.open_in_title } else { s.downloads.in_title } }
+
+pub fn AppState.begin_download(mut s: AppState, key: teams.base.downloads.DownloadKey, name: str, source: str, mut cx: Cx) -> bool {
+    if !s.downloads.list.begin(key, name, source) { return false }
+    s.show_downloads_in_title(mut cx)
+    s.prune_download_requests()
+    notify_downloads(mut cx)
+    true
+}
+
+pub fn AppState.set_download_progress(mut s: AppState, key: teams.base.downloads.DownloadKey, percent: u8, mut cx: Cx) {
+    s.downloads.list.set_progress(key, percent)
+    notify_downloads(mut cx)
+}
+
+/// `outcome` is where the file was saved, or why not.
+pub fn AppState.finish_download(mut s: AppState, key: teams.base.downloads.DownloadKey, outcome: Result<str, str>, mut cx: Cx) needs { teams.store.Native } {
+    let saved = outcome is .Ok(_)
+    s.downloads.list.finish(key, outcome)
+    s.downloads.running.retain({ one => one.key != key })
+    if saved { s.downloads.requests.retain({ one => one.key != key }) }
+    s.prune_download_requests()
+    if saved && s.downloads.history_loaded { save_meta(s.store, DOWNLOADS_META_KEY, teams.base.downloads.entries_to_json(s.downloads.list.saved_entries())) }
+    if !s.any_download_saving() {
+        s.downloads.title_generation = s.downloads.title_generation + 1
+        cx.after(DOWNLOADS_TITLE_LINGER, .HideDownloads { generation: s.downloads.title_generation })
+    }
+    notify_downloads(mut cx)
+}
+
+fn AppState.saving_count(s: AppState) -> u64 { s.downloads.list.entries().count({ entry => entry.state is .Saving { .. } }) }
+
+fn AppState.any_download_saving(s: AppState) -> bool { s.saving_count() > 0 }
+
+fn AppState.show_downloads_in_title(mut s: AppState, mut cx: Cx) {
+    s.downloads.in_title = true
+    s.downloads.title_generation = s.downloads.title_generation + 1
+    if s.saving_count() != 1 || s.downloads.open { return }
+    s.downloads.peek = true
+    s.downloads.peek_generation = s.downloads.peek_generation + 1
+    cx.after(DOWNLOADS_PEEK_TIME, .EndDownloadsPeek { generation: s.downloads.peek_generation })
+}
+
+pub fn AppState.end_downloads_peek(mut s: AppState, mut cx: Cx) {
+    if !s.downloads.peek { return }
+    s.downloads.peek = false
+    cx.notify()
+}
+
+fn AppState.hide_downloads_in_title(mut s: AppState, generation: u64, mut cx: Cx) {
+    if s.downloads.title_generation != generation || s.any_download_saving() { return }
+    s.downloads.in_title = false
+    cx.notify()
+}
+
+fn AppState.prune_download_requests(mut s: AppState) {
+    let list = s.downloads.list.clone()
+    s.downloads.requests.retain({ one => list.entry(one.key).is_some() })
+}
+
+fn notify_downloads(mut cx: Cx) {
+    cx.emit(.Downloads)
+    cx.notify()
+}

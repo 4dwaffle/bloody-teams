@@ -1,0 +1,176 @@
+namespace teams.calling
+
+// The part of `send_control` that decides which requests of the mixer reach the encoder. Scaling a frame to a
+// request belongs to `teams.media`.
+
+const BITRATE_UNIT: u64 = 1200
+
+@derive(Eq, Show)
+pub struct SendRequest {
+    pub source_id: Option<i64> = .None
+    pub sequence: Option<i64> = .None
+    pub limits: Vec<SendLimit> = []
+    pub shape: str = ""
+}
+
+priv fn parameter_text(value: std.json.Value) -> Option<str> {
+    match value {
+        .Str(text) => .Some(text.clone()),
+        .Number(number) => .Some(number.text.clone()),
+        .Bool(flag) => .Some(if flag { "1" } else { "0" }),
+        _ => .None,
+    }
+}
+
+/// `key=value` pairs from a `;` text or from an object.
+priv fn parameter_pairs(value: std.json.Value) -> StrMap<str> {
+    let pairs = StrMap.new<str>()
+    match value {
+        .Str(text) => {
+            for part in text.split(";") {
+                if split_once(part, "=") is .Some(pair) { pairs.insert(pair.0.trim(), pair.1.trim()) }
+            }
+        },
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if parameter_text(values.get(i)) is .Some(text) { pairs.insert(keys.get(i).clone(), text.clone()) }
+            }
+        },
+        _ => (),
+    }
+    pairs
+}
+
+priv fn number_in(pairs: StrMap<str>, key: str) -> Option<f64> {
+    match pairs.get_view(key) {
+        .Some(text) => try std.num.parse_f64(text),
+        .None => .None,
+    }
+}
+
+priv fn limit_from(pairs: StrMap<str>) -> SendLimit {
+    SendLimit {
+        max_fs: match number_in(pairs, "max-fs") { .Some(n) => .Some(n.to_u32()), .None => .None },
+        max_mbps: match number_in(pairs, "max-mbps") { .Some(n) => .Some(n.to_u32()), .None => .None },
+        max_fps: match number_in(pairs, "max-fps") { .Some(n) => .Some(n / 100.0), .None => .None },
+        max_bitrate: match number_in(pairs, "max-br") { .Some(n) => .Some(n.to_u64() * BITRATE_UNIT), .None => .None },
+        keyframe: (number_in(pairs, "KeyFrame") ?? 0.0) != 0.0,
+        rid: pairs.get_cloned("rid"),
+        ssrc: parse_u32(pairs.get_cloned("ssrc") ?? ""),
+    }
+}
+
+priv fn is_known_parameter(key: str) -> bool {
+    match key {
+        "max-fs" | "max-fps" | "max-mbps" | "max-br" | "KeyFrame" | "profile-level-id" => true,
+        "rid" | "ssrc" | "sequence-number" | "packetization-mode" => true,
+        _ => false,
+    }
+}
+
+/// Only the values of parameters we know go into the call report.
+priv fn describe_layer(pairs: StrMap<str>) -> str {
+    let parts: Vec<str> = []
+    for i in 0..pairs.len() {
+        parts.push(if is_known_parameter(pairs.keys[i]) { "${pairs.keys[i]}=${pairs.values[i]}" } else { pairs.keys[i].clone() })
+    }
+    std.text.join(parts, ";")
+}
+
+pub fn parse_request(body: std.json.Value) -> Option<SendRequest> {
+    let control = if json_at(body, "controlVideoStreaming") is .Some(inner) { inner.to_owned() } else { body.clone() }
+    let found = json_at(control, "controlInfo")?
+    let info: std.json.Value = if found.is_array() { found.at_view(0)?.to_owned() } else { found.to_owned() }
+    if !info.is_object() { return .None }
+    let layers: Vec<StrMap<str>> = []
+    if json_at(info, "fmtParamsList") is .Some(list) && list.is_array() {
+        for layer in json_items(info, "fmtParamsList") { layers.push(parameter_pairs(layer)) }
+    } else if json_at(info, "fmtParams") is .Some(own) {
+        if own.is_array() {
+            for layer in json_items(info, "fmtParams") { layers.push(parameter_pairs(layer)) }
+        } else if !own.is_null() { layers.push(parameter_pairs(own)) }
+    }
+    let sequence: Option<i64> = .None
+    for layer in layers {
+        if sequence.is_none() { sequence = try std.text.parse_i64(layer.get_cloned("sequence-number") ?? "") }
+    }
+    if sequence.is_none() { sequence = json_i64(control, "sequenceNumber") }
+    let described = std.text.join([describe_layer(layer) for layer in layers], " | ")
+    .Some(SendRequest {
+        source_id: json_i64(info, "sourceId"),
+        sequence,
+        limits: [limit_from(layer) for layer in layers],
+        shape: "seq ${encoded_member(control, "sequenceNumber")} source ${encoded_member(info, "sourceId")} control ${json_owned(info, "control") ?? "-"} fields [${object_keys(info)}] layers [$described]",
+    })
+}
+
+priv struct SeenRequest { source_id: Option<i64>, sequence: Option<i64>, limits: Vec<SendLimit> }
+
+/// Drops requests older than the last one per source and repeats that change nothing and ask for no keyframe.
+pub struct RequestFilter { priv seen: Vec<SeenRequest> = [] }
+
+pub fn RequestFilter.admit(mut filter: RequestFilter, request: SendRequest) -> Option<Vec<SendLimit>> {
+    if request.limits.is_empty() { return .None }
+    let keyframe = request.limits.find_index({ limit => limit.keyframe }).is_some()
+    let known = filter.seen.find_index({ seen => seen.source_id == request.source_id })
+    let .Some(at) = known else {
+        filter.seen.push(SeenRequest { source_id: request.source_id, sequence: request.sequence, limits: request.limits.clone() })
+        return .Some(request.limits.clone())
+    }
+    if request.sequence is .Some(sequence) {
+        if filter.seen[at].sequence is .Some(last) && sequence < last { return .None }
+        filter.seen[at].sequence = .Some(sequence)
+    }
+    let unchanged = filter.seen[at].limits == request.limits
+    filter.seen[at].limits = request.limits.clone()
+    if unchanged && !keyframe { .None } else { .Some(request.limits.clone()) }
+}
+
+const GOVERNOR_FLOOR_BPS: u64 = 300_000
+const GOVERNOR_RECOVER_WAIT: std.time.Duration = std.time.Duration { ns: 4_000_000_000 }
+
+/// Cuts the camera bitrate while the network is stressed and gives it back step by step.
+@derive(Copy, Eq, Show)
+pub struct BitrateGovernor {
+    priv stress_streak: u8 = 0
+    priv last_change: Option<std.time.Instant> = .None
+    pub cap_bps: Option<u64> = .None
+    priv resume_target_bps: Option<u64> = .None
+}
+
+pub fn BitrateGovernor.observe(mut governor: BitrateGovernor, now: std.time.Instant, rtt_ms: f64, loss_pct: f64, target_bps: u64) -> bool {
+    if target_bps == 0 || !std.f64.is_finite(rtt_ms) || !std.f64.is_finite(loss_pct) || rtt_ms < 0.0 || loss_pct < 0.0 { return false }
+    if rtt_ms > 400.0 || loss_pct > 5.0 {
+        if governor.stress_streak < 255 { governor.stress_streak += 1 }
+        if governor.stress_streak < 2 { return false }
+        let ceiling = governor.resume_target_bps ?? std.num.max(target_bps, GOVERNOR_FLOOR_BPS)
+        governor.resume_target_bps = .Some(ceiling)
+        let cut = rounded((governor.cap_bps ?? ceiling).to_f64() * 0.7)
+        let next = std.num.min(std.num.max(cut, GOVERNOR_FLOOR_BPS), ceiling)
+        governor.last_change = .Some(now)
+        if governor.cap_bps == .Some(next) { return false }
+        governor.cap_bps = .Some(next)
+        return true
+    }
+    governor.stress_streak = 0
+    let .Some(cap) = governor.cap_bps else { return false }
+    if rtt_ms >= 150.0 || loss_pct > 1.0 { return false }
+    if governor.last_change is .Some(at) {
+        if elapsed(at, now) < GOVERNOR_RECOVER_WAIT { return false }
+    }
+    governor.last_change = .Some(now)
+    let ceiling = std.num.max(governor.resume_target_bps ?? target_bps, target_bps)
+    let next = rounded(cap.to_f64() * 1.15)
+    if next >= ceiling {
+        governor.cap_bps = .None
+        governor.resume_target_bps = .None
+        return true
+    }
+    governor.cap_bps = .Some(std.num.max(next, GOVERNOR_FLOOR_BPS))
+    true
+}
+
+pub fn BitrateGovernor.reset(mut governor: BitrateGovernor) { governor = BitrateGovernor {} }
+
+/// The nearest whole number of a positive value.
+priv fn rounded(value: f64) -> u64 { (value + 0.5).to_u64() }

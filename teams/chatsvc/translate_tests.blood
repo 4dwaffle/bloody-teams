@@ -1,0 +1,146 @@
+namespace teams.chatsvc
+
+fn translate_header(request: teams.session.Request, name: str) -> Option<str> {
+    request.headers.find({ pair => { let (key, _) = pair; key == name } }).map({ move pair => { let (_, value) = pair; value.clone() } })
+}
+
+test "locales map to translator codes" {
+    assert language_code("en-GB") == "en"
+    assert language_code("de_DE") == "de"
+    assert language_code("zh-TW") == "zh-cht"
+    assert language_code("zh-Hant-HK") == "zh-cht"
+    assert language_code("zh-CN") == "zh-chs"
+    assert language_code("zh") == "zh-chs"
+    assert language_code("sr-Latn-RS") == "sr-latn"
+    assert language_code("FR") == "fr"
+}
+
+test "on demand requests force and send no known languages" {
+    provide { std.sys.Random.Live } {
+        let headers = translate_headers(TranslationTrigger.OnDemand)?
+
+        assert header_of(headers, USE_ACS_HEADER) == .Some("true")
+        assert header_of(headers, ON_DEMAND_HEADER) == .Some("true")
+        assert header_of(headers, KNOWN_LANGUAGES_HEADER).is_none()
+        assert header_of(headers, "Content-Type") == .Some("application/json")
+        assert (try std.Uuid.parse(must(header_of(headers, REQUEST_ID_HEADER)))).is_ok()
+    }
+}
+
+test "automatic requests send the known languages instead" {
+    provide { std.sys.Random.Live } {
+        let headers = translate_headers(TranslationTrigger.Automatic { known_languages: ["en", "de"] })?
+
+        assert header_of(headers, KNOWN_LANGUAGES_HEADER) == .Some("en,de")
+        assert header_of(headers, ON_DEMAND_HEADER).is_none()
+        assert header_of(headers, USE_ACS_HEADER) == .Some("true")
+    }
+}
+
+test "body lists ids and optional versions" {
+    let body = translate_body([TranslateRequest.new("1"), TranslateRequest { message_id: "2", version: .Some("7") }])
+    assert json_sorted(body) == sj(r#"[{"id": "1"}, {"id": "2", "version": "7"}]"#)
+}
+
+test "parses success and not found results" {
+    let parsed = parse_translations(
+        sj(r#"
+            [
+                {
+                    "id": "1",
+                    "version": 1700,
+                    "languageId": "en",
+                    "detectedLanguage": {"languageId": null, "score": 1},
+                    "translatedContent": "<p>Hello</p>",
+                    "translatedSubject": null,
+                    "translatedTitle": null,
+                    "resultCode": "Success"
+                },
+                {"id": "2", "resultCode": "MessageNotFound", "translatedContent": null},
+                {"id": "3", "resultCode": "ContentIsEmpty"},
+                {"id": "4", "resultCode": "Strange"},
+                {"resultCode": "Success"}
+            ]
+        "#),
+    )?
+    assert parsed.len() == 4
+    assert parsed[0].status == TranslationStatus.Done
+    assert parsed[0].version == .Some("1700")
+    assert parsed[0].content_html == .Some("<p>Hello</p>")
+    assert parsed[1].status == TranslationStatus.MessageNotFound
+    assert parsed[1].content_html is .None
+    assert parsed[2].status == TranslationStatus.NotNeeded
+    assert parsed[3].status == TranslationStatus.Failed
+}
+
+test "a non list answer is unexpected" {
+    assert (try parse_translations(json_text("Bad request."))).is_err()
+}
+
+test "parses language list and stamps" {
+    let languages = parse_languages(
+        sj(r#"
+            [
+                {"languageTag": "de", "languageName": "German"},
+                {"languageTag": "zh-chs", "languageName": "Chinese (Simplified)"},
+                {"languageTag": "x"}
+            ]
+        "#),
+    )?
+    assert languages == [Language { code: "de", name: "German" }, Language { code: "zh-chs", name: "Chinese (Simplified)" }]
+    let stamps = parse_message_languages(
+        sj(r#"
+            {
+                "messages": [
+                    {
+                        "id": "1",
+                        "properties": {"languageStamp": "languages=de:100;length:82;&detector=Bling"}
+                    },
+                    {"id": "2", "properties": {}},
+                    {"id": "3"}
+                ]
+            }
+        "#),
+    )
+    assert stamps == [MessageLanguage { message_id: "1", stamp: "languages=de:100;length:82;&detector=Bling" }]
+}
+
+test "chat translation posts ids to the language route with the headers" {
+    provide { CannedCsa([(200, sj(r#"[{"id": "m1", "resultCode": "Success", "translatedContent": "<p>Hi</p>"}]"#))]), std.sys.Random.Live } {
+        let translator = Translator.with_transport("emea")
+        let translations = translator.translate_chat("19:a@thread.v2", "en", [TranslateRequest.new("m1")], TranslationTrigger.OnDemand)?
+        assert translations[0].content_html == .Some("<p>Hi</p>")
+        let requests = Sent.requests()
+        assert requests[0].method is .Post
+        assert requests[0].url == "https://teams.cloud.microsoft/api/csa/emea/api/v1/chats/19%3Aa%40thread.v2/messages/languages/en"
+        assert requests[0].body == .Some(sj(r#"[{"id": "m1"}]"#))
+        assert translate_header(requests[0], USE_ACS_HEADER) == .Some("true")
+        assert translate_header(requests[0], ON_DEMAND_HEADER) == .Some("true")
+    }
+}
+
+test "channel translation uses the root message route" {
+    provide { CannedCsa([(200, json_list([]))]), std.sys.Random.Live } {
+        Translator.with_transport("emea").translate_channel("team1", "19:c@thread.tacv2", "root1", "fr", [TranslateRequest.new("m1")], TranslationTrigger.OnDemand)?
+        assert Sent.requests()[0].url == "https://teams.cloud.microsoft/api/csa/emea/api/v1/teams/team1/channels/19%3Ac%40thread.tacv2/root1/messages/languages/fr"
+    }
+}
+
+test "a rejected request is an error" {
+    provide { CannedCsa([(400, json_text("Bad request."))]), std.sys.Random.Live } {
+        let outcome = try Translator.with_transport("emea").translate_chat("c", "xx", [TranslateRequest.new("m1")], TranslationTrigger.OnDemand)
+        assert outcome.is_err()
+    }
+}
+
+test "language list asks with the ui locale and the acs header" {
+    provide { CannedCsa([(200, sj(r#"[{"languageTag": "de", "languageName": "German"}]"#))]) } {
+        let languages = Translator.with_transport("emea").languages("en-gb")?
+        assert languages.len() == 1
+        let requests = Sent.requests()
+        assert requests[0].method is .Get
+        assert requests[0].url.ends_with("/translator/languages?locale=en-gb")
+        assert translate_header(requests[0], USE_ACS_HEADER) == .Some("true")
+    }
+}
+

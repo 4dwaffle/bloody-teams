@@ -1,0 +1,129 @@
+/// Creating, editing, deleting, pinning and hiding channels, and links to them.
+namespace teams.core
+
+priv fn SyncEngine.known_channel(e: SyncEngine, channel_id: str) -> teams.store.ChannelRecord needs { teams.store.Native } fails { Error } {
+    stored(try e.store.channel(channel_id))? ?? fail Error.UnknownConversation { id: channel_id.clone() }
+}
+
+fn SyncEngine.known_team_thread_id(e: SyncEngine, team_id: str) -> str needs { teams.store.Native } fails { Error } {
+    stored(try e.store.team_thread_id(team_id))? ?? fail Error.UnknownConversation { id: team_id.clone() }
+}
+
+priv fn SyncEngine.mailbox(e: SyncEngine) -> teams.chatsvc.Mailbox needs { EngineIo } fails { Error } {
+    teams.chatsvc.Mailbox { object_id: e.my_user_id()?, tenant_id: e.my_tenant_id()? }
+}
+
+pub fn SyncEngine.create_channel(e: SyncEngine, team_id: str, name: str, description: str, privacy: teams.chatsvc.ChannelPrivacy) needs { EngineIo } fails { Error } {
+    let shown_name = trimmed(name)
+    if shown_name.is_empty() { fail .Unsupported { what: "a channel needs a name" } }
+    let team_thread_id = e.known_team_thread_id(team_id)?
+    let mailbox = e.mailbox()?
+    e.require_folder_source()?
+    let channel = teams.chatsvc.NewChannel { team_thread_id, group_id: team_id.clone(), name: shown_name, description: trimmed(description), privacy }
+    let created = try FolderSource.create_channel(e.connection, channel, mailbox)
+    let _ = e.refresh_teams(true)
+    if (try e.refresh_team_layout(true)) is .Err(error) { e.report("cannot refresh the team layout: $error") }
+    e.emit(.SidebarChanged)
+    created?
+}
+
+pub fn SyncEngine.channel_description(e: SyncEngine, channel_id: str) -> str needs { EngineIo } fails { Error } {
+    Remote.channel_description(e.connection, e.known_channel(channel_id)?.team_id, channel_id)?
+}
+
+pub fn SyncEngine.edit_channel(e: SyncEngine, channel_id: str, name: str, description: Option<str>) needs { EngineIo } fails { Error } {
+    let shown_name = trimmed(name)
+    if shown_name.is_empty() { fail .Unsupported { what: "a channel needs a name" } }
+    let channel = e.existing_channel(channel_id)?
+    let mailbox = e.mailbox()?
+    e.require_folder_source()?
+    FolderSource.update_channel(e.connection, channel, teams.chatsvc.ChannelEdit { name: shown_name.clone(), description: description.clone().map({ move text => trimmed(text) }) }, mailbox)?
+    stored(try e.store.rename_channel(channel_id, shown_name))?
+    e.emit(.SidebarChanged)
+}
+
+pub fn SyncEngine.delete_channel(e: SyncEngine, channel_id: str) needs { EngineIo } fails { Error } {
+    let channel = e.existing_channel(channel_id)?
+    let mailbox = e.mailbox()?
+    e.require_folder_source()?
+    FolderSource.delete_channel(e.connection, channel, mailbox)?
+    e.remember_deleted_channel(channel_id)?
+    stored(try e.store.remove_channel(channel_id))?
+    e.emit(.SidebarChanged)
+}
+
+fn SyncEngine.deleted_channel_ids(e: SyncEngine) -> Map<str, i64> needs { teams.store.Native, std.sys.Clock } {
+    recent_deleted_channels(parse_deleted_channels(e.known_meta(META_DELETED_CHANNELS) ?? ""), std.sys.Clock.wall().ns / 1_000_000)
+}
+
+priv fn SyncEngine.remember_deleted_channel(e: SyncEngine, channel_id: str) needs { teams.store.Native, std.sys.Clock } fails { Error } {
+    let deleted = e.deleted_channel_ids()
+    deleted.insert(channel_id.clone(), std.sys.Clock.wall().ns / 1_000_000)
+    let entries: Vec<(str, std.json.Value)> = []
+    for entry in deleted.entries() { entries.push((entry.0.clone(), std.json.Value.from_i64(entry.1))) }
+    stored(try e.store.set_meta(META_DELETED_CHANNELS, object_of(entries).encode()))?
+}
+
+priv fn SyncEngine.existing_channel(e: SyncEngine, channel_id: str) -> teams.chatsvc.ExistingChannel needs { teams.store.Native } fails { Error } {
+    let channel = e.known_channel(channel_id)?
+    teams.chatsvc.ExistingChannel {
+        team_thread_id: e.known_team_thread_id(channel.team_id)?,
+        group_id: channel.team_id.clone(),
+        channel_id: channel.id.clone(),
+        substrate_group_id: stored(try e.store.channel_substrate_group_id(channel_id))?,
+    }
+}
+
+pub fn SyncEngine.set_channel_pinned(e: SyncEngine, channel_id: str, pinned: bool) needs { EngineIo } fails { Error } {
+    e.begin_write(.Folders)
+    defer e.end_write(.Folders)
+    e.require_folder_source()?
+    let channel_ids = FolderSource.set_channel_pinned(e.connection, channel_id, pinned)?
+    e.enter(FOLDER_WRITE_LOCK)
+    defer e.leave(FOLDER_WRITE_LOCK)
+    stored(try e.store.replace_pinned_channels(channel_ids))?
+    e.emit(.FoldersChanged)
+}
+
+pub fn SyncEngine.set_channel_shown(e: SyncEngine, channel_id: str, shown: bool) needs { EngineIo } fails { Error } {
+    let channel = e.known_channel(channel_id)?
+    let general = stored(try e.store.team_thread_id(channel.team_id))? == .Some(channel_id.clone())
+    let own_user_id = e.my_user_id()?
+    let target = teams.chatsvc.ChannelTarget { channel_id: channel_id.clone(), general, kind: teams.chatsvc.ChannelKind.from_membership_type(channel.membership_type.clone()) }
+    e.begin_write(.Layout)
+    defer e.end_write(.Layout)
+    e.require_folder_source()?
+    FolderSource.set_channel_shown(e.connection, target, own_user_id, shown, std.sys.Clock.wall().ns / 1_000_000)?
+    e.enter(FOLDER_WRITE_LOCK)
+    defer e.leave(FOLDER_WRITE_LOCK)
+    stored(try e.store.set_channel_hidden(channel_id, !shown))?
+    e.emit(.SidebarChanged)
+}
+
+pub fn SyncEngine.set_team_shown(e: SyncEngine, team_id: str, shown: bool) needs { EngineIo } fails { Error } {
+    let team_thread_id = e.known_team_thread_id(team_id)?
+    e.begin_write(.Layout)
+    defer e.end_write(.Layout)
+    e.require_folder_source()?
+    FolderSource.set_team_shown(e.connection, team_thread_id, shown)?
+    e.enter(FOLDER_WRITE_LOCK)
+    defer e.leave(FOLDER_WRITE_LOCK)
+    stored(try e.store.set_team_hidden(team_id, !shown))?
+    e.emit(.SidebarChanged)
+}
+
+pub fn SyncEngine.channel_link(e: SyncEngine, channel_id: str) -> str needs { EngineIo } fails { Error } {
+    let channel = e.known_channel(channel_id)?
+    teams.core.channel_link(ChannelAddress {
+        tenant_id: e.my_tenant_id()?,
+        group_id: channel.team_id.clone(),
+        channel_id: channel.id.clone(),
+        channel_name: channel.name.clone(),
+        membership_type: channel.membership_type.clone(),
+    })
+}
+
+pub fn SyncEngine.team_link(e: SyncEngine, team_id: str) -> str needs { EngineIo } fails { Error } {
+    let team_thread_id = e.known_team_thread_id(team_id)?
+    teams.core.team_link(team_thread_id, team_id, e.my_tenant_id()?)
+}

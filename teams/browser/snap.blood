@@ -1,0 +1,152 @@
+/// Finds a Firefox that Ubuntu runs as a snap, which can write only into its own folder.
+namespace teams.browser
+
+/// Snap names of Firefox-family browsers. A confined snap sees non-hidden files under `$HOME`
+/// and nothing of `~/.local/share`, so the session profile lives in the snap's own `common`
+/// folder, which is not hidden.
+priv const SNAP_FIREFOX_NAMES: [str; 5] = ["firefox", "zen", "zen-browser", "librewolf", "floorp"]
+priv const SNAP_WRAPPER_LIMIT: u64 = 4096
+
+/// NOTE: the snap `home` interface hides dotted folders. Firefox then cannot create the
+/// profile lock and reports that it is already running.
+priv fn snap_data_dir(home_dir: str, snap_name: str) -> str { "$home_dir/snap/$snap_name/common" }
+
+/// The folders a snap Firefox-family browser keeps the app's profiles in. Known names are
+/// always listed. Any other `~/snap/<name>/common` that exists is listed too, so a session
+/// written under a detected snap name is still removed at sign-out.
+pub fn snap_profile_folders(home_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let folders: Vec<str> = []
+    for name in SNAP_FIREFOX_NAMES { folders.push(snap_data_dir(home_dir, name)) }
+    let entries = (try std.sys.Fs.list("$home_dir/snap")).ok() ?? []
+    for entry in entries {
+        if snap_name_token(entry.name) != .Some(entry.name.clone()) { continue }
+        let common = snap_data_dir(home_dir, entry.name)
+        if folders.contains(common) { continue }
+        let found = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(common))).ok()
+        if found is .Some(stat) && stat.kind == .Dir { folders.push(common) }
+    }
+    folders
+}
+
+/// The snap name of a Firefox-family browser: `/snap/bin/<name>`, a path under `/snap/<name>/`,
+/// or a small wrapper that starts `/snap/bin/<name>` (Ubuntu's `/usr/bin/firefox`).
+/// Each symlink hop is checked before the final target, so an intermediate `/snap/bin/firefox`
+/// is not lost when the launcher binary itself is not a wrapper.
+priv fn snap_browser(path: str) -> Option<str> needs { std.sys.Fs } {
+    let current = path.clone()
+    for _ in 0..17u64 {
+        if snap_name_from_path(current) is .Some(name) { return .Some(name.clone()) }
+        if snap_name_from_wrapper(current) is .Some(name) { return .Some(name.clone()) }
+        let .Some(target) = (try std.sys.Fs.read_link(current)).ok() else { break }
+        current = if target.starts_with("/") { target } else { "${unix_parent(current)}/$target" }
+    }
+    // A tree of regular directories under /opt can still resolve into /snap/<name>/...
+    let .Some(canonical) = (try std.sys.Fs.resolve(path)).ok() else { return .None }
+    snap_name_from_path(canonical)
+}
+
+priv fn snap_name_from_path(path: str) -> Option<str> {
+    if path.starts_with("/snap/bin/") {
+        let name: str = path[10..].clone()
+        return snap_name_token(name)
+    }
+    if !path.starts_with("/snap/") { return .None }
+    let rest: str = path[6..].clone()
+    let name = rest.split("/")[0].clone()
+    if name == "bin" { .None } else { snap_name_token(name) }
+}
+
+/// The snap name `text` starts with.
+priv fn snap_name_token(text: str) -> Option<str> {
+    let end: u64 = 0
+    while end < text.len() {
+        let c = text.byte(end)
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' && c != '.' { break }
+        end += 1
+    }
+    if end == 0 { .None } else { .Some(text[..end].clone()) }
+}
+
+priv fn snap_name_from_wrapper(path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(stat) = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok() else { return .None }
+    if stat.kind != .File || stat.len > SNAP_WRAPPER_LIMIT { return .None }
+    let .Some(text) = (try std.sys.Fs.read_text(path)).ok() else { return .None }
+    for line in text.lines() {
+        if snap_name_from_wrapper_line(line) is .Some(name) { return .Some(name.clone()) }
+    }
+    .None
+}
+
+/// A snap launcher path counts only as a command word (first word of a clause, or after
+/// `exec`), not as quoted message text such as `echo "# /snap/bin/firefox"`.
+priv fn snap_name_from_wrapper_line(line: str) -> Option<str> {
+    let rest = strip_shell_comment(line)
+    let expect_command = true
+    while next_shell_word(rest) is .Some(next) {
+        let word = next.word.clone()
+        rest = next.rest.clone()
+        if word == ";" || word == "&&" || word == "||" {
+            expect_command = true
+            continue
+        }
+        if !expect_command { continue }
+        if word == "exec" || word == "then" || word == "else" || word == "do" || word == "if" || word == "elif" { continue }
+        if is_shell_assignment(word) { continue }
+        let path = trim_quotes(word)
+        if path.starts_with("/snap/bin/") { return snap_name_from_path(path) }
+        expect_command = false
+    }
+    .None
+}
+
+priv fn trim_quotes(word: str) -> str { std.text.trim_bytes(word, { c => c == '"' || c == '\'' }) }
+
+priv fn is_shell_assignment(word: str) -> bool {
+    let bare = trim_quotes(word)
+    !bare.starts_with("/") && bare.contains("=")
+}
+
+priv struct ShellWord { word: str, rest: str }
+
+priv fn next_shell_word(given: str) -> Option<ShellWord> {
+    let text = std.text.trim_start(given)
+    if text.is_empty() { return .None }
+    let end: u64 = 0
+    let first = text.byte(0)
+    if first == ';' {
+        end = 1
+    } else if text.starts_with("&&") || text.starts_with("||") {
+        end = 2
+    } else if first == '"' || first == '\'' {
+        end = 1
+        while end < text.len() && text.byte(end) != first { end += 1 }
+        // A quote that never closes ends the line's words.
+        if end == text.len() { return .None }
+        end += 1
+    } else {
+        while end < text.len() && !std.text.is_ascii_space(text.byte(end)) && text.byte(end) != ';' { end += 1 }
+    }
+    .Some(ShellWord { word: text[..end].clone(), rest: text[end..].clone() })
+}
+
+/// Drops an unquoted `#` comment; `#` inside quotes stays part of the command.
+priv fn strip_shell_comment(line: str) -> str {
+    let in_single = false
+    let in_double = false
+    let at: u64 = 0
+    while at < line.len() {
+        let c = line.byte(at)
+        if c == '\\' && in_double {
+            at += 1
+        } else if c == '\'' && !in_double {
+            in_single = !in_single
+        } else if c == '"' && !in_single {
+            in_double = !in_double
+        } else if c == '#' && !in_single && !in_double {
+            let command: str = line[..at].clone()
+            return command.trim()
+        }
+        at += 1
+    }
+    line.trim()
+}

@@ -1,0 +1,633 @@
+/// The state of the calendar and what its messages do.
+///
+/// The app owns a `State` for each org. It sends `Msg.Show` when the calendar comes on screen and `Msg.Hide` when it
+/// goes, and does what `on` gives back.
+namespace teams.calendar
+
+/// The calendar redraws its clock this often.
+priv const CLOCK_TICK_MS: i64 = 30000i64
+
+/// What `on` needs.
+pub bundle CalendarUi = { teams.base.Locale, teams.store.Native, std.sys.Clock, std.Log, teams.ui_kit.clipboard.Clipboard, teams.core.LocalTime }
+
+/// A change in the calendar list.
+@derive(Eq, Show)
+pub enum CalendarChange {
+    Outlook
+    OtherOutlook { id: str, group: bool }
+    AllOutlook { group: bool, on: bool }
+    Google { account: str, calendar: str }
+    AllGoogle { account: str, on: bool }
+    CalDav { account: str, calendar: str }
+    Ics { id: str }
+}
+
+pub enum Msg {
+    Show
+    Hide
+    ClockTick
+    /// The language or the regional format is another one.
+    FormatChanged
+    /// Load the range again.
+    Reload
+    /// Something the texts are made from changed.
+    Refresh
+    Today
+    Shift { steps: i32 }
+    PickDate { date: teams.call_model.NaiveDate }
+    /// A cell of the month opens its day.
+    OpenDay { date: teams.call_model.NaiveDate }
+    TogglePane
+    SpanMenu { at: teams.calendar.parts.Spot }
+    OpenPicker { at: teams.calendar.parts.Spot }
+    ClosePicker
+    PickerMonth { steps: i64 }
+    MiniMonth { steps: i32 }
+    JoinWithId
+    MeetNow
+    NewMeeting
+    /// "Schedule meeting" of a chat or of a person's card: they are invited already.
+    PlanMeeting { people: Vec<teams.state.Invitee> }
+    GridSize { h: f32 }
+    GridWheel { dy: f32 }
+    /// `y` counts from the top of the visible grid.
+    SlotPress { date: teams.call_model.NaiveDate, y: f32, clicks: u32 }
+    SlotDrag { y: f32 }
+    SlotEnd
+    SlotMenu { date: teams.call_model.NaiveDate, y: f32, at: teams.calendar.parts.Spot }
+    ClearSlot
+    OpenEvent { key: str }
+    EventMenu { key: str, at: teams.calendar.parts.Spot }
+    JoinEvent { key: str }
+    Retry { sign_in: bool }
+    AddCalendar
+    Calendars { change: CalendarChange }
+    Collapse { group: str }
+    Expand { group: str }
+    Proposal { id: str, create: bool }
+    Menu { msg: teams.ui_kit.widgets.MenuMsg }
+    Peek { msg: teams.calendar.peek.Msg }
+    Form { msg: teams.calendar.form.Msg }
+    JoinForm { msg: teams.calendar.join.Msg }
+    Loaded { request: u64, load: teams.calendar_state.WeekLoad }
+    Detailed { key: str, details: Vec<std.json.Value> }
+    Replied { event: teams.chatsvc.CalendarEvent, previous: teams.chatsvc.ResponseType, sent: bool }
+    Deleted { event: teams.chatsvc.CalendarEvent, done: bool }
+}
+
+/// What the app does for the calendar.
+@derive(Eq)
+pub enum Action {
+    JoinMeeting { url: str, subject: str }
+    MeetNow
+    /// A meeting by its id and passcode.
+    JoinByCode { id: str, passcode: str }
+    OpenChat { thread: str }
+    OpenLink { url: str }
+    /// Settings, page "Calendar accounts".
+    OpenCalendarAccounts
+    ConnectGoogle
+    Notice { text: str }
+    /// Look these addresses up and get the pictures of the people behind them.
+    RequestFaces { addresses: Vec<str> }
+    /// The same for people whose ids are known.
+    RequestAvatars { user_ids: Vec<str> }
+    /// The same change belongs into the agenda.
+    Responded { event: teams.chatsvc.CalendarEvent, response: teams.chatsvc.ResponseType }
+    Removed { event: teams.chatsvc.CalendarEvent }
+    Restored { event: teams.chatsvc.CalendarEvent }
+    Detailed { key: str, details: Vec<std.json.Value> }
+    /// A change reached the server: read the agenda again.
+    RefreshAgenda
+    CreateProposal { id: str }
+    DiscardProposal { id: str }
+}
+
+@derive(Eq, Show)
+priv enum Act {
+    Span { span: teams.call_model.CalendarSpan }
+    SlotMeeting
+    Join { url: str, subject: str }
+    CopyJoinInfo { text: str }
+    Chat { thread: str }
+    Reply { key: str, reply: teams.chatsvc.Reply }
+    SendResponse
+}
+
+/// A left press on an empty slot that is still held; the block grows from `anchor`.
+@derive(Copy, Eq) priv struct SlotDrag { date: teams.call_model.NaiveDate, anchor: i64, y: f32 }
+
+@derive(Eq) priv struct DatePicker { at: teams.calendar.parts.Spot, page: teams.calendar.parts.MonthPage }
+
+/// What the app knows about the org.
+@derive(Copy, Eq)
+pub struct Mode {
+    pub demo: bool = false
+    pub read_only: bool = false
+    /// False in an org without a calendar.
+    pub available: bool = true
+}
+
+pub struct State {
+    pub store: teams.store.Store
+    pub mode: Mode
+    /// Set it when the session starts, then send `Msg.Show` again if the calendar is on screen.
+    pub has_session: bool = false
+    pub week: teams.calendar_state.CalendarWeek
+    pub settings: teams.calendar_state.CalendarSettings
+    pub accounts: teams.store.CalendarAccounts
+    /// Tell the organizer when the user replies.
+    pub send_response: bool = true
+    /// The mailbox's zone, for meetings made here.
+    pub own_time_zone: Option<str> = .None
+    /// Meetings that agents propose.
+    proposals: Vec<teams.mcp.MeetingProposal> = []
+    /// The people a meeting form knows without asking. The app keeps them up to date.
+    pub contacts: teams.people.NewChatData = teams.people.NewChatData {}
+    /// The id of the scope in which the parent draws `overlay`.
+    overlay_at: ui.Id
+    shown: Shown
+    scroll: f32 = 0.0
+    view_h: f32 = 0.0
+    slot: Option<teams.call_model.SlotSelection> = .None
+    /// The times New meeting will open with, so the block and the form agree.
+    slot_label: str = ""
+    drag: Option<SlotDrag> = .None
+    picker: Option<DatePicker> = .None
+    menu: Option<teams.ui_kit.widgets.Menu<Act>> = .None
+    peek: Option<teams.calendar.peek.State> = .None
+    form: Option<teams.calendar.form.State> = .None
+    join: Option<teams.calendar.join.State> = .None
+    priv follow: teams.call_model.FollowNow
+    /// The grid stands at the start of work and stays there until the user scrolls.
+    priv at_work_start: bool = false
+    priv seen_scroll_to_now: u64 = 0u64
+    priv clock_running: bool = false
+}
+
+pub fn State.new(store: teams.store.Store, mode: Mode, overlay_at: ui.Id) -> State needs { teams.base.Locale, teams.store.Native, std.sys.Clock } {
+    let settings = teams.calendar_state.CalendarSettings.load(store, mode.demo)
+    let week = teams.calendar_state.CalendarWeek.with_span(settings.prefs.initial_span())
+    let accounts = teams.store.load_calendar_accounts(store)
+    let shown = Shown.of(week, settings, accounts, [])
+    State { store, mode, week, settings, accounts, overlay_at, shown, follow: teams.call_model.FollowNow { active: true } }
+}
+
+/// Shows the meetings that agents propose now.
+pub fn State.set_proposals(mut s: State, move proposals: Vec<teams.mcp.MeetingProposal>) needs { teams.base.Locale, std.sys.Clock } {
+    s.proposals = proposals
+    s.refresh()
+}
+
+/// Shows the week of an event in Activity and opens its card once it is loaded. Send `Msg.Show` afterwards.
+pub fn State.show_event(mut s: State, start: std.time.Timestamp, move subjects: Vec<str>) needs { teams.base.Locale, std.sys.Clock } {
+    let date = teams.call_model.local_date_time(start, zone_offset()).0
+    let _ = s.week.show_event(start, date, subjects, s.settings.layout())
+}
+
+fn State.hour_height(s: State) -> f32 { teams.call_model.hour_height(s.settings.prefs.time_scale) }
+
+fn State.step_minutes(s: State) -> i64 { s.settings.prefs.time_scale.minutes().to_i64() }
+
+fn State.grid_viewport(s: State) -> f32 { if s.view_h > 0.0 { s.view_h } else { teams.call_model.DEFAULT_GRID_VIEWPORT } }
+
+priv fn State.scroll_to(mut s: State, to: f32) { s.scroll = std.f32.clamp(to, 0.0, std.f32.max(24.0 * s.hour_height() - s.grid_viewport(), 0.0)) }
+
+/// Makes the texts anew after a change and keeps the grid at the current time.
+pub fn State.refresh(mut s: State) needs { teams.base.Locale, std.sys.Clock } {
+    s.shown = Shown.of(s.week, s.settings, s.accounts, s.proposals)
+    // A picked block goes away once its day scrolls out of view or Month shows.
+    if s.slot is .Some(picked) {
+        if s.week.span == .Month || !picked.fits(s.shown.dates(), s.step_minutes()) { s.drop_slot() }
+    }
+    s.align()
+}
+
+priv fn State.drop_slot(mut s: State) {
+    s.slot = .None
+    s.drag = .None
+}
+
+priv fn State.align(mut s: State) needs { std.sys.Clock } {
+    if !teams.call_model.shows_hour_grid(s.week.span) { return }
+    let today_visible = s.shown.dates().contains(s.shown.today)
+    if s.week.scroll_to_now != s.seen_scroll_to_now {
+        s.seen_scroll_to_now = s.week.scroll_to_now
+        // A range without today opens at work start instead of midnight.
+        s.at_work_start = !today_visible
+        if today_visible { s.follow.request_align() }
+    }
+    if s.at_work_start {
+        s.scroll_to(-teams.call_model.work_start_scroll_offset_y(s.settings.prefs.work_hours.minute_range().0, s.hour_height(), s.grid_viewport()))
+    } else if s.follow.should_follow(today_visible) {
+        let minute = s.shown.minute_now(time_now().ns.div_floor(1000000i64))
+        let offset = teams.call_model.now_scroll_offset_y((minute / 60i64).to_u32(), (minute % 60i64).to_u32(), s.hour_height(), s.grid_viewport(), teams.call_model.NOW_BIAS_FRACTION)
+        s.scroll_to(-offset)
+    } else { s.scroll_to(s.scroll) }
+}
+
+/// The grid step under a place in the visible grid.
+priv fn State.minute_under(s: State, y: f32) -> i64 { teams.call_model.minute_at(y + s.scroll, s.hour_height(), s.step_minutes()) }
+
+priv fn State.pick_slot(mut s: State, picked: teams.call_model.SlotSelection) needs { teams.base.Locale, std.sys.Clock } {
+    s.slot = .Some(picked)
+    s.slot_label = form_times(picked, s.shown.offset, .Local).label()
+}
+
+priv fn State.drag_slot_to(mut s: State, y: f32) needs { teams.base.Locale, std.sys.Clock } {
+    let .Some(drag) = s.drag else { return }
+    s.drag = .Some(SlotDrag { y, ..drag })
+    s.pick_slot(teams.call_model.SlotSelection.between(drag.date, drag.anchor, s.minute_under(y), s.step_minutes()))
+}
+
+/// Shows the range and loads it.
+fn State.load(mut s: State, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { CalendarUi } {
+    if s.mode.available {
+        let offset = zone_offset()
+        let today = local_today(offset)
+        let dates = s.week.calendar_dates(today, s.settings.layout())
+        let (from, to) = teams.call_model.dates_range(dates, offset)
+        if !s.mode.demo { let _ = s.week.enter_range(s.store, from, to) }
+        if s.week.begin_load(s.has_session || s.mode.demo) is .Some(request) { fx.run(Job.Work { work: .Load { request, from, to, dates, offset } }) }
+    }
+    s.refresh()
+}
+
+/// Calendars were turned on or off.
+priv fn State.reload_all(mut s: State, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { CalendarUi } {
+    s.accounts = teams.store.load_calendar_accounts(s.store)
+    teams.calendar_state.forget_calendar_cache(s.store)
+    s.load(mut fx)
+}
+
+/// Opens the card of an event.
+pub fn State.open_event(mut s: State, event: teams.chatsvc.CalendarEvent, mut fx: teams.ui_kit.Fx<Msg, Job>, mut asked: Vec<Action>) needs { CalendarUi } {
+    // A card the user opens wins over one still waiting from Activity.
+    s.week.drop_peek_target()
+    if event.source == .Outlook && !s.mode.demo { fx.run(Job.Work { work: .Details { event: event.clone() } }) }
+    let addresses = teams.calendar.peek.addresses(event)
+    if !addresses.is_empty() { asked.push(.RequestFaces(addresses)) }
+    s.peek = .Some(teams.calendar.peek.State.open(event, s.settings.prefs.open_expanded))
+}
+
+/// Opens New meeting, at `when` or at the next half hour. `people` are invited already.
+pub fn State.open_form(mut s: State, when: Option<teams.call_model.FormTimes>, move people: Vec<teams.state.Invitee>, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { CalendarUi } {
+    // A card still waiting from Activity must not pop up over the new meeting.
+    s.week.drop_peek_target()
+    let form = teams.calendar.form.State.new(when, people, s.own_time_zone, s.settings.layout().first_day, s.overlay_at.child("form"))
+    fx.scope({ move msg: teams.calendar.form.Msg => Msg.Form { msg } }, { move job: teams.calendar.form.Job => Job.Form { job } }) { mut fx => form.start(mut fx) }
+    s.form = .Some(move form)
+    fx.focus(teams.calendar.form.first_field(s.overlay_at.child("form")))
+}
+
+priv fn State.open_forward(mut s: State, event: teams.chatsvc.CalendarEvent, series: bool, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { CalendarUi } {
+    let form = teams.calendar.form.State.forward(event, series, s.settings.layout().first_day, s.overlay_at.child("form"))
+    fx.focus(form.people.query_id())
+    s.form = .Some(move form)
+}
+
+/// New meeting for the block picked on the grid.
+priv fn State.meeting_for(mut s: State, picked: teams.call_model.SlotSelection, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { CalendarUi } {
+    s.drop_slot()
+    s.open_form(.Some(shortened_form(picked, s.settings.shorten_events, s.shown.offset, .Local)), [], mut fx)
+}
+
+/// Sends a reply. A series reply names the series, which is no event of the grid.
+priv fn State.respond(mut s: State, key: str, reply: teams.chatsvc.Reply, comment: str, mut fx: teams.ui_kit.Fx<Msg, Job>, mut asked: Vec<Action>) needs { CalendarUi } {
+    if s.mode.read_only {
+        asked.push(.Notice(teams.base.ui_locale.tr("calls.notice.response_failed")))
+        return
+    }
+    let .Some(event) = s.week.event(key) else { return }
+    let response = teams.state.response_for(reply)
+    s.set_response(event, response, mut asked)
+    if s.mode.demo { return }
+    fx.run(Job.Work { work: .Reply { event: event.clone(), previous: event.response, reply, send_response: s.send_response, comment: comment.clone() } })
+}
+
+priv fn State.set_response(mut s: State, event: teams.chatsvc.CalendarEvent, response: teams.chatsvc.ResponseType, mut asked: Vec<Action>) needs { CalendarUi } {
+    s.week.set_event_response(event, response)
+    s.week.save(s.store)
+    s.refresh()
+    asked.push(.Responded { event: event.clone(), response })
+}
+
+priv fn State.delete_event(mut s: State, key: str, mut fx: teams.ui_kit.Fx<Msg, Job>, mut asked: Vec<Action>) needs { CalendarUi } {
+    if s.mode.read_only {
+        asked.push(.Notice(teams.base.ui_locale.tr("calls.notice.read_only")))
+        return
+    }
+    let .Some(event) = s.week.event(key) else { return }
+    s.week.remove_event(event)
+    s.week.save(s.store)
+    s.refresh()
+    asked.push(.Removed(event.clone()))
+    if !s.mode.demo { fx.run(Job.Work { work: .Delete { event: event.clone(), send_updates: s.send_response } }) }
+}
+
+priv fn State.change_calendars(s: State, change: CalendarChange) needs { teams.store.Native } fails { teams.store.Error } {
+    match change {
+        .Outlook => teams.calendar_state.toggle_outlook_calendar_selected(s.store)?
+        .OtherOutlook { id, group } => teams.calendar_state.toggle_other_outlook_calendar(s.store, id, group)?
+        .AllOutlook { group, on } => teams.calendar_state.set_outlook_calendars_selected(s.store, group, on)?
+        .Google { account, calendar } => teams.calendar_state.toggle_google_calendar_selected(s.store, account, calendar)?
+        .AllGoogle { account, on } => teams.calendar_state.set_google_account_selected(s.store, account, on)?
+        .CalDav { account, calendar } => teams.calendar_state.toggle_caldav_calendar_selected(s.store, account, calendar)?
+        .Ics { id } => teams.calendar_state.toggle_ics_subscription_selected(s.store, id)?
+    }
+}
+
+/// Handles a message and says what the app has to do.
+pub fn on(mut s: State, move msg: Msg, mut fx: teams.ui_kit.Fx<Msg, Job>) -> Vec<Action> needs { CalendarUi } {
+    let asked: Vec<Action> = []
+    s.handle(move msg, mut fx, mut asked)
+    asked
+}
+
+priv fn State.handle(mut s: State, move msg: Msg, mut fx: teams.ui_kit.Fx<Msg, Job>, mut asked: Vec<Action>) needs { CalendarUi } {
+    let layout = s.settings.layout()
+    let today = local_today(zone_offset())
+    match move msg {
+        .Show => {
+            if s.week.open(s.mode.available, today, layout) { s.load(mut fx) }
+            if !s.clock_running {
+                s.clock_running = true
+                fx.after(std.time.millis(CLOCK_TICK_MS), Msg.ClockTick)
+            }
+        }
+        .Hide => s.week.close()
+        .ClockTick => {
+            s.clock_running = s.week.visible
+            if s.week.visible {
+                s.refresh()
+                fx.after(std.time.millis(CLOCK_TICK_MS), Msg.ClockTick)
+            }
+        }
+        .FormatChanged => {
+            // A calendar that nobody has opened yet loads nothing.
+            if s.week.reanchor(layout) { s.load(mut fx) } else { s.refresh() }
+        }
+        .Reload => s.load(mut fx)
+        .Refresh => s.refresh()
+        .Today => if s.week.to_today(s.mode.available, today, layout) { s.load(mut fx) }
+        .Shift { steps } => {
+            s.week.shift(steps, today, layout)
+            s.load(mut fx)
+        }
+        .PickDate { date } => {
+            s.picker = .None
+            s.week.show_date(date, layout)
+            s.load(mut fx)
+        }
+        .OpenDay { date } => {
+            s.week.show_day(date, layout)
+            s.load(mut fx)
+        }
+        .TogglePane => {
+            s.settings.prefs.pane_hidden = !s.settings.prefs.pane_hidden
+            s.settings.save(s.store)
+        }
+        .SpanMenu { at } => {
+            let rows: Vec<teams.ui_kit.widgets.MenuItem<Act>> = []
+            for span in teams.call_model.CALENDAR_SPANS { rows.push(teams.ui_kit.widgets.MenuItem<Act> { checked: span == s.week.span, ..teams.ui_kit.widgets.MenuItem.of(span.label(), Act.Span { span }) }) }
+            s.menu = .Some(teams.ui_kit.widgets.Menu.below(rows, at.rect()))
+        }
+        .OpenPicker { at } => {
+            let from = if s.week.span == .Month { teams.call_model.month_shown(s.shown.start) } else { s.shown.start }
+            s.picker = .Some(DatePicker { at, page: teams.calendar.parts.MonthPage.of(from, s.shown.dates(), layout.first_day, today) })
+        }
+        .ClosePicker => s.picker = .None
+        .PickerMonth { steps } => {
+            if s.picker is .Some(picker) {
+                let month = teams.calendar.parts.months_later(picker.page.month, steps)
+                s.picker = .Some(DatePicker { at: picker.at, page: teams.calendar.parts.MonthPage.of(month, s.shown.dates(), layout.first_day, today) })
+            }
+        }
+        .MiniMonth { steps } => {
+            s.week.move_mini_month(steps, today, layout)
+            s.refresh()
+        }
+        .JoinWithId => {
+            s.join = .Some(teams.calendar.join.State {})
+            fx.focus(teams.calendar.join.first_field(s.overlay_at.child("join")))
+        }
+        .MeetNow => asked.push(.MeetNow)
+        .NewMeeting => s.open_form(.None, [], mut fx)
+        .PlanMeeting { people } => s.open_form(.None, move people, mut fx)
+        .GridSize { h } => {
+            s.view_h = h
+            s.align()
+        }
+        .GridWheel { dy } => {
+            s.follow.note_manual_scroll()
+            s.at_work_start = false
+            s.scroll_to(s.scroll + dy)
+            // A wheel turn moves the grid under a still pointer.
+            if s.drag is .Some(drag) { s.drag_slot_to(drag.y) }
+        }
+        .SlotPress { date, y, clicks } => {
+            let minute = s.minute_under(y)
+            if clicks >= 2u32 {
+                // As in Teams, a double click opens New meeting at that slot with the default length.
+                s.meeting_for(teams.call_model.SlotSelection.starting_at(date, minute, teams.state.DEFAULT_LENGTH_MINUTES), mut fx)
+                return
+            }
+            s.drag = .Some(SlotDrag { date, anchor: minute, y })
+            s.pick_slot(teams.call_model.SlotSelection.between(date, minute, minute, s.step_minutes()))
+        }
+        .SlotDrag { y } => s.drag_slot_to(y)
+        .SlotEnd => s.drag = .None
+        .SlotMenu { date, y, at } => {
+            // Keep the picked block when the press is inside it, otherwise pick just that slot, so the menu always
+            // has a block to use.
+            s.drag = .None
+            let minute = s.minute_under(y)
+            let keeps = if s.slot is .Some(picked) { picked.contains(date, minute) } else { false }
+            if !keeps { s.pick_slot(teams.call_model.SlotSelection.between(date, minute, minute, s.step_minutes())) }
+            s.menu = .Some(teams.ui_kit.widgets.Menu.at_point([menu_row("calendar.view.new_meeting", .Plus, Act.SlotMeeting)], at.x, at.y))
+        }
+        .ClearSlot => s.drop_slot()
+        .OpenEvent { key } => if s.week.event(key) is .Some(event) { s.open_event(event, mut fx, mut asked) }
+        .EventMenu { key, at } => if s.week.event(key) is .Some(event) {
+            let rows = event_menu(event, s.send_response)
+            if !rows.is_empty() { s.menu = .Some(teams.ui_kit.widgets.Menu.at_point(rows, at.x, at.y)) }
+        }
+        .JoinEvent { key } => if s.week.event(key) is .Some(event) { asked.push(.JoinMeeting { url: event.join_url.clone() ?? "", subject: event.subject.clone() }) }
+        .Retry { sign_in } => if sign_in { asked.push(.ConnectGoogle) } else { s.load(mut fx) }
+        .AddCalendar => asked.push(.OpenCalendarAccounts)
+        .Calendars { change } => {
+            if (try s.change_calendars(change)) is .Err(error) { std.Log.warn("calendar accounts not saved: ${error.to_string()}") }
+            s.reload_all(mut fx)
+        }
+        .Collapse { group } => {
+            s.settings.prefs.toggle_group(group)
+            s.settings.save(s.store)
+        }
+        .Expand { group } => s.week.toggle_group_expanded(group)
+        .Proposal { id, create } => asked.push(if create { Action.CreateProposal { id } } else { Action.DiscardProposal { id } })
+        .Menu { msg } => if teams.ui_kit.widgets.menu_on(mut s.menu, msg) is .Some(act) { s.choose(act, mut fx, mut asked) }
+        .Peek { msg } => s.peek_on(move msg, mut fx, mut asked)
+        .Form { msg } => s.form_on(move msg, mut fx, mut asked)
+        .JoinForm { msg } => s.join_on(move msg, mut asked)
+        .Loaded { request, load } => s.loaded(request, move load, mut fx, mut asked)
+        .Detailed { key, details } => {
+            for detail in details { s.week.apply_event_details(key, detail) }
+            s.refresh()
+            s.pull_peek(mut asked)
+            if !details.is_empty() { asked.push(.Detailed { key, details }) }
+        }
+        .Replied { event, previous, sent } => {
+            if sent {
+                asked.push(.RefreshAgenda)
+                s.load(mut fx)
+            } else {
+                s.set_response(event, previous, mut asked)
+                asked.push(.Notice(teams.base.ui_locale.tr("calls.notice.response_failed")))
+            }
+        }
+        .Deleted { event, done } => {
+            if done {
+                asked.push(.RefreshAgenda)
+                s.load(mut fx)
+            } else {
+                s.week.restore_event(event)
+                s.week.save(s.store)
+                s.refresh()
+                asked.push(.Restored(event.clone()))
+                asked.push(.Notice(teams.base.ui_locale.tr("calls.notice.delete_failed")))
+            }
+        }
+    }
+}
+
+priv fn State.loaded(mut s: State, request: u64, move load: teams.calendar_state.WeekLoad, mut fx: teams.ui_kit.Fx<Msg, Job>, mut asked: Vec<Action>) needs { CalendarUi } {
+    if !s.week.finish_load(request, move load) { return }
+    // The load may have listed new calendars.
+    s.accounts = teams.store.load_calendar_accounts(s.store)
+    if s.week.open_peek_target(s.mode.demo) is .Some(event) { s.open_event(event, mut fx, mut asked) }
+    s.week.settle_peek()
+    if !s.mode.demo { s.week.save(s.store) }
+    s.refresh()
+    s.pull_peek(mut asked)
+}
+
+/// Gives the open card the newest state of its event.
+priv fn State.pull_peek(mut s: State, mut asked: Vec<Action>) needs { CalendarUi } {
+    let taken = std.mem.replace(mut s.peek, .None)
+    let .Some(peek) = move taken else { return }
+    let known = teams.calendar.peek.addresses(peek.event)
+    if s.week.event(peek.event.object_id) is .Some(event) { peek.pull(event) }
+    let addresses = teams.calendar.peek.addresses(peek.event)
+    if addresses != known && !addresses.is_empty() { asked.push(.RequestFaces(addresses)) }
+    s.peek = .Some(move peek)
+}
+
+priv fn State.choose(mut s: State, move act: Act, mut fx: teams.ui_kit.Fx<Msg, Job>, mut asked: Vec<Action>) needs { CalendarUi } {
+    match move act {
+        .Span { span } => {
+            s.week.set_span(span, s.shown.today, s.settings.layout())
+            s.settings.prefs.last_span = span
+            s.settings.save(s.store)
+            s.load(mut fx)
+        }
+        .SlotMeeting => if s.slot is .Some(picked) { s.meeting_for(picked, mut fx) } else { s.open_form(.None, [], mut fx) }
+        .Join { url, subject } => asked.push(.JoinMeeting { url, subject })
+        .CopyJoinInfo { text } => { let _ = teams.ui_kit.clipboard.Clipboard.write(teams.ui_kit.clipboard.Clip.of_text(text)) }
+        .Chat { thread } => asked.push(.OpenChat(thread))
+        .Reply { key, reply } => s.respond(key, reply, "", mut fx, mut asked)
+        .SendResponse => s.send_response = !s.send_response
+    }
+}
+
+priv fn State.peek_on(mut s: State, move msg: teams.calendar.peek.Msg, mut fx: teams.ui_kit.Fx<Msg, Job>, mut asked: Vec<Action>) needs { CalendarUi } {
+    let taken = std.mem.replace(mut s.peek, .None)
+    let .Some(peek) = move taken else { return }
+    let wanted: Vec<teams.calendar.peek.Action> = []
+    fx.scope({ move msg: teams.calendar.peek.Msg => Msg.Peek { msg } }, { move job: Job => job }) { mut fx => wanted = teams.calendar.peek.on(mut peek, move msg, s.send_response, mut fx) }
+    let event = peek.event.clone()
+    let closes = false
+    for want in wanted {
+        match want {
+            .Close => closes = true
+            .Join => {
+                closes = true
+                asked.push(.JoinMeeting { url: event.join_url.clone() ?? "", subject: event.subject.clone() })
+            }
+            .Chat(thread) => {
+                closes = true
+                asked.push(.OpenChat(thread.clone()))
+            }
+            .OpenLink(url) => asked.push(.OpenLink(url.clone()))
+            .Reply { reply, series, comment } => {
+                closes = true
+                s.respond(if series { event.series_master_id.clone() ?? event.object_id } else { event.object_id }, reply, comment, mut fx, mut asked)
+            }
+            .ToggleSendResponse => s.send_response = !s.send_response
+            .Forward { series } => {
+                closes = true
+                s.open_forward(event, series, mut fx)
+            }
+            .Delete => {
+                closes = true
+                s.delete_event(event.object_id, mut fx, mut asked)
+            }
+        }
+    }
+    if !closes { s.peek = .Some(move peek) }
+}
+
+priv fn State.form_on(mut s: State, move msg: teams.calendar.form.Msg, mut fx: teams.ui_kit.Fx<Msg, Job>, mut asked: Vec<Action>) needs { CalendarUi } {
+    let taken = std.mem.replace(mut s.form, .None)
+    let .Some(form) = move taken else { return }
+    let outcome = teams.calendar.form.Outcome.Open
+    fx.scope({ move msg: teams.calendar.form.Msg => Msg.Form { msg } }, { move job: teams.calendar.form.Job => Job.Form { job } }) { mut fx => outcome = teams.calendar.form.on(mut form, move msg, s.mode.read_only, s.contacts, mut fx) }
+    let faces = form.take_faces()
+    if !faces.is_empty() { asked.push(.RequestAvatars { user_ids: faces }) }
+    match outcome {
+        .Open => s.form = .Some(move form)
+        .Closed => ()
+        .Created { warning } => {
+            if warning is .Some(text) { asked.push(.Notice(text.clone())) }
+            asked.push(.RefreshAgenda)
+            s.load(mut fx)
+        }
+    }
+}
+
+priv fn State.join_on(mut s: State, move msg: teams.calendar.join.Msg, mut asked: Vec<Action>) needs { CalendarUi } {
+    let taken = std.mem.replace(mut s.join, .None)
+    let .Some(form) = move taken else { return }
+    match teams.calendar.join.on(mut form, move msg) {
+        .Open => s.join = .Some(move form)
+        .Closed => ()
+        .Link { url } => asked.push(.JoinMeeting { url, subject: "" })
+        .Code { id, passcode } => asked.push(.JoinByCode { id, passcode })
+    }
+}
+
+fn menu_row<A>(key: str, icon: teams.ui_kit.assets.IconName, move action: A) -> teams.ui_kit.widgets.MenuItem<A> needs { teams.base.Locale } {
+    teams.ui_kit.widgets.MenuItem.of(teams.base.ui_locale.tr(key), move action).with_icon(icon.path())
+}
+
+/// The context menu of a meeting.
+priv fn event_menu(event: teams.chatsvc.CalendarEvent, send_response: bool) -> Vec<teams.ui_kit.widgets.MenuItem<Act>> needs { teams.base.Locale } {
+    let rows: Vec<teams.ui_kit.widgets.MenuItem<Act>> = []
+    if event.online && event.join_url is .Some(url) {
+        if !event.cancelled { rows.push(menu_row("common.join", .Video, Act.Join { url: url.clone(), subject: event.subject.clone() })) }
+        rows.push(menu_row("calendar.view.copy_join_info", .Copy, Act.CopyJoinInfo { text: teams.chatsvc.join_info_text(url, event.dial_in) }))
+    }
+    if event.thread_id is .Some(thread) { rows.push(menu_row("calendar.view.chat_with_participants", .MessageSquare, Act.Chat { thread: thread.clone() })) }
+    if !teams.calendar.parts.can_rsvp(event) { return rows }
+    let replies: [(teams.chatsvc.Reply, str); 3] = [(.Accept, "calendar.peek.accept"), (.Tentative, "calendar.peek.tentative_action"), (.Decline, "calendar.peek.decline")]
+    for entry in replies {
+        let row = teams.ui_kit.widgets.MenuItem.of(teams.base.ui_locale.tr(entry.1), Act.Reply { key: event.object_id.clone(), reply: entry.0 })
+        row.checked = event.response == teams.state.response_for(entry.0)
+        row.separated = entry.0 == .Accept && !rows.is_empty()
+        rows.push(move row)
+    }
+    let toggle = teams.ui_kit.widgets.MenuItem.of(teams.base.ui_locale.tr("rsvp.send_response"), Act.SendResponse)
+    toggle.checked = send_response
+    toggle.separated = true
+    rows.push(move toggle)
+    rows
+}

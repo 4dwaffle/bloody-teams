@@ -1,0 +1,242 @@
+/// A report of what the Teams web client does in a call, to compare the app with it.
+namespace teams.call_model
+
+priv const SHADOW_KIND: str = "callShadow"
+priv const MAX_EVENTS: u64 = 20000u64
+priv const MAX_TIMELINE_ROWS: u64 = 300u64
+priv const STATS_EVENT: str = "stats"
+priv const REQUEST_EVENT: str = "request"
+
+pub struct ShadowEvent { pub at_ms: i64, pub event: str, pub data: std.json.Value }
+
+pub struct WebShadow {
+    priv started_at: std.time.Timestamp
+    priv first_at: Option<i64>
+    priv events: Vec<ShadowEvent>
+    priv dropped: u64
+}
+
+priv struct RequestGroup { method: str, path: str, first_ms: i64, count: i64, failed: u64, total_ms: i64, statuses: Vec<i64> }
+
+priv struct PeerSummary {
+    peer: i64
+    connected_ms: Option<i64>
+    final_state: str
+    pair: str
+    /// The event with the last sample.
+    last_stats: Option<u64>
+    max_round_trip_ms: f64
+}
+
+pub fn WebShadow.new(started_at: std.time.Timestamp) -> WebShadow { WebShadow { started_at, first_at: .None, events: [], dropped: 0u64 } }
+
+/// Takes a message of the web page. Says whether it belongs to the report.
+pub fn WebShadow.observe(mut w: WebShadow, raw: str) -> bool {
+    let .Ok(incoming) = try std.json.Value.parse(raw) else { return false }
+    if json_text(incoming, "kind") != .Some(SHADOW_KIND) { return false }
+    let .Some(at) = json_i64(incoming, "at") else { return false }
+    let .Some(event) = json_text(incoming, "event") else { return false }
+    if w.events.len() >= MAX_EVENTS {
+        w.dropped += 1u64
+        return true
+    }
+    let first_at = w.first_at ?? at
+    w.first_at = .Some(first_at)
+    let data = if incoming.get_view("data") is .Some(d) { d.to_owned() } else { std.json.Value.Null }
+    w.events.push(ShadowEvent { at_ms: at - first_at, event, data })
+    true
+}
+
+pub fn WebShadow.is_empty(w: WebShadow) -> bool { w.events.is_empty() }
+
+priv fn json_text(value: std.json.Value, key: str) -> Option<str> {
+    if value.get_view(key) is .Some(field) { field.as_str() } else { .None }
+}
+
+priv fn json_i64(value: std.json.Value, key: str) -> Option<i64> {
+    if value.get_view(key) is .Some(field) { field.as_i64() } else { .None }
+}
+
+priv fn json_f64(value: std.json.Value, key: str) -> f64 {
+    if value.get_view(key) is .Some(field) { field.as_f64() ?? 0.0 } else { 0.0 }
+}
+
+pub fn WebShadow.document(w: WebShadow) -> Document needs { teams.base.Native } {
+    let started = std.time.utc(w.started_at)
+    let events = w.events.map({ e => "{\"at_ms\":${e.at_ms},\"event\":${std.json.encode<str>(e.event)},\"data\":${e.data.encode()}}" })
+    let json = "{\"schema\":1,\"engine\":\"teams-web\",\"version\":${std.json.encode<str>(PACKAGE_VERSION)},\"build\":${std.json.encode<str>(teams.base.version.build_version())}"
+    json.push(",\"started_utc\":\"${w.started_text()}\",\"duration_ms\":${w.duration_ms()},\"dropped_events\":${w.dropped},\"events\":[${std.text.join(events, ",")}]}")
+    Document {
+        stem: "${std.time.format_civil(started, "%Y%m%dT%H%M%SZ")}-web",
+        json: std.json.format_pretty(json) ?? json,
+        markdown: w.markdown(),
+    }
+}
+
+fn WebShadow.started_text(w: WebShadow) -> str { std.time.format_civil(std.time.utc(w.started_at), "%Y-%m-%d %H:%M:%S") }
+
+fn WebShadow.duration_ms(w: WebShadow) -> i64 { if w.events.is_empty() { 0i64 } else { w.events[w.events.len() - 1u64].at_ms } }
+
+/// The rows of a sample.
+priv fn stats_rows(data: std.json.Value) -> Vec<std.json.Value> {
+    let rows: Vec<std.json.Value> = []
+    if data.get_view("rows") is .Some(list) {
+        if list.is_array() {
+            for i in 0..list.len() { if list.at_view(i) is .Some(row) { rows.push(row.to_owned()) } }
+        }
+    }
+    rows
+}
+
+/// The peer connections in the order of their numbers.
+fn WebShadow.peers(w: WebShadow) -> Vec<PeerSummary> {
+    let peers: Vec<PeerSummary> = []
+    for index in 0..w.events.len() {
+        let .Some(peer) = json_i64(w.events[index].data, "peer") else { continue }
+        let at = match peers.find_index({ p => p.peer == peer }) {
+            .Some(i) => i
+            .None => {
+                peers.push(PeerSummary { peer, connected_ms: .None, final_state: "", pair: "", last_stats: .None, max_round_trip_ms: 0.0 })
+                peers.len() - 1u64
+            }
+        }
+        let event: str = w.events[index].event.clone()
+        if event == "connection" {
+            let state = shown_text(w.events[index].data, "state")
+            if state == "connected" && peers[at].connected_ms is .None { peers[at].connected_ms = .Some(w.events[index].at_ms) }
+            peers[at].final_state = state
+        } else if event == "close" {
+            peers[at].final_state = "closed"
+        } else if event == STATS_EVENT {
+            for row in stats_rows(w.events[index].data) {
+                if shown_text(row, "type") != "pair" { continue }
+                peers[at].pair = "${shown_text(row, "local")} -> ${shown_text(row, "remote")}"
+                peers[at].max_round_trip_ms = std.f64.max(peers[at].max_round_trip_ms, json_f64(row, "roundTripTime") * 1000.0)
+            }
+            peers[at].last_stats = .Some(index)
+        }
+    }
+    peers.sort_by({ a, b => a.peer.cmp(b.peer) })
+    peers
+}
+
+fn WebShadow.markdown(w: WebShadow) -> str {
+    let peers = w.peers()
+    let out = "# Teams web call report\n\n| | |\n|---|---|\n"
+    out.push("| Started (UTC) | ${w.started_text()} |\n")
+    out.push("| Recorded | ${seconds_text(w.duration_ms())} |\n")
+    out.push("| Peer connections | ${peers.len()} |\n")
+    out.push("| Codecs | ${std.text.join(w.codecs(), ", ")} |\n")
+    if w.dropped > 0u64 { out.push("| Dropped events | ${w.dropped} |\n") }
+    out.push("\n## Connections\n\n| Peer | Connected after | Final state | Pair | Max round trip |\n|---|---|---|---|---|\n")
+    for p in peers {
+        let connected = if p.connected_ms is .Some(ms) { seconds_text(ms) } else { "never" }
+        out.push("| ${p.peer} | $connected | ${p.final_state} | ${p.pair} | ${std.text.fmt_f64_fixed_ties_even(p.max_round_trip_ms, 0u64)} ms |\n")
+    }
+    out.push("\n## Media, last sample\n\n| Peer | Direction | Kind | Codec | Packets | Lost | Jitter | Fps | Size | Limited by |\n|---|---|---|---|---|---|---|---|---|---|\n")
+    for p in peers {
+        let .Some(index) = p.last_stats else { continue }
+        for row in stats_rows(w.events[index].data) {
+            if shown_text(row, "type") == "pair" || json_f64(row, "packets") <= 0.0 { continue }
+            push_media_row(mut out, p.peer, row)
+        }
+    }
+    w.write_requests(mut out)
+    w.write_timeline(mut out)
+    out
+}
+
+priv fn push_media_row(mut out: str, peer: i64, row: std.json.Value) {
+    let direction = shown_text(row, "type")
+    while direction.ends_with("-rtp") { direction = direction[0..direction.len() - 4u64].clone() }
+    let size = ""
+    if json_i64(row, "frameWidth") is .Some(width) {
+        if json_i64(row, "frameHeight") is .Some(height) { size = "${width}x$height" }
+    }
+    out.push("| $peer | $direction")
+    for key in ["kind", "codec", "packets", "packetsLost", "jitter", "framesPerSecond"] { out.push(" | ${shown_text(row, key)}") }
+    out.push(" | $size | ${shown_text(row, "qualityLimitationReason")} |\n")
+}
+
+/// Every codec once, in alphabetical order.
+fn WebShadow.codecs(w: WebShadow) -> Vec<str> {
+    let codecs: Vec<str> = []
+    for event in w.events {
+        if event.event != STATS_EVENT { continue }
+        for row in stats_rows(event.data) {
+            if json_text(row, "codec") is .Some(codec) { if !codecs.contains(codec) { codecs.push(codec) } }
+        }
+    }
+    codecs.sort()
+    codecs
+}
+
+fn WebShadow.write_requests(w: WebShadow, mut out: str) {
+    let groups: Vec<RequestGroup> = []
+    for event in w.events {
+        if event.event != REQUEST_EVENT { continue }
+        let method = shown_text(event.data, "method")
+        let path = shown_text(event.data, "path")
+        let status = json_i64(event.data, "status") ?? 0i64
+        let at = match groups.find_index({ g => g.method == method && g.path == path }) {
+            .Some(i) => i
+            .None => {
+                groups.push(RequestGroup { method, path, first_ms: event.at_ms, count: 0i64, failed: 0u64, total_ms: 0i64, statuses: [] })
+                groups.len() - 1u64
+            }
+        }
+        groups[at].count += 1i64
+        groups[at].total_ms += json_i64(event.data, "ms") ?? 0i64
+        if !groups[at].statuses.contains(status) { groups[at].statuses.push(status) }
+        if status < 200i64 || status >= 400i64 { groups[at].failed += 1u64 }
+    }
+    let total = 0i64
+    let failed = 0u64
+    for g in groups {
+        total += g.count
+        failed += g.failed
+    }
+    // Two of the same moment come in the order of their method and path.
+    groups.sort_by({ a, b => if a.first_ms != b.first_ms { a.first_ms.cmp(b.first_ms) } else if a.method != b.method { std.text.cmp(a.method, b.method) } else { std.text.cmp(a.path, b.path) } })
+    out.push("\n## Requests\n\n$total requests, $failed failed\n\n| First at | Method | Path | Count | Failed | Status | Avg took |\n|---|---|---|---|---|---|---|\n")
+    for i in 0..std.num.min(groups.len(), MAX_TIMELINE_ROWS) {
+        let statuses = groups[i].statuses.clone()
+        statuses.sort()
+        let shown = std.text.join(statuses.map({ s => "$s" }), ", ")
+        out.push("| ${seconds_text(groups[i].first_ms)} | ${groups[i].method} | ${groups[i].path} | ${groups[i].count} | ${groups[i].failed} | $shown | ${groups[i].total_ms / groups[i].count} ms |\n")
+    }
+}
+
+fn WebShadow.write_timeline(w: WebShadow, mut out: str) {
+    out.push("\n## Timeline\n\n| At | Event | Detail |\n|---|---|---|\n")
+    let rows = 0u64
+    for event in w.events {
+        if event.event == STATS_EVENT || event.event == REQUEST_EVENT { continue }
+        if rows == MAX_TIMELINE_ROWS { return }
+        rows += 1u64
+        out.push("| ${seconds_text(event.at_ms)} | ${event.event} | ${timeline_detail(event.data).replace("|", "/")} |\n")
+    }
+}
+
+priv fn timeline_detail(data: std.json.Value) -> str {
+    let .Some(list) = data.get_view("lines") else { return data.encode() }
+    if !list.is_array() { return data.encode() }
+    let lines: Vec<str> = []
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(line) { if line.as_str() is .Some(text) { lines.push(text) } }
+    }
+    "${shown_text(data, "type")} ${std.text.join(lines, "; ")}"
+}
+
+/// A field as text. Numbers are whole or have three decimals.
+priv fn shown_text(value: std.json.Value, key: str) -> str {
+    let .Some(field) = value.get_view(key) else { return "" }
+    if field.is_null() { return "" }
+    if field.as_str() is .Some(text) { return text }
+    if field.is_number() {
+        if field.as_f64() is .Some(number) { return std.text.fmt_f64_fixed_ties_even(number, if std.f64.trunc(number) == number { 0u64 } else { 3u64 }) }
+    }
+    field.encode()
+}
+
+priv fn seconds_text(milliseconds: i64) -> str { "${std.text.fmt_f64_fixed_ties_even(milliseconds.to_f64() / 1000.0, 1u64)} s" }

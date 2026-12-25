@@ -1,0 +1,291 @@
+/// The state of the message box's text input: text, tokens, caret, marks and what an input method is composing. The
+/// screen keeps its own history, so there is no undo here.
+namespace teams.composer.box
+
+@derive(Copy, Eq, Show) pub enum TokenKind {
+    /// Ordinary letters that carry something, such as a person: they can be edited.
+    AsText
+    /// One place in the line, drawn by the screen.
+    Inline
+    /// Has a row of its own.
+    Row
+}
+
+/// Something the text at `start..end` stands for.
+@derive(Eq, Show) pub struct Token { pub start: u64, pub end: u64, pub id: str, pub text: str, pub kind: TokenKind = .Inline }
+
+/// What a key does when the screen has no other use for it.
+@derive(Eq, Show) pub enum Then {
+    Nothing
+    Place { at: u64, at_end: bool, extend: bool, goal: Option<f32> }
+    Erase { from: u64, to: u64 }
+    Insert { text: str }
+    All
+    Copy
+    Cut
+    Paste
+}
+
+@derive(Eq) pub enum BoxMsg {
+    /// Typed text, or what an input method finished.
+    Insert { text: str }
+    /// What an input method is composing; empty when it gave up.
+    Compose { text: str, caret: u64 }
+    /// `ends_text`: an arrow that moves on past the last letter.
+    Key { key: ui.KeyIn, mods: ui.Mods, then: Then, ends_text: bool }
+    Press { at: u64, at_end: bool, clicks: u32, extend: bool }
+    Drag { at: u64, at_end: bool }
+    Release
+    /// A right click, in points of the window.
+    Menu { at: u64, x: f32, y: f32 }
+    Focus { on: bool }
+    /// The box stands somewhere else in the window.
+    Placed { rect: ui.Rect }
+    /// Only the scroll changed.
+    Scrolled
+}
+
+/// A message with the place the text was scrolled to when it came.
+@derive(Eq) pub struct BoxEvent { pub scroll: f32, pub msg: BoxMsg }
+
+pub struct TextBox {
+    pub text: str = ""
+    /// Sorted, without overlaps.
+    pub tokens: Vec<Token> = []
+    /// The end of the marked text that stays, and the caret.
+    pub anchor: u64 = 0
+    pub caret: u64 = 0
+    /// The caret stands at the end of a wrapped row, not at the start of the next one.
+    pub at_end: bool = false
+    /// Where up and down want to go when a row is too short.
+    pub goal: Option<f32> = .None
+    /// The part of the text an input method has not finished.
+    pub composing: Option<(u64, u64)> = .None
+    pub focused: bool = false
+    pub scroll: f32 = 0.0
+    /// Scrolls to the caret when it is out of sight.
+    pub follow: bool = true
+    /// Where it stands in the window.
+    pub placed: ui.Rect = ui.Rect.zero()
+    /// The left button went down here and is still held.
+    pub selecting: bool = false
+    /// The word of a double click, which a drag never shrinks below.
+    priv word: Option<(u64, u64)> = .None
+}
+
+pub fn TextBox.new() -> TextBox { TextBox {} }
+
+/// The marked text, or the caret twice.
+pub fn TextBox.selection(s: TextBox) -> (u64, u64) { (std.num.min(s.anchor, s.caret), std.num.max(s.anchor, s.caret)) }
+
+/// Moves `at` out of a token that is one place, and off the middle of a letter.
+pub fn TextBox.boundary(s: TextBox, given: u64, forward: bool) -> u64 {
+    let at = std.num.min(given, s.text.len())
+    while !s.text.is_char_boundary(at) { if forward { at += 1 } else { at -= 1 } }
+    for t in s.tokens { if t.kind != .AsText && t.start < at && at < t.end { return if forward { t.end } else { t.start } } }
+    if at > 0 && at < s.text.len() && s.text.byte(at - 1) == 13u8 && s.text.byte(at) == 10u8 { return if forward { at + 1 } else { at - 1 } }
+    at
+}
+priv fn TextBox.whole(s: TextBox, from: u64, to: u64) -> (u64, u64) {
+    if from == to {
+        let at = s.boundary(from, true)
+        return (at, at)
+    }
+    (s.boundary(from, false), s.boundary(to, true))
+}
+
+/// Replaces everything and puts the caret at the end.
+pub fn TextBox.set(mut s: TextBox, text: str, tokens: Vec<Token>) {
+    s.text = text.clone()
+    s.tokens = tokens.clone()
+    s.composing = .None
+    s.select(text.len(), text.len())
+}
+
+/// Marks `from..to`, with the caret at `to`.
+pub fn TextBox.select(mut s: TextBox, from: u64, to: u64) {
+    let (a, b) = s.whole(from, to)
+    s.anchor = a
+    s.caret = b
+    s.at_end = false
+    s.goal = .None
+    s.word = .None
+    s.follow = true
+}
+
+/// Moves the caret, and with `extend` the marked text with it.
+pub fn TextBox.place(mut s: TextBox, at: u64, at_end: bool, extend: bool, goal: Option<f32>) {
+    let to = s.boundary(at, false)
+    s.caret = to
+    if !extend { s.anchor = to }
+    else if s.anchor != to {
+        // A token is marked as a whole.
+        let (a, b) = s.whole(std.num.min(s.anchor, to), std.num.max(s.anchor, to))
+        if s.anchor < to { s.anchor = a; s.caret = b } else { s.anchor = b; s.caret = a }
+    }
+    s.at_end = at_end
+    s.goal = goal
+    s.follow = true
+}
+
+/// Applies edits of the present text, in order and apart from each other. Tokens they touch are gone, the others
+/// move along; so does the caret.
+pub fn TextBox.apply(mut s: TextBox, edits: Vec<teams.core.Edit>) {
+    if edits.is_empty() { return }
+    let out = ""
+    let at: u64 = 0
+    for e in edits {
+        out.push(s.text[at..e.range.start])
+        out.push(e.text)
+        at = e.range.end
+    }
+    out.push(s.text[at..s.text.len()])
+    s.text = out
+    let kept: Vec<Token> = []
+    for t in s.tokens {
+        let hit = false
+        for e in edits { if t.start < e.range.end && e.range.start < t.end { hit = true } }
+        if hit { continue }
+        let start = t.start
+        // An insertion right at a token pushes it along; one at its end does not.
+        let moved = teams.core.map_offset(edits, start)
+        kept.push(Token { start: moved, end: moved + (t.end - t.start), ..t.clone() })
+    }
+    s.tokens = kept
+    s.caret = std.num.min(teams.core.map_offset(edits, s.caret), s.text.len())
+    s.anchor = std.num.min(teams.core.map_offset(edits, s.anchor), s.text.len())
+    s.composing = .None
+    s.at_end = false
+    s.goal = .None
+    s.follow = true
+}
+
+/// Puts `text` in place of `from..to` and the caret behind it.
+pub fn TextBox.replace(mut s: TextBox, from: u64, to: u64, text: str) {
+    let (a, b) = s.whole(from, to)
+    s.apply([teams.core.Edit { range: teams.core.Range { start: a, end: b }, text: text.clone() }])
+    s.anchor = a + text.len()
+    s.caret = s.anchor
+    s.word = .None
+}
+
+/// The same with a token over the new text.
+pub fn TextBox.replace_with(mut s: TextBox, from: u64, to: u64, id: str, text: str, kind: TokenKind) {
+    let (a, _) = s.whole(from, to)
+    s.replace(from, to, text)
+    s.add_token(Token { start: a, end: a + text.len(), id: id.clone(), text: text.clone(), kind })
+}
+pub fn TextBox.add_token(mut s: TextBox, move token: Token) {
+    let at: u64 = 0
+    while at < s.tokens.len() && s.tokens[at].start < token.start { at += 1 }
+    let _ = s.tokens.insert(at, token) ?? ()
+}
+
+/// What a key does by itself. Gives whether the text changed; the clipboard is the screen's job.
+pub fn TextBox.run(mut s: TextBox, then: Then) -> bool {
+    match then {
+        .Place { at, at_end, extend, goal } => s.place(at, at_end, extend, goal)
+        .Erase { from, to } => {
+            let (a, b) = s.selection()
+            let (x, y) = if a != b { (a, b) } else { (from, to) }
+            if x == y { return false }
+            s.replace(x, y, "")
+            return true
+        }
+        .Insert { text } => {
+            let (a, b) = s.selection()
+            s.replace(a, b, text)
+            return true
+        }
+        .All => {
+            let n = s.text.len()
+            s.select(0, n)
+        }
+        .Nothing | .Copy | .Cut | .Paste => ()
+    }
+    false
+}
+
+/// Handles everything but keys, which the screen looks at first. Gives whether the text changed.
+pub fn TextBox.on(mut s: TextBox, msg: BoxMsg) -> bool {
+    match msg {
+        .Insert { text } => {
+            let (a, b) = s.composing ?? s.selection()
+            s.replace(a, b, text)
+            true
+        }
+        .Compose { text, caret } => {
+            let (a, b) = s.composing ?? s.selection()
+            if s.composing.is_none() && text.is_empty() { return false }
+            s.replace(a, b, text)
+            let start = s.caret - text.len()
+            s.caret = s.boundary(start + std.num.min(caret, text.len()), false)
+            s.anchor = s.caret
+            s.composing = if text.is_empty() { .None } else { .Some((start, start + text.len())) }
+            true
+        }
+        .Press { at, at_end, clicks, extend } => {
+            s.selecting = true
+            if clicks == 2u32 {
+                if word_at(s.text, at) is .Some((a, b)) {
+                    s.select(a, b)
+                    s.word = .Some((a, b))
+                } else { s.place(at, false, false, .None) }
+            } else if clicks > 2u32 {
+                let (a, b) = line_at(s.text, at)
+                s.select(a, b)
+            } else {
+                s.word = .None
+                s.place(at, at_end, extend, .None)
+            }
+            false
+        }
+        .Drag { at, at_end } => {
+            if !s.selecting { return false }
+            if s.word is .Some((a, b)) {
+                // The word stays marked and the drag adds to it.
+                let to = s.boundary(at, false)
+                s.anchor = if to < a { b } else { a }
+                s.caret = if to < a { to } else { std.num.max(to, b) }
+                s.follow = true
+            } else { s.place(at, at_end, true, .None) }
+            false
+        }
+        .Release => {
+            s.selecting = false
+            s.word = .None
+            false
+        }
+        .Menu { at, .. } => {
+            let (a, b) = s.selection()
+            if at < a || at > b || a == b { s.place(at, false, false, .None) }
+            false
+        }
+        .Focus { on } => {
+            s.focused = on
+            if !on {
+                s.composing = .None
+                s.selecting = false
+            }
+            false
+        }
+        .Placed { rect } => {
+            s.placed = rect
+            false
+        }
+        .Scrolled => {
+            s.follow = false
+            false
+        }
+        .Key { .. } => false
+    }
+}
+
+/// The line around `at`, without its newline.
+pub fn line_at(text: str, at: u64) -> (u64, u64) {
+    let from = at
+    while from > 0 && text.byte(from - 1) != 10u8 { from -= 1 }
+    let to = at
+    while to < text.len() && text.byte(to) != 10u8 { to += 1 }
+    (from, to)
+}

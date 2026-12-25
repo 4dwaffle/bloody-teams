@@ -1,0 +1,206 @@
+/// What the cache of a personal account remembers: whose it is, the rosters of the last run and the chats still to read.
+namespace teams.state
+
+const PERSONAL_META_USER_ID: str = "me_user_id"
+/// Account name the current personal session reported. Compared with the cache owner when the
+/// handoff did not save an expected name.
+const PERSONAL_CACHE_ACCOUNT_LIVE: str = "personal.account.live"
+/// Teams user id that owns the personal cache. Kept when a later session is a different person.
+const PERSONAL_CACHE_USER: str = "personal.user"
+/// Teams user id the current personal session reported.
+const PERSONAL_CACHE_USER_LIVE: str = "personal.user.live"
+const PERSONAL_META_DISPLAY_NAME: str = "me_display_name"
+/// `me_tenant_id` could hold another member tenant than the home one, before the home tenant
+/// was told apart from them.
+const PERSONAL_META_TENANT_ID: str = "me_home_tenant_id"
+/// Chats whose newest messages still have to be read. Kept over a restart: the chat row already
+/// names the new message, so nothing else would tell that reading it failed.
+const META_TO_READ: str = "personal.chats_to_read"
+/// The rosters of the last run. Reading them all takes many seconds with a hundred chats.
+const META_ROSTERS: str = "personal.rosters"
+/// Member names can change without a new roster version, so rosters this old are read again, a few
+/// in each pass.
+const ROSTER_MAX_AGE: std.time.Duration = std.time.seconds(86_400)
+const META_CSA_SYNC_TOKEN: str = "personal.csa_sync_token.v2"
+
+fn meta_text(store: teams.store.Store, key: str) -> Option<str> needs { teams.store.Native } {
+    let text = (stored_meta(store, key) ?? "").trim()
+    if text.is_empty() { .None } else { .Some(text.clone()) }
+}
+
+/// The signed-in display name recorded by `remember_me`, for the outbox's personal send
+/// (`imdisplayname` on a posted message). Empty when sync has not run yet.
+pub fn my_display_name(store: teams.store.Store) -> str needs { teams.store.Native } { (stored_meta(store, PERSONAL_META_DISPLAY_NAME) ?? "").clone() }
+
+/// Keeps the previous owner on a cache that has not recorded one yet, before a handoff saves a
+/// different account name.
+pub fn remember_cache_account_if_missing(store: teams.store.Store, account: str) needs { teams.store.Native } {
+    let name = account.trim()
+    if !name.is_empty() && meta_text(store, PERSONAL_CACHE_ACCOUNT).is_none() { save_meta(store, PERSONAL_CACHE_ACCOUNT, name) }
+}
+
+/// Binds the cache to the session that owns it. A cache that already names another user keeps
+/// that owner, even when the previous account name was never saved.
+pub fn bind_personal_cache_identity(store: teams.store.Store, live_account: Option<str>, live_user: Option<str>) needs { teams.store.Native } {
+    if live_account is .Some(account) { save_meta(store, PERSONAL_CACHE_ACCOUNT_LIVE, account) }
+    if live_user is .Some(user) { save_meta(store, PERSONAL_CACHE_USER_LIVE, user) }
+    if meta_text(store, PERSONAL_CACHE_USER).is_none() && meta_text(store, PERSONAL_META_USER_ID) is .Some(cached) { save_meta(store, PERSONAL_CACHE_USER, cached) }
+    let stored_user = meta_text(store, PERSONAL_CACHE_USER)
+    let stored_account = meta_text(store, PERSONAL_CACHE_ACCOUNT)
+    let other_user = stored_user is .Some(stored) && live_user is .Some(live) && stored != live
+    let other_account = stored_account is .Some(known) && live_account is .Some(current) && !teams.session.personal_accounts_match(known, current)
+    if other_user || other_account { return }
+    if stored_user.is_none() && live_user is .Some(user) { save_meta(store, PERSONAL_CACHE_USER, user) }
+    if stored_account.is_none() && live_account is .Some(account) { save_meta(store, PERSONAL_CACHE_ACCOUNT, account) }
+}
+
+/// Who a cache and a session belong to, as far as known.
+@derive(Eq, Show, std.Default) pub struct CacheOwner { pub account: Option<str>, pub user: Option<str> }
+
+fn nonempty(value: Option<str>) -> Option<str> {
+    let text = (value ?? "").trim()
+    if text.is_empty() { .None } else { .Some(text.clone()) }
+}
+
+/// Whether queued personal sends belong to the session that is about to replay them. `cached_user` is the user the
+/// last sync named, `expected_account` the one of the handoff.
+pub fn personal_cache_belongs_to_session(stored: CacheOwner, cached_user: Option<str>, expected_account: Option<str>, live: CacheOwner) -> bool {
+    let current = nonempty(expected_account)
+    if current.is_none() { current = nonempty(live.account) }
+    if nonempty(stored.account) is .Some(owner) && current is .Some(account) && !teams.session.personal_accounts_match(owner, account) { return false }
+    let user = nonempty(stored.user)
+    if user.is_none() { user = nonempty(cached_user) }
+    if user.is_none() { return true }
+    user == nonempty(live.user)
+}
+
+fn is_me(user: std.json.Value) -> bool { json_at(user, ["isMe"]).as_bool() == .Some(true) || json_at(user, ["isCurrentUser"]).as_bool() == .Some(true) }
+
+/// The id in `mri`, or in `id` when there is no `mri`.
+fn user_id_field(user: std.json.Value) -> Option<str> {
+    let mri = json_text_at(user, [if has_field(user, "mri") { "mri" } else { "id" }])?
+    nonempty(.Some(teams.chatsvc.user_id(mri)))
+}
+
+/// Records which user and tenant this session signs in. Personal CSA often names nobody.
+pub fn remember_me(store: teams.store.Store, updates: std.json.Value) needs { teams.store.Native } {
+    let tenant = json_text_at(updates, ["metadata", "tenantId"])
+    if tenant.is_none() { tenant = json_text_at(updates, ["tenantId"]) }
+    if tenant is .Some(id) { save_meta(store, PERSONAL_META_TENANT_ID, id) }
+    let users = json_items(updates, "users")
+    let me = users.find({ user => is_me(user) }) ?? (users.get_cloned(0) ?? return)
+    if user_id_field(me) is .Some(id) { save_meta(store, PERSONAL_META_USER_ID, id) }
+    if trimmed_first(me, ["displayName", "friendlyName"]) is .Some(name) { save_meta(store, PERSONAL_META_DISPLAY_NAME, name) }
+}
+
+/// The sender of the last message of a chat when that is the user, with the name on the message.
+fn my_last_message(chat: std.json.Value) -> Option<(str, Option<str>)> {
+    if json_at(chat, ["isLastMessageFromMe"]).as_bool() != .Some(true) { return .None }
+    let id = mri_user_id((json_text_at(chat, ["lastMessage", "from"]) ?? "").trim())
+    if id.is_empty() { return .None }
+    .Some((id, trimmed_first(json_at(chat, ["lastMessage"]), ["imDisplayName", "imdisplayname"])))
+}
+
+/// Personal CSA often omits `users[]`. A chat flagged `isLastMessageFromMe` still names us.
+pub fn infer_me_from_chats(store: teams.store.Store, updates: std.json.Value) needs { teams.store.Native } {
+    if !(stored_meta(store, PERSONAL_META_USER_ID) ?? "").is_empty() { return }
+    for chat in json_items(updates, "chats") {
+        let me = my_last_message(chat) ?? continue
+        save_meta(store, PERSONAL_META_USER_ID, me.0)
+        if me.1 is .Some(name) { save_meta(store, PERSONAL_META_DISPLAY_NAME, name) }
+        return
+    }
+}
+
+fn user_id_from_updates(updates: std.json.Value) -> Option<str> {
+    if json_items(updates, "users").find({ user => is_me(user) }) is .Some(me) && user_id_field(me) is .Some(id) { return .Some(id.clone()) }
+    for chat in json_items(updates, "chats") { if my_last_message(chat) is .Some(me) { return .Some(me.0.clone()) } }
+    .None
+}
+
+/// Keeps the delta token returned by CSA so the next pass asks only for changes.
+pub fn remember_sync_token(store: teams.store.Store, updates: std.json.Value) needs { teams.store.Native } { if teams.chatsvc.sync_token_from_updates(updates) is .Some(token) { save_meta(store, META_CSA_SYNC_TOKEN, token) } }
+
+pub fn chats_to_read(store: teams.store.Store) -> std.BTreeSet<str> needs { teams.store.Native } {
+    let ids: std.BTreeSet<str> = std.BTreeSet.new()
+    for id in std.json.decode<Vec<str>>(stored_meta(store, META_TO_READ) ?? "[]") ?? [] { let _ = ids.insert(id.clone()) }
+    ids
+}
+
+pub fn set_chats_to_read(store: teams.store.Store, chat_ids: std.BTreeSet<str>) needs { teams.store.Native } { if chat_ids != chats_to_read(store) { save_meta(store, META_TO_READ, std.json.encode(chat_ids.to_vec_cloned())) } }
+
+@derive(Eq)
+pub struct Roster {
+    /// The `roster_version` the members were read at.
+    pub version: str
+    pub members: Vec<teams.core.native.NativeMember>
+    /// The thread's `THREAD_PROPERTIES`. `.None` when the thread was not read.
+    pub properties: Option<std.json.Value>
+    /// When the thread was read, or when a repeated read failed.
+    pub read_at: std.time.Timestamp
+    /// The server does not give this chat any more; this is what was known before.
+    pub refused: bool
+}
+
+/// Changes when the members, the name or the picture of a chat do. Empty when the list does not tell.
+pub fn roster_version(conversation: std.json.Value) -> str {
+    let thread = json_at(conversation, ["threadProperties"])
+    if !has_field(thread, "rosterVersion") { return "" }
+    let parts: buf<std.json.Value> = std.buf.new()
+    for key in ["rosterVersion", "topic", "picture"] { parts.push(json_at(thread, [key.clone()])) }
+    let list: std.json.Value = .List { items: parts }
+    list.encode().clone()
+}
+
+pub fn used_properties(properties: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    for key in THREAD_PROPERTIES { if has_field(properties, key) { out.push(key.clone(), properties.get(key) ?? .Null) } }
+    out.finish()
+}
+
+/// The listed chats with the oldest rosters past `ROSTER_MAX_AGE`, at most one per lane.
+pub fn old_rosters(rosters: std.BTreeMap<str, Roster>, conversations: Vec<std.json.Value>, csa_ids_with_members: std.BTreeSet<str>, now: std.time.Timestamp) -> Vec<str> {
+    let before = now.ns - ROSTER_MAX_AGE.ns
+    let old: Vec<(i64, str)> = []
+    for conversation in conversations {
+        let chat_id = json_text_at(conversation, ["id"]) ?? continue
+        let roster = rosters.get_cloned(chat_id) ?? continue
+        if !roster.version.is_empty() && !csa_ids_with_members.contains(chat_id) && roster.read_at.ns < before { old.push((roster.read_at.ns, chat_id)) }
+    }
+    old.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    old.truncate(PERSONAL_LANES)
+    [entry.1.clone() for entry in old]
+}
+
+/// A roster with the exact account of each member. Calls and presence need it, and the app learns
+/// it only from the roster itself.
+@derive(std.Json) struct SavedRoster { version: str, members: Vec<teams.core.native.NativeMember>, accounts: Vec<str>, properties: std.json.Value, read_at: str }
+
+pub fn saved_rosters(store: teams.store.Store) -> std.BTreeMap<str, Roster> needs { teams.store.Native, teams.chatsvc.KnownMris } {
+    let rosters: std.BTreeMap<str, Roster> = std.BTreeMap.new()
+    let saved = std.json.decode<Map<str, SavedRoster>>(stored_meta(store, META_ROSTERS) ?? "{}") ?? return rosters
+    for chat_id in saved.keys() {
+        let roster = saved.get_cloned(chat_id) ?? continue
+        let read_at = std.time.parse_rfc3339(roster.read_at) ?? continue
+        for account in roster.accounts { teams.chatsvc.remember_mri(account) }
+        rosters.insert(chat_id.clone(), Roster { version: roster.version.clone(), members: roster.members.clone(), properties: .Some(roster.properties.clone()), read_at, refused: false })
+    }
+    rosters
+}
+
+/// Leaves out chats the server refused: the next run asks for them again.
+pub fn save_rosters(store: teams.store.Store, rosters: std.BTreeMap<str, Roster>) needs { teams.store.Native, teams.chatsvc.KnownMris } {
+    let read: Map<str, SavedRoster> = Map.new()
+    for (chat_id, roster) in rosters.entries_cloned() {
+        if roster.version.is_empty() || roster.refused { continue }
+        let properties = roster.properties.clone() ?? continue
+        read.insert(chat_id.clone(), SavedRoster {
+            version: roster.version.clone(),
+            members: roster.members.clone(),
+            accounts: [teams.chatsvc.mri_for_user_id(member.user_id) for member in roster.members],
+            properties,
+            read_at: std.time.format_rfc3339(roster.read_at),
+        })
+    }
+    save_meta(store, META_ROSTERS, std.json.encode(read))
+}

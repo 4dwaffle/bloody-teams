@@ -1,0 +1,135 @@
+namespace teams.media.pcm
+
+const MAX_QUEUED_SAMPLES: u64 = 9600
+
+/// Samples waiting for the 10 ms clock. Its owner is one task.
+pub struct SampleQueue { priv samples: std.VecDeque<i16> }
+
+pub fn SampleQueue.new() -> SampleQueue { SampleQueue { samples: std.VecDeque.new() } }
+
+pub fn SampleQueue.push(mut q: SampleQueue, samples: [i16]) {
+    for s in samples { q.samples.push_back(s) }
+    while q.samples.len() > MAX_QUEUED_SAMPLES { let _ = q.samples.pop_front() }
+}
+
+/// Returns a full 10 ms frame when enough samples are queued. Partial frames stay queued
+/// so AEC and the encoder never see zero-padded speech.
+pub fn SampleQueue.next_frame(mut q: SampleQueue) -> Option<Vec<i16>> {
+    if q.samples.len() < teams.media.audio.FRAME_SAMPLES { return .None }
+    let out: Vec<i16> = Vec.with_capacity(teams.media.audio.FRAME_SAMPLES)
+    for _ in 0..teams.media.audio.FRAME_SAMPLES { out.push(q.samples.pop_front() ?? 0i16) }
+    .Some(out)
+}
+
+/// A channel joins the speech mix within this distance of the loudest channel...
+const JOIN_BELOW_LOUDEST_DB: f32 = 12.0f32
+/// ...and leaves it only below this one, so a level near the edge does not flap.
+const LEAVE_BELOW_LOUDEST_DB: f32 = 15.0f32
+/// The mix changes only while the loudest channel is at least this loud, and a channel joins only
+/// at this level itself. Room noise in a pause sits around -60 to -50 dBFS and must not move
+/// channels in or out, also not while the speech level is still decaying, or the noise floor steps
+/// at every pause and every speech onset.
+const SPEECH_LEVEL_DBFS: f32 = -45.0f32
+/// Weight of the newest block in the running channel level.
+const LEVEL_SMOOTHING: f32 = 0.3f32
+
+/// How interleaved input becomes mono.
+@derive(Copy, Eq, Show) pub enum Downmix {
+    /// Microphones on the software chain's capture with music mode off: Linux and macOS
+    /// while sharing computer sound, Windows only when the WASAPI communications capture fails
+    /// (that capture opens mono and Windows downmixes). The device track does not pass here.
+    /// Averages the channels that carry speech, so a mic on input 1 or input 2 of a multi-input
+    /// interface keeps its full level instead of losing 6 dB to a silent input. The same signal
+    /// on every channel also keeps its level.
+    Speech
+    /// Music mode microphones and the computer sound loopback: the average of all channels, so
+    /// stereo stays complete.
+    Average
+}
+
+/// Downmixes interleaved floats to mono and converts them to 48 kHz with linear interpolation.
+pub struct MonoResampler {
+    priv downmix: Downmix
+    priv step: f64
+    priv position: f64
+    priv previous: f32
+    priv channel_power: Vec<f32>
+    /// Scratch for the block power and then the levels, kept so the audio path does not allocate.
+    priv scratch: Vec<f32>
+    priv mixed: Vec<bool>
+}
+
+pub fn MonoResampler.new(source_rate: u32, downmix: Downmix) -> MonoResampler {
+    MonoResampler {
+        downmix
+        step: source_rate.to_f64() / teams.media.audio.SAMPLE_RATE.to_f64()
+        position: 0.0
+        previous: 0.0f32
+        channel_power: []
+        scratch: []
+        mixed: []
+    }
+}
+
+pub fn MonoResampler.convert(mut r: MonoResampler, interleaved: [f32], channel_count: u64, mut output: Vec<i16>) {
+    let channels = std.num.max(channel_count, 1u64)
+    let speech = r.downmix == .Speech && channels > 1
+    if speech { update_mix(mut r, interleaved, channels) }
+    let mixed_count: u64 = 0
+    for m in r.mixed { if m { mixed_count = mixed_count + 1 } }
+    let divisor = if speech { std.num.max(mixed_count, 1u64).to_f32() } else { channels.to_f32() }
+    for frame_no in 0..interleaved.len() / channels {
+        let sum: f32 = 0.0f32
+        for c in 0..channels {
+            if !speech || r.mixed[c] { sum = sum + interleaved[frame_no * channels + c] }
+        }
+        let current = sum / divisor
+        while r.position < 1.0 {
+            let value = r.previous + (current - r.previous) * r.position.to_f32()
+            output.push((std.f32.clamp(value, -1.0f32, 1.0f32) * 32767.0f32).to_i16())
+            r.position = r.position + r.step
+        }
+        r.position = r.position - 1.0
+        r.previous = current
+    }
+}
+
+/// Measures each channel on this block before it is mixed, so a silent input drops out at once.
+priv fn update_mix(mut r: MonoResampler, interleaved: [f32], channels: u64) {
+    let frames = interleaved.len() / channels
+    if frames == 0 { return }
+    if r.channel_power.len() != channels {
+        r.channel_power = Vec.filled(channels, 0.0f32)
+        r.scratch = Vec.filled(channels, 0.0f32)
+        r.mixed = Vec.filled(channels, true)
+    }
+    for c in 0..channels { r.scratch[c] = 0.0f32 }
+    for i in 0..frames * channels {
+        let sample = interleaved[i]
+        r.scratch[i % channels] = r.scratch[i % channels] + sample * sample
+    }
+    let loudest = std.f32.MIN
+    for c in 0..channels {
+        let power = r.scratch[c] / frames.to_f32()
+        let smoothed = if r.channel_power[c] == 0.0f32 { power } else { r.channel_power[c] + (power - r.channel_power[c]) * LEVEL_SMOOTHING }
+        r.channel_power[c] = smoothed
+        r.scratch[c] = 10.0f32 * std.f32.log10(smoothed + 0.000000000001f32)
+        loudest = std.f32.max(loudest, r.scratch[c])
+    }
+    if loudest < SPEECH_LEVEL_DBFS { return }
+    for c in 0..channels {
+        let below = loudest - r.scratch[c]
+        if r.mixed[c] && below > LEAVE_BELOW_LOUDEST_DB {
+            r.mixed[c] = false
+        } else if !r.mixed[c] && below <= JOIN_BELOW_LOUDEST_DB && r.scratch[c] >= SPEECH_LEVEL_DBFS {
+            r.mixed[c] = true
+        }
+    }
+}
+
+pub fn i16_to_f32(samples: [i16]) -> Vec<f32> {
+    [s.to_f32() / 32767.0f32 for s in samples]
+}
+
+/// The input is 48 kHz already.
+pub fn MonoResampler.passes_through(r: MonoResampler) -> bool { r.step == 1.0 }

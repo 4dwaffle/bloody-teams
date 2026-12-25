@@ -1,0 +1,404 @@
+/// The sync engine of one organization: what the app reads from its store and refreshes from Microsoft's services.
+namespace teams.core
+
+const MEETING_CHAT_KIND: str = "meeting"
+const META_USER_ID: str = "me_user_id"
+// "me_tenant_id" could hold another member tenant than the home one, before the home tenant
+// was told apart from them.
+priv const META_TENANT_ID: str = "me_home_tenant_id"
+priv const META_DISPLAY_NAME: str = "me_display_name"
+priv const META_EMAIL: str = "me_email"
+priv const META_UPN: str = "me_upn"
+
+@derive(Eq) pub struct SyncConfig {
+    pub chat_limit: u64 = 200
+    pub chat_page_size: u64 = 50
+    pub page_size: u64 = 50
+    /// Posts of a channel in one answer, at most `page_size`. Each comes with all its replies, so fifty take Microsoft several seconds;
+    /// older ones follow while scrolling.
+    pub channel_page_size: u64 = 20
+    pub open_limit: u64 = 50
+    pub max_catch_up_pages: u64 = 10
+    pub max_delta_pages: u64 = 20
+    pub teams_refresh_interval: std.time.Duration = std.time.seconds(21_600)
+    pub team_layout_refresh_interval: std.time.Duration = std.time.seconds(900)
+    pub full_chat_refresh_interval: std.time.Duration = std.time.seconds(604_800)
+    pub receipt_debounce: std.time.Duration = std.time.millis(500)
+}
+
+@derive(Copy, Eq, Show) pub struct SidebarSummary {
+    pub chats: u64 = 0
+    pub chat_pages: u64 = 0
+    pub full_chat_refresh: bool = false
+    pub teams_refreshed: bool = false
+    pub teams: u64 = 0
+    pub channels: u64 = 0
+    pub failed_teams: u64 = 0
+}
+
+@derive(Eq, Show) pub struct Delta { pub added: Vec<teams.store.MessageRecord> = [], pub updated: Vec<teams.store.MessageRecord> = [] }
+
+fn Delta.merge(mut delta: Delta, other: Delta) {
+    for record in other.added {
+        if !delta.added.any({ known => known.message_id == record.message_id }) { delta.added.push(record.clone()) }
+    }
+    for record in other.updated {
+        delta.updated.retain { known => known.message_id != record.message_id }
+        delta.updated.push(record.clone())
+    }
+}
+
+pub fn Delta.is_empty(delta: Delta) -> bool { delta.added.is_empty() && delta.updated.is_empty() }
+
+@derive(Eq, Show) pub struct Me { pub user_id: str, pub display_name: str }
+
+@derive(Eq, Show) enum Conversation { Chat, Channel { team_id: str } }
+
+/// The handle of one organization's engine: a plain value, copied into any task. `new` opens it and
+/// `close` ends it; what it keeps in memory is its own entry in `EngineState`. The store and the
+/// sessions belong to whoever made them.
+@derive(Eq) pub struct SyncEngine {
+    id: u64
+    pub connection: Connection
+    pub store: teams.store.Store
+    pub config: SyncConfig
+    /// Guest chats upload to the home OneDrive. Its engine owns cleanup even after the guest closes.
+    home: Option<Box<SyncEngine>>
+    /// Whether folders, pins and the team layout can be read and written (`FolderSource`).
+    folders: bool
+}
+
+pub fn SyncEngine.new(connection: Connection, store: teams.store.Store, config: SyncConfig) -> SyncEngine needs { EngineState, teams.store.Native } {
+    let id = EngineState.open(stored_chat_paging(store))
+    SyncEngine { id, connection: Connection { engine: id, ..connection.clone() }, store: store.clone(), config: config.clone(), home: .None, folders: false }
+}
+
+pub fn SyncEngine.with_home_engine(e: SyncEngine, home: SyncEngine) -> SyncEngine from {} { SyncEngine { home: .Some(Box.new(home.clone())), ..e.clone() } }
+
+pub fn SyncEngine.with_folder_source(e: SyncEngine) -> SyncEngine from {} { SyncEngine { folders: true, ..e.clone() } }
+
+/// Forgets everything in memory and ends every subscription. Calls that still run change nothing more.
+pub fn SyncEngine.close(e: SyncEngine) needs { EngineState } { EngineState.close(e.id) }
+
+/// False after `close`; long work then stops.
+pub fn SyncEngine.is_open(e: SyncEngine) -> bool needs { EngineState } { EngineState.is_open(e.id) }
+
+/// The events since `subscribe`, for one reader.
+@derive(Copy, Eq, Show) pub struct EventReceiver { engine: u64, id: u64 }
+
+pub fn SyncEngine.subscribe(e: SyncEngine) -> EventReceiver needs { EngineState } {
+    let receiver = EventReceiver { engine: e.id, id: 0 }
+    EngineState.with(e.id) { mut s => receiver.id = s.add_subscriber() }
+    receiver
+}
+
+/// The next event, or `None` when there is none yet.
+pub fn EventReceiver.try_recv(receiver: EventReceiver) -> Option<CoreEvent> needs { EngineState } {
+    let next: Option<CoreEvent> = .None
+    EngineState.with(receiver.engine) { mut s => next = s.next_event(receiver.id) }
+    next
+}
+
+/// Every event that waits, without waiting for more.
+pub fn EventReceiver.drain(receiver: EventReceiver) -> Vec<CoreEvent> needs { EngineState } {
+    let events: Vec<CoreEvent> = []
+    while receiver.try_recv() is .Some(event) { events.push(event.clone()) }
+    events
+}
+
+/// Waits up to `timeout` for an event; `None` also when the scope is cancelled.
+pub fn EventReceiver.recv(receiver: EventReceiver, timeout: std.time.Duration) -> Option<CoreEvent> needs { EngineState, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout.ns.to_u64()
+    loop {
+        let seen = EngineState.generation()
+        let waiting = false
+        EngineState.look(receiver.engine) { s => waiting = s.has_event(receiver.id) }
+        if waiting { return receiver.try_recv() }
+        let now = std.sys.Clock.now()
+        if now >= deadline || std.tasks.scope_cancelled() { return .None }
+        EngineState.wait(seen, std.time.Duration { ns: (deadline - now).to_i64() })
+    }
+}
+
+pub fn EventReceiver.close(receiver: EventReceiver) needs { EngineState } { EngineState.with(receiver.engine) { mut s => s.drop_subscriber(receiver.id) } }
+
+fn SyncEngine.emit(e: SyncEngine, event: CoreEvent) needs { EngineState } { EngineState.with(e.id) { mut s => s.publish(event) } }
+
+fn SyncEngine.report(e: SyncEngine, message: str) needs { EngineState } { e.emit(.Error { message: message.clone() }) }
+
+/// Takes the lock `name` of this engine and waits while another task has it. For work that must not
+/// overlap although it waits for the server; end it with `leave`. A cancelled task waits for it too.
+fn SyncEngine.enter(e: SyncEngine, name: str) needs { EngineState } {
+    loop {
+        let seen = EngineState.generation()
+        let held = false
+        EngineState.look(e.id) { s => held = s.busy.contains(name) }
+        if !held && e.try_enter(name) { return () }
+        EngineState.wait_through(seen, std.time.seconds(1))
+    }
+}
+
+fn SyncEngine.try_enter(e: SyncEngine, name: str) -> bool needs { EngineState } {
+    let mine = false
+    EngineState.with(e.id) { mut s => mine = s.busy.insert(name.clone()) }
+    mine
+}
+
+fn SyncEngine.leave(e: SyncEngine, name: str) needs { EngineState } { EngineState.with(e.id) { mut s => let _ = s.busy.remove(name) } }
+
+pub fn SyncEngine.sidebar(e: SyncEngine) -> teams.store.Sidebar needs { teams.store.Native } fails { Error } { stored(try e.store.sidebar())? }
+
+/// Cached page, newest messages last. Call `fetch_newer` afterwards for the network delta.
+pub fn SyncEngine.open_conversation(e: SyncEngine, conversation_id: str) -> Vec<teams.store.MessageRecord> needs { teams.store.Native } fails { Error } {
+    stored(try e.store.messages(conversation_id, .None, e.config.open_limit))?
+}
+
+pub fn SyncEngine.fetch_newer(e: SyncEngine, conversation_id: str) -> Delta needs { EngineIo } fails { Error } {
+    let fetched: Result<Delta, Error> = .Ok(Delta {})
+    scope {
+        let healing = fork { e.heal_and_announce(conversation_id) }
+        fetched = try e.fetch_newer_of(conversation_id)
+        std.tasks.Task.join_ok(move healing)
+    }
+    let delta = fetched?
+    let linked = e.attach_delta_links(conversation_id, mut delta)
+    let filled_in = e.backfill_links(conversation_id)
+    e.announce(conversation_id, linked || filled_in)
+    delta
+}
+
+priv fn SyncEngine.fetch_newer_of(e: SyncEngine, conversation_id: str) -> Delta needs { EngineIo } fails { Error } {
+    match e.resolve(conversation_id)? {
+        .Chat => e.fetch_newer_chat(conversation_id)?,
+        .Channel { team_id } => e.fetch_newer_channel(team_id, conversation_id)?,
+    }
+}
+
+priv fn SyncEngine.heal_and_announce(e: SyncEngine, conversation_id: str) needs { EngineIo } {
+    if e.heal_forwards(conversation_id) { e.announce(conversation_id, true) }
+}
+
+pub fn SyncEngine.fetch_until_cached(e: SyncEngine, conversation_id: str, message_id: str, retry_delays: Vec<std.time.Duration>) -> Delta needs { EngineIo } fails { Error } {
+    let delta = Delta {}
+    for delay in retry_delays {
+        if e.is_cached(conversation_id, message_id)? { break }
+        std.sys.Clock.sleep(delay)
+        delta.merge(e.fetch_newer(conversation_id)?)
+    }
+    delta
+}
+
+fn SyncEngine.is_cached(e: SyncEngine, conversation_id: str, message_id: str) -> bool needs { teams.store.Native } fails { Error } {
+    e.message(conversation_id, message_id)?.is_some()
+}
+
+/// A stored message by its id.
+fn SyncEngine.message(e: SyncEngine, conversation_id: str, message_id: str) -> Option<teams.store.MessageRecord> needs { teams.store.Native } fails { Error } {
+    stored(try e.store.messages_by_id(conversation_id, [message_id.clone()]))?.get_cloned_str(message_id)
+}
+
+/// A meeting can open a post older than the channel's cached pages.
+pub fn SyncEngine.open_channel_thread(e: SyncEngine, conversation_id: str, root_id: str) needs { EngineIo } fails { Error } {
+    if !e.is_cached(conversation_id, root_id)? {
+        if e.open_post(conversation_id, root_id)? is .Some(post) && post.replies_loaded { return () }
+    }
+    let _ = e.refresh_thread(conversation_id, root_id)?
+}
+
+pub fn SyncEngine.refresh_thread(e: SyncEngine, conversation_id: str, root_id: str) -> Delta needs { EngineIo } fails { Error } {
+    let .Channel { team_id } = e.resolve(conversation_id)? else { fail .Unsupported { what: "refreshing a thread of a chat" } }
+    let delta = e.refresh_channel_thread(team_id, conversation_id, root_id)?
+    e.announce(conversation_id, !delta.is_empty())
+    delta
+}
+
+/// A stored text, or `None` also when the store cannot be read.
+fn SyncEngine.known_meta(e: SyncEngine, key: str) -> Option<str> needs { teams.store.Native } { e.store.meta(key) ?? .None }
+
+/// A stored chat, or `None` also when the store cannot be read.
+fn SyncEngine.known_chat(e: SyncEngine, chat_id: str) -> Option<teams.store.ChatRecord> needs { teams.store.Native } { e.store.chat(chat_id) ?? .None }
+
+/// Known after the first sidebar refresh.
+pub fn SyncEngine.me(e: SyncEngine) -> Option<Me> needs { teams.store.Native } {
+    .Some(Me { user_id: e.known_meta(META_USER_ID)?, display_name: e.known_meta(META_DISPLAY_NAME)? })
+}
+
+/// Cached chat messages from others after the last read time, at least 1 for an unread chat.
+pub fn SyncEngine.unread_count(e: SyncEngine, conversation_id: str) -> u32 needs { teams.store.Native } { std.num.min(e.count_unread(conversation_id) ?? 0, 0xffff_ffff).to_u32() }
+
+priv fn SyncEngine.count_unread(e: SyncEngine, conversation_id: str) -> u64 needs { teams.store.Native } fails { Error } {
+    if stored(try e.store.channel(conversation_id))? is .Some(channel) { return if channel.unread { 1 } else { 0 } }
+    let .Some(chat) = stored(try e.store.chat(conversation_id))? else { return 0 }
+    if !chat.unread { return 0 }
+    let my_user_id = stored(try e.store.meta(META_USER_ID))? ?? ""
+    std.num.max(stored(try e.store.count_messages_after(conversation_id, chat.last_read_at, my_user_id))?, 1)
+}
+
+pub fn SyncEngine.unread_importance(e: SyncEngine, conversation_id: str) -> teams.store.MessageImportance needs { teams.store.Native } { e.find_importance(conversation_id) ?? teams.store.MessageImportance.Normal }
+
+priv fn SyncEngine.find_importance(e: SyncEngine, conversation_id: str) -> teams.store.MessageImportance needs { teams.store.Native } fails { Error } {
+    let .Some(chat) = stored(try e.store.chat(conversation_id))? else { return .Normal }
+    if !chat.unread { return .Normal }
+    let my_user_id = stored(try e.store.meta(META_USER_ID))? ?? ""
+    stored(try e.store.unread_last_message_importance(conversation_id, chat.last_read_at, my_user_id))?
+}
+
+fn SyncEngine.my_user_id(e: SyncEngine) -> str needs { EngineIo } fails { Error } {
+    let known: Option<str> = .None
+    EngineState.with(e.id) { mut s => known = s.my_user_id.clone() }
+    if known is .Some(id) { return id.clone() }
+    let cached = stored(try e.store.meta(META_USER_ID))?
+    let id = if cached is .Some(found) { found.clone() } else { e.remember_me_once([META_USER_ID])? }
+    EngineState.with(e.id) { mut s => s.my_user_id = .Some(id.clone()) }
+    id
+}
+
+fn SyncEngine.ensure_display_name(e: SyncEngine) needs { EngineIo } fails { Error } {
+    let keys: Vec<str> = [META_DISPLAY_NAME, META_EMAIL, META_UPN]
+    if !e.knows_me(keys)? { let _ = e.remember_me_once(keys)? }
+}
+
+priv fn SyncEngine.knows_me(e: SyncEngine, keys: Vec<str>) -> bool needs { teams.store.Native } fails { Error } {
+    for key in keys { if stored(try e.store.meta(key))?.is_none() { return false } }
+    true
+}
+
+/// Held while the account is asked for.
+const ME_LOCK: str = "me"
+
+/// Asks who the user is, unless `keys` are stored by now: several loops want to know it at the same moment of a start, and one request answers all.
+priv fn SyncEngine.remember_me_once(e: SyncEngine, keys: Vec<str>) -> str needs { EngineIo } fails { Error } {
+    e.enter(ME_LOCK)
+    defer e.leave(ME_LOCK)
+    if e.knows_me(keys)? && stored(try e.store.meta(META_USER_ID))? is .Some(id) { return id.clone() }
+    e.remember_me()?
+}
+
+priv fn SyncEngine.remember_me(e: SyncEngine) -> str needs { EngineIo } fails { Error } {
+    let user = Remote.me(e.connection)?
+    stored(try e.store.set_meta(META_USER_ID, user.id))?
+    if user.display_name is .Some(name) { stored(try e.store.set_meta(META_DISPLAY_NAME, name))? }
+    stored(try e.store.set_meta(META_EMAIL, user.mail.clone() ?? (user.user_principal_name.clone() ?? "")))?
+    // Microsoft sign-in matches the UPN (userPrincipalName), which can differ from SMTP mail.
+    stored(try e.store.set_meta(META_UPN, user.user_principal_name.clone() ?? (user.mail.clone() ?? "")))?
+    user.id.clone()
+}
+
+/// The tenant of the signed-in account, cached after the first lookup.
+pub fn SyncEngine.my_tenant_id(e: SyncEngine) -> str needs { EngineIo } fails { Error } {
+    let known: Option<str> = .None
+    EngineState.with(e.id) { mut s => known = s.my_tenant_id.clone() }
+    if known is .Some(tenant) { return tenant.clone() }
+    let cached = stored(try e.store.meta(META_TENANT_ID))?
+    let tenant = if cached is .Some(found) { found.clone() } else { Remote.my_tenant_id(e.connection)? }
+    if cached.is_none() { stored(try e.store.set_meta(META_TENANT_ID, tenant))? }
+    EngineState.with(e.id) { mut s => s.my_tenant_id = .Some(tenant.clone()) }
+    tenant
+}
+
+pub fn SyncEngine.meeting_join(e: SyncEngine, chat_id: str) -> Option<ChatMeeting> needs { Remote } fails { Error } { ChatMeeting.from_chat(Remote.chat(e.connection, chat_id)?) }
+
+fn SyncEngine.resolve(e: SyncEngine, conversation_id: str) -> Conversation needs { EngineIo } fails { Error } {
+    match (try e.resolve_stored(conversation_id)) {
+        .Ok(found) => found.clone(),
+        .Err(.UnknownConversation { .. }) => e.fetch_unknown_chat(conversation_id)?,
+        .Err(error) => fail error,
+    }
+}
+
+priv fn SyncEngine.fetch_unknown_chat(e: SyncEngine, conversation_id: str) -> Conversation needs { EngineIo } fails { Error } {
+    let chat = match (try Remote.chat(e.connection, conversation_id)) {
+        .Ok(found) => found,
+        .Err(.UnknownConversation { .. }) => {
+            e.refresh_teams_for_new_channel()
+            return e.resolve_stored(conversation_id)?
+        }
+        .Err(error) => {
+            let status = error.status() ?? 0
+            if status == 403 || status == 404 { fail .UnknownConversation { id: conversation_id.clone() } }
+            fail error
+        }
+    }
+    let my_user_id = e.my_user_id()?
+    e.resolve_bot_partners([chat.clone()], my_user_id)
+    stored(try e.store.upsert_chats([e.partner_chat_record(chat, my_user_id)]))?
+    e.emit(.SidebarChanged)
+    .Chat
+}
+
+fn SyncEngine.resolve_stored(e: SyncEngine, conversation_id: str) -> Conversation needs { teams.store.Native } fails { Error } {
+    if conversation_id == NOTES_CHAT_ID { return .Chat }
+    if stored(try e.store.channel(conversation_id))? is .Some(channel) { return .Channel { team_id: channel.team_id.clone() } }
+    if stored(try e.store.chat(conversation_id))?.is_some() { return .Chat }
+    fail .UnknownConversation { id: conversation_id.clone() }
+}
+
+fn SyncEngine.ingest(e: SyncEngine, conversation_id: str, records: Vec<teams.store.MessageRecord>) -> Delta needs { EngineIo } fails { Error } { e.ingest_with(conversation_id, records, false, false)? }
+
+/// `keep_newer`: the records come from an older page, which must not replace a stored row
+/// that is newer (see `Store.upsert_older_messages`); the rows kept are left out of the delta.
+/// `fill_unknown`: the records are the chat's newest, so they may fill a line never known (see
+/// `Store.update_chat_preview`); an older page or a window around a message must not.
+fn SyncEngine.ingest_with(e: SyncEngine, conversation_id: str, records: Vec<teams.store.MessageRecord>, keep_newer: bool, fill_unknown: bool) -> Delta needs { EngineIo } fails { Error } {
+    if records.is_empty() { return Delta {} }
+    assert records.all({ record => record.conversation_id == conversation_id })
+    let changes = stored(try e.store.upsert_message_changes(records, keep_newer))?
+    let taken = records.filter { record => !changes.kept.contains(record.message_id) }
+    e.update_chat_preview(taken, fill_unknown)?
+    Delta { added: sorted_records(changes.added), updated: sorted_records(changes.updated) }
+}
+
+/// A call keeps the older line but moves the chat time to the call, like Teams.
+fn SyncEngine.update_chat_preview(e: SyncEngine, records: Vec<teams.store.MessageRecord>, fill_unknown: bool) needs { EngineIo } fails { Error } {
+    let newest: Option<teams.store.MessageRecord> = .None
+    let newest_call: Option<teams.store.MessageRecord> = .None
+    for record in records {
+        if !moves_the_chat(record) { continue }
+        if keeps_previous_line(record) {
+            if newest_call is .Some(known) && known.created_at.ns > record.created_at.ns { continue }
+            newest_call = .Some(record.clone())
+        } else {
+            if newest is .Some(known) && known.created_at.ns > record.created_at.ns { continue }
+            newest = .Some(record.clone())
+        }
+    }
+    let changed = false
+    if newest is .Some(line) {
+        let preview = OwnedPreview.from_record(line)
+        if stored(try e.store.update_chat_preview(line.conversation_id, line.created_at, preview.as_store(), fill_unknown))? { changed = true }
+        // The chat listing confirms it later; a live arrival must not wait for it.
+        if fill_unknown && !preview.system {
+            if stored(try e.store.meta(META_USER_ID))? is .Some(me) && preview.sender_id != .Some(me.clone()) {
+                if stored(try e.store.mark_chat_unread_since_read(line.conversation_id, line.created_at))? { changed = true }
+            }
+        }
+    }
+    if newest_call is .Some(call) {
+        if stored(try e.store.touch_chat_time(call.conversation_id, call.created_at))? { changed = true }
+    }
+    if changed { EngineState.with(e.id) { mut s => s.preview_changed = true } }
+}
+
+fn SyncEngine.announce(e: SyncEngine, conversation_id: str, changed: bool) needs { EngineState } {
+    EngineState.with(e.id) { mut s =>
+        if changed { s.publish(.MessagesChanged { conversation_id: conversation_id.clone() }) }
+        if s.preview_changed {
+            s.preview_changed = false
+            s.publish(.SidebarChanged)
+        }
+    }
+}
+
+fn SyncEngine.announce_stored_late(e: SyncEngine, conversation_id: str, delta: Delta) needs { EngineState } {
+    if delta.added.is_empty() { return () }
+    e.emit(.MessagesStoredLate { conversation_id: conversation_id.clone(), message_ids: delta.added.map({ record => record.message_id.clone() }) })
+}
+
+/// The service no longer answers an older-page link, so asking again cannot help: a link this
+/// client no longer follows, a page without messages, or 400, 404 or 410. Not other client errors
+/// (a 403 can pass, and must not throw a good link away), nor a network failure.
+fn is_stale_link(error: Error) -> bool {
+    if error is .StaleOlderLink { return true }
+    let status = error.status() ?? 0
+    status == 400 || status == 404 || status == 410
+}

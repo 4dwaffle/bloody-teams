@@ -1,0 +1,689 @@
+/// The recurrence rules of RFC 5545 in UTC, with the validation and the dates of the `rrule` library 0.14: a rule it
+/// refuses is refused here and one it accepts gives the same dates. Times are seconds since 1970, and weekdays count
+/// from Monday = 0.
+namespace teams.chatsvc
+
+@derive(Show, Eq, Copy) enum RuleFrequency { Yearly, Monthly, Weekly, Daily, Hourly, Minutely, Secondly }
+
+/// 0 for yearly up to 6 for secondly.
+fn RuleFrequency.rank(me: RuleFrequency) -> i64 {
+    match me { .Yearly => 0, .Monthly => 1, .Weekly => 2, .Daily => 3, .Hourly => 4, .Minutely => 5, .Secondly => 6 }
+}
+
+/// `BYDAY`: every `weekday`, or with `nth` only that one of the month or year.
+@derive(Show, Eq, Copy) struct RuleWeekday {
+    nth: Option<i64>
+    weekday: i64
+}
+
+@derive(Show) struct RecurrenceRule {
+    freq: RuleFrequency
+    interval: i64
+    count: Option<u64>
+    until: Option<i64>
+    week_start: i64
+    by_set_pos: Vec<i64>
+    by_month: Vec<i64>
+    by_month_day: Vec<i64>
+    by_n_month_day: Vec<i64>
+    by_year_day: Vec<i64>
+    by_week_no: Vec<i64>
+    by_weekday: Vec<RuleWeekday>
+    by_hour: Vec<i64>
+    by_minute: Vec<i64>
+    by_second: Vec<i64>
+}
+
+/// Empty rounds a search for the next date may take before the series ends.
+const MAX_ITER_LOOP: u64 = 100_000
+const DAY_SECS: i64 = 86400
+const RULE_YEAR_LIMIT: i64 = 10_000
+const MONTH_STARTS: [i64; 13] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365]
+const LEAP_MONTH_STARTS: [i64; 13] = [0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335, 366]
+
+fn floor_mod(a: i64, b: i64) -> i64 { a - floor_div(a, b) * b }
+
+fn is_leap_year(year: i64) -> bool { floor_mod(year, 4) == 0 && (floor_mod(year, 100) != 0 || floor_mod(year, 400) == 0) }
+
+fn year_length(year: i64) -> i64 { if is_leap_year(year) { 366 } else { 365 } }
+
+/// Days from 1970 to 1 January of `year`.
+fn year_ordinal(year: i64) -> i64 {
+    let y = year - 1
+    y * 365 + floor_div(y, 4) - floor_div(y, 100) + floor_div(y, 400) - 719162
+}
+
+/// Weekday of a day counted from 1970, Monday = 0.
+fn ordinal_weekday(day: i64) -> i64 { floor_mod(day + 3, 7) }
+
+/// First day of a month (1 to 12, 13 for the end of the year) in its year, from 0.
+fn month_start(leap: bool, month: i64) -> i64 {
+    let index = (month - 1).to_u64()
+    if leap { LEAP_MONTH_STARTS[index] } else { MONTH_STARTS[index] }
+}
+
+fn rule_civil(day: i64) -> (i64, i64, i64) {
+    let d = std.time.civil_from_days(day)
+    (d.year.to_i64(), d.month.to_i64(), d.day.to_i64())
+}
+
+// Parsing
+
+/// `YYYYMMDDTHHMMSS` with an optional `Z`, or `YYYYMMDD`, in seconds; `.None` for any other form. `zulu` tells whether
+/// the `Z` was there.
+fn ical_seconds(value: str) -> Option<(i64, bool)> {
+    let n = value.len()
+    if n != 8 && n != 15 && n != 16 { return .None }
+    if n > 8 && !(value[8..9] == "T") { return .None }
+    if n == 16 && !value.ends_with("Z") { return .None }
+    let day = ical_day(value[0..8].clone()) ?? return .None
+    if n == 8 { return .Some((day * DAY_SECS, false)) }
+    let h = digits_of(value[9..11].clone()) ?? return .None
+    let m = digits_of(value[11..13].clone()) ?? return .None
+    let s = digits_of(value[13..15].clone()) ?? return .None
+    if h > 23 || m > 59 || s > 59 { return .None }
+    .Some((day * DAY_SECS + h * 3600 + m * 60 + s, n == 16))
+}
+
+/// The day of `YYYYMMDD`, counted from 1970.
+fn ical_day(value: str) -> Option<i64> {
+    let y = digits_of(value[0..4].clone()) ?? return .None
+    let m = digits_of(value[4..6].clone()) ?? return .None
+    let d = digits_of(value[6..8].clone()) ?? return .None
+    let leap = is_leap_year(y)
+    if m < 1 || m > 12 || d < 1 || d > month_start(leap, m + 1) - month_start(leap, m) { return .None }
+    .Some(year_ordinal(y) + month_start(leap, m) + d - 1)
+}
+
+/// A number of ASCII digits only, at most 18 of them.
+fn digits_of(text: str) -> Option<i64> {
+    if text.len() > 18 { return .None }
+    let n: i64 = 0
+    for b in std.bytes.of_str(text) {
+        if b < 48 || b > 57 { return .None }
+        n = n * 10 + (b - 48).to_i64()
+    }
+    .Some(n)
+}
+
+fn rule_weekday(text: str) -> Option<i64> {
+    match std.text.ascii_upper_str(text) {
+        "MO" => .Some(0),
+        "TU" => .Some(1),
+        "WE" => .Some(2),
+        "TH" => .Some(3),
+        "FR" => .Some(4),
+        "SA" => .Some(5),
+        "SU" => .Some(6),
+        _ => .None,
+    }
+}
+
+/// `MO`, `2TU` or `-1FR`. An unreadable number means every such day.
+fn rule_by_weekday(text: str) -> Option<RuleWeekday> {
+    let n = text.len()
+    if n < 2 || !std.text.is_ascii(text) { return .None }
+    let weekday = rule_weekday(text[n - 2..n].clone()) ?? return .None
+    let nth = whole_number_in(text[0..n - 2].clone(), -32768, 32767) ?? 0
+    .Some(RuleWeekday { nth: if nth == 0 { .None } else { .Some(nth) }, weekday })
+}
+
+fn whole_number_in(text: str, low: i64, high: i64) -> Option<i64> {
+    let n = opt_i64(text) ?? return .None
+    if n >= low && n <= high { .Some(n) } else { .None }
+}
+
+/// Numbers separated by commas, sorted and each once; `.None` when one is unreadable or outside `low..=high`.
+fn rule_numbers(props: std.BTreeMap<str, str>, key: str, low: i64, high: i64) -> Option<Vec<i64>> {
+    let out: Vec<i64> = []
+    let text = props.get_cloned(key) ?? return .Some(out)
+    if text.is_empty() { return .Some(out) }
+    for part in text.split(",") { out.push(whole_number_in(part, low, high) ?? return .None) }
+    .Some(sorted_once(out))
+}
+
+fn sorted_once(move xs: Vec<i64>) -> Vec<i64> {
+    xs.sort()
+    xs.dedup()
+    xs
+}
+
+fn rule_frequency(text: str) -> Option<RuleFrequency> {
+    match std.text.ascii_upper_str(text) {
+        "YEARLY" => .Some(.Yearly),
+        "MONTHLY" => .Some(.Monthly),
+        "WEEKLY" => .Some(.Weekly),
+        "DAILY" => .Some(.Daily),
+        "HOURLY" => .Some(.Hourly),
+        "MINUTELY" => .Some(.Minutely),
+        "SECONDLY" => .Some(.Secondly),
+        _ => .None,
+    }
+}
+
+const RULE_PARTS: [str; 14] = [
+    "FREQ", "UNTIL", "COUNT", "INTERVAL", "BYSECOND", "BYMINUTE", "BYHOUR", "BYDAY", "BYMONTHDAY", "BYYEARDAY",
+    "BYWEEKNO", "BYMONTH", "BYSETPOS", "WKST",
+]
+
+/// The rule as written after `RRULE:`; `.None` for one that is refused.
+fn parse_rule(text: str) -> Option<RecurrenceRule> {
+    let props = std.BTreeMap.new<str, str>()
+    for part in text.split(";") {
+        if part.is_empty() { continue }
+        let (key, value) = split_once(part, "=") ?? return .None
+        let upper = std.text.ascii_upper_str(key)
+        let name = if upper == "BYWEEKDAY" { "BYDAY" } else { upper }
+        if !has(RULE_PARTS, name) || props.contains(name) { return .None }
+        props.insert(name, value)
+    }
+    let freq = rule_frequency(props.get_cloned("FREQ") ?? return .None) ?? return .None
+    let interval: i64 = 1
+    if props.get_cloned("INTERVAL") is .Some(text) { interval = (opt_u16(text) ?? return .None).to_i64() }
+    let count: Option<u64> = .None
+    if props.get_cloned("COUNT") is .Some(text) { count = .Some((opt_u32(text) ?? return .None).to_u64()) }
+    let until: Option<i64> = .None
+    if props.get_cloned("UNTIL") is .Some(text) {
+        let (at, zulu) = ical_seconds(text) ?? return .None
+        // Only UTC is allowed next to a start in UTC.
+        if !zulu { return .None }
+        until = .Some(at)
+    }
+    let week_start: i64 = 0
+    if props.get_cloned("WKST") is .Some(text) { week_start = rule_weekday(text) ?? return .None }
+    let by_weekday: Vec<RuleWeekday> = []
+    if props.get_cloned("BYDAY") is .Some(text) {
+        for part in text.split(",") { by_weekday.push(rule_by_weekday(part) ?? return .None) }
+    }
+    let month_days = rule_numbers(props, "BYMONTHDAY", -31, 31) ?? return .None
+    .Some(RecurrenceRule {
+        freq,
+        interval,
+        count,
+        until,
+        week_start,
+        by_set_pos: rule_numbers(props, "BYSETPOS", -2147483648, 2147483647) ?? return .None,
+        by_month: rule_numbers(props, "BYMONTH", 1, 12) ?? return .None,
+        by_month_day: month_days.filter({ d => d > 0 }),
+        by_n_month_day: month_days.filter({ d => d < 0 }),
+        by_year_day: rule_numbers(props, "BYYEARDAY", -366, 366) ?? return .None,
+        by_week_no: rule_numbers(props, "BYWEEKNO", -53, 53) ?? return .None,
+        by_weekday,
+        by_hour: rule_numbers(props, "BYHOUR", 0, 23) ?? return .None,
+        by_minute: rule_numbers(props, "BYMINUTE", 0, 59) ?? return .None,
+        by_second: rule_numbers(props, "BYSECOND", 0, 59) ?? return .None,
+    })
+}
+
+/// Fills in what the start decides.
+fn RecurrenceRule.complete(mut me: RecurrenceRule, start: i64) {
+    let (_, month, day) = rule_civil(floor_div(start, DAY_SECS))
+    let time = floor_mod(start, DAY_SECS)
+    if me.by_week_no.is_empty() && me.by_year_day.is_empty() && me.by_month_day.is_empty()
+        && me.by_n_month_day.is_empty() && me.by_weekday.is_empty() {
+        match me.freq {
+            .Yearly => {
+                if me.by_month.is_empty() { me.by_month = [month] }
+                me.by_month_day = [day]
+            },
+            .Monthly => { me.by_month_day = [day] },
+            .Weekly => { me.by_weekday = [RuleWeekday { nth: .None, weekday: ordinal_weekday(floor_div(start, DAY_SECS)) }] },
+            _ => {},
+        }
+    }
+    let rank = me.freq.rank()
+    if me.by_hour.is_empty() && rank < 4 { me.by_hour = [time / 3600] }
+    if me.by_minute.is_empty() && rank < 5 { me.by_minute = [time / 60 % 60] }
+    if me.by_second.is_empty() && rank < 6 { me.by_second = [time % 60] }
+}
+
+/// Checks of RFC 5545 on a completed rule.
+fn RecurrenceRule.is_valid(me: RecurrenceRule, start: i64) -> bool {
+    if me.until is .Some(until) && until < start { return false }
+    let positions: i64 = match me.freq {
+        .Yearly | .Daily => 366,
+        .Monthly => 31,
+        .Weekly => 53,
+        .Hourly => 24,
+        .Minutely | .Secondly => 60,
+    }
+    if me.by_set_pos.any({ p => p == 0 || p > positions || p < -positions }) { return false }
+    if !me.by_set_pos.is_empty() && me.by_hour.is_empty() && me.by_minute.is_empty() && me.by_second.is_empty()
+        && me.by_month_day.is_empty() && me.by_month.is_empty() && me.by_year_day.is_empty()
+        && me.by_week_no.is_empty() && me.by_weekday.is_empty() {
+        return false
+    }
+    if !me.by_month_day.is_empty() && me.freq == .Weekly { return false }
+    if has(me.by_year_day, 0) || has(me.by_week_no, 0) { return false }
+    if !me.by_year_day.is_empty() && me.freq is .Monthly | .Weekly | .Daily { return false }
+    if !me.by_week_no.is_empty() && me.freq != .Yearly { return false }
+    let weeks = positions / 7
+    !me.by_weekday.any({ d => d.nth is .Some(n) && (n < -weeks || n > weeks + 1) })
+}
+
+// Iteration
+
+/// What a rule needs to know about one year.
+struct RuleYear {
+    year: i64
+    leap: bool
+    len: i64
+    next_len: i64
+    ordinal: i64
+    start_weekday: i64
+    /// Days in the weeks of `BYWEEKNO`; empty without that part.
+    weeks: Vec<bool>
+}
+
+fn RuleYear.weekday(me: RuleYear, day: i64) -> i64 { (me.start_weekday + day) % 7 }
+
+/// Month and day in it of a day of the year; the week after the year is January.
+fn RuleYear.month_day(me: RuleYear, day: i64) -> (i64, i64) {
+    if day >= me.len { return (1, day - me.len + 1) }
+    let month = day / 32 + 1
+    if month < 12 && day >= month_start(me.leap, month + 1) { month += 1 }
+    (month, day - month_start(me.leap, month) + 1)
+}
+
+fn rule_year(year: i64, rule: RecurrenceRule) -> RuleYear {
+    let ordinal = year_ordinal(year)
+    let me = RuleYear {
+        year,
+        leap: is_leap_year(year),
+        len: year_length(year),
+        next_len: year_length(year + 1),
+        ordinal,
+        start_weekday: ordinal_weekday(ordinal),
+        weeks: [],
+    }
+    if !rule.by_week_no.is_empty() { me.weeks = week_days(me, rule) }
+    me
+}
+
+/// Marks the days of the weeks in `BYWEEKNO`.
+fn week_days(at: RuleYear, rule: RecurrenceRule) -> Vec<bool> {
+    let marks: Vec<bool> = std.Vec.from_fn((at.len + 7).to_u64()) { _ => false }
+    let first_week = floor_mod(7 - at.start_weekday + rule.week_start, 7)
+    let no1 = first_week
+    let len = at.len - no1
+    if no1 >= 4 {
+        no1 = 0
+        len = at.len + floor_mod(at.start_weekday - rule.week_start, 7)
+    }
+    let weeks = len / 7 + len % 7 / 4
+    for number in rule.by_week_no {
+        let n = if number < 0 { number + weeks + 1 } else { number }
+        if n <= 0 || n > weeks { continue }
+        let from_ = no1
+        if n > 1 {
+            from_ = no1 + (n - 1) * 7
+            if no1 != first_week { from_ -= 7 - first_week }
+        }
+        mark_week(mut marks, at, rule, from_)
+    }
+    if has(rule.by_week_no, 1) {
+        // The first week of the next year may start in this one.
+        let from_ = no1 + weeks * 7
+        if no1 != first_week { from_ -= 7 - first_week }
+        if from_ < at.len { mark_week(mut marks, at, rule, from_) }
+    }
+    if no1 > 0 {
+        // The days before the first week belong to the last week of the year before.
+        let last_week: i64 = -1
+        if !has(rule.by_week_no, -1) {
+            let before = ordinal_weekday(year_ordinal(at.year - 1))
+            let days = if floor_mod(7 - before + rule.week_start, 7) >= 4 {
+                year_length(at.year - 1) + floor_mod(before - rule.week_start, 7)
+            } else {
+                at.len - no1
+            }
+            last_week = 52 + days % 7 / 4
+        }
+        if has(rule.by_week_no, last_week) {
+            for i in 0..no1.to_u64() { marks[i] = true }
+        }
+    }
+    marks
+}
+
+fn mark_week(mut marks: Vec<bool>, at: RuleYear, rule: RecurrenceRule, from_: i64) {
+    for day in from_..from_ + 7 {
+        if day >= 0 && day.to_u64() < marks.len() { marks[day.to_u64()] = true }
+        if at.weekday(day + 1) == rule.week_start { break }
+    }
+}
+
+/// Days of the year that are the wanted first, second or last weekday of a month or the year. Empty when the rule does
+/// not run by month or year, where such a number has no meaning and filters nothing.
+fn nth_weekdays(at: RuleYear, month: i64, rule: RecurrenceRule) -> Vec<i64> {
+    let ranges: Vec<(i64, i64)> = []
+    if rule.freq == .Yearly && rule.by_month.is_empty() { ranges.push((0, at.len - 1)) }
+    if rule.freq == .Yearly {
+        for m in rule.by_month { ranges.push((month_start(at.leap, m), month_start(at.leap, m + 1) - 1)) }
+    }
+    if rule.freq == .Monthly { ranges.push((month_start(at.leap, month), month_start(at.leap, month + 1) - 1)) }
+    let days: Vec<i64> = []
+    for (first_day, last_day) in ranges {
+        for by in rule.by_weekday {
+            let n = by.nth ?? continue
+            let day: i64 = 0
+            if n < 0 {
+                day = last_day + (n + 1) * 7
+                if day < 0 { continue }
+                day -= floor_mod(at.weekday(day) - by.weekday, 7)
+            } else {
+                day = first_day + (n - 1) * 7
+                day += floor_mod(7 - at.weekday(day) + by.weekday, 7)
+            }
+            if day >= first_day && day <= last_day { days.push(day) }
+        }
+    }
+    days
+}
+
+/// The dates of one rule, in order.
+struct RuleDates {
+    rule: RecurrenceRule
+    start: i64
+    year: i64
+    month: i64
+    day: i64
+    hour: i64
+    minute: i64
+    second: i64
+    at: RuleYear
+    has_nth: bool
+    nth_days: Vec<i64>
+    nth_month: (i64, i64)
+    /// Seconds of the day of the candidates of one round.
+    times: Vec<i64>
+    buffer: Vec<i64>
+    taken: u64
+    left: Option<u64>
+    finished: bool
+}
+
+/// `.None` for a rule that is not valid.
+fn rule_dates_from(start: i64, text: str) -> Option<RuleDates> {
+    let rule = parse_rule(text) ?? return .None
+    rule.complete(start)
+    if !rule.is_valid(start) { return .None }
+    let (year, month, day) = rule_civil(floor_div(start, DAY_SECS))
+    let time = floor_mod(start, DAY_SECS)
+    let has_nth = rule.by_weekday.any({ d => d.nth.is_some() })
+    let me = RuleDates {
+        start,
+        year,
+        month,
+        day,
+        hour: time / 3600,
+        minute: time / 60 % 60,
+        second: time % 60,
+        at: rule_year(year, rule),
+        has_nth,
+        nth_days: [],
+        nth_month: (0, 0),
+        times: [],
+        buffer: [],
+        taken: 0,
+        left: rule.count,
+        finished: false,
+        rule,
+    }
+    me.rebuild()
+    let rank = me.rule.freq.rank()
+    let outside = rank >= 4 && !me.rule.by_hour.is_empty() && !has(me.rule.by_hour, me.hour)
+        || rank >= 5 && !me.rule.by_minute.is_empty() && !has(me.rule.by_minute, me.minute)
+        || rank >= 6 && !me.rule.by_second.is_empty() && !has(me.rule.by_second, me.second)
+    if !outside { me.fill_times() }
+    .Some(me)
+}
+
+/// The next date, `.None` at the end of the series.
+fn RuleDates.next(mut me: RuleDates) -> Option<i64> {
+    if me.taken >= me.buffer.len() {
+        if me.finished { return .None }
+        me.buffer.clear()
+        me.taken = 0
+        me.finished = me.generate()
+        if me.buffer.is_empty() {
+            me.finished = true
+            return .None
+        }
+    }
+    me.taken += 1
+    .Some(me.buffer[me.taken - 1])
+}
+
+/// Fills the buffer with the dates of the next round that has any; `true` when the series ends with them.
+fn RuleDates.generate(mut me: RuleDates) -> bool {
+    if me.left == .Some(0) || me.rule.interval == 0 { return true }
+    let rounds: u64 = 0
+    while me.buffer.is_empty() {
+        rounds += 1
+        if rounds >= MAX_ITER_LOOP { return true }
+        let (from_, to) = me.candidate_days()
+        let empty = true
+        if me.rule.by_set_pos.is_empty() {
+            for day in from_..to {
+                if me.is_filtered(day) { continue }
+                empty = false
+                let base = (me.at.ordinal + day) * DAY_SECS
+                for i in 0..me.times.len() {
+                    let at = base + me.times[i]
+                    if me.add(at) { return true }
+                }
+            }
+        } else {
+            let days: Vec<i64> = []
+            for day in from_..to { if !me.is_filtered(day) { days.push(day) } }
+            empty = days.is_empty()
+            for at in me.positions(days) { if me.add(at) { return true } }
+        }
+        if !me.advance(empty) { return true }
+        if me.rule.freq.rank() >= 4 { me.fill_times() }
+        me.rebuild()
+    }
+    false
+}
+
+/// Takes one date; `true` when the series ends here.
+fn RuleDates.add(mut me: RuleDates, at: i64) -> bool {
+    if me.rule.until is .Some(until) && at > until { return true }
+    if at < me.start { return false }
+    me.buffer.push(at)
+    if me.left is .Some(left) {
+        me.left = .Some(left - 1)
+        return left == 1
+    }
+    false
+}
+
+/// The dates `BYSETPOS` picks from the days and times of a round.
+fn RuleDates.positions(me: RuleDates, days: Vec<i64>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let count = me.times.len().to_i64()
+    if count == 0 { return out }
+    for by in me.rule.by_set_pos {
+        let pos = if by > 0 { by - 1 } else { by }
+        let index = floor_div(pos, count)
+        if index < 0 { index += days.len().to_i64() }
+        if index < 0 || index >= days.len().to_i64() { continue }
+        out.push((me.at.ordinal + days[index.to_u64()]) * DAY_SECS + me.times[floor_mod(pos, count).to_u64()])
+    }
+    sorted_once(out)
+}
+
+/// The days of the year a round looks at, end excluded.
+fn RuleDates.candidate_days(me: RuleDates) -> (i64, i64) {
+    if me.rule.freq == .Yearly { return (0, me.at.len) }
+    let first_day = month_start(me.at.leap, me.month)
+    if me.rule.freq == .Monthly { return (first_day, month_start(me.at.leap, me.month + 1)) }
+    let today = first_day + me.day - 1
+    if me.rule.freq != .Weekly { return (today, today + 1) }
+    let end = today + 1
+    while end < today + 7 && me.at.weekday(end) != me.rule.week_start { end += 1 }
+    (today, end)
+}
+
+fn RuleDates.is_filtered(me: RuleDates, day: i64) -> bool {
+    let rule = me.rule
+    let by_day = !rule.by_month_day.is_empty() || !rule.by_n_month_day.is_empty()
+    if by_day || !rule.by_month.is_empty() {
+        let (month, month_day) = me.at.month_day(day)
+        if !rule.by_month.is_empty() && !has(rule.by_month, month) { return true }
+        if by_day && !has(rule.by_month_day, month_day) {
+            let days = month_start(me.at.leap, month + 1) - month_start(me.at.leap, month)
+            if !has(rule.by_n_month_day, month_day - days - 1) { return true }
+        }
+    }
+    if !me.at.weeks.is_empty() && !me.at.weeks[day.to_u64()] { return true }
+    if !rule.by_weekday.is_empty() {
+        let weekday = me.at.weekday(day)
+        let every = false
+        let hit = false
+        for by in rule.by_weekday {
+            if by.nth.is_none() {
+                every = true
+                if by.weekday == weekday { hit = true }
+            }
+        }
+        if every && !hit { return true }
+        if me.has_nth && rule.freq.rank() < 2 && !has(me.nth_days, day) { return true }
+    }
+    if !rule.by_year_day.is_empty() {
+        let len = me.at.len
+        let next = me.at.next_len
+        let hit = if day < len {
+            has(rule.by_year_day, day + 1) || has(rule.by_year_day, day - len)
+        } else {
+            has(rule.by_year_day, day + 1 - len) || has(rule.by_year_day, day - next - len)
+        }
+        if !hit { return true }
+    }
+    false
+}
+
+fn RuleDates.rebuild(mut me: RuleDates) {
+    if me.at.year != me.year { me.at = rule_year(me.year, me.rule) }
+    if me.has_nth && me.nth_month != (me.year, me.month) {
+        me.nth_days = nth_weekdays(me.at, me.month, me.rule)
+        me.nth_month = (me.year, me.month)
+    }
+}
+
+fn RuleDates.fill_times(mut me: RuleDates) {
+    me.times.clear()
+    match me.rule.freq {
+        .Secondly => me.times.push(me.hour * 3600 + me.minute * 60 + me.second),
+        .Minutely => for s in me.rule.by_second { me.times.push(me.hour * 3600 + me.minute * 60 + s) },
+        .Hourly => for m in me.rule.by_minute {
+            for s in me.rule.by_second { me.times.push(me.hour * 3600 + m * 60 + s) }
+        },
+        _ => for h in me.rule.by_hour {
+            for m in me.rule.by_minute {
+                for s in me.rule.by_second { me.times.push(h * 3600 + m * 60 + s) }
+            }
+        },
+    }
+}
+
+/// Steps to the next round, `false` when there is none. `skip_day` leaves a day without candidates at once.
+fn RuleDates.advance(mut me: RuleDates, skip_day: bool) -> bool {
+    let interval = me.rule.interval
+    match me.rule.freq {
+        .Yearly => {
+            me.year += interval
+            me.year <= RULE_YEAR_LIMIT && me.fix_day()
+        },
+        .Monthly => me.add_months(interval),
+        .Weekly => {
+            let weekday = me.at.weekday(month_start(me.at.leap, me.month) + me.day - 1)
+            me.day += interval * 7 - floor_mod(weekday - me.rule.week_start, 7)
+            me.fix_day()
+        },
+        .Daily => {
+            me.day += interval
+            me.fix_day()
+        },
+        .Hourly => me.add_hours(interval, skip_day),
+        .Minutely => me.add_minutes(interval, skip_day),
+        .Secondly => me.add_seconds(interval, skip_day),
+    }
+}
+
+fn RuleDates.add_months(mut me: RuleDates, months: i64) -> bool {
+    let total = me.month - 1 + months
+    me.month = total % 12 + 1
+    me.year += total / 12
+    me.year <= RULE_YEAR_LIMIT
+}
+
+/// Carries days past the end of the month over.
+fn RuleDates.fix_day(mut me: RuleDates) -> bool {
+    if me.day <= 28 { return true }
+    loop {
+        let leap = is_leap_year(me.year)
+        let days = month_start(leap, me.month + 1) - month_start(leap, me.month)
+        if me.day <= days { return true }
+        me.day -= days
+        if !me.add_months(1) { return false }
+    }
+}
+
+// Each step below goes on until it lands on a wanted time. After a whole cycle of the clock without one there is none.
+
+fn RuleDates.add_hours(mut me: RuleDates, step: i64, skip_day: bool) -> bool {
+    if skip_day { me.hour += (23 - me.hour) / step * step }
+    let tries: u64 = 0
+    loop {
+        me.hour += step
+        if me.rule.by_hour.is_empty() || has(me.rule.by_hour, me.hour % 24) { break }
+        tries += 1
+        if tries > 24 { return false }
+    }
+    let days = me.hour / 24
+    me.hour = me.hour % 24
+    if days == 0 { return true }
+    me.day += days
+    me.fix_day()
+}
+
+fn RuleDates.add_minutes(mut me: RuleDates, step: i64, skip_day: bool) -> bool {
+    if skip_day { me.minute += (1439 - me.hour * 60 - me.minute) / step * step }
+    let tries: u64 = 0
+    loop {
+        me.minute += step
+        let hours = me.minute / 60
+        if hours > 0 {
+            me.minute = me.minute % 60
+            if !me.add_hours(hours, skip_day) { return false }
+        }
+        if (me.rule.by_hour.is_empty() || has(me.rule.by_hour, me.hour))
+            && (me.rule.by_minute.is_empty() || has(me.rule.by_minute, me.minute)) {
+            return true
+        }
+        tries += 1
+        if tries > 1440 { return false }
+    }
+}
+
+fn RuleDates.add_seconds(mut me: RuleDates, step: i64, skip_day: bool) -> bool {
+    if skip_day { me.second += (86399 - me.hour * 3600 - me.minute * 60 - me.second) / step * step }
+    let tries: u64 = 0
+    loop {
+        me.second += step
+        let minutes = me.second / 60
+        if minutes > 0 {
+            me.second = me.second % 60
+            if !me.add_minutes(minutes, skip_day) { return false }
+        }
+        if (me.rule.by_hour.is_empty() || has(me.rule.by_hour, me.hour))
+            && (me.rule.by_minute.is_empty() || has(me.rule.by_minute, me.minute))
+            && (me.rule.by_second.is_empty() || has(me.rule.by_second, me.second)) {
+            return true
+        }
+        tries += 1
+        if tries > 86400 { return false }
+    }
+}

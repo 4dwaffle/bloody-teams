@@ -1,0 +1,83 @@
+/// Forwards stored before their original message was kept.
+namespace teams.core
+
+/// Graph answered for good: the original is gone or not readable for this account.
+priv fn is_gone(error: Error) -> bool {
+    let status = error.status() ?? 0
+    status == 403 || status == 404 || status == 410
+}
+
+/// Once per conversation and session (again after a failed Graph read), for cached forwards stored before their original message was kept.
+fn SyncEngine.heal_forwards(e: SyncEngine, conversation_id: str) -> bool needs { EngineIo } {
+    let first = false
+    EngineState.with(e.id) { mut s => first = s.forwards_healed.insert(conversation_id.clone()) }
+    if !first { return false }
+    let in_chat = match (try e.resolve_stored(conversation_id)) {
+        .Ok(.Chat) => true,
+        .Ok(.Channel { .. }) => false,
+        .Err(_) => return false,
+    }
+    let stale_ids: Vec<str> = []
+    for record in e.store.messages_with_attachment_type(conversation_id, FORWARDED_CONTENT_TYPE) ?? [] {
+        if lacks_forward_content(record) { stale_ids.push(record.message_id.clone()) }
+    }
+    if stale_ids.is_empty() { return false }
+    if !in_chat { return e.ingest_healed(conversation_id, e.given_up_forwards(conversation_id, stale_ids)) }
+    let .Ok(answers) = (try Remote.chat_messages_by_id(e.connection, conversation_id, stale_ids)) else {
+        e.retry_forward_heal(conversation_id)
+        return false
+    }
+    let fresh: Vec<teams.store.MessageRecord> = []
+    let given_up_ids: Vec<str> = []
+    let retry = false
+    for i in 0..std.num.min(stale_ids.len(), answers.len()) {
+        let record: Option<teams.store.MessageRecord> = .None
+        match answers[i] {
+            .Ok(message) => record = message_record(conversation_id, message),
+            .Err(error) => {
+                if !is_gone(error) {
+                    retry = true
+                    continue
+                }
+            }
+        }
+        if record is .Some(found) && !lacks_forward_content(found) { fresh.push(found.clone()) } else { given_up_ids.push(stale_ids[i].clone()) }
+    }
+    if retry { e.retry_forward_heal(conversation_id) }
+    let healed = e.with_chat_emotions(conversation_id, fresh)
+    healed.append_cloned(e.given_up_forwards(conversation_id, given_up_ids))
+    e.ingest_healed(conversation_id, healed)
+}
+
+priv fn SyncEngine.ingest_healed(e: SyncEngine, conversation_id: str, records: Vec<teams.store.MessageRecord>) -> bool needs { EngineIo } {
+    if (try e.ingest(conversation_id, records)) is .Ok(delta) { !delta.is_empty() } else { false }
+}
+
+priv fn SyncEngine.retry_forward_heal(e: SyncEngine, conversation_id: str) needs { EngineState } { EngineState.with(e.id) { mut s => let _ = s.forwards_healed.remove(conversation_id) } }
+
+/// Read again, as the delta fetch running alongside may have stored a newer version meanwhile.
+priv fn SyncEngine.given_up_forwards(e: SyncEngine, conversation_id: str, message_ids: Vec<str>) -> Vec<teams.store.MessageRecord> needs { teams.store.Native } {
+    let given_up: Vec<teams.store.MessageRecord> = []
+    for message_id in message_ids {
+        if (try e.message(conversation_id, message_id)) is .Ok(.Some(record)) {
+            if mark_forwards_unavailable(record) is .Some(marked) { given_up.push(marked.clone()) }
+        }
+    }
+    given_up
+}
+
+/// Heals every chat that still holds forwards without their original, newest chat first, one Graph batch per chat.
+pub fn SyncEngine.heal_all_forwards(e: SyncEngine, pause: std.time.Duration) needs { EngineIo } {
+    for conversation_id in e.store.conversations_with_stale_attachments(FORWARDED_CONTENT_TYPE) ?? [] {
+        if e.heal_forwards(conversation_id) { e.announce(conversation_id, true) }
+        std.sys.Clock.sleep(pause)
+    }
+}
+
+test "only a definite graph answer gives a forward up" {
+    assert is_gone(Error.api(404, "", .Null))
+    assert is_gone(Error.api(403, "", .Null))
+    assert !is_gone(Error.api(429, "", .Null))
+    assert !is_gone(Error.api(503, "", .Null))
+    assert !is_gone(.Unsupported { what: "batched message reads" })
+}

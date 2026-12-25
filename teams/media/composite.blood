@@ -1,0 +1,235 @@
+/// Puts the person of a matte in front of a blurred background or a picture.
+namespace teams.media.composite
+
+pub const BACKGROUND_SCALE: u64 = 4
+const BLUR_RADIUS: u64 = 3
+const BLUR_PASSES: u64 = 2
+pub const ESTIMATE_REGULARISER: f32 = 0.005f32
+const DEBLEED_RADIUS: u64 = 2
+pub const MIN_FOREGROUND_ALPHA: f32 = 0.05f32
+pub const WRAP_RADIUS: u64 = 1
+pub const WRAP_PASSES: u64 = 2
+pub const WRAP_STRENGTH: f32 = 0.3f32
+
+/// Values on a small grid, read with bilinear steps at plane positions.
+struct Grid { values: Vec<f32>, width: u64, across: teams.media.mask.Axis, down: teams.media.mask.Axis }
+
+priv fn grid(move values: Vec<f32>, width: u64, height: u64, plane_width: u64, plane_height: u64) -> Grid {
+    Grid { values: move values, width, across: teams.media.mask.axis(plane_width, width), down: teams.media.mask.axis(plane_height, height) }
+}
+/// The grid's line for one plane row, blended vertically.
+priv fn grid_row(g: Grid, row: u64, mut line: Vec<f32>) {
+    let top = g.down.first[row] * g.width
+    let bottom = g.down.second[row] * g.width
+    let w = g.down.weight[row]
+    line.clear()
+    for i in 0..g.width { line.push(g.values[top + i] * (1.0f32 - w) + g.values[bottom + i] * w) }
+}
+@inline priv fn at(g: Grid, line: Vec<f32>, column: u64) -> f32 {
+    let w = g.across.weight[column]
+    line[g.across.first[column]] * (1.0f32 - w) + line[g.across.second[column]] * w
+}
+
+pub fn cell_means(plane: [u8], width: u64, height: u64, factor: u64) -> (Vec<f32>, u64, u64) {
+    let sw = teams.media.matte.div_ceil(width, factor)
+    let sh = teams.media.matte.div_ceil(height, factor)
+    let small: Vec<f32> = Vec.with_capacity(sw * sh)
+    let sums = Vec.filled(sw, 0u32)
+    for row in 0..sh {
+        let y1 = std.num.min((row + 1) * factor, height)
+        for i in 0..sw { sums[i] = 0u32 }
+        for y in row * factor..y1 {
+            let line = plane[y * width..(y + 1) * width]
+            for x in 0..width { sums[x / factor] = sums[x / factor] + line[x].to_u32() }
+        }
+        for i in 0..sw {
+            let columns = std.num.min(factor, width - i * factor)
+            small.push(sums[i].to_f32() / ((y1 - row * factor) * columns).to_f32())
+        }
+    }
+    (small, sw, sh)
+}
+
+pub fn blurred(values: [f32], width: u64, height: u64, radius: u64, passes: u64) -> Vec<f32> {
+    let out = values.to_vec()
+    for _ in 0..passes { out = teams.media.matte.box_filter(out, width, height, radius) }
+    out
+}
+
+/// Each cell becomes the largest of its 3 x 3 neighbourhood.
+priv fn dilated(values: [f32], width: u64, height: u64) -> Vec<f32> {
+    let across = Vec.filled(values.len(), 0.0f32)
+    for row in 0..height {
+        for column in 0..width {
+            let most: f32 = 0.0f32
+            for x in std.u64.saturating_sub(column, 1)..std.num.min(column + 2, width) { most = std.f32.max(most, values[row * width + x]) }
+            across[row * width + column] = most
+        }
+    }
+    let out = Vec.filled(values.len(), 0.0f32)
+    for row in 0..height {
+        for y in std.u64.saturating_sub(row, 1)..std.num.min(row + 2, height) {
+            for column in 0..width {
+                let i = row * width + column
+                out[i] = std.f32.max(out[i], across[y * width + column])
+            }
+        }
+    }
+    out
+}
+
+/// How far the background estimate reaches into the person, by backdrop: radius and passes.
+pub fn reach(picture: bool) -> (u64, u64) { if picture { (DEBLEED_RADIUS, 1u64) } else { (BLUR_RADIUS, BLUR_PASSES) } }
+
+/// The person on the small background grid, the same for luma and both chroma planes.
+pub struct PersonGrid { pub width: u64, pub height: u64, pub weight: Vec<f32>, pub blurred_weight: Vec<f32>, pub wide: Option<Vec<f32>> }
+
+pub fn PersonGrid.new(matte: teams.media.matte.Matte, reached: (u64, u64), wrap: bool) -> PersonGrid {
+    let (person, width, height) = cell_means(matte.alpha, matte.width, matte.height, BACKGROUND_SCALE)
+    PersonGrid.from_means(person, width, height, reached, wrap)
+}
+
+/// `person`: mean matte alpha (0..255) per `BACKGROUND_SCALE` cell.
+pub fn PersonGrid.from_means(person: Vec<f32>, width: u64, height: u64, reached: (u64, u64), wrap: bool) -> PersonGrid {
+    let weight = dilated(person, width, height)
+    for i in 0..weight.len() {
+        let background = 1.0f32 - weight[i] / 255.0f32
+        weight[i] = background * background
+    }
+    let wide: Option<Vec<f32>> = if wrap { .Some([a / 255.0f32 for a in blurred(person, width, height, WRAP_RADIUS, WRAP_PASSES)]) } else { .None }
+    let blurred_weight = blurred(weight, width, height, reached.0, reached.1)
+    PersonGrid { width, height, weight, blurred_weight, wide }
+}
+
+/// The background estimate from the plane's cell means on the person grid. Normalised convolution:
+/// only pixels the matte calls background count, so the person never bleeds into it.
+pub fn estimate_from_means(values: Vec<f32>, person: PersonGrid, reached: (u64, u64)) -> Vec<f32> {
+    let weighted: Vec<f32> = Vec.with_capacity(values.len())
+    for i in 0..values.len() { weighted.push(values[i] * person.weight[i]) }
+    let smooth = blurred(weighted, person.width, person.height, reached.0, reached.1)
+    let plain = blurred(values, person.width, person.height, reached.0, reached.1)
+    for i in 0..smooth.len() {
+        smooth[i] = (smooth[i] + ESTIMATE_REGULARISER * plain[i]) / (person.blurred_weight[i] + ESTIMATE_REGULARISER)
+    }
+    smooth
+}
+
+/// One plane of a background picture and its blurred cell means.
+pub struct PictureLayer { pub plane: Vec<u8>, pub soft: Vec<f32>, pub soft_width: u64, pub soft_height: u64 }
+
+pub struct PicturePlanes { pub width: u64, pub height: u64, pub y: PictureLayer, pub u: PictureLayer, pub v: PictureLayer }
+
+priv fn picture_layer(move plane: Vec<u8>, width: u64, height: u64, factor: u64) -> PictureLayer {
+    let (values, soft_width, soft_height) = cell_means(plane, width, height, factor)
+    PictureLayer { plane: move plane, soft: blurred(values, soft_width, soft_height, BLUR_RADIUS, BLUR_PASSES), soft_width, soft_height }
+}
+
+pub fn PicturePlanes.new(rgb: [u8], width: u64, height: u64) -> PicturePlanes requires rgb.len() == width * height * 3 {
+    let rgba: Vec<u8> = Vec.with_capacity(width * height * 4)
+    for i in 0..width * height {
+        rgba.push(rgb[i * 3])
+        rgba.push(rgb[i * 3 + 1])
+        rgba.push(rgb[i * 3 + 2])
+        rgba.push(255u8)
+    }
+    let teams.media.webrtc.I420Buffer { y, u, v, .. } = teams.media.yuv.abgr_to_i420(rgba, width * 4, width.to_u32(), height.to_u32())
+    let cw = teams.media.matte.div_ceil(width, 2)
+    let ch = teams.media.matte.div_ceil(height, 2)
+    PicturePlanes {
+        width
+        height
+        y: picture_layer(move y, width, height, BACKGROUND_SCALE)
+        u: picture_layer(move u, cw, ch, BACKGROUND_SCALE / 2)
+        v: picture_layer(move v, cw, ch, BACKGROUND_SCALE / 2)
+    }
+}
+pub fn PicturePlanes.fits(p: PicturePlanes, width: u64, height: u64) -> bool { p.width == width && p.height == height }
+
+/// Everything one plane needs; the picture's soft copy and the wide person outline only with a picture.
+struct PlaneJob { estimate: Grid, soft: Option<Grid>, wide: Option<Grid> }
+
+priv fn plane_job(plane: [u8], matte: teams.media.matte.Matte, factor: u64, person: PersonGrid, reached: (u64, u64), layer: Option<view PictureLayer>) -> PlaneJob {
+    let w = matte.width
+    let h = matte.height
+    let (values, _sw, _sh) = cell_means(plane, w, h, factor)
+    let estimate = grid(estimate_from_means(values, person, reached), person.width, person.height, w, h)
+    if layer is .Some(l) {
+        let wide = if person.wide is .Some(v) { v.clone() } else { Vec.filled(person.width * person.height, 0.0f32) }
+        return PlaneJob { estimate, soft: .Some(grid(l.soft.clone(), l.soft_width, l.soft_height, w, h)), wide: .Some(grid(move wide, person.width, person.height, w, h)) }
+    }
+    PlaneJob { estimate, soft: .None, wide: .None }
+}
+
+priv fn blur_rows(mut band: [u8], first_row: u64, job: PlaneJob, matte: teams.media.matte.Matte) {
+    let width = matte.width
+    let line: Vec<f32> = []
+    for offset in 0..band.len() / width {
+        let row = first_row + offset
+        grid_row(job.estimate, row, mut line)
+        let alphas: [u8] = matte.alpha.view_of()[row * width..(row + 1) * width]
+        for column in 0..width {
+            let alpha = alphas[column]
+            if alpha == 255u8 { continue }
+            let person = alpha.to_f32() / 255.0f32
+            let i = offset * width + column
+            band[i] = (band[i].to_f32() * person + at(job.estimate, line, column) * (1.0f32 - person) + 0.5f32).to_u8()
+        }
+    }
+}
+
+priv fn picture_rows(mut band: [u8], first_row: u64, job: PlaneJob, soft: Grid, wide: Grid, matte: teams.media.matte.Matte, picture: [u8]) {
+    let width = matte.width
+    let line: Vec<f32> = []
+    let soft_line: Vec<f32> = []
+    let wide_line: Vec<f32> = []
+    for offset in 0..band.len() / width {
+        let row = first_row + offset
+        grid_row(job.estimate, row, mut line)
+        grid_row(soft, row, mut soft_line)
+        grid_row(wide, row, mut wide_line)
+        for column in 0..width {
+            let alpha = matte.alpha[row * width + column]
+            let wrap = WRAP_STRENGTH * (1.0f32 - at(wide, wide_line, column))
+            if alpha == 255u8 && wrap < 0.001f32 { continue }
+            let person = alpha.to_f32() / 255.0f32
+            let background = picture[row * width + column].to_f32()
+            let i = offset * width + column
+            let value = band[i].to_f32()
+            let foreground = if person >= 1.0f32 { value } else {
+                std.f32.clamp((value - (1.0f32 - person) * at(job.estimate, line, column)) / std.f32.max(person, MIN_FOREGROUND_ALPHA), 0.0f32, 255.0f32)
+            }
+            let wrapped = foreground + wrap * (at(soft, soft_line, column) - foreground)
+            band[i] = (wrapped * person + background * (1.0f32 - person) + 0.5f32).to_u8()
+        }
+    }
+}
+
+priv fn paint(mut plane: Vec<u8>, matte: teams.media.matte.Matte, factor: u64, person: PersonGrid, reached: (u64, u64), layer: Option<view PictureLayer>) needs { std.tasks.Tasks } {
+    let job = plane_job(plane, matte, factor, person, reached, layer)
+    let rows = teams.media.matte.rows_per_band(matte.height)
+    if layer is .Some(l) && job.soft is .Some(soft) && job.wide is .Some(wide) {
+        std.tasks.par_for_chunks_mut(mut plane, rows * matte.width) { index, mut band => picture_rows(mut band, index * rows, job, soft, wide, matte, l.plane) }
+    } else {
+        std.tasks.par_for_chunks_mut(mut plane, rows * matte.width) { index, mut band => blur_rows(mut band, index * rows, job, matte) }
+    }
+}
+
+/// Replaces the background of `buffer`. No picture, or one of another size: the background is blurred.
+pub fn composite(mut buffer: teams.media.webrtc.I420Buffer, matte: teams.media.matte.Matte, backdrop: Option<view PicturePlanes>) needs { std.tasks.Tasks } {
+    let width = buffer.width.to_u64()
+    let height = buffer.height.to_u64()
+    let halved = matte.halved()
+    if backdrop is .Some(picture) && picture.fits(width, height) {
+        let reached = reach(true)
+        let person = PersonGrid.new(matte, reached, true)
+        paint(mut buffer.y, matte, BACKGROUND_SCALE, person, reached, .Some(picture.y))
+        paint(mut buffer.u, halved, BACKGROUND_SCALE / 2, person, reached, .Some(picture.u))
+        paint(mut buffer.v, halved, BACKGROUND_SCALE / 2, person, reached, .Some(picture.v))
+        return
+    }
+    let reached = reach(false)
+    let person = PersonGrid.new(matte, reached, false)
+    paint(mut buffer.y, matte, BACKGROUND_SCALE, person, reached, .None)
+    paint(mut buffer.u, halved, BACKGROUND_SCALE / 2, person, reached, .None)
+    paint(mut buffer.v, halved, BACKGROUND_SCALE / 2, person, reached, .None)
+}

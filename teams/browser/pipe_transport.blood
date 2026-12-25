@@ -1,0 +1,94 @@
+/// A `Transport` of `teams.session` over the Chromium debugging pipe. Each tab connection is a flat
+/// session on the one pipe (`Target.attachToTarget` with `flatten`): commands carry its
+/// `sessionId`, its events come back with it, and the connection ends when the tab goes away,
+/// the session detaches, or the browser closes the pipe, just as a tab's WebSocket would close.
+namespace teams.browser
+
+priv const PIPE_ENDPOINT: str = "the browser's debugging pipe"
+priv const PIPE_CALL_TIMEOUT: std.time.Duration = std.time.Duration { ns: 10_000_000_000 }
+
+/// Which pipe a `PipeTransport` uses.
+pub enum PipeSource {
+    /// Whatever pipe the browser has now: a relaunch (headless to the sign-in window and back)
+    /// brings a new pipe, and the next `open` uses it.
+    Of { browser: Browser }
+    Fixed { pipe: PipeConnection }
+    /// No browser: every call fails as "not running", and nothing reaches for a port another program may hold.
+    Nothing
+}
+
+fn PipeSource.pipe(source: PipeSource) -> PipeConnection needs { State } fails { teams.session.Error } {
+    let found: Option<PipeConnection> = match source {
+        .Of(browser) => browser.pipe(),
+        .Fixed(pipe) => .Some(pipe),
+        .Nothing => .None,
+    }
+    found ?? fail .NoBrowser { endpoint: PIPE_ENDPOINT, reason: "the browser is not running" }
+}
+
+pub layer PipeTransport(move source: PipeSource): teams.session.Transport needs { ServedIo } {
+    fn check() -> () fails { teams.session.Error } {
+        let pipe = source.pipe()?
+        try { let _ = pipe.call("Browser.getVersion", json_value("{}"), .None, PIPE_CALL_TIMEOUT)? } catch {
+            error => fail .NoBrowser { endpoint: PIPE_ENDPOINT, reason: "${pipe_error(error)}" }
+        }
+    }
+
+    fn open(app: teams.session.App, with_events: bool) -> Option<teams.session.OpenedTab> fails { teams.session.Error } {
+        let pipe = source.pipe()?
+        let .Some(page) = app_context(pages(pipe)?, app) else { return .None }
+        let target = json_value("{\"targetId\":${std.json.encode(page.id)},\"flatten\":true}")
+        let session = json_text(pipe_call(pipe, "Target.attachToTarget", target)?, "sessionId")
+        if session.is_empty() { fail .Cdp("Target.attachToTarget: no sessionId") }
+        // Subscribed with or without events: the subscription ending is how a detached or
+        // closed tab, or a closed pipe, ends this connection.
+        let events = pipe.subscribe_session(session)
+        let channel = teams.session.TabChannel.new(with_events)
+        .Some(serve(ServedTab { link: .Pipe(pipe), target: session, commands: channel.commands, sink: channel.event_sink, pipe_events: .Some(events) }, channel))
+    }
+
+    fn wake(app: teams.session.App) -> () fails { teams.session.Error } {
+        let pipe = source.pipe()?
+        let .Some(page) = app_context(pages(pipe)?, app) else { return }
+        let parked = app.is_park_url(page.url)
+        let method = if parked { "Page.navigate" } else { "Page.reload" }
+        let params = if parked { json_value("{\"url\":${std.json.encode(app.start_url_like(page.url))}}") } else { json_value(r#"{"ignoreCache":false}"#) }
+        try { let _ = pipe_page_call(pipe, page.id, method, params, PIPE_CALL_TIMEOUT)? } catch { error => fail pipe_error(prefixed(method, error)) }
+    }
+
+    fn diagnose(apps: Vec<teams.session.App>) -> teams.session.Diagnosis fails { teams.session.Error } { diagnosis(pages(source.pipe()?)?, apps) }
+
+    fn pump(tab: u64, seen: u64, wait_ms: u64) -> bool { pump_served(tab, seen, wait_ms); true }
+}
+
+/// The page targets of the browser.
+priv fn pages(pipe: PipeConnection) -> Vec<Context> needs { PipeCalls } fails { teams.session.Error } {
+    let found: Vec<Context> = []
+    for info in items(member(pipe_call(pipe, "Target.getTargets", json_value("{}"))?, "targetInfos")) {
+        if json_text(info, "type") != "page" { continue }
+        if member(info, "targetId").as_str() is .Some(id) && member(info, "url").as_str() is .Some(url) { found.push(Context { id: id.clone(), url: url.clone() }) }
+    }
+    found
+}
+
+/// The tab of `app` among `contexts`.
+priv fn app_context(contexts: Vec<Context>, app: teams.session.App) -> Option<Context> {
+    for context in contexts { if app.is_app_url(context.url) { return .Some(context.clone()) } }
+    .None
+}
+
+priv fn diagnosis(contexts: Vec<Context>, apps: Vec<teams.session.App>) -> teams.session.Diagnosis {
+    teams.session.Diagnosis {
+        login_pending: contexts.any({ context => teams.session.is_login_url(context.url) })
+        app_tab_open: apps.any({ app => app_context(contexts, app).is_some() })
+    }
+}
+
+priv fn pipe_call(pipe: PipeConnection, method: str, params: std.json.Value) -> std.json.Value needs { PipeCalls } fails { teams.session.Error } {
+    try { pipe.call(method, params, .None, PIPE_CALL_TIMEOUT)? } catch { error => fail pipe_error(error) }
+}
+
+priv fn pipe_error(error: BrowserError) -> teams.session.Error {
+    if error is .Cdp(message) { return .Cdp(message.clone()) }
+    .Cdp("$error")
+}

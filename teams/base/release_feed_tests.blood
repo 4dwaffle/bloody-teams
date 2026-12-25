@@ -1,0 +1,329 @@
+namespace teams.base.release_feed
+
+/// The servers of the tests, by number.
+layer Server(kind: u32): teams.net.Http {
+    fn send(req: teams.net.Request) -> teams.net.Response fails { teams.net.Error } {
+        let range = teams.net.header(req.headers, "range") ?? ""
+        // 1 follows ranges, 2 ignores them, 3 always sends the first half, 4 sends half of what is asked.
+        if kind == 1 {
+            if range == "bytes=1-" { return reply(206, "bytes 1-5/6", "bcdef") }
+            if range == "bytes=2-" { return reply(206, "bytes 9-9/9", "zzz") }
+            return reply(200, "", "abcdef")
+        }
+        if kind == 2 { return if range == "bytes=3-" { reply(200, "", "uvwxyz") } else { reply(200, "", "abc") } }
+        if kind == 3 { return reply(200, "", "abc") }
+        if kind == 4 {
+            if range == "bytes=2-" { return reply(206, "bytes 2-5/6", "c") }
+            if range == "bytes=3-" { return reply(206, "bytes 3-5/6", "def") }
+            return reply(404, "", "")
+        }
+        if kind == 5 { return reply(503, "", "") }
+        fail teams.net.Error.Closed
+    }
+}
+
+fn reply(status: u32, range: str, body: str) -> teams.net.Response {
+    let headers: Vec<teams.net.Header> = if range.is_empty() { [] } else { [teams.net.Header { name: "Content-Range", value: range.clone() }] }
+    teams.net.Response { status, headers, body: std.slice.to_vec<u8>(body) }
+}
+
+/// Published asset name drops the leading `v` (`bloody-teams-0.5.0-windows-amd64.exe`).
+fn asset_name(tag: str) -> str needs { teams.base.Native } { "bloody-teams-${tag[1..tag.len()]}${asset_suffix()}" }
+
+fn release(tag: str, prerelease: bool) -> Release needs { teams.base.Native } {
+    let asset = ReleaseAsset { name: asset_name(tag), browser_download_url: "https://example.test/$tag.exe", size: executable_magic().len() }
+    Release { tag_name: tag.clone(), prerelease, assets: [asset] }
+}
+
+fn test_asset() -> ReleaseAsset needs { teams.base.Native } {
+    ReleaseAsset { size: 6, digest: .Some("sha256:${teams.base.release_signature.sha256_hex("abcdef")}"), ..release("v0.2.0", false).assets[0].clone() }
+}
+
+fn message_of<T>(move result: Result<T, teams.base.release_signature.UpdateError>) -> str {
+    match move result {
+        .Ok { .. } => "",
+        .Err { error } => error.message,
+    }
+}
+
+test "stale partials and invalid ranges restart without appending" {
+    provide { teams.base.Native, std.sys.SystemFs, std.sys.SystemEnv, Server(1) } {
+        let directory = std.r#test.TempDir.with_prefix("teams-base")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let path = teams.base.join_path(directory.path(), "teams.partial")
+        let asset = test_asset()
+        for stale in [true, false] {
+            teams.base.write_text(path, "xy")?
+            teams.base.write_text(identity_path(path), if stale { "old" } else { asset.digest ?? "" })?
+            let bytes = download_asset(asset, path, { _ => () })?
+            assert std.text.from_utf8_lossy(bytes) == "abcdef"
+            assert std.sys.Fs.read_text(path)? == "abcdef"
+        }
+        // With the right range the rest is appended.
+        teams.base.write_text(path, "a")?
+        let _ = download_asset(asset, path, { _ => () })?
+        assert std.sys.Fs.read_text(path)? == "abcdef"
+    }
+}
+
+test "resumes an existing partial and retries short eof" {
+    provide { teams.base.Native, std.sys.SystemFs, std.sys.SystemEnv, Server(4) } {
+        let directory = std.r#test.TempDir.with_prefix("teams-base")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let path = teams.base.join_path(directory.path(), "teams.partial")
+        let asset = test_asset()
+        teams.base.write_text(path, "ab")?
+        teams.base.write_text(identity_path(path), asset.digest ?? "")?
+        let last = 0u64
+        let _ = download_asset(asset, path, { done => last = done })?
+        assert last == 6
+        assert std.sys.Fs.read_text(path)? == "abcdef"
+    }
+}
+
+/// The network layer itself against a server on 127.0.0.1.
+bundle Loopback = { teams.net.Live, teams.base.Native, std.sys.Host, std.tasks.PoolTasks }
+
+/// Serves one connection per answer; gives back the Range header of each request.
+fn serve(listener: std.os.Fd, answers: Vec<str>) -> Vec<str> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let ranges: Vec<str> = []
+    for answer in answers {
+        let peer = teams.net.loopback.accept(listener)?
+        defer peer.close()
+        let range = ""
+        for line in peer.read_request()?.split("\r\n") { if line.starts_with("Range: ") { range = line.clone() } }
+        ranges.push(range)
+        peer.send(answer)?
+    }
+    ranges
+}
+
+const INTERRUPTED: str = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabc"
+
+test "retries a body error from disk and replaces an ignored range" {
+    provide { Loopback } {
+        let directory = std.r#test.TempDir.with_prefix("teams-base")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let path = teams.base.join_path(directory.path(), "teams.partial")
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let asset = ReleaseAsset { browser_download_url: teams.net.loopback.base(listener)?, ..test_asset() }
+        let steps: std.sync.Channel<u64> = std.sync.Channel.new(0)
+        defer std.sync.Channel.release(move steps)
+        let (_, ranges) = all {
+            download_asset(asset, path, { done => let _ = steps.try_send(done) })?,
+            serve(listener, [INTERRUPTED, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nuvwxyz"])?,
+        }
+        assert std.sys.Fs.read_text(path)? == "uvwxyz"
+        assert ranges == ["", "Range: bytes=3-"]
+        let seen: Vec<u64> = []
+        while steps.try_recv() is .Ok(step) { seen.push(step) }
+        // Three bytes, the break, the second try, and the whole asset from its start.
+        assert seen.contains(3) && seen[seen.len() - 1] == 6
+    }
+}
+
+test "a download goes on where the connection broke" {
+    provide { Loopback } {
+        let directory = std.r#test.TempDir.with_prefix("teams-base")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let path = teams.base.join_path(directory.path(), "teams.partial")
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let asset = ReleaseAsset { browser_download_url: teams.net.loopback.base(listener)?, ..test_asset() }
+        let rest = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 3\r\nConnection: close\r\n\r\ndef"
+        let (bytes, ranges) = all { download_asset(asset, path, { _ => () })?, serve(listener, [INTERRUPTED, rest.clone()])? }
+        assert std.text.from_utf8_lossy(bytes) == "abcdef" && ranges == ["", "Range: bytes=3-"]
+        // Three breaks in a row: the part stays on disk with the reason.
+        std.sys.Fs.remove(path)?
+        let (message, _) = all { message_of(try download_asset(asset, path, { _ => () })), serve(listener, [INTERRUPTED, INTERRUPTED, INTERRUPTED])? }
+        assert message == "connection closed (3/6 bytes after 3 attempts)"
+        assert std.sys.Fs.read_text(path)? == "abc"
+    }
+}
+
+test "exhausted retries keep the partial and the error" {
+    provide { teams.base.Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let directory = std.r#test.TempDir.with_prefix("teams-base")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let path = teams.base.join_path(directory.path(), "teams.partial")
+        let asset = test_asset()
+        provide { Server(3) } {
+            assert message_of(try download_asset(asset, path, { _ => () })) == "unexpected EOF (3/6 bytes after 3 attempts)"
+        }
+        assert std.sys.Fs.read_text(path)? == "abc"
+        provide { Server(9) } {
+            assert message_of(try download_asset(asset, path, { _ => () })) == "connection closed (3/6 bytes after 3 attempts)"
+            assert message_of(try get_text(RELEASES_URL)) == "connection closed"
+        }
+        provide { Server(5) } {
+            assert message_of(try download_asset(asset, path, { _ => () })) == "status 503 (3/6 bytes after 3 attempts)"
+        }
+        provide { Server(4) } {
+            std.sys.Fs.remove(path)?
+            assert message_of(try download_asset(asset, path, { _ => () })) == "status 404"
+        }
+    }
+}
+
+test "windows arm and amd64 look for different exes" {
+    assert asset_suffix_for("windows", "aarch64") == "-windows-arm64.exe"
+    assert asset_suffix_for("windows", "x86_64") == "-windows-amd64.exe"
+    assert !"bloody-teams-0.5.0-windows-amd64.exe".ends_with(asset_suffix_for("windows", "aarch64"))
+    assert "bloody-teams-0.5.0-windows-arm64.exe".ends_with(asset_suffix_for("windows", "aarch64"))
+}
+
+test "the installed suffix matches this target" {
+    provide { teams.base.Native } {
+        assert asset_suffix() == asset_suffix_for("windows", if teams.base.Native.arm64() { "aarch64" } else { "x86_64" })
+    }
+}
+
+fn newer(a: str, b: str) -> bool { is_newer(a, b) && !is_newer(b, a) }
+
+test "versions order like semver" {
+    assert newer("v0.1.0", "v0.1.0-rc.2")
+    assert newer("v0.1.0-rc.10", "v0.1.0-rc.2")
+    assert newer("v0.2.0", "v0.1.9")
+    assert newer("v1.0.0-rc.1", "v0.9.0")
+    assert newer("v1.0.0-rc.1.1", "v1.0.0-rc.1")
+    assert newer("v1.0.0-rc.x", "v1.0.0-rc.1")
+    assert parse_version("0.1.0") == .None
+    assert parse_version("v0.1") == .None
+}
+
+test "a stable build takes the newest stable release only" {
+    provide { teams.base.Native } {
+        let releases = [release("v0.3.0-rc.1", true), release("v0.2.0", false), release("v0.1.0", false)].to_vec()
+        let found = newest_update("v0.1.0", releases) ?? fail_update()
+        assert found.tag == "v0.2.0"
+        assert found.asset.name.ends_with(asset_suffix())
+        assert newest_update("v0.2.0", releases) == .None
+        assert (newest_update("v0.2.0-rc.1", releases) ?? fail_update()).tag == "v0.3.0-rc.1"
+    }
+}
+
+/// No tag has this name, so a missing update fails the assertion that follows.
+fn fail_update() -> AvailableUpdate {
+    AvailableUpdate { tag: "none", asset: ReleaseAsset { name: "", browser_download_url: "", size: 0 }, signature_url: .None, tag_signature_url: .None }
+}
+
+test "a release without a windows exe or a dev build gets nothing" {
+    provide { teams.base.Native } {
+        let bare: Vec<Release> = [Release { tag_name: "v0.2.0" }]
+        assert newest_update("v0.1.0", bare) == .None
+        assert newest_release("v0.1.0", bare) == .Some(TaggedRelease { tag: "v0.2.0" })
+        let full: Vec<Release> = [release("v0.2.0", false)]
+        assert newest_update("0356d1d-20261107T101752Z", full) == .None
+    }
+}
+
+test "the release page is the tag url" {
+    assert release_page_url("v0.5.0") == "https://github.com/4dwaffle/bloody-teams/releases/tag/v0.5.0"
+}
+
+fn valid(asset: ReleaseAsset, bytes: str) -> bool needs { teams.base.Native } { (try verify_download(asset, bytes)) is .Ok { .. } }
+
+test "a download must match size header and digest" {
+    provide { teams.base.Native } {
+        let bytes = executable_magic()
+        let asset = release("v0.2.0", false).assets[0].clone()
+        assert !valid(asset, bytes)
+        asset.digest = .Some("sha256:${teams.base.release_signature.sha256_hex(bytes)}")
+        assert valid(asset, bytes)
+        assert !valid(asset, "XY")
+        assert !valid(asset, "$bytes!")
+        asset.digest = .Some("sha256:${teams.base.release_signature.sha256_hex("other")}")
+        assert !valid(asset, bytes)
+    }
+}
+
+test "newer compares release versions" {
+    assert is_newer("v0.5.0", "v0.4.0")
+    assert is_newer("v0.5.0", "v0.5.0-rc.1")
+    assert !is_newer("v0.4.0", "v0.4.0")
+    assert !is_newer("v0.3.9", "v0.4.0")
+    assert !is_newer("garbage", "v0.4.0")
+}
+
+test "a signed staged update is ready only for its tag and unchanged bytes" {
+    provide { teams.base.Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let keys: Vec<Vec<u8>> = [teams.base.release_signature.public_key(1)]
+        let signature = teams.base.release_signature.sign(1, executable_magic())
+        let directory = std.r#test.TempDir.with_prefix("teams-base")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let paths = teams.base.updater.UpdatePaths.beside(teams.base.join_path(directory.path(), "teams"))
+        std.sys.Fs.make_dir_all(teams.base.path_parent(paths.update_exe) ?? "")?
+        teams.base.write_text(partial_path(paths.update_exe), executable_magic())?
+        stage(paths, "v0.2.0", .Some(signature))?
+        assert is_staged(paths, "v0.2.0")
+        assert (try teams.base.release_signature.verify_file_with_keys(paths.update_exe, keys)) is .Ok { .. }
+        assert !is_staged(paths, "v0.3.0")
+        teams.base.write_text(paths.update_exe, "tampered")?
+        assert (try teams.base.release_signature.verify_file_with_keys(paths.update_exe, keys)) is .Err { .. }
+    }
+}
+
+test "a keyless build refuses to download" {
+    provide { teams.base.Native, std.sys.SystemFs, std.sys.SystemEnv, Server(9) } {
+        assert !teams.base.release_signature.required()
+        let directory = std.r#test.TempDir.with_prefix("teams-base")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let paths = teams.base.updater.UpdatePaths.beside(teams.base.join_path(directory.path(), "teams"))
+        assert message_of(try download_verified(fail_update(), paths, { _ => () })).contains("no release verification key")
+    }
+}
+
+test "staging writes the exe before the version" {
+    provide { teams.base.Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let directory = std.r#test.TempDir.with_prefix("teams-base")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let paths = teams.base.updater.UpdatePaths.beside(teams.base.join_path(directory.path(), "teams"))
+        assert !already_staged(paths, "v0.2.0")
+        std.sys.Fs.make_dir_all(teams.base.path_parent(paths.update_exe) ?? "")?
+        teams.base.write_text(partial_path(paths.update_exe), executable_magic())?
+        stage(paths, "v0.2.0", .None)?
+        assert std.sys.Fs.read_text(paths.update_exe)? == executable_magic()
+        assert !teams.base.release_signature.required()
+        assert already_staged(paths, "v0.2.0")
+        assert (try teams.base.release_signature.verify_file_with_keys(paths.update_exe, [Vec.filled(32, 1u8)])) is .Err { .. }
+        assert !already_staged(paths, "v0.3.0")
+        assert !teams.base.exists(partial_path(paths.update_exe))
+    }
+}
+
+/// The list of releases, the program and its two signatures of a build signed with key 1.
+layer SignedRelease: teams.net.Http needs { teams.base.Native } {
+    fn send(req: teams.net.Request) -> teams.net.Response fails { teams.net.Error } {
+        let program = "${executable_magic()} new program"
+        if req.url == RELEASES_URL {
+            let name = asset_name("v0.2.0")
+            let digest = teams.base.release_signature.sha256_hex(program)
+            let asset = r#"{"name":"NAME","browser_download_url":"https://example.test/exe","size":SIZE,"digest":"sha256:DIGEST","id":1}"#
+                .replace("SIZE", "${program.len()}").replace("DIGEST", digest)
+            let signature = r#"{"name":"NAME.sig","browser_download_url":"https://example.test/sig","size":1}"#
+            let tag_signature = r#"{"name":"NAME.tag.sig","browser_download_url":"https://example.test/tag","size":1,"digest":null}"#
+            let start = r#"[{"tag_name":"v0.2.0","html_url":"x","assets":["#
+            let list = "$start$asset,$signature,$tag_signature]}]"
+            return reply(200, "", list.replace("NAME", name))
+        }
+        if req.url.ends_with("/exe") { return reply(200, "", program) }
+        if req.url.ends_with("/sig") { return reply(200, "", teams.base.release_signature.sign(1, program)) }
+        reply(200, "", teams.base.release_signature.sign(1, teams.base.release_signature.tag_message("v0.2.0", program)))
+    }
+}
+
+test "a signed release is found downloaded and staged" {
+    provide { teams.base.Native, std.sys.SystemFs, std.sys.SystemEnv, SignedRelease } {
+        let directory = std.r#test.TempDir.with_prefix("teams-base")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let paths = teams.base.updater.UpdatePaths.beside(teams.base.join_path(directory.path(), "teams"))
+        teams.base.release_signature.set_public_keys(std.enc.base64_str(teams.base.release_signature.public_key(1), .Standard))?
+        assert fetch_update("v0.2.0", paths)? == .None
+        assert fetch_update("v0.1.0", paths)? == .Some("v0.2.0")
+        assert already_staged(paths, "v0.2.0")
+        assert fetch_update("v0.1.0", paths)? == .None
+        assert teams.base.updater.self_update_allowed()
+        assert teams.base.updater.check(paths)
+    }
+}

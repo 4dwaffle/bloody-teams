@@ -1,0 +1,114 @@
+namespace teams.session
+
+fn json(raw: str) -> std.json.Value { parse(raw) ?? text("no JSON: $raw") }
+
+test "json body gets content type" {
+    let wire = Request.with_body(.Post, "https://graph.microsoft.com/v1.0/x", json(r#"{"a": 1}"#)).wire()
+    assert text_at(wire, "method") == .Some("POST")
+    assert text_at(wire, "body") == .Some(r#"{"a":1}"#)
+    assert text_at(at(wire, "headers"), "Content-Type") == .Some("application/json")
+}
+
+test "explicit content type is kept" {
+    let request = Request.with_body(.Post, "u", json("{}"))
+    request.headers.push(("content-type", "text/plain"))
+    assert at(request.wire(), "headers").len() == 1
+}
+
+test "binary get is flagged on the wire" {
+    assert at(Request.binary_get("u").wire(), "binary").as_bool() == .Some(true)
+    assert at(Request.get("u").wire(), "binary").as_bool() == .Some(false)
+}
+
+test "anonymous bytes travel as base64 without a content type" {
+    let wire = Request.anonymous_bytes(.Put, "https://upload.example/session", [("Content-Range", "bytes 0-2/3")], "AQID").wire()
+    assert wire.encode() == r#"{"method":"PUT","url":"https://upload.example/session","headers":{"Content-Range":"bytes 0-2/3"},"body":null,"bodyBase64":"AQID","binary":false,"anonymous":true,"bodyTokens":[],"signalr":null,"augloop":null}"#
+}
+
+test "anonymous binary get keeps range header and flags" {
+    let wire = Request.anonymous_binary_get("https://download.example/file", [("Range", "bytes=0-9")]).wire()
+    assert text_at(wire, "method") == .Some("GET")
+    assert at(wire, "anonymous").as_bool() == .Some(true) && at(wire, "binary").as_bool() == .Some(true)
+    assert at(wire, "bodyBase64").is_null()
+    assert text_at(at(wire, "headers"), "Range") == .Some("bytes=0-9")
+}
+
+priv fn with_spaces_token(body: str) -> Request {
+    Request.with_body(.Post, "u", json(body)).with_body_token("https://api.spaces.skype.com", "user_impersonation", "@@t@@")
+}
+
+test "body tokens travel as placeholders" {
+    let wire = with_spaces_token(r#"{"token": "@@t@@"}"#).wire()
+    assert at(wire, "bodyTokens").encode() == r#"[{"resource":"https://api.spaces.skype.com","scope":"user_impersonation","placeholder":"@@t@@"}]"#
+    assert text_at(wire, "body") == .Some(r#"{"token":"@@t@@"}"#)
+}
+
+test "a body token placeholder must occur exactly once" {
+    assert with_spaces_token(r#"{"token": "@@t@@", "value": {"x": 1}}"#).token_placeholders_unambiguous()
+    // A copy inside data from elsewhere, e.g. a bot's card, would get the token too.
+    assert !with_spaces_token(r#"{"token": "@@t@@", "value": {"x": "@@t@@"}}"#).token_placeholders_unambiguous()
+    assert !with_spaces_token(r#"{"token": "@@t@@", "value": {"x": "a@@t@@b"}}"#).token_placeholders_unambiguous()
+    // Escaped in the source JSON, it is still the plain text once serialized for the page.
+    assert !with_spaces_token(r#"{"token":"@@t@@","value":"@@t@@"}"#).token_placeholders_unambiguous()
+    assert !with_spaces_token(r#"{"token": "none"}"#).token_placeholders_unambiguous()
+    assert !Request.get("u").with_body_token("r", "s", "@@t@@").token_placeholders_unambiguous()
+    assert !Request.with_body(.Post, "u", json(r#"{"a": 1}"#)).with_body_token("r", "s", "").token_placeholders_unambiguous()
+    assert !with_spaces_token(r#"{"token": "@@t@@"}"#).with_body_token("r", "s", "@@t@@").token_placeholders_unambiguous()
+    assert Request.with_body(.Post, "u", json(r#"{"a": "@@t@@"}"#)).token_placeholders_unambiguous()
+}
+
+priv fn augloop_sending(messages: Vec<str>) -> Request {
+    Request.new_augloop("wss://augloop.example/", AugloopExchange {
+        stages: [AugloopStage { send: messages.clone(), await_message_id: .None }],
+        placeholder: "@@a@@", done_marker: "done", timeout_ms: 1, keepalive_ms: 1,
+    })
+}
+
+test "an augloop placeholder must occur exactly once" {
+    assert augloop_sending([r#"{"authToken":"@@a@@"}"#, r#"{"text":"hi"}"#]).token_placeholders_unambiguous()
+    // A draft that quotes the placeholder must not receive the token.
+    assert !augloop_sending([r#"{"authToken":"@@a@@"}"#, r#"{"text":"@@a@@"}"#]).token_placeholders_unambiguous()
+    assert !augloop_sending([r#"{"text":"hi"}"#]).token_placeholders_unambiguous()
+}
+
+test "socket exchanges keep the names the fetch script reads" {
+    let signalr = Request.new_signalr("u", SignalrExchange { handshake: "h", invocations: ["i"], done_types: [3], timeout_ms: 5 }).wire()
+    assert at(signalr, "signalr").encode() == r#"{"handshake":"h","invocations":["i"],"doneTypes":[3],"timeoutMs":5}"#
+    assert at(augloop_sending(["m"]).wire(), "augloop").encode()
+        == r#"{"stages":[{"send":["m"],"awaitMessageId":null}],"placeholder":"@@a@@","doneMarker":"done","timeoutMs":1,"keepaliveMs":1}"#
+}
+
+test "get has no body" {
+    let wire = Request.get("u").wire()
+    assert at(wire, "body").is_null() && at(wire, "headers").len() == 0
+}
+
+test "parses results outcome" {
+    let outcome = Outcome.read(json(r#"{"results": [{"status": 200, "retryAfter": null, "body": {"value": []}}, {"status": 429, "retryAfter": "4", "body": "slow"}]}"#))?
+    let responses = outcome.results ?? []
+    assert responses[0].status == 200
+    assert responses[1].retry_after == .Some("4")
+    assert !responses[1].is_success()
+}
+
+test "redirects are not a success" {
+    for (status, success) in [(200u32, true), (204, true), (301, false), (302, false), (307, false)] {
+        assert ApiResponse { status, body: .Null }.is_success() == success
+    }
+}
+
+test "parses no token outcome" {
+    let outcome = Outcome.read(json(r#"{"noToken": true, "refreshError": "invalid_grant"}"#))?
+    assert outcome.results is .None && outcome.refresh_error == .Some("invalid_grant")
+}
+
+test "describes the page state of a no token outcome" {
+    let outcome = Outcome.read(json(r#"{"noToken": true, "page": {"visibility": "hidden", "plain": 3, "sealed": 40, "opened": 38}}"#))?
+    assert outcome.page is .Some(page) && "$page" == "page hidden, 3 plain / 40 sealed cache entries (38 opened)"
+}
+
+test "an answer of another shape is refused" {
+    for raw in ["1", r#"{"results": 1}"#, r#"{"results": [{}]}"#, r#"{"results": [{"status": 70000}]}"#, r#"{"refreshError": 1}"#, r#"{"page": {"plain": 1}}"#] {
+        assert try { let _ = Outcome.read(json(raw))?; false } catch { Unexpected { .. } => true }
+    }
+}

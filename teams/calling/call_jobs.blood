@@ -1,0 +1,212 @@
+namespace teams.calling
+
+// Requests that must not hold up the call loop. They wait in a queue for the workers of the call, and what the
+// loop has to know comes back as a `JobResult`.
+
+/// Who a call talks to. The `Signaling` is passed on its own.
+@derive(Eq)
+pub struct RemoteCall { pub conversation: Conversation, pub participant: Participant, pub threadless: bool }
+
+pub enum CallJob {
+    EndpointState { remote: RemoteCall, muted: bool }
+    /// Adds the Echo bot first when `echo` is set, and says how that went.
+    EndpointMetadata { remote: RemoteCall, echo: bool, thread_id: Option<str>, links: CallbackLinks }
+    SendCapabilities { url: str, body: std.json.Value, size: (u32, u32) }
+    Description { url: str, description: MediaDescription, resends: u8, request_id: u32, retargets_before: u32 }
+    /// Asks the mixer for the picture of a line. These go out one at a time, in order.
+    Source { queued: QueuedRequest }
+    StopRecording { url: str, command: RecordingCommand, participant: Participant, title: str }
+    Refresh { remote: RemoteCall, links: CallbackLinks, plan: RefreshPlan, roster_only: bool }
+    ConfirmSocket
+    Whiteboard { target: MeetingTarget, title: str }
+    /// The long poll that keeps the conversation subscribed, until the call ends.
+    Broker { conversation: Conversation }
+}
+
+pub enum JobResult {
+    EchoAdded { error: Option<Error> }
+    Refused { refusal: Refusal }
+    SourceAnswered { queued: QueuedRequest }
+    Refreshed { refresh: Refresh }
+    Confirmed { found: Confirmed }
+}
+
+/// Source requests and the broker poll have workers of their own.
+@derive(Copy, Eq, Show)
+pub enum JobLane { General, Sources, Broker }
+
+pub fn CallJob.lane(job: CallJob) -> JobLane {
+    match job {
+        .Source(_) => .Sources,
+        .Broker(_) => .Broker,
+        _ => .General,
+    }
+}
+
+pub shareable service CallJobs {
+    fn start(job: CallJob) -> ()
+    fn next_job(lane: JobLane) -> Option<CallJob>
+    fn finish(result: JobResult) -> ()
+    fn next_result() -> Option<JobResult>
+    /// Drops the source requests of every requester but this one.
+    fn keep_sources(requester: u64) -> ()
+    /// The call ends. A recording is still stopped, other waiting jobs are dropped, then the workers stop.
+    fn stop() -> ()
+    fn is_stopped() -> bool
+}
+
+priv struct JobQueues { jobs: Vec<CallJob>, results: Vec<JobResult>, stopped: bool }
+
+priv fn is_stale_source(job: CallJob, requester: u64) -> bool {
+    match job {
+        .Source(queued) => queued.requester != requester,
+        _ => false,
+    }
+}
+
+priv fn take_job(mut queues: JobQueues, lane: JobLane) -> Option<CallJob> {
+    match queues.jobs.find_index({ job => job.lane() == lane }) {
+        .Some(at) => queues.jobs.try_remove(at),
+        .None => .None,
+    }
+}
+
+pub layer CallJobs.Live(): CallJobs {
+    let queues: std.sync.Mutex<JobQueues> = std.sync.Mutex.new(JobQueues { jobs: [], results: [], stopped: false })
+
+    fn start(job: CallJob) -> () {
+        queues.with { mut held =>
+            if !held.stopped { held.jobs.push(job.clone()) }
+        }
+    }
+    fn next_job(lane: JobLane) -> Option<CallJob> { queues.with { mut held => take_job(mut held, lane) } }
+    fn finish(result: JobResult) -> () { queues.with { mut held => held.results.push(result.clone()) } }
+    fn next_result() -> Option<JobResult> { queues.with { mut held => held.results.try_remove(0) } }
+    fn keep_sources(requester: u64) -> () { queues.with { mut held => held.jobs.retain { job => !is_stale_source(job, requester) } } }
+    fn stop() -> () {
+        queues.with { mut held =>
+            held.stopped = true
+            held.jobs.retain { job => job is .StopRecording { .. } }
+        }
+    }
+    fn is_stopped() -> bool { queues.with { mut held => held.stopped } }
+}
+
+const BROKER_IDLE_WAIT: std.time.Duration = std.time.Duration { ns: 500_000_000 }
+const BROKER_RETRY_WAIT: std.time.Duration = std.time.Duration { ns: 3_000_000_000 }
+const JOB_POLL: std.time.Duration = std.time.Duration { ns: 10_000_000 }
+
+pub bundle JobIo = { CallJobs, CallRoutes, ChatDirectory, CallPipe, SessionWire, Timeline, std.sys.Random, std.sys.Clock }
+
+/// Sleeps, but wakes up soon after the call ended.
+priv fn job_wait(wait: std.time.Duration) needs { CallJobs, std.sys.Clock } {
+    let until = after(clock_now(), wait)
+    while clock_now() < until && !CallJobs.is_stopped() { std.sys.Clock.sleep(JOB_POLL) }
+}
+
+pub fn run_job(job: CallJob, signaling: Signaling) needs { JobIo } {
+    match job {
+        .EndpointState { remote, muted } => { let _ = try signaling.update_endpoint_state(remote.conversation, remote.participant, muted) },
+        .EndpointMetadata { remote, echo, thread_id, links } => {
+            if echo {
+                let added = try signaling.add_echo_bot(remote.conversation, remote.participant, thread_id, links)
+                if added is .Err(error) {
+                    CallJobs.finish(.EchoAdded(.Some(error.clone())))
+                    return
+                }
+                CallJobs.finish(.EchoAdded(.None))
+            }
+            let _ = try signaling.update_endpoint_metadata(remote.conversation, remote.participant)
+        },
+        .SendCapabilities { url, body, size } => {
+            let sent = try signaling.post_json("POST applyChannelParameters", url, body.clone())
+            if sent is .Err(error) { Timeline.record("send capabilities failed", error.text()) }
+            else { Timeline.record("send capabilities", "${size.0}x${size.1} accepted") }
+        },
+        .Description { url, description, resends, request_id, retargets_before } => run_description(signaling, url, description, Refusal { mid: description.mid.clone(), request_id, resends, retargets_before }),
+        .Source(queued) => {
+            let sent = try signaling.post_json("POST applyChannelParameters", queued.url, queued.request.body(queued.sequence))
+            if sent is .Err(error) { Timeline.record("video source failed", error.text()) }
+            else { Timeline.record("video source", "mid ${queued.request.mid} source ${source_text(queued.request.source)} accepted") }
+            CallJobs.finish(.SourceAnswered(queued.clone()))
+        },
+        .StopRecording { url, command, participant, title } => run_stop_recording(signaling, url, command, participant, title),
+        .Refresh { remote, links, plan, roster_only } => CallJobs.finish(.Refreshed(run_refresh(signaling, remote.conversation, remote.participant, links, plan, roster_only))),
+        .ConfirmSocket => CallJobs.finish(.Confirmed(CallRoutes.confirm())),
+        .Whiteboard { target, title } => {
+            let found = try fetch_board(target, title)
+            match found {
+                .Ok(url) => tell(.WhiteboardUrl(url.clone())),
+                .Err(_) => tell(.Notice(WHITEBOARD_OPEN_FAILED_NOTICE)),
+            }
+        },
+        .Broker(conversation) => poll_broker(signaling, conversation),
+    }
+}
+
+priv fn source_text(source: Option<u32>) -> str {
+    match source {
+        .Some(id) => "$id",
+        .None => "none",
+    }
+}
+
+priv fn run_description(signaling: Signaling, url: str, description: MediaDescription, refusal: Refusal) needs { JobIo } {
+    let sent = "${refusal.mid} ${description.direction} request ${refusal.request_id}"
+    let answered = try signaling.update_media_descriptions(url, [description.clone()], refusal.request_id)
+    match answered {
+        .Ok(answer) => {
+            if answer == .EscalationInProgress {
+                Timeline.record("updateMediaDescriptions failed", "$sent: 491 escalation in progress")
+                CallJobs.finish(.Refused(refusal.clone()))
+            }
+        },
+        .Err(error) => Timeline.record("updateMediaDescriptions failed", "$sent: ${error.text()}"),
+    }
+}
+
+priv fn run_stop_recording(signaling: Signaling, url: str, command: RecordingCommand, participant: Participant, title: str) needs { JobIo } {
+    let stopped = try signaling.recording_command(url, command, participant, title)
+    for _ in 0..RECORDING_STOP_RETRIES {
+        let busy = if stopped is .Err(error) { recorder_busy(error) } else { false }
+        if !busy { break }
+        std.sys.Clock.sleep(RECORDING_STOP_RETRY_WAIT)
+        stopped = try signaling.recording_command(url, command, participant, title)
+    }
+    match stopped {
+        .Ok(status) => tell(.Organizer { action: "recording stop", status: .Some(status), error: "" }),
+        .Err(error) => {
+            tell(.Notice(RECORDING_STOP_FAILED_NOTICE))
+            tell(.Organizer { action: "recording stop", status: .None, error: error.text() })
+        },
+    }
+}
+
+/// Keeps the conversation subscribed with a long poll until the call ends.
+pub fn poll_broker(signaling: Signaling, conversation: Conversation) needs { JobIo } {
+    let url = conversation.links.get_cloned("subscribe") ?? ""
+    if url.is_empty() { return }
+    while !CallJobs.is_stopped() {
+        let answered = try signaling.poll_broker(url)
+        match answered {
+            .Ok(next) => match next {
+                .Some(link) => { url = link.clone() },
+                .None => job_wait(BROKER_IDLE_WAIT),
+            },
+            .Err(_) => job_wait(BROKER_RETRY_WAIT),
+        }
+    }
+}
+
+/// One worker of a call: takes the jobs of its lane until the call ends.
+pub fn work_jobs(lane: JobLane, signaling: Signaling) needs { JobIo } {
+    loop {
+        match CallJobs.next_job(lane) {
+            .Some(job) => run_job(job, signaling),
+            .None => {
+                if CallJobs.is_stopped() { return }
+                std.sys.Clock.sleep(JOB_POLL)
+            },
+        }
+    }
+}

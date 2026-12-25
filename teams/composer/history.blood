@@ -1,0 +1,121 @@
+/// The composer's own undo history: text, tokens, formats and marked text.
+namespace teams.composer
+
+fn step_kind(previous: str, value: str, cursor: u64) -> StepKind {
+    if teams.ui_kit.emoji.typed_char(previous, value, cursor) is .Some(typed) && typed != 10u32 { return .Typing { at: cursor - teams.core.char_len(typed), after_space: teams.core.is_white(typed) } }
+    if previous.len() <= value.len() || cursor > previous.len() || !previous.is_char_boundary(cursor) { return .Other }
+    let end = cursor + previous.len() - value.len()
+    let gone = teams.core.part_of(previous, teams.core.Range { start: cursor, end }) ?? ""
+    let one = std.text.char_count(gone) == 1 && gone != "\n" && previous[0..cursor] == value[0..cursor] && previous[end..previous.len()] == value[cursor..value.len()]
+    if one { .Deleting { start: cursor, end } } else { .Other }
+}
+
+fn continues(last: HistoryStep, kind: StepKind) -> bool {
+    let (from, to) = last.selection
+    match kind {
+        .Typing { at, after_space: space } => if last.kind is .Typing { after_space, .. } { (!after_space || space) && from == to && from == at } else { false }
+        .Deleting { start, end } => last.kind is .Deleting { .. } && from == to && (from == end || from == start)
+        .CellTyping { .. } => last.kind == kind
+        _ => false
+    }
+}
+
+/// Puts the draft's pending edits into the box as one step. `cursor` places the caret, otherwise the marked text moves
+/// along.
+fn State.commit(mut s: State, cursor: Option<u64>) {
+    let edits = s.draft.take_edits()
+    let (a, b) = s.input.selection()
+    let (from, to) = if cursor is .Some(c) { (c, c) } else { (teams.core.map_offset(edits, a), teams.core.map_offset(edits, b)) }
+    s.apply_to_input(edits, from, to)
+    s.record(.Other)
+    s.schedule_draft_save()
+}
+
+fn State.shift_anchors(mut s: State, start: u64, old_end: u64, new_end: u64) {
+    for a in mut s.pending_anchors { a.1 = if a.1 <= start { a.1 } else if a.1 >= old_end { a.1 - old_end + new_end } else { new_end } }
+}
+
+/// Adds the current state as an undo step. Typing and deleting runs merge into one step; a typed space ends a typing
+/// step.
+fn State.record(mut s: State, kind: StepKind) {
+    if !(kind is .Typing { .. }) { s.pending_shortcode = .None }
+    let step = HistoryStep { draft: s.draft.clone(), tokens: s.input.tokens.clone(), selection: s.input.selection(), kind }
+    let at_end = s.history_index + 1 == s.history.len()
+    let joins_paste = kind == .PastedImage && s.paste_step == .Some(s.history_index.clone())
+    if at_end && (joins_paste || continues(s.history[s.history_index], kind)) {
+        s.history[s.history_index] = step
+        return
+    }
+    s.paste_step = .None
+    s.history.truncate(s.history_index + 1)
+    s.history.push(step)
+    if s.history.len() > HISTORY_LIMIT { let _ = s.history.try_remove(0) }
+    s.history_index = s.history.len() - 1
+}
+
+fn State.step_history(mut s: State, back: bool) {
+    if back && s.history_index == 0 || !back && s.history_index + 1 >= s.history.len() { return }
+    let source = s.history[s.history_index].selection
+    s.history_index = if back { s.history_index - 1 } else { s.history_index + 1 }
+    s.pending_shortcode = .None
+    s.paste_step = .None
+    let step = s.history[s.history_index].clone()
+    let (start, old_end, new_end) = teams.core.changed_span(s.input.text, step.draft.text())
+    let changed = start != old_end || start != new_end
+    let selection = if changed { (new_end, new_end) } else if back { source } else { step.selection }
+    if changed {
+        s.shift_anchors(start, old_end, new_end)
+        // The text diff can start or end inside a shortened mention. Whole tokens are replayed on both sides, also
+        // their unchanged text; the shared start can reach past the token when the text after it repeats the surname.
+        for i in 0..std.num.min(s.input.tokens.len(), step.tokens.len()) {
+            let now = s.input.tokens[i].clone()
+            if now.start >= start { break }
+            if now.start == step.tokens[i].start && now.end != step.tokens[i].end {
+                start = now.start
+                break
+            }
+        }
+        let shared: u64 = 0
+        let sides: Vec<(u64, u64, u64)> = [(t.start, t.end, old_end) for t in s.input.tokens]
+        for t in step.tokens { sides.push((t.start, t.end, new_end)) }
+        for (from, to, end) in sides {
+            if from < start && start < to { start = from }
+            if from < end && end < to { shared = std.num.max(shared, to - end) }
+        }
+        old_end += shared
+        new_end += shared
+        s.input.apply([teams.core.Edit { range: teams.core.Range { start, end: old_end }, text: step.draft.text()[start..new_end].clone() }])
+    }
+    s.draft = step.draft.clone()
+    s.previous_value = "${step.draft.text()}"
+    // The same mark can stand for another emoji or picture.
+    s.input.tokens = s.input.tokens.filter({ t => step.tokens.any({ x => x.start == t.start && x.end == t.end && x.id == t.id }) })
+    for t in step.tokens {
+        let present = s.input.tokens.any({ x => x.start == t.start && x.end == t.end })
+        if !present { s.input.add_token(t.clone()) }
+    }
+    s.input.select(selection.0, selection.1)
+    s.undone_value = .Some(s.input.text.clone())
+    s.pending_style = .None
+    s.cell_style = .None
+    s.conversion = .None
+    s.paste_hint = .None
+    s.sync_tables()
+    s.dirty = true
+    s.schedule_draft_save()
+}
+
+/// Backspace right after an automatic edit takes it back.
+fn State.undo_conversion(mut s: State) -> bool {
+    let .Some(found) = std.mem.replace(mut s.conversion, .None) else { return false }
+    let (a, b) = s.input.selection()
+    if found.value != s.input.text || found.cursor != s.input.caret || a != b { return false }
+    let cursor = teams.core.map_offset(found.restore, found.cursor)
+    s.draft = found.before.clone()
+    s.pending_style = .None
+    s.cell_style = .None
+    s.apply_to_input(found.restore, cursor, cursor)
+    s.record(.Other)
+    s.undone_value = .Some(s.input.text.clone())
+    true
+}

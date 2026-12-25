@@ -1,0 +1,229 @@
+/// Graph's chats, teams, channels and messages to the records the store keeps.
+namespace teams.core
+
+/// Graph JSON as a message; `None` when it has not the shape of one.
+pub fn graph_message_of(value: std.json.Value) -> Option<teams.graph.Message> from {} {
+    try { .Some(teams.graph.Message.read(value)?) } catch { _ => .None }
+}
+
+/// Graph JSON as a chat; `None` when it has not the shape of one.
+pub fn graph_chat_of(value: std.json.Value) -> Option<teams.graph.Chat> from {} {
+    try { .Some(teams.graph.Chat.read(value)?) } catch { _ => .None }
+}
+
+pub fn graph_hidden(chat: teams.graph.Chat) -> bool { if chat.viewpoint is .Some(viewpoint) { viewpoint.is_hidden == .Some(true) } else { false } }
+
+pub fn chat_record(chat: teams.graph.Chat, my_user_id: str) -> teams.store.ChatRecord from {} needs { LocalTime } {
+    let members: Vec<teams.store.MemberRecord> = []
+    let others: Vec<str> = []
+    for member in chat.members {
+        if member.user_id != .Some(my_user_id.clone()) { others.push(member.name()) }
+        members.push(teams.store.MemberRecord { user_id: member.user_id.clone(), display_name: member.name() })
+    }
+    let last_message_at = chat.last_message_time()
+    if last_message_at.is_none() { last_message_at = chat.created_date_time }
+    if last_message_at.is_none() { last_message_at = chat.last_updated_date_time }
+    let last_read_at: Option<std.time.Timestamp> = .None
+    if chat.viewpoint is .Some(viewpoint) { last_read_at = viewpoint.last_message_read_date_time }
+    let record = teams.store.ChatRecord {
+        id: chat.id.clone(),
+        kind: chat.chat_type.clone(),
+        title: chat.title(my_user_id),
+        member_summary: std.text.join(others, ", "),
+        last_message_at,
+        preview_at: last_message_at,
+        last_read_at,
+        members,
+        without_last_message: chat.last_message_preview.is_none(),
+        picture_url: chat.picture_url.clone(),
+        picture_known: chat.picture_known,
+        read_from_server: true,
+    }
+    let .Some(message) = chat.last_message_preview else { return record }
+    let preview = OwnedPreview.from_graph(message)
+    // Teams leaves calls, departures and renames out of the chat list line: the line of the message
+    // before stays. A message whose line the listing cannot read leaves the line unknown (no line
+    // time), so the chat's newest messages fill it.
+    record.keeps_stored_preview = preview.keeps_stored_line()
+    if record.keeps_stored_preview || preview.line_unreadable() { record.preview_at = .None }
+    let last_from_me = false
+    if message.r#from is .Some(sender) { last_from_me = sender.user_id() == .Some(my_user_id.clone()) }
+    record.unread = !preview.system && is_unread(chat.last_message_time(), last_read_at, last_from_me)
+    record.last_message_deleted = preview.deleted
+    record.last_message_preview = preview.text.clone()
+    record.last_message_sender_id = preview.sender_id.clone()
+    record.last_message_sender_name = preview.sender_name.clone()
+    record.last_event_system = preview.system
+    record
+}
+
+priv fn is_unread(last_message: Option<std.time.Timestamp>, last_read: Option<std.time.Timestamp>, last_from_me: bool) -> bool {
+    let .Some(message) = last_message else { return false }
+    if last_from_me { return false }
+    if last_read is .Some(read) { message.ns > read.ns } else { true }
+}
+
+pub fn team_record(team: teams.graph.Team) -> teams.store.TeamRecord from {} { teams.store.TeamRecord { id: team.id.clone(), name: team.display_name.clone() } }
+
+pub fn channel_record(team_id: str, channel: teams.graph.Channel) -> teams.store.ChannelRecord from {} {
+    teams.store.ChannelRecord {
+        id: channel.id.clone(),
+        team_id: team_id.clone(),
+        name: channel.display_name.clone(),
+        membership_type: channel.membership_type.clone(),
+        last_message_at: .None,
+        unread: false,
+    }
+}
+
+/// `None` for system events other than calls and messages without a creation time.
+pub fn message_record(conversation_id: str, message: teams.graph.Message) -> Option<teams.store.MessageRecord> from {} needs { LocalTime } {
+    let is_system = (message.message_type.clone() ?? "message") != "message"
+    let event_json: Option<str> = .None
+    if is_system {
+        let detail = message.event_detail.clone() ?? std.json.Value.Null
+        if CallEvent.from_graph(detail) is .Some(call) {
+            event_json = .Some(call.to_json())
+        } else if teams.core.roster_event.RosterEvent.from_graph(detail, message.created_date_time) is .Some(roster) {
+            if !roster.member_ids.is_empty() { event_json = .Some(roster.to_json()) }
+        }
+        if event_json.is_none() { return .None }
+    }
+    let created_at = message.created_date_time?
+    let deleted = message.is_deleted()
+    let sender = message.r#from.clone() ?? teams.graph.Sender {}
+    let found_mentions: Vec<MentionInfo> = []
+    for mention in message.mentions {
+        if mention_info(mention) is .Some(info) { found_mentions.push(info.clone()) }
+    }
+    .Some(teams.store.MessageRecord {
+        conversation_id: conversation_id.clone(),
+        message_id: message.id.clone(),
+        reply_to_id: message.reply_to_id.clone(),
+        sender_id: sender.user_id(),
+        sender_name: sender.display_name(),
+        sender_application_id: sender.application_id(),
+        created_at,
+        edited_at: message.last_edited_date_time,
+        deleted,
+        body_html: if deleted || event_json.is_some() { "" } else { message_body_html(message) },
+        attachments_json: attachments_to_json(attachment_infos(message)),
+        reactions_json: reactions_to_json(message.reactions.map({ reaction => reaction_info(reaction) })),
+        mentions_json: std.json.encode(found_mentions),
+        links_json: EMPTY_LINKS,
+        subject: filled(.Some(trimmed(message.subject ?? ""))),
+        call_event_json: event_json,
+        importance: teams.store.MessageImportance.from_graph(message.importance ?? ""),
+    })
+}
+
+pub fn flatten_thread(conversation_id: str, thread: teams.graph.Message) -> Vec<teams.store.MessageRecord> from {} needs { LocalTime } {
+    let records: Vec<teams.store.MessageRecord> = []
+    if message_record(conversation_id, thread) is .Some(record) { records.push(record.clone()) }
+    for reply in thread.replies {
+        if message_record(conversation_id, reply) is .Some(record) { records.push(record.clone()) }
+    }
+    records
+}
+
+/// The body of a message as HTML.
+fn message_body_html(message: teams.graph.Message) -> str from {} {
+    let .Some(body) = message.body else { return "" }
+    let content = body.content.clone() ?? ""
+    if same_ignoring_case(body.content_type, "html") { content } else { text_body_to_html(trimmed(content)) }
+}
+
+/// Graph puts `<attachment id="…"></attachment>` markers into text bodies too.
+/// Only that exact form stays raw; all other text is escaped.
+priv fn text_body_to_html(text: str) -> str {
+    let html = ""
+    let position: u64 = 0
+    for start in matches_of(text, "<attachment id=\"") {
+        let id_start = start + "<attachment id=\"".len()
+        let id_end = text.skip_bytes(id_start) { b => std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == ':' || b == '!' || b == '-' }
+        if id_end == id_start || id_end - id_start > 200 || !std.text.matches_at(text, id_end, "\"></attachment>") { continue }
+        let end = id_end + "\"></attachment>".len()
+        html.push(plain_text_to_html(text[position..start].clone()))
+        html.push(text[start..end])
+        position = end
+    }
+    html.push(plain_text_to_html(text[position..].clone()))
+    html
+}
+
+/// The attachments as stored, and as the chat list line reads them.
+pub fn attachment_infos(message: teams.graph.Message) -> Vec<AttachmentInfo> from {} needs { LocalTime } {
+    let all: Vec<AttachmentInfo> = []
+    for attachment in message.attachments { all.push(attachment_info(attachment)) }
+    all
+}
+
+pub fn attachment_info(attachment: teams.graph.Attachment) -> AttachmentInfo from {} needs { LocalTime } {
+    let content_type = attachment.content_type.clone()
+    let kind = content_type ?? ""
+    let content = attachment.content.clone()
+    let is_card = kind.contains("card")
+    let is_quote = kind == "messageReference"
+    let name = attachment.name.clone()
+    let text: Option<str> = .None
+    let size: Option<u64> = .None
+    let quote: Option<QuoteInfo> = .None
+    if content is .Some(raw) {
+        if parse_json(raw) is .Some(parsed) { size = json_field(parsed, "size").as_u64() }
+        if is_quote { quote = quote_info(raw) }
+    }
+    if is_card && content.is_some() {
+        text = card_content_text(content ?? "")
+    } else if name is .Some(file) {
+        text = .Some("[attachment: $file]")
+    }
+    if !is_card && !is_quote && kind != FORWARDED_CONTENT_TYPE && kind != ANNOUNCEMENT_BANNER_TYPE { content = .None }
+    AttachmentInfo {
+        content_type,
+        name,
+        url: attachment.content_url.clone(),
+        text,
+        size,
+        quote,
+        id: attachment.id.clone(),
+        content,
+        unavailable: false,
+        teams_app_id: attachment.teams_app_id.clone(),
+    }
+}
+
+priv fn quote_info(content: str) -> Option<QuoteInfo> from {} {
+    let value = parse_json(content)?
+    let sender = json_field(value, "messageSender")
+    let named = field(json_field(sender, "user"), "displayName")
+    if named.is_none() { named = field(json_field(sender, "application"), "displayName") }
+    .Some(QuoteInfo {
+        message_id: text_field(value, "messageId")?,
+        preview: text_field(value, "messagePreview") ?? "",
+        sender_name: (named ?? std.json.Value.Null).as_str(),
+    })
+}
+
+priv fn reaction_info(reaction: teams.graph.Reaction) -> ReactionInfo from {} {
+    let user = reaction.user.clone() ?? teams.graph.Sender {}
+    ReactionInfo {
+        reaction_type: reaction.reaction_type.clone(),
+        user_id: user.user_id(),
+        user_name: user.display_name(),
+        created_at: reaction.created_date_time,
+    }
+}
+
+priv fn mention_info(mention: teams.graph.Mention) -> Option<MentionInfo> from {} {
+    let mentioned = mention.mentioned.clone() ?? teams.graph.Sender {}
+    let name = mention.mention_text.clone()
+    if name.is_none() { name = mentioned.display_name() }
+    .Some(MentionInfo {
+        user_id: mentioned.user_id(),
+        name: name?,
+        id: mention.id,
+        target_id: mentioned.target_id(),
+        group: mentioned.is_group(),
+        group_kind: GroupMentionKind.parse(mentioned.group_kind() ?? ""),
+    })
+}

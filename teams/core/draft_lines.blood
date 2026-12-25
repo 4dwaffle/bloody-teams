@@ -1,0 +1,485 @@
+/// The lines of a draft: lists, quotes, code blocks, tables and rules.
+namespace teams.core
+
+fn bullet_marker(depth: u8) -> str { if depth % 3 == 0 { "• " } else if depth % 3 == 1 { "◦ " } else { "▪ " } }
+
+fn marker_text(kind: LineKind, number: u32) -> str {
+    match kind {
+        .Bullet(depth) => bullet_marker(depth),
+        .Numbered(_) => "$number. ",
+        .QuotedList { ordered, depth } => if ordered { "$number. " } else { bullet_marker(depth) },
+        _ => "",
+    }
+}
+
+fn marker_len(kind: LineKind, line: str) -> u64 {
+    if kind.is_list() {
+        if kind.list_ordered() == .Some(true) {
+            return if numbered_marker(line) is .Some(marker) { marker.length } else { 0 }
+        }
+        let marker = bullet_marker(kind.depth())
+        return if line.starts_with(marker) { marker.len() } else { 0 }
+    }
+    if kind.is_code() && line.starts_with(CODE_HEADER_MARK) { CODE_HEADER_MARK.len() } else { 0 }
+}
+
+/// Byte length and number of a `1. ` marker.
+@derive(Copy) struct NumberedMarker { length: u64, number: u32 }
+
+fn numbered_marker(line: str) -> Option<NumberedMarker> {
+    let digits = line.skip_bytes(0) { b => std.text.is_ascii_digit(b) }
+    if digits == 0 || digits > 9 || !std.text.matches_at(line, digits, ". ") { return .None }
+    .Some(NumberedMarker { length: digits + 2, number: parse_u32_text(line[..digits].clone())? })
+}
+
+fn number_of(line: str) -> Option<u32> { .Some(numbered_marker(line)?.number) }
+
+/// New markers by line, in order, for `splice_each`: a splice per line would make changing
+/// many lines quadratic.
+struct NewMarkers { lines: Vec<u64> = [], edits: Vec<Edit> = [] }
+
+fn NewMarkers.push(mut new: NewMarkers, line: u64, marker: Range, text: str) {
+    new.lines.push(line)
+    new.edits.push(Edit { range: marker, text: text.clone() })
+}
+
+/// The number line `at` starts with, counting its new marker.
+fn Draft.new_number(d: Draft, new: NewMarkers, ranges: Vec<Range>, at: u64) -> Option<u32> {
+    let i = new.lines.view_of().partition_point { line => line < at }
+    if i < new.lines.len() && new.lines[i] == at { return number_of(new.edits[i].text) }
+    number_of(d.text[ranges[at].start..ranges[at].end])
+}
+
+@derive(Copy) struct LineSpan { first: u64, last: u64 }
+
+pub fn Draft.line_ranges(d: Draft) -> Vec<Range> {
+    let ranges: Vec<Range> = Vec.with_capacity(d.lines.len())
+    let start: u64 = 0
+    for i in 0..d.text.len() {
+        if d.text.byte(i) == '\n' {
+            ranges.push(Range { start, end: i })
+            start = i + 1
+        }
+    }
+    ranges.push(Range { start, end: d.text.len() })
+    ranges
+}
+
+pub fn Draft.line_at(d: Draft, offset: u64) -> u64 {
+    let line: u64 = 0
+    for i in 0..std.num.min(offset, d.text.len()) {
+        if d.text.byte(i) == '\n' { line += 1 }
+    }
+    line
+}
+
+fn Draft.marker_in(d: Draft, index: u64, line: Range) -> Range {
+    Range { start: line.start, end: line.start + marker_len(d.lines[index], d.text[line.start..line.end]) }
+}
+
+fn Draft.content_in(d: Draft, index: u64, line: Range) -> Range { Range { start: d.marker_in(index, line).end, end: line.end } }
+
+pub fn Draft.marker_range(d: Draft, index: u64) -> Range { d.marker_in(index, d.line_ranges()[index]) }
+pub fn Draft.content_range(d: Draft, index: u64) -> Range { d.content_in(index, d.line_ranges()[index]) }
+
+/// Inside a code block line, or strictly inside inline code.
+pub fn Draft.in_code(d: Draft, offset: u64) -> bool {
+    d.lines[d.line_at(offset)].is_code()
+        || d.marks.any({ mark => mark.kind is .Code && mark.range.start < offset && offset < mark.range.end })
+}
+
+/// A line the selection only touches at its start does not count.
+fn Draft.selected_lines(d: Draft, range: Range) -> LineSpan {
+    let first = d.line_at(range.start)
+    let last = d.line_at(range.end)
+    if last > first && d.line_ranges()[last].start == range.end { last -= 1 }
+    LineSpan { first, last }
+}
+
+pub fn Draft.line_state(d: Draft, range: Range, kind: LineKind) -> FormatState {
+    let lines = d.selected_lines(range)
+    let matching: u64 = 0
+    for index in lines.first..=lines.last {
+        if d.lines[index].same_format(kind) { matching += 1 }
+    }
+    if matching == 0 { .Off } else if matching == lines.last + 1 - lines.first { .On } else { .Mixed }
+}
+
+/// Enter (or Shift+Enter) inside a list, quote or code block, or after a ``` fence.
+/// `None` leaves the key to the caller: send, or a plain newline.
+pub fn Draft.break_line(mut d: Draft, at: u64, shift: bool) -> Option<u64> {
+    d.journal.clear()
+    let index = d.line_at(at)
+    let kind = d.lines[index].clone()
+    let content = d.content_range(index)
+    let cursor = std.num.max(at, content.start)
+    let here = Range { start: cursor, end: cursor }
+    match kind {
+        .Text => {
+            let language = fence_language(d.text[content.start..content.end].clone())?
+            d.splice(content, "", [])
+            let after = d.set_line_kind(index, .Code(language), .None, content.start)
+            return .Some(d.repair(after))
+        }
+        .Heading(_) | .Table(_) | .Rule => return .None,
+        .Indent(_) => if !shift { return .None },
+        .Quote => {
+            if content.is_empty() && !shift {
+                d.lines[index] = .Text
+                return .Some(cursor)
+            }
+        }
+        .Code(_) => {
+            // The third Enter leaves: two empty lines end the block, one stays code.
+            let last_of_block = index + 1 >= d.lines.len() || d.lines[index + 1] != kind
+            let empty_line_above = index >= 2 && d.lines[index - 1] == kind && d.lines[index - 2] == kind
+                && d.content_range(index - 1).is_empty()
+            if content.is_empty() && last_of_block && empty_line_above && !shift {
+                let above = d.line_ranges()[index - 1].start
+                d.splice(Range { start: above, end: content.start }, "", [])
+                let after = d.set_line_kind(index - 1, .Text, .None, above)
+                return .Some(d.repair(after))
+            }
+            d.splice(here, "\n", [])
+            return .Some(cursor + 1)
+        }
+        _ => {}
+    }
+    if !kind.is_in_list() {
+        // A quote or an indented paragraph goes on.
+        d.splice(here, "\n", [])
+        d.lines[index] = kind.clone()
+        d.lines[index + 1] = kind
+        return .Some(cursor + 1)
+    }
+    if kind.is_list_continuation() && content.is_empty() && !shift {
+        let after = d.set_line_kind(index, kind.exit_list(), .None, cursor)
+        return .Some(d.repair(after))
+    }
+    if kind.is_list() && !shift && is_blank_str(d.text[content.start..content.end]) { return .Some(d.outdent_item(index, cursor)) }
+    let next = if shift { kind.as_continuation()? } else { LineKind.list_item(kind.list_ordered()?, kind.depth(), kind.is_quoted()) }
+    d.splice(here, "\n", [])
+    d.lines[index] = kind
+    d.lines[index + 1] = next
+    let marker = d.expected_marker(index + 1, .None)
+    d.splice(Range { start: cursor + 1, end: cursor + 1 }, marker, [])
+    .Some(d.repair(cursor + 1 + marker.len()))
+}
+
+fn Draft.has_table(d: Draft, index: u64) -> bool { index < d.lines.len() && d.lines[index].is_table() }
+
+/// Forward Delete next to a marker: at a line end it joins the next line without its
+/// marker; inside a marker it deletes the first character of the content instead.
+pub fn Draft.delete_forward(mut d: Draft, cursor: u64) -> Option<u64> {
+    d.journal.clear()
+    let index = d.line_at(cursor)
+    let line = d.line_ranges()[index]
+    let content = d.content_range(index)
+    if cursor >= line.start && cursor < content.start {
+        let next = char_at(d.text, content.start) ?? '\n'
+        if next != '\n' {
+            d.splice(Range { start: content.start, end: content.start + char_len(next) }, "", [])
+        } else if d.has_table(index + 1) || index + 1 >= d.lines.len() {
+            // An empty item keeps a table below it, as Delete at a line end does.
+            return .Some(content.start)
+        } else {
+            d.splice(Range { start: content.end, end: d.content_range(index + 1).start }, "", [])
+        }
+        return .Some(d.repair(content.start))
+    }
+    if cursor != line.end || index + 1 >= d.lines.len() { return .None }
+    if d.has_table(index + 1) { return .Some(cursor) }
+    if d.lines[index + 1] is .Rule {
+        d.splice(Range { start: cursor, end: d.line_ranges()[index + 1].end }, "", [])
+        return .Some(d.repair(cursor))
+    }
+    let next_marker = d.marker_range(index + 1)
+    if next_marker.is_empty() { return .None }
+    d.splice(Range { start: cursor, end: next_marker.end }, "", [])
+    .Some(d.repair(cursor))
+}
+
+/// Backspace at the start of a formatted line drops (or lifts) its format.
+pub fn Draft.backspace_at_start(mut d: Draft, cursor: u64) -> Option<u64> {
+    d.journal.clear()
+    let index = d.line_at(cursor)
+    let kind = d.lines[index].clone()
+    let line = d.line_ranges()[index]
+    let content = d.content_range(index)
+    let at_start = cursor == line.start
+    if at_start && index > 0 && d.lines[index - 1] is .Rule {
+        let rule = d.line_ranges()[index - 1]
+        d.splice(Range { start: rule.start, end: line.start }, "", [])
+        d.lines[index - 1] = kind
+        return .Some(d.repair(rule.start))
+    }
+    match kind {
+        .Text | .Indent(_) | .Rule | .Table(_) => return .None,
+        .Code(_) => {
+            if cursor > content.start || !d.first_of_block(index) { return .None }
+            let after = d.set_line_kind(index, .Text, .None, cursor)
+            return .Some(d.repair(after))
+        }
+        .Heading(_) => {
+            if !at_start { return .None }
+            d.lines[index] = .Text
+            return .Some(cursor)
+        }
+        .Quote => {
+            if at_start && (index == 0 || !d.lines[index - 1].is_quoted()) {
+                let joins_previous = index > 0 && !content.is_empty() && !d.lines[index - 1].is_table()
+                if !joins_previous {
+                    d.lines[index] = .Text
+                    return .Some(cursor)
+                }
+                d.splice(Range { start: line.start - 1, end: line.start }, "", [])
+                return .Some(d.repair(line.start - 1))
+            }
+        }
+        _ => {}
+    }
+    if at_start && index > 0 {
+        d.splice(Range { start: line.start - 1, end: content.start }, "", [])
+        return .Some(d.repair(line.start - 1))
+    }
+    if cursor > line.start && cursor <= content.start { .Some(d.outdent_item(index, cursor)) } else { .None }
+}
+
+/// A line and the kind it gets.
+struct LineChange { index: u64, kind: LineKind }
+
+/// Tab / Shift+Tab on list lines. `false` when a selected line is not in a list. An item
+/// moves with the lines inside it.
+pub fn Draft.indent(mut d: Draft, range: Range, outdent: bool) -> bool {
+    d.journal.clear()
+    let lines = d.selected_items(range)
+    let kinds: Vec<LineChange> = []
+    for index in lines.first..=lines.last {
+        if !d.lines[index].is_in_list() { return false }
+        kinds.push(LineChange { index, kind: if outdent { outdent_list(d.lines[index]) } else { indent_list(d.lines[index]) } })
+    }
+    d.set_line_kinds(kinds)
+    let _ = d.repair(0)
+    true
+}
+
+/// Teams' Increase / Decrease indent: list items nest or lift, paragraphs move by one
+/// block indent step.
+pub fn Draft.indent_blocks(mut d: Draft, range: Range, outdent: bool) {
+    d.journal.clear()
+    let lines = d.selected_items(range)
+    let kinds: Vec<LineChange> = []
+    for index in lines.first..=lines.last {
+        let kind = d.lines[index].clone()
+        let target: LineKind = if kind.is_in_list() {
+            if outdent { outdent_list(kind) } else { indent_list(kind) }
+        } else if kind is .Text && !outdent {
+            .Indent(1)
+        } else if kind is .Indent(level) {
+            if !outdent { .Indent(std.num.min(level + 1, MAX_INDENT)) } else if level == 1 { .Text } else { .Indent(level - 1) }
+        } else {
+            continue
+        }
+        kinds.push(LineChange { index, kind: target })
+    }
+    d.set_line_kinds(kinds)
+    let _ = d.repair(0)
+}
+
+/// Decrease indent has something to lift: a list item or an indented paragraph.
+pub fn Draft.can_outdent(d: Draft, range: Range) -> bool {
+    let lines = d.selected_lines(range)
+    for index in lines.first..=lines.last {
+        if d.lines[index].is_in_list() || d.lines[index] is .Indent(_) { return true }
+    }
+    false
+}
+
+/// Teams' paragraph style: `None` is Paragraph, otherwise Heading 1 to 3.
+pub fn Draft.set_heading(mut d: Draft, range: Range, level: Option<u8>) {
+    d.journal.clear()
+    let target: LineKind = if level is .Some(wanted) { .Heading(std.num.clamp(wanted, 1, MAX_HEADING)) } else { .Text }
+    let lines = d.selected_lines(range)
+    let kinds: Vec<LineChange> = []
+    for index in lines.first..=lines.last {
+        let current = d.lines[index].clone()
+        if current.object_mark().is_none() && !current.is_code() && current != target { kinds.push(LineChange { index, kind: target.clone() }) }
+    }
+    d.set_line_kinds(kinds)
+    let _ = d.repair(0)
+}
+
+/// The paragraph style of the cursor's line: `None` for Paragraph.
+pub fn Draft.heading_at(d: Draft, offset: u64) -> Option<u8> {
+    if d.lines[d.line_at(offset)] is .Heading(level) { .Some(level) } else { .None }
+}
+
+/// Puts the object `kind` in place of an empty text line, otherwise below the cursor's line. A text
+/// line follows it, added when the object ends the draft. Returns the object's line.
+fn Draft.insert_object(mut d: Draft, cursor: u64, kind: LineKind) -> u64 {
+    d.journal.clear()
+    let index = d.line_at(cursor)
+    let line = d.line_ranges()[index]
+    let mark = kind.object_mark() ?? ""
+    let at = index
+    if d.lines[index] is .Text && line.is_empty() {
+        d.splice(line, mark, [])
+    } else {
+        d.splice(Range { start: line.end, end: line.end }, "\n$mark", [])
+        at = index + 1
+    }
+    d.lines[at] = kind.clone()
+    if at + 1 == d.lines.len() {
+        let end = d.text.len()
+        d.splice(Range { start: end, end }, "\n", [])
+        d.lines[at + 1] = .Text
+    }
+    at
+}
+
+/// The rule goes in place of an empty text line, otherwise below the cursor's line; the
+/// cursor goes to the text line after it, added when the rule ends the draft.
+pub fn Draft.insert_rule(mut d: Draft, cursor: u64) -> u64 {
+    let at = d.insert_object(cursor, .Rule)
+    d.line_ranges()[at + 1].start
+}
+
+/// All selected lines `kind` already: back to text. Otherwise all become `kind`. Quote and
+/// list combine: a list in a quote stays a list when the quote goes, and the other way.
+pub fn Draft.toggle_lines(mut d: Draft, range: Range, kind: LineKind) {
+    d.journal.clear()
+    let lines = d.selected_items(range)
+    let all = true
+    for index in lines.first..=lines.last { all = all && d.lines[index].same_format(kind) }
+    let quote = kind is .Quote
+    let kinds: Vec<LineChange> = []
+    for index in lines.first..=lines.last {
+        let current = d.lines[index].clone()
+        if current.is_table() { continue }
+        let own = current.list_ordered()
+        let wanted = kind.list_ordered()
+        let target: LineKind = if all {
+            if own is .Some(ordered) && quote {
+                current.with_list_style(ordered, false)
+            } else if kind.is_list() {
+                current.exit_list()
+            } else {
+                .Text
+            }
+        } else if current.same_format(kind) {
+            current.clone()
+        } else if own is .Some(ordered) && quote {
+            current.with_list_style(ordered, true)
+        } else if own.is_some() && wanted is .Some(ordered) {
+            current.with_list_style(ordered, current.is_quoted())
+        } else if current.is_quoted() && wanted is .Some(ordered) {
+            LineKind.list_item(ordered, 0, true)
+        } else {
+            kind.clone()
+        }
+        if target != current { kinds.push(LineChange { index, kind: target }) }
+    }
+    d.set_line_kinds(kinds)
+    let _ = d.repair(0)
+}
+
+/// The lines of the code block at `cursor`: the run of code lines with one language.
+pub fn Draft.code_block_at(d: Draft, cursor: u64) -> Option<Range> {
+    let index = d.line_at(cursor)
+    if !d.lines[index].is_code() { return .None }
+    let start = index
+    while start > 0 && d.lines[start - 1] == d.lines[index] { start -= 1 }
+    let end = index + 1
+    while end < d.lines.len() && d.lines[end] == d.lines[index] { end += 1 }
+    .Some(Range { start, end })
+}
+
+/// Only the header marks change: a block that now matches the next one merges with it.
+pub fn Draft.set_code_language(mut d: Draft, cursor: u64, language: Option<str>) {
+    if d.code_block_at(cursor) is .Some(block) {
+        d.journal.clear()
+        for index in block.start..block.end { d.lines[index] = .Code(language.clone()) }
+        let _ = d.repair(cursor)
+    }
+}
+
+pub fn Draft.table(d: Draft, index: u64) -> Option<Table> from {} {
+    if index < d.lines.len() && d.lines[index] is .Table(table) { .Some(table.clone()) } else { .None }
+}
+
+/// Cell edits change no text, so the journal stays as it is.
+pub fn Draft.set_table(mut d: Draft, index: u64, move table: Table) {
+    if d.has_table(index) { d.lines[index] = .Table(table) }
+}
+
+/// The table goes in place of an empty text line, otherwise below the cursor's line, and
+/// a text line follows it. Returns the table's line.
+pub fn Draft.insert_table(mut d: Draft, cursor: u64, move table: Table) -> u64 { d.insert_object(cursor, .Table(table)) }
+
+/// Returns where the cursor goes: the start of the line that took the table's place.
+pub fn Draft.remove_table(mut d: Draft, index: u64) -> u64 {
+    d.journal.clear()
+    let ranges = d.line_ranges()
+    let line = ranges[index]
+    if index + 1 < ranges.len() {
+        let next_kind = d.lines[index + 1].clone()
+        d.splice(Range { start: line.start, end: ranges[index + 1].start }, "", [])
+        d.lines[index] = next_kind
+        return d.repair(line.start)
+    }
+    if index > 0 {
+        let start = ranges[index - 1].end
+        d.splice(Range { start, end: line.end }, "", [])
+        return d.repair(start)
+    }
+    d.splice(line, "", [])
+    d.lines[index] = .Text
+    0
+}
+
+/// Where the cursor lands when it leaves table `index` downwards or upwards; a text line
+/// is added when the table is the last or the first line.
+pub fn Draft.line_beside_table(mut d: Draft, index: u64, below: bool) -> u64 {
+    d.journal.clear()
+    let ranges = d.line_ranges()
+    if below {
+        if index + 1 < ranges.len() { return ranges[index + 1].start }
+        let end = d.text.len()
+        d.splice(Range { start: end, end }, "\n", [])
+        d.lines[index + 1] = .Text
+        return end + 1
+    }
+    if index > 0 { return ranges[index - 1].end }
+    d.splice(Range { start: 0, end: 0 }, "\n", [])
+    d.lines[0] = .Text
+    0
+}
+
+pub fn Draft.table_at(d: Draft, offset: u64) -> Option<u64> {
+    let index = d.line_at(offset)
+    if d.lines[index].is_table() { .Some(index) } else { .None }
+}
+
+/// The table right above, when `cursor` is at the start of its line.
+pub fn Draft.table_before(d: Draft, cursor: u64) -> Option<u64> {
+    let index = d.line_at(cursor)
+    if index > 0 && d.line_ranges()[index].start == cursor && d.lines[index - 1].is_table() { .Some(index - 1) } else { .None }
+}
+
+/// The table right below, when `cursor` is at the end of its line.
+pub fn Draft.table_after(d: Draft, cursor: u64) -> Option<u64> {
+    let index = d.line_at(cursor)
+    if d.line_ranges()[index].end == cursor && d.has_table(index + 1) { .Some(index + 1) } else { .None }
+}
+
+/// Down or Right (Left in right-to-left text) at the very end of a quote that ends the
+/// draft: a text line below it, like the empty paragraph Teams keeps after a quote.
+pub fn Draft.leave_quote_at_end(mut d: Draft, cursor: u64) -> Option<u64> {
+    d.journal.clear()
+    let end = d.text.len()
+    let last = d.lines.len() - 1
+    if cursor != end || !d.lines[last].is_quoted() { return .None }
+    d.splice(Range { start: end, end }, "\n", [])
+    d.lines[last + 1] = .Text
+    .Some(end + 1)
+}

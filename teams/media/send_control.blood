@@ -1,0 +1,107 @@
+/// What the video encoder may send, from the layers a mixer or a peer asked for. The requests
+/// themselves are read in `teams.calling`.
+namespace teams.media.send_control
+
+const SCALE_STEP: f64 = 1.01
+const MAX_SCALE: f64 = 16.0
+
+/// One layer of a mixer `controlVideoStreaming` request (VDCLC) for what we send.
+@derive(Eq, Show) pub struct SendLimit {
+    pub max_fs: Option<u32> = .None
+    pub max_mbps: Option<u32> = .None
+    pub max_fps: Option<f64> = .None
+    pub max_bitrate: Option<u64> = .None
+    pub keyframe: bool = false
+    pub rid: Option<str> = .None
+    pub ssrc: Option<u32> = .None
+}
+
+@derive(Copy, Eq, Show) pub struct EncoderLimits { pub scale_down_by: f64, pub max_framerate: Option<f64>, pub max_bitrate: Option<u64> }
+
+priv fn macroblocks(width: f64, height: f64) -> u32 { (std.f64.ceil(width / 16.0) * std.f64.ceil(height / 16.0)).to_u32() }
+pub fn capture_macroblocks(width: u32, height: u32) -> u32 { macroblocks(width.to_f64(), height.to_f64()) }
+
+pub fn scale_for(width: u32, height: u32, max_fs: u32) -> f64 {
+    let w = width.to_f64()
+    let h = height.to_f64()
+    if max_fs == 0u32 || macroblocks(w, h) <= max_fs { return 1.0 }
+    let scale = std.f64.sqrt(macroblocks(w, h).to_f64() / max_fs.to_f64())
+    while macroblocks(w / scale, h / scale) > max_fs && scale < MAX_SCALE { scale = scale * SCALE_STEP }
+    scale
+}
+
+/// The largest size within `max_fs` macroblocks, `None` when the frame already fits.
+/// Width is rounded down to a multiple of 8 when possible so I420 luma and chroma strides
+/// stay 4-byte aligned for encoders.
+pub fn fit_max_fs(width: u32, height: u32, max_fs: u32) -> Option<(u32, u32)> {
+    let scale = scale_for(width, height, max_fs)
+    if scale <= 1.0 { return .None }
+    let scaled = (width.to_f64() / scale).to_u32()
+    let fitted_width = if scaled >= 8u32 { scaled / 8u32 * 8u32 } else { std.num.max(scaled / 2u32 * 2u32, 2u32) }
+    .Some((fitted_width, std.num.max((height.to_f64() / scale).to_u32() / 2u32 * 2u32, 2u32)))
+}
+
+/// The largest frame any requested layer may send, in macroblocks; 0 when a layer has no limit.
+pub fn largest_max_fs(limits: Vec<SendLimit>) -> u32 {
+    let largest: u32 = 0
+    for limit in limits {
+        let .Some(max_fs) = limit.max_fs else { return 0u32 }
+        largest = std.num.max(largest, max_fs)
+    }
+    largest
+}
+
+pub fn encoder_limits(limit: SendLimit, frame: Option<(u32, u32)>) -> EncoderLimits {
+    let scale_down_by: f64 = 1.0
+    let by_mbps: Option<f64> = .None
+    if frame is .Some((width, height)) {
+        if limit.max_fs is .Some(max_fs) { scale_down_by = scale_for(width, height, max_fs) }
+        if limit.max_mbps is .Some(max_mbps) && max_mbps > 0u32 {
+            by_mbps = .Some(max_mbps.to_f64() / std.num.max(macroblocks(width.to_f64() / scale_down_by, height.to_f64() / scale_down_by), 1u32).to_f64())
+        }
+    }
+    let wanted = by_mbps
+    if limit.max_fps is .Some(fps) { wanted = if by_mbps is .Some(other) { .Some(std.f64.min(fps, other)) } else { .Some(fps) } }
+    EncoderLimits {
+        scale_down_by
+        max_framerate: if wanted is .Some(fps) && fps > 0.0 { .Some(std.f64.max(fps, 1.0)) } else { .None }
+        max_bitrate: if limit.max_bitrate is .Some(bitrate) && bitrate > 0 { .Some(bitrate) } else { .None }
+    }
+}
+
+@derive(Eq, Show) pub struct LayerPlan { pub rid: str, pub active: bool, pub limits: Option<EncoderLimits>, pub keyframe: bool }
+
+priv fn rate_text(rate: Option<f64>) -> str {
+    let .Some(r) = rate else { return "None" }
+    let text = "$r"
+    if text.contains(".") { "Some($text)" } else { "Some($text.0)" }
+}
+priv fn LayerPlan.text(p: LayerPlan) -> str {
+    let limits = "None"
+    if p.limits is .Some(l) {
+        let scale = "${l.scale_down_by}"
+        limits = "Some(EncoderLimits { scale_down_by: ${if scale.contains(".") { scale.clone() } else { "$scale.0" }}, max_framerate: ${rate_text(l.max_framerate)}, max_bitrate: ${if l.max_bitrate is .Some(b) { "Some($b)" } else { "None" }} })"
+    }
+    "LayerPlan { rid: \"${p.rid}\", active: ${p.active}, limits: $limits, keyframe: ${p.keyframe} }"
+}
+/// The line of the call report.
+pub fn plans_text(plans: Vec<LayerPlan>) -> str { "[${std.text.join([p.text() for p in plans], ", ")}]" }
+
+/// One plan per encoding in `rids`. A layer without a known rid drives the first encoding, and an
+/// encoding nobody asked for is switched off.
+pub fn plan_layers(limits: Vec<SendLimit>, frame: Option<(u32, u32)>, rids: Vec<str>) -> Vec<LayerPlan> {
+    let plans: Vec<LayerPlan> = []
+    for index in 0..rids.len() {
+        let plan = LayerPlan { rid: rids[index].clone(), active: false, limits: .None, keyframe: false }
+        for limit in limits {
+            let encoding = if limit.rid is .Some(rid) { rids.find_index { candidate => candidate == rid } ?? 0 } else { 0 }
+            if encoding != index { continue }
+            plan = LayerPlan { rid: rids[index].clone(), active: true, limits: .Some(encoder_limits(limit, frame)), keyframe: limit.keyframe }
+            break
+        }
+        plans.push(plan)
+    }
+    plans
+}
+
+pub fn keyframe_rids(plans: Vec<LayerPlan>) -> Vec<str> { [p.rid.clone() for p in plans if p.active && p.keyframe] }

@@ -1,0 +1,511 @@
+/// Sends requests from this program; the app tab is asked only for an access token, which stays in
+/// memory until shortly before it expires.
+namespace teams.session
+
+const TOKEN_BODY: str = "return token;"
+/// Requests of one batch on their way at once, as many as `FETCH_SCRIPT` sends.
+const CONCURRENCY: u64 = 6
+
+/// How long the page path sends alone after a direct request could not connect.
+const DIRECT_DOWN_FOR_S: u64 = 180
+/// A TLS handshake that stalls must not hold a request for the whole timeout.
+const CONNECT_TIMEOUT_MS: u64 = 10_000
+const BAD_BASE64: str = "request body is no valid base64"
+/// Start of the reason when there was no connection at all, so nothing was sent.
+const NOT_CONNECTED: str = "not connected"
+
+const MAX_REDIRECTS: u64 = 10
+/// Extra allowance for large binary uploads (such as AMS images) on a slow uplink.
+const SLOW_UPLINK_BYTES_PER_SECOND: u64 = 131_072
+
+struct HeldToken {
+    app: App
+    token: str
+    usable_until: u64
+    fetched_at: u64
+    /// Came from a refresh-token grant, not from the app's own token cache.
+    forced: bool
+    scope: Scope
+    /// When a request last took it.
+    used_at: u64
+    /// The next one could not be fetched ahead (`Session.renew_ahead`).
+    renewal_tried: bool = false
+}
+
+/// When a scope's last lookup failed, whether it was forced, and its auth failure detail:
+/// callers that queued behind it share the failure instead of each running a full lookup in turn.
+priv struct FailedLookup { at: u64, forced: bool, detail: Option<SharedFailure> }
+
+@derive(Eq)
+enum SharedFailure { LoginRequired { message: str }, NoFreshTokenDetail { detail: str } }
+
+fn SharedFailure.from_error(error: Error) -> Option<SharedFailure> {
+    match error {
+        .LoginRequired { detail } => .Some(.LoginRequired { message: detail.clone() }),
+        .NoFreshToken { detail, .. } => .Some(.NoFreshTokenDetail { detail: detail.clone() }),
+        _ => .None,
+    }
+}
+
+priv fn SharedFailure.is_refusal(failure: SharedFailure) -> bool {
+    match failure { .LoginRequired { .. } => true, .NoFreshTokenDetail { detail } => is_refusal(detail) }
+}
+
+/// The part of a session's cell that native requests use.
+struct Native {
+    tokens: Map<str, HeldToken> = Map.new()
+    failed: Map<str, FailedLookup> = Map.new()
+    /// Hosts a direct request did not reach: the page sends to them until then.
+    down_until: Map<str, u64> = Map.new()
+}
+
+/// Handle to the native side of session cell `cell`.
+@derive(Copy)
+struct NativeHttp { cell: u64, timeout: std.time.Duration, max_bytes: u64 }
+
+/// True when the page may send this request again: the direct one never reached the server,
+/// or it is a GET that is safe to repeat. A write that timed out or lost its connection may
+/// have arrived, sending it again could post a message twice.
+fn page_may_retry(request: Request, answer: ApiResponse) -> bool {
+    if answer.status != 0 { return false }
+    let .Some(reason) = answer.body.as_str() else { return false }
+    reason != BAD_BASE64 && (request.method is .Get || reason.starts_with(NOT_CONNECTED))
+}
+
+fn host_of(url: str) -> str { try { std.url.parse(url)?.host.clone() } catch { std.Malformed { .. } => "" } }
+
+fn token_key(scope: Scope) -> str {
+    let client = if scope.nested_app is .Some(app) { app.client_id.clone() } else { "" }
+    "${scope.resource}\n${scope.name}\n$client"
+}
+
+fn NativeHttp.change(native: NativeHttp, change: |mut Native| -> ()) needs { State } {
+    State.with { mut d => let _ = d.cells.modify(native.cell, { mut cell => change(mut cell.native) }) }
+}
+
+/// The direct route to this host failed to connect short ago, so the page sends for now.
+fn NativeHttp.is_down(native: NativeHttp, url: str) -> bool needs { State, std.sys.Clock, std.Log } {
+    let host = host_of(url)
+    let now = std.sys.Clock.now()
+    let down = false
+    let over = false
+    native.change { mut n =>
+        if n.down_until.get_view(host) is .Some(until) { if now < until { down = true } else { over = true } }
+        if over { let _ = n.down_until.remove(host) }
+    }
+    if over { std.Log.info("session: trying direct requests to $host again") }
+    down
+}
+
+priv fn NativeHttp.mark_down(native: NativeHttp, url: str) needs { State, std.sys.Clock, std.Log } {
+    let host = host_of(url)
+    let until = std.sys.Clock.now() + DIRECT_DOWN_FOR_S * 1_000_000_000
+    let fresh = false
+    native.change { mut n => fresh = !n.down_until.contains(host); n.down_until.insert(host.clone(), until) }
+    if fresh { std.Log.warn("session: direct requests do not reach $host, the page sends for $DIRECT_DOWN_FOR_S s") }
+}
+
+fn NativeHttp.forget(native: NativeHttp, scope: Scope) needs { State } { native.change { mut n => let _ = n.tokens.remove(token_key(scope)) } }
+
+/// The held token, if still usable. With `fresh_since`, only one a forced lookup got after
+/// that moment: a 401 asks for a new token, and the app cache may still hold the old one.
+fn NativeHttp.held(native: NativeHttp, scope: Scope, fresh_since: Option<u64>) -> Option<(App, str)> needs { State, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let found: Option<(App, str)> = .None
+    native.change { mut n =>
+        let _ = n.tokens.modify(token_key(scope), { mut held =>
+            let fresh = if fresh_since is .Some(since) { held.forced && held.fetched_at >= since } else { true }
+            if fresh && now < held.usable_until {
+                held.used_at = now
+                found = .Some((held.app, held.token.clone()))
+            }
+        })
+    }
+    found
+}
+
+priv enum Turn {
+    Held { app: App, token: str },
+    /// The caller ahead failed, with what it learned.
+    Failed { detail: Option<SharedFailure> },
+    /// Look the token up now, then call `end_lookup`.
+    Mine { turn: u64 },
+}
+
+/// The held token, or the turn to look one up for all callers of the same scope that miss together.
+/// Callers that queued behind a failed lookup get its failure instead of running another.
+priv fn NativeHttp.begin_lookup(native: NativeHttp, scope: Scope, force_refresh: bool, trace: Option<RequestTrace>) -> Turn needs { State, std.sys.Clock, std.tasks.Tasks } {
+    let asked = std.sys.Clock.now()
+    if !force_refresh && native.held(scope, .None) is .Some(held) {
+        trace_token(trace, "token cached")
+        return .Held { app: held.0, token: held.1.clone() }
+    }
+    let gate = native.gate(scope)
+    let .Some(turn) = lock(gate) else { return .Failed { detail: .None } }
+    // The caller ahead of us may have fetched it while we waited.
+    if native.held(scope, if force_refresh { .Some(asked) } else { .None }) is .Some(held) {
+        unlock(gate, turn)
+        trace_token(trace, "token cached")
+        return .Held { app: held.0, token: held.1.clone() }
+    }
+    let prior: Option<FailedLookup> = .None
+    native.change { mut n =>
+        if n.failed.get_view(token_key(scope)) is .Some(failed) && failed.at >= asked && (failed.forced || !force_refresh) { prior = .Some(failed.to_owned()) }
+    }
+    if prior is .Some(failed) {
+        unlock(gate, turn)
+        trace_token(trace, "token lookup ahead failed")
+        return .Failed { detail: failed.detail.clone() }
+    }
+    .Mine { turn }
+}
+
+priv fn NativeHttp.gate(native: NativeHttp, scope: Scope) -> str { "lookup ${native.cell} ${token_key(scope)}" }
+
+/// Keeps what a lookup found, or that it failed, and lets the next caller in.
+priv fn NativeHttp.end_lookup(
+    native: NativeHttp, scope: Scope, turn: u64, found: Result<(App, str), Option<SharedFailure>>, force_refresh: bool, margin: std.time.Duration
+) needs { State, std.sys.Clock } {
+    let key = token_key(scope)
+    let now = std.sys.Clock.now()
+    match found {
+        .Ok(hit) => {
+            let until = usable_until(hit.1, margin)
+            native.change { mut n =>
+                let _ = n.failed.remove(key)
+                if until is .Some(usable_until) {
+                    n.tokens.insert(key.clone(), HeldToken { app: hit.0, token: hit.1.clone(), usable_until, fetched_at: now, forced: force_refresh, scope: scope.clone(), used_at: now })
+                }
+            }
+        }
+        .Err(detail) => native.change { mut n => n.failed.insert(key.clone(), FailedLookup { at: now, forced: force_refresh, detail: detail.clone() }) },
+    }
+    unlock(native.gate(scope), turn)
+}
+
+/// The text of a token lookup's answer. In the web views of this program a connection costs nothing, so lookups for several services do not
+/// queue behind each other there. Those of one service do: the first one brings a token that often covers the next scope too.
+fn Session.look_up(session: Session, app: App, scope: Scope, force_refresh: bool) -> str needs { Io } fails { Error } {
+    if Transport.arrivals() is .None { return session.look_up_in(app, scope, force_refresh)? }
+    let service_ = "service ${session.cell} ${scope.resource}"
+    let .Some(turn) = lock(service_) else { fail .Cdp { reason: "cancelled" } }
+    defer unlock(service_, turn)
+    let own = session.with_independent_page_queue()
+    defer own.close_page_queue()
+    own.look_up_in(app, scope, force_refresh)?
+}
+
+priv fn Session.look_up_in(session: Session, app: App, scope: Scope, force_refresh: bool) -> str needs { Io } fails { Error } {
+    let started = std.sys.Clock.now()
+    let answered: Result<std.json.Value, Error> = try session.run_with_token(app, scope, TOKEN_BODY, object([]), force_refresh, false)
+    note_token(scope, started, answered is .Ok(value) && value.is_str())
+    if answered?.as_str() is .Some(token) { return token.clone() }
+    fail .Cdp { reason: "token lookup gave no text" }
+}
+
+/// An access token for `scope` from `app`'s tab, held like the ones for native requests.
+fn NativeHttp.token_in(native: NativeHttp, session: Session, app: App, scope: Scope, force_refresh: bool) -> str needs { Io } fails { Error } {
+    match native.begin_lookup(scope, force_refresh, .None) {
+        .Held { token, .. } => token,
+        .Failed { detail } => match detail {
+            .Some(.LoginRequired { message }) => fail .LoginRequired { detail: message.clone() },
+            .Some(.NoFreshTokenDetail { detail }) => fail .NoFreshToken { scope: "$scope", detail: detail.clone() },
+            .None => fail .NoFreshToken { scope: "$scope", detail: " (the lookup just before failed)" },
+        },
+        .Mine { turn } => {
+            let margin = session.config.refresh_margin
+            let token = try { session.look_up(app, scope, force_refresh)? } catch {
+                error => {
+                    native.end_lookup(scope, turn, .Err(SharedFailure.from_error(error)), force_refresh, margin)
+                    fail error
+                }
+            }
+            native.end_lookup(scope, turn, .Ok((app, token.clone())), force_refresh, margin)
+            token
+        }
+    }
+}
+
+/// `.None` hands the batch to the page path, which waits for sign-in, reloads and explains failures.
+fn NativeHttp.run(
+    native: NativeHttp, session: Session, requests: Vec<Request>, scope: Scope, force_refresh: bool, trace: Option<RequestTrace>
+) -> Option<Vec<ApiResponse>> needs { Io } {
+    let anonymous = true
+    for request in requests {
+        if !eligible(request) { return .None }
+        if !request.anonymous { anonymous = false }
+    }
+    let credential: Option<(App, str)> = .None
+    if !anonymous {
+        credential = native.token(session, scope, force_refresh, trace)
+        if credential is .None { return .None }
+    }
+    set_phase(trace, .Answer)
+    let answers = native.execute_all(requests, credential, trace)
+    for i in 0..requests.len() {
+        if !requests[i].anonymous && answers[i].status == 401 { native.forget(scope) }
+    }
+    .Some(answers)
+}
+
+/// Sends `CONCURRENCY` requests side by side, the next one as soon as any is answered: a slow one holds up no other.
+/// The answers are in the order of `requests`.
+fn NativeHttp.execute_all(
+    native: NativeHttp, requests: Vec<Request>, credential: Option<(App, str)>, trace: Option<RequestTrace>
+) -> Vec<ApiResponse> needs { State, teams.net.Http, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    if requests.len() == 1 { return [native.execute(requests[0], credential, trace)] }
+    std.tasks.for_n_bounded(requests.len(), CONCURRENCY, { i =>
+        // A host that just gave no connection gives none to the next one either, and each try can take ten seconds.
+        if i >= CONCURRENCY && native.is_down(requests[i].url) { ApiResponse.unsent("$NOT_CONNECTED: the host was not reached just before") }
+        else if teams.net.cancelled() { ApiResponse.unsent("cancelled") }
+        else { native.execute(requests[i], credential, trace) }
+    })
+}
+
+/// A token without a readable expiry is a lookup that worked, so it is not shared as a
+/// failure, but it is not held either, and the page path sends the requests instead.
+fn NativeHttp.token(native: NativeHttp, session: Session, scope: Scope, force_refresh: bool, trace: Option<RequestTrace>) -> Option<(App, str)> needs { Io } {
+    let margin = session.config.refresh_margin
+    let found: Option<(App, str)> = match native.begin_lookup(scope, force_refresh, trace) {
+        .Held { app, token } => .Some((app, token.clone())),
+        .Failed { .. } => .None,
+        .Mine { turn } => {
+            let started = std.sys.Clock.now()
+            let failure: Option<SharedFailure> = .None
+            let hit: Option<(App, str)> = .None
+            for app in session.config.apps {
+                let looked: Result<str, Error> = try session.look_up(app, scope, force_refresh)
+                match looked {
+                    .Ok(token) => { hit = .Some((app, token.clone())); break }
+                    .Err(error) => if SharedFailure.from_error(error) is .Some(reason) {
+                        let better = if failure is .Some(kept) { !kept.is_refusal() && reason.is_refusal() } else { true }
+                        if better { failure = .Some(reason.clone()) }
+                    },
+                }
+            }
+            let took = (std.sys.Clock.now() - started) / 1_000_000
+            if hit is .Some(pair) {
+                let how = if force_refresh { "token refreshed (forced) in" } else { "token from page in" }
+                trace_token(trace, "$how $took ms")
+                native.end_lookup(scope, turn, .Ok(pair.clone()), force_refresh, margin)
+            } else {
+                trace_token(trace, "no native token after $took ms")
+                native.end_lookup(scope, turn, .Err(failure), force_refresh, margin)
+            }
+            hit
+        }
+    }
+    if found is .Some(pair) && usable_until(pair.1, margin) is .Some(_) { found } else { .None }
+}
+
+/// Never fails: a request that got no answer has status 0 and the reason as its body.
+fn NativeHttp.execute(
+    native: NativeHttp, request: Request, credential: Option<(App, str)>, trace: Option<RequestTrace>
+) -> ApiResponse needs { State, teams.net.Http, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    // a body that is no base64 went out empty before, and a 200 then looked like success
+    if request.body_base64 is .Some(encoded) && decoded(encoded) is .None { return ApiResponse.unsent(BAD_BASE64) }
+    // each hop has its own timeout, this caps the whole chain of redirects
+    let total_ms = millis_of(native.timeout) * 2 + upload_timeout_s(request) * 1000
+    let deadline = std.sys.Clock.now() + total_ms * 1_000_000
+    let answered = false
+    try { native.exchange(request, credential, mut answered, trace, .Some(deadline))? } catch {
+        error => {
+            if error is .Timeout && std.sys.Clock.now() >= deadline { return ApiResponse.unsent("no answer within ${total_ms / 1000} s") }
+            // only no connection says the direct route is down, a slow host or a
+            // big upload that times out does not
+            let never_sent = error.never_sent() && !answered
+            if never_sent { native.mark_down(request.url) }
+            let reason = if never_sent { "$NOT_CONNECTED: ${http_reason(error)}" } else { http_reason(error) }
+            std.Log.warn("session: direct request to ${host_of(request.url)} failed: $reason")
+            ApiResponse.unsent(reason)
+        }
+    }
+}
+
+priv fn decoded(encoded: str) -> Option<Vec<u8>> {
+    try { .Some(std.enc.base64_decode_vec(encoded, .Standard)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Redirects are followed here, which keeps the method and body of a redirected POST. The default of
+/// `teams.net` turns a redirected POST into a GET.
+fn NativeHttp.exchange(
+    native: NativeHttp, request: Request, credential: Option<(App, str)>, mut answered: bool, trace: Option<RequestTrace>, deadline: Option<u64>
+) -> ApiResponse needs { State, teams.net.Http, std.sys.Clock } fails { teams.net.Error } {
+    let timeout_ms = millis_of(native.timeout) + upload_timeout_s(request) * 1000
+    let hop = SendOnce { url: request.url.clone(), verb: request.method, with_body: true, strip_credentials: false }
+    let redirects: u64 = 0
+    loop {
+        let left_ms = timeout_ms
+        if deadline is .Some(end) {
+            let now = std.sys.Clock.now()
+            if now >= end { fail teams.net.Error.Timeout }
+            left_ms = std.num.min(timeout_ms, (end - now) / 1_000_000 + 1)
+        }
+        let response = native.send_once(request, hop, credential, left_ms, trace)?
+        answered = true
+        if is_redirect(response.status) && redirects < MAX_REDIRECTS && redirect_url(hop.url, teams.net.header(response.headers, "location")) is .Some(next) {
+            let trusted = redirect_keeps_credentials(request, hop.url, next)
+            // Keep payload-bearing methods on the same origin or in the chatsvc host family.
+            if trusted || hop.verb is .Get || response.status == 303 {
+                redirects += 1
+                if response.status == 303 {
+                    hop.verb = .Get
+                    hop.with_body = false
+                }
+                // The bearer credential and request credential headers follow one rule:
+                // keep both on the same origin or in the chatsvc host family, drop both elsewhere.
+                if !trusted { hop.strip_credentials = true }
+                hop.url = next.clone()
+                continue
+            }
+        }
+        return read_answer(request, response, native.max_bytes)
+    }
+}
+
+priv fn read_answer(request: Request, response: teams.net.Response, max_bytes: u64) -> ApiResponse {
+    if response.over_limit is .Some(size) { return ApiResponse { status: 413, body: text("download is $size bytes, over the $max_bytes limit") } }
+    let status = response.status
+    let retry_after = teams.net.header(response.headers, "retry-after")
+    if request.binary && status >= 200 && status < 300 {
+        let kind = teams.net.header(response.headers, "content-type")
+        let body = object([("base64", text(std.enc.base64_str(response.body, .Standard))), ("contentType", text_or_null(kind))])
+        return ApiResponse { status, body, retry_after }
+    }
+    let raw = std.text.from_utf8_lossy(response.body)
+    let body: std.json.Value = if raw.is_empty() { .Null } else { parse(raw) ?? text(raw) }
+    if !is_redirect(status) && teams.net.header(response.headers, "location") is .Some(location) {
+        if body.is_null() { body = object([("location", text(location))]) }
+        else if body.is_object() && body.get_view("location") is .None { body = with_member(body, "location", text(location)) }
+    }
+    ApiResponse { status, body, retry_after }
+}
+
+/// `value` with one more member at its end.
+priv fn with_member(value: std.json.Value, key: str, member: std.json.Value) -> std.json.Value {
+    let members: Vec<(str, std.json.Value)> = []
+    if value is .Object { keys, values } { for i in 0..keys.len() { members.push((keys[i].clone(), values[i].clone())) } }
+    members.push((key.clone(), member.clone()))
+    object(members)
+}
+
+/// Where one hop of a request goes, and what of the request it still carries.
+priv struct SendOnce { url: str, verb: Method, with_body: bool, strip_credentials: bool }
+
+priv fn NativeHttp.send_once(
+    native: NativeHttp, request: Request, hop: SendOnce, credential: Option<(App, str)>, timeout_ms: u64, trace: Option<RequestTrace>
+) -> teams.net.Response needs { State, teams.net.Http, std.sys.Clock } fails { teams.net.Error } {
+    let headers: Vec<teams.net.Header> = []
+    let has_content_type = false
+    for (name, value) in request.headers {
+        let lower = std.text.ascii_lower_str(name)
+        if hop.strip_credentials && is_credential_header(lower) { continue }
+        if !hop.with_body && (lower.starts_with("content-") || lower == "transfer-encoding") { continue }
+        if lower == "content-type" { has_content_type = true }
+        headers.push(teams.net.Header { name: name.clone(), value: value.clone() })
+    }
+    if !request.anonymous && !hop.strip_credentials && credential is .Some(pair) {
+        let origins = pair.0.origins()
+        let origin = origins[0].clone()
+        for known in origins { if is_on_origin(hop.url, known) { origin = known.clone(); break } }
+        headers.push(teams.net.Header { name: "Authorization", value: "Bearer ${pair.1}" })
+        headers.push(teams.net.Header { name: "Origin", value: origin })
+    }
+    let body: Vec<u8> = []
+    if hop.with_body {
+        if request.body_base64 is .Some(encoded) {
+            // checked in execute, so the decode does not fail here
+            body = decoded(encoded) ?? []
+        } else if request.body is .Some(sent) {
+            if !has_content_type { headers.push(teams.net.Header { name: "Content-Type", value: "application/json" }) }
+            body = std.bytes.of_str(sent.encode())
+        }
+    }
+    let method: teams.net.Method = match hop.verb { .Get => .Get, .Post => .Post, .Put => .Put, .Patch => .Patch, .Delete => .Delete }
+    let wire = teams.net.Request {
+        method, url: hop.url.clone(), headers, body, timeout_ms, redirect: .None, max_bytes: native.max_bytes,
+        connect_timeout_ms: std.num.min(CONNECT_TIMEOUT_MS, millis_of(native.timeout)),
+        // Lists and messages shrink to a fraction. Pictures and files are packed already. Never for what changes something: when its answer could
+        // not be unpacked, a message that arrived would count as failed and could go out twice.
+        compressed: !request.binary && only_reads(hop.verb, hop.url),
+    }
+    if trace is .Some(kept) {
+        let watch = ConnectWatch {}
+        teams.net.Http.send_watched(wire, { event => watch.note(kept, event) })?
+    } else {
+        teams.net.Http.send(wire)?
+    }
+}
+
+fn is_credential_header(name: str) -> bool {
+    let known: Vec<str> = ["authorization", "proxy-authorization", "cookie", "x-skypetoken", "authentication"]
+    known.contains(std.text.ascii_lower_str(name))
+}
+
+fn upload_timeout_s(request: Request) -> u64 {
+    let .Some(encoded) = request.body_base64 else { return 0 }
+    encoded.len() / 4 * 3 / SLOW_UPLINK_BYTES_PER_SECOND
+}
+
+priv fn is_redirect(status: u32) -> bool { status == 301 || status == 302 || status == 303 || status == 307 || status == 308 }
+
+/// The next URL for a redirect, refusing schemes other than HTTP(S), HTTPS downgrades and user info.
+fn redirect_url(current: str, location: Option<str>) -> Option<str> {
+    let target = location?
+    if target.trim().is_empty() { return .None }
+    let base = parsed(current)?
+    let next = try { base.resolve(target)? } catch { std.Malformed { .. } => return .None }
+    if next.scheme != "http" && next.scheme != "https" { return .None }
+    if base.scheme == "https" && next.scheme != "https" { return .None }
+    if !next.userinfo.is_empty() { return .None }
+    .Some(next.href())
+}
+
+/// Credentials the caller attached itself (a Skype token, an authz bearer) stay on their origin,
+/// as the browser's fetch does it; only the session's own bearer may go to the chatsvc family.
+fn redirect_keeps_credentials(request: Request, current: str, next: str) -> bool {
+    let attached = false
+    for (name, _) in request.headers { if request.anonymous && is_credential_header(name) { attached = true } }
+    if attached { same_origin(current, next) } else { redirect_carries_credentials(current, next) }
+}
+
+fn redirect_carries_credentials(current: str, next: str) -> bool { same_origin(current, next) || trusted_url.redirect_may_carry_credentials(next) }
+
+fn same_origin(left: str, right: str) -> bool {
+    parsed(left) is .Some(a) && parsed(right) is .Some(b) && a.scheme == b.scheme && a.host == b.host && a.port == b.port
+}
+
+const TEAMS_BEARER_PATHS: [str; 2] = ["/api/", "/registrar/"]
+
+/// Page-only: websocket exchanges, tokens spliced into bodies, and app-origin calls that may rely on its cookies.
+fn eligible(request: Request) -> bool {
+    request.signalr is .None && request.augloop is .None && request.body_tokens.is_empty() && request.url.starts_with("https://") && !needs_page_cookies(request.url)
+}
+
+priv fn needs_page_cookies(url: str) -> bool {
+    for origin in App.Teams.origins() {
+        if !is_on_origin(url, origin) { continue }
+        let bearer = false
+        for path in TEAMS_BEARER_PATHS { if url.starts_with("$origin$path") { bearer = true } }
+        if !bearer { return true }
+    }
+    false
+}
+
+fn expires_at(token: str) -> Option<u64> {
+    let parts = token.split(".")
+    if parts.len() < 2 { return .None }
+    let claims = try { std.enc.base64_decode_vec(parts[1].replace("=", ""), .UrlNoPad)? } catch { std.Malformed { .. } => return .None }
+    at(parse(std.text.from_utf8_lossy(claims))?, "exp").as_u64()
+}
+
+/// Until when `token` may be used, on the monotonic clock: `margin` before it expires.
+fn usable_until(token: str, margin: std.time.Duration) -> Option<u64> needs { std.sys.Clock } {
+    let now = unix_seconds()
+    let expires = expires_at(token)?
+    let kept = (margin.ns / 1_000_000_000).to_u64()
+    if expires < now + kept { return .None }
+    .Some(std.sys.Clock.now() + (expires - now - kept) * 1_000_000_000)
+}
+
+fn unix_seconds() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }

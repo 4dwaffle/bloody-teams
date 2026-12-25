@@ -1,0 +1,143 @@
+/// The decisions of the sync loops that need no waiting: what an error says about the connection, and what a live
+/// event asks for.
+namespace teams.state
+
+/// How many live starts in a row find the browser on the sign-in page before the app asks for
+/// it. One can be Teams that signs in by itself and only passes there.
+pub const SIGN_IN_PENDING_STARTS: u32 = 2
+const MAX_ARRIVAL_PREVIEWS: u64 = 4
+
+pub fn classify_session_error(error: teams.session.Error) -> ConnectionState {
+    if teams.session.is_consumer_token_refused("$error") { return .UnsupportedAccount }
+    match error {
+        .NoBrowser { .. } => .NoBrowser,
+        .NoAppTab => .NoAppTab,
+        .LoginRequired { .. } | .NoFreshToken { .. } => .LoginRequired,
+        .Cdp { .. } | .WriteInterrupted { .. } | .Api { .. } => .Failed { detail: shorten("$error").clone() },
+    }
+}
+
+/// A shown enum value without the name of its type, as the diagnostics log has it: `Online`, not `ConnectionState.Online`.
+pub fn debug_name(shown: str) -> str {
+    let dot = shown.find(".") ?? return shown.clone()
+    let space = shown.find(" ") ?? shown.len()
+    if dot < space { shown[dot + 1..shown.len()].clone() } else { shown.clone() }
+}
+
+/// The session's own error inside an error of the engine.
+fn session_error_of(error: teams.core.Error) -> Option<teams.session.Error> { if error is .Graph { error: .Session { error: inner } } { .Some(inner.clone()) } else { .None } }
+
+pub fn classify_core_error(error: teams.core.Error) -> ConnectionState { if session_error_of(error) is .Some(inner) { classify_session_error(inner) } else { .Failed { detail: shorten("$error").clone() } } }
+
+/// Like `classify_session_error`, but an expired Teams session waits for Teams to renew it.
+/// A real refusal by Microsoft (e.g. MFA, `invalid_grant`) aborts any pending wait right away.
+pub fn session_error_state(error: teams.session.Error, mut renewal: RenewalWait, now: std.time.Instant) -> RenewalAnswer {
+    if error.teams_session_expired() { return renewal.expired_by(now, "$error") }
+    if error.refresh_refused() || error is .LoginRequired { .. } { renewal.abort() }
+    RenewalAnswer { state: classify_session_error(error), line: .None }
+}
+
+/// Like `classify_core_error`, but an expired Teams session waits for Teams to renew it.
+pub fn core_error_state(error: teams.core.Error, mut renewal: RenewalWait, now: std.time.Instant) -> RenewalAnswer {
+    if session_error_of(error) is .Some(inner) { session_error_state(inner, mut renewal, now) } else { RenewalAnswer { state: classify_core_error(error), line: .None } }
+}
+
+/// What to do when the work path is served a consumer token (a personal account signed in).
+@derive(Copy, Eq, Show)
+pub enum ConsumerRefusal {
+    /// OS single sign-on may have picked the Windows account: show the account picker.
+    RetryWithoutOsSso,
+    /// The picker is behind us: the user chose the personal account.
+    FollowPersonal,
+}
+
+/// Only Windows reads the marker: the Linux and macOS browser sign-in already follows the
+/// account, so a retry would change nothing there.
+pub fn consumer_refusal(os_sso_refused: bool) -> ConsumerRefusal { if std.os.windows() && !os_sso_refused { .RetryWithoutOsSso } else { .FollowPersonal } }
+
+pub fn live_start_waits_for_sign_in(error: teams.chatsvc.Error) -> bool { error is .Session { error: inner } && inner.sign_in_pending() }
+
+pub fn live_start_refused(error: teams.chatsvc.Error) -> bool { error is .Session { error: inner } && inner.refresh_refused() }
+
+pub fn live_session_expired(error: teams.chatsvc.Error) -> bool { error is .Session { error: inner } && inner.teams_session_expired() }
+
+pub fn live_start_blocked_by_proxy(error: teams.chatsvc.Error) -> bool { error is .Session { error: inner } && inner.proxy_blocks_tokens() }
+
+/// The session was refused, or its tab shows the sign-in page after that.
+pub fn awaits_sign_in(error: teams.chatsvc.Error) -> bool { live_start_refused(error) || live_session_expired(error) || error is .Session { error: .LoginRequired { .. } } }
+
+pub fn account_removed(error: teams.core.Error) -> bool { if session_error_of(error) is .Some(inner) { inner.account_removed() } else { false } }
+
+pub fn refresh_refused(error: teams.core.Error) -> bool { if session_error_of(error) is .Some(inner) { inner.refresh_refused() } else { false } }
+
+pub fn live_state_for(kind: teams.chatsvc.StatusKind) -> LiveState {
+    match kind {
+        .Connected => .Live,
+        .Disconnected => .Reconnecting,
+        .MessageLoss => .MessageLoss,
+        .Error => .Failed,
+    }
+}
+
+pub fn link_signal_for(kind: teams.chatsvc.StatusKind) -> Option<LinkSignal> {
+    match kind {
+        .Connected => .Some(.Connected),
+        .Disconnected => .Some(.Disconnected),
+        .MessageLoss | .Error => .None,
+    }
+}
+
+/// Whether live updates count as working after this status. A message loss keeps the socket up
+/// and is followed by no new connect, so it keeps the state; its full resync is queued apart.
+pub fn live_after(kind: teams.chatsvc.StatusKind, live: bool) -> bool {
+    match kind {
+        .Connected => true,
+        // An error can mean pushes stopped while the socket stays up (a failed registration), so
+        // fall back to the 120 s cadence until the next connect.
+        .Disconnected | .Error => false,
+        .MessageLoss => live,
+    }
+}
+
+/// The resync this status asks for: see `LiveGap.on_connected`, or a message loss.
+pub fn LiveGap.resync_after(mut g: LiveGap, kind: teams.chatsvc.StatusKind, read_started: bool) -> Option<Resync> {
+    match kind {
+        .Connected => g.on_connected(read_started),
+        .MessageLoss => .Some(.Full),
+        .Disconnected | .Error => {
+            g.lost()
+            .None
+        }
+    }
+}
+
+/// Anything but a status that is not Connected shows the connection carries pushes.
+pub fn proves_live(event: teams.chatsvc.RealtimeEvent) -> bool { if event is .Status { value } { value.kind == .Connected } else { true } }
+
+/// A thread update or a new message in a chat can start or end a meeting (the call bubble is a message).
+pub fn thread_signal(event: teams.chatsvc.MessageEvent) -> Option<str> { if event.kind == .ThreadUpdate || event.kind == .NewMessage { event.conversation_id.clone() } else { .None } }
+
+@derive(Eq, Show)
+pub enum RefreshPlan {
+    Newer { conversation_id: str },
+    Arrival { conversation_id: str, message_id: str },
+    Message { conversation_id: str, message_id: str },
+}
+
+pub fn refresh_plan(event: teams.chatsvc.MessageEvent) -> Option<RefreshPlan> {
+    let .Some(conversation_id) = event.conversation_id.clone() else { return .None }
+    if event.kind != .MessageUpdate && event.kind != .NewMessage { return .None }
+    let .Some(message_id) = event.message_id.clone() else { return .Some(.Newer { conversation_id }) }
+    .Some(if event.kind == .NewMessage { .Arrival { conversation_id, message_id } } else { .Message { conversation_id, message_id } })
+}
+
+/// The chat list read a live event asks for. A new message or a thread change can mark a chat
+/// unread, rename it or add it; the folders only change on the interval or after a reconnect.
+pub fn event_resync(kind: teams.chatsvc.EventKind, unknown: bool) -> Option<Resync> { if unknown || kind == .NewMessage || kind == .ThreadUpdate { .Some(.Chats) } else { .None } }
+
+/// The pictures of a message that just arrived, to have them ready when the user opens it.
+pub fn arrival_previews(record: teams.store.MessageRecord) -> Vec<teams.core.ImageRef> {
+    let previews = teams.core.images(record).filter { image => teams.chatsvc.is_inline_image_preview(image.url) }
+    previews.truncate(MAX_ARRIVAL_PREVIEWS)
+    previews
+}

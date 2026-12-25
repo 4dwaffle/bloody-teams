@@ -1,0 +1,210 @@
+/// Which messages are offered for translation, which are translated, and which text shows.
+namespace teams.state
+
+@derive(Eq, Show)
+pub enum TranslationLine {
+    Offer { language_code: str, language: str },
+    Working,
+    Failed,
+    Translated { language: Option<str>, showing_original: bool },
+}
+
+@derive(Eq, Show) pub struct CachedTranslation { pub html: str, pub source: Option<str> }
+
+/// Names one version of a message in [[TranslationContext.cached]].
+pub fn version_key(message_id: str, version: i64) -> str { "$version:$message_id" }
+
+/// What the rows of one conversation need to know.
+pub struct TranslationContext {
+    pub enabled: bool = false
+    pub target: str = ""
+    pub behavior: teams.chatsvc.TranslationBehavior = .Ask
+    pub never: Vec<str> = []
+    pub languages: Vec<teams.chatsvc.Language> = []
+    pub stamps: std.BTreeMap<str, str>
+    /// By [[version_key]].
+    pub cached: std.BTreeMap<str, CachedTranslation>
+    pub shown: std.BTreeMap<str, bool>
+    pub working: std.BTreeMap<str, bool>
+    pub failed: std.BTreeMap<str, bool>
+}
+
+/// The context while translation is off.
+pub fn TranslationContext.off() -> TranslationContext {
+    TranslationContext {
+        stamps: std.BTreeMap.new(),
+        cached: std.BTreeMap.new(),
+        shown: std.BTreeMap.new(),
+        working: std.BTreeMap.new(),
+        failed: std.BTreeMap.new(),
+    }
+}
+
+@derive(Eq, Show) pub struct RowTranslation { pub line: Option<TranslationLine> = .None, pub translated_html: Option<str> = .None }
+
+pub fn message_version(record: teams.store.MessageRecord) -> i64 { if record.edited_at is .Some(edited) { teams.core.millis_of(edited) } else { 0 } }
+
+pub fn TranslationContext.resolve(c: TranslationContext, record: teams.store.MessageRecord, own: bool) -> RowTranslation {
+    if !c.enabled || record.deleted { return RowTranslation {} }
+    let id = record.message_id
+    if c.working.contains(id) { return RowTranslation { line: .Some(.Working) } }
+    if c.cached.get_view(version_key(id, message_version(record))) is .Some(known) {
+        let showing = c.shown.contains(id)
+        let language: Option<str> = .None
+        if known.source is .Some(code) { language = .Some(c.language_name(code)) }
+        return RowTranslation {
+            line: .Some(.Translated { language, showing_original: !showing }),
+            translated_html: if showing { .Some(known.html.clone()) } else { .None },
+        }
+    }
+    if c.failed.contains(id) { return RowTranslation { line: .Some(.Failed) } }
+    if own || !(c.behavior is .Ask) { return RowTranslation {} }
+    let .Some(stamp) = c.stamps.get_cloned(id) else { return RowTranslation {} }
+    let .Some(code) = teams.core.offered_language(stamp, c.target, c.never) else { return RowTranslation {} }
+    RowTranslation { line: .Some(.Offer { language: c.language_name(code), language_code: code }) }
+}
+
+fn TranslationContext.language_name(c: TranslationContext, code: str) -> str { teams.state.language_name(code, c.languages) }
+
+fn language_name(code: str, languages: Vec<teams.chatsvc.Language>) -> str { teams.core.language_name(code, core_languages(languages)) }
+
+pub struct TranslationState {
+    pub settings: Option<teams.chatsvc.LanguageSettings>
+    pub languages: Vec<teams.chatsvc.Language>
+    pub languages_fetched_at: Option<std.time.Timestamp>
+    /// The language stamp of each message, by conversation and message.
+    stamps: std.SecureMap<str, std.BTreeMap<str, str>>
+    pub stamps_in_flight: IdSet
+    asked: IdSet
+    pub auto_scheduled: IdSet
+    /// By conversation, message and target language.
+    cache: std.SecureMap<str, CacheEntry>
+    shown: std.SecureMap<str, MessageKey>
+    working: std.SecureMap<str, MessageKey>
+    failed: std.SecureMap<str, MessageKey>
+}
+
+@derive(Eq, Show) pub struct MessageKey { pub conversation_id: str, pub message_id: str }
+
+struct CacheEntry { key: MessageKey, version: i64, target: str, translation: CachedTranslation }
+
+fn message_key(conversation_id: str, message_id: str) -> MessageKey { MessageKey { conversation_id: conversation_id.clone(), message_id: message_id.clone() } }
+
+pub fn TranslationState.new() -> TranslationState needs { std.sys.Random } fails { std.sys.IoError } {
+    TranslationState {
+        settings: .None,
+        languages: [],
+        languages_fetched_at: .None,
+        stamps: std.SecureMap.new()?,
+        stamps_in_flight: IdSet.new()?,
+        asked: IdSet.new()?,
+        auto_scheduled: IdSet.new()?,
+        cache: std.SecureMap.new()?,
+        shown: std.SecureMap.new()?,
+        working: std.SecureMap.new()?,
+        failed: std.SecureMap.new()?,
+    }
+}
+
+pub fn TranslationState.target(t: TranslationState) -> str {
+    if t.settings is .Some(settings) { teams.core.default_target(settings.target_locale, settings.display_locale, core_languages(t.languages)) } else { teams.core.FALLBACK_TARGET }
+}
+
+pub fn TranslationState.behavior(t: TranslationState) -> teams.chatsvc.TranslationBehavior { if t.settings is .Some(settings) { settings.behavior } else { .Ask } }
+
+/// The target counts as known, so nothing in it is ever offered.
+pub fn TranslationState.never_codes(t: TranslationState) -> Vec<str> {
+    let codes = t.display_codes()
+    push_new(mut codes, t.target())
+    codes
+}
+
+pub fn TranslationState.display_codes(t: TranslationState) -> Vec<str> { if t.settings is .Some(settings) { settings.never_translate_codes() } else { [] } }
+
+pub fn TranslationState.language_name(t: TranslationState, code: str) -> str { teams.state.language_name(code, t.languages) }
+
+pub fn TranslationState.context_for(t: TranslationState, conversation_id: str) -> TranslationContext {
+    let target = t.target()
+    let c = TranslationContext.off()
+    c.enabled = t.settings.is_some()
+    c.behavior = t.behavior()
+    c.never = t.never_codes()
+    c.languages = t.languages.clone()
+    if t.stamps.get_view_str(conversation_id) is .Some(stamps) { for entry in stamps.entries_cloned() { c.stamps.insert(entry.0.clone(), entry.1.clone()) } }
+    for entry in t.cache.values_view() {
+        if entry.key.conversation_id == conversation_id && entry.target == target { c.cached.insert(version_key(entry.key.message_id, entry.version), entry.translation.clone()) }
+    }
+    for key in t.shown.values_view() { if key.conversation_id == conversation_id { c.shown.insert(key.message_id.clone(), true) } }
+    for key in t.working.values_view() { if key.conversation_id == conversation_id { c.working.insert(key.message_id.clone(), true) } }
+    for key in t.failed.values_view() { if key.conversation_id == conversation_id { c.failed.insert(key.message_id.clone(), true) } }
+    c.target = target
+    c
+}
+
+fn cache_id(conversation_id: str, message_id: str, version: i64, target: str) -> str { pair_id(pair_id(conversation_id, message_id), "$version:$target") }
+
+pub fn TranslationState.is_cached(t: TranslationState, conversation_id: str, message_id: str, version: i64) -> bool {
+    t.cache.contains(cache_id(conversation_id, message_id, version, t.target()))
+}
+
+pub fn TranslationState.is_pending(t: TranslationState, conversation_id: str, message_id: str) -> bool { t.working.contains(pair_id(conversation_id, message_id)) }
+
+pub fn TranslationState.is_failed(t: TranslationState, conversation_id: str, message_id: str) -> bool { t.failed.contains(pair_id(conversation_id, message_id)) }
+
+pub fn TranslationState.start(mut t: TranslationState, conversation_id: str, message_id: str) {
+    let id = pair_id(conversation_id, message_id)
+    let _ = t.failed.remove(id)
+    t.working.insert(id, message_key(conversation_id, message_id))
+}
+
+pub fn TranslationState.fail(mut t: TranslationState, conversation_id: str, message_id: str) {
+    let id = pair_id(conversation_id, message_id)
+    let _ = t.working.remove(id)
+    t.failed.insert(id, message_key(conversation_id, message_id))
+}
+
+pub fn TranslationState.finish(mut t: TranslationState, conversation_id: str, message_id: str, version: i64, target: str, html: str) {
+    let id = pair_id(conversation_id, message_id)
+    let _ = t.working.remove(id)
+    let _ = t.failed.remove(id)
+    let source: Option<str> = .None
+    if t.stamp_of(conversation_id, message_id) is .Some(text) && teams.core.LanguageStamp.parse(text) is .Some(stamp) && !stamp.candidates.is_empty() {
+        source = .Some(stamp.candidates[0].0.clone())
+    }
+    t.cache.insert(cache_id(conversation_id, message_id, version, target), CacheEntry {
+        key: message_key(conversation_id, message_id),
+        version,
+        target: target.clone(),
+        translation: CachedTranslation { html: html.clone(), source },
+    })
+    t.shown.insert(id, message_key(conversation_id, message_id))
+}
+
+pub fn TranslationState.stamp_of(t: TranslationState, conversation_id: str, message_id: str) -> Option<str> {
+    if t.stamps.get_view_str(conversation_id) is .Some(stamps) { stamps.get_cloned(message_id) } else { .None }
+}
+
+/// Flips between the translation and the original of a message that has a stored translation.
+pub fn TranslationState.toggle(mut t: TranslationState, conversation_id: str, message_id: str) {
+    let id = pair_id(conversation_id, message_id)
+    if t.shown.remove(id).is_none() { t.shown.insert(id, message_key(conversation_id, message_id)) }
+}
+
+pub fn TranslationState.mark_asked(mut t: TranslationState, conversation_id: str, message_ids: Vec<str>) {
+    for message_id in message_ids { let _ = t.asked.insert(pair_id(conversation_id, message_id)) }
+}
+
+pub fn TranslationState.was_asked(t: TranslationState, conversation_id: str, message_id: str) -> bool { t.asked.contains(pair_id(conversation_id, message_id)) }
+
+/// Whether a stamp is new or another one now.
+pub fn TranslationState.merge_stamps(mut t: TranslationState, conversation_id: str, stamps: Vec<(str, str)>) -> bool {
+    let known = t.stamps.remove(conversation_id) ?? std.BTreeMap.new()
+    let changed = false
+    for entry in stamps {
+        if known.get_cloned(entry.0) == .Some(entry.1.clone()) { continue }
+        known.insert(entry.0.clone(), entry.1.clone())
+        changed = true
+    }
+    t.stamps.insert(conversation_id.clone(), known)
+    changed
+}

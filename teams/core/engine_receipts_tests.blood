@@ -1,0 +1,178 @@
+namespace teams.core
+
+fn horizon_of(user: str, read_minute: i64, reported_minute: i64) -> teams.chatsvc.MemberHorizon {
+    let stamps = "${millis_of(at_minute(read_minute))};${millis_of(at_minute(reported_minute))};6638000000000000001"
+    teams.chatsvc.parse_horizon("8:orgid:$user", stamps) ?? teams.chatsvc.MemberHorizon { member_id: "", read_until: at_minute(0), read_at: .None, message_id: .None, raw_parts: [] }
+}
+
+fn group_chat(id: str) -> teams.graph.Chat {
+    let chat = teams.graph.Chat { last_message_preview: .None, ..fake_chat(id, .Some("Planning"), 0, 0, ME, false) }
+    chat.members.push(member_of("user-bob", "Bob Example", .None))
+    chat.members.push(member_of("user-cy", "Cy Example", .None))
+    chat
+}
+
+fn receipt_engine(chats: Vec<teams.graph.Chat>) -> SyncEngine needs { EngineIo, FakeTeams } fails { Error, teams.store.Error, std.NotFound } {
+    FakeTeams.with { mut f => f.chats = chats.clone() }
+    FakeTeams.with { mut f => f.chat_messages = [own_note(1, 1, "<p>mine</p>"), fake_message(2, 2, "<p>theirs</p>"), own_note(3, 3, "<p>mine</p>")] }
+    let engine = engine_with(SyncConfig { receipt_debounce: std.time.millis(60), ..small_pages() })?
+    let _ = engine.refresh_sidebar()?
+    let _ = engine.fetch_newer(CHAT)?
+    engine
+}
+
+fn one_on_one() -> teams.graph.Chat { fake_chat(CHAT, .None, 5, 5, ME, false) }
+
+test "one on one read up to horizon" { provide { World } {
+    let engine = receipt_engine([one_on_one()])?
+    FakeTeams.with { mut f => f.horizons = [horizon_of("user-me", 3, 3), horizon_of("user-ada", 2, 9)] }
+    let events = engine.subscribe()
+    engine.refresh_receipts(CHAT)?
+    assert events.try_recv().get()? == CoreEvent.ReceiptsChanged { conversation_id: CHAT }
+    assert engine.receipt_state(CHAT, "m0001") == ReceiptState.Read { readers: [ReceiptReader { name: "Ada Example", at: at_minute(9), }], total_others: 1 }
+    assert engine.receipt_state(CHAT, "m0003") == ReceiptState.Sent
+    assert engine.receipt_state(CHAT, "m0002") == ReceiptState.Unknown
+    assert engine.receipt_state(CHAT, "missing") == ReceiptState.Unknown
+} }
+
+test "stored horizons show receipts after a restart before any refresh" { provide { World } {
+    let engine = receipt_engine([one_on_one()])?
+    FakeTeams.with { mut f => f.horizons = [horizon_of("user-me", 3, 3), horizon_of("user-ada", 2, 9)] }
+    engine.refresh_receipts(CHAT)?
+    let restarted =
+        SyncEngine.new(Connection {}, engine.store, small_pages())
+    FakeTeams.with { mut f => f.horizons.clear() }
+
+    assert (restarted.receipt_state(CHAT, "m0001") is ReceiptState.Read { .. })
+    assert restarted.receipt_state(CHAT, "m0003") == ReceiptState.Sent
+} }
+
+test "horizon equal to creation time counts as read" { provide { World } {
+    let engine = receipt_engine([one_on_one()])?
+    FakeTeams.with { mut f => f.horizons = [horizon_of("user-ada", 3, 3)] }
+    engine.refresh_receipts(CHAT)?
+    assert (engine.receipt_state(CHAT, "m0003") is ReceiptState.Read { .. })
+} }
+
+test "nobody read means sent" { provide { World } {
+    let engine = receipt_engine([one_on_one()])?
+    FakeTeams.with { mut f => f.horizons = [horizon_of("user-me", 3, 3), horizon_of("user-ada", 0, 0)] }
+    engine.refresh_receipts(CHAT)?
+    assert engine.receipt_state(CHAT, "m0001") == ReceiptState.Sent
+    assert engine.receipt_state(CHAT, "m0003") == ReceiptState.Sent
+} }
+
+fn reader_names(state: ReceiptState) -> (Vec<str>, u64) { if state is .Read { readers, total_others } { (readers.map({ reader => reader.name.clone() }), total_others) } else { ([], 0) } }
+
+test "group partial read lists who and total" { provide { World } {
+    let engine = receipt_engine([group_chat(CHAT)])?
+    FakeTeams.with { mut f => f.horizons = [horizon_of("user-me", 3, 3), horizon_of("user-cy", 3, 8), horizon_of("user-ada", 1, 6), horizon_of("user-bob", 0, 0)] }
+    engine.refresh_receipts(CHAT)?
+    assert reader_names(engine.receipt_state(CHAT, "m0001")) == (["Ada Example", "Cy Example"], 3)
+    assert reader_names(engine.receipt_state(CHAT, "m0003")) == (["Cy Example"], 3)
+} }
+
+fn meeting_chat() -> teams.graph.Chat {
+    let chat = one_on_one()
+    chat.chat_type = "meeting"
+    chat
+}
+
+test "meeting chats without horizons mark own messages sent" { provide { World } {
+    let engine = receipt_engine([meeting_chat()])?
+    engine.refresh_receipts(CHAT)?
+    assert engine.receipt_state(CHAT, "m0001") == ReceiptState.Sent
+    assert engine.receipt_state(CHAT, "m0002") == ReceiptState.Unknown
+} }
+
+test "meeting chats take their system events from chatsvc" { provide { World } {
+    FakeTeams.with { mut f => f.thread_activities = [teams.chatsvc.ThreadActivity { message_id: "activity-1", created_at: at_minute(0), initiator_id: .Some(ME), kind: teams.chatsvc.ThreadActivityKind.TopicUpdated { topic: "Tree service" } }] }
+    let engine = receipt_engine([meeting_chat()])?
+    let records = engine.open_conversation(CHAT)?
+    let event = teams.core.roster_event.roster_event(records.find({ record => record.message_id == "activity-1" }).get()?).get()?
+    assert event.change == teams.core.roster_event.RosterChange.MeetingNamed
+    assert records.len() == 4
+} }
+
+test "disabled receipts are unknown" { provide { World } {
+    let engine = receipt_engine([one_on_one()])?
+    engine.refresh_receipts(CHAT)?
+    assert engine.receipt_state(CHAT, "m0001") == ReceiptState.Unknown
+    FakeTeams.with { mut f => f.horizons = [horizon_of("user-me", 3, 3)] }
+    engine.refresh_receipts(CHAT)?
+    assert engine.receipt_state(CHAT, "m0001") == ReceiptState.Unknown
+} }
+
+test "disabling after reading clears the state and announces" { provide { World } {
+    let engine = receipt_engine([one_on_one()])?
+    FakeTeams.with { mut f => f.horizons = [horizon_of("user-ada", 3, 3)] }
+    engine.refresh_receipts(CHAT)?
+    let events = engine.subscribe()
+    FakeTeams.with { mut f => f.horizons.clear() }
+    engine.refresh_receipts(CHAT)?
+    assert events.try_recv().get()? == CoreEvent.ReceiptsChanged { conversation_id: CHAT }
+    assert engine.receipt_state(CHAT, "m0001") == ReceiptState.Unknown
+} }
+
+test "unchanged horizons announce nothing" { provide { World } {
+    let engine = receipt_engine([one_on_one()])?
+    FakeTeams.with { mut f => f.horizons = [horizon_of("user-ada", 3, 3)] }
+    engine.refresh_receipts(CHAT)?
+    let events = engine.subscribe()
+    engine.refresh_receipts(CHAT)?
+    assert events.try_recv().is_none()
+} }
+
+test "channels and deleted messages have no state" { provide { World } {
+    let engine = receipt_engine([one_on_one()])?
+    FakeTeams.with { mut f => f.horizons = [horizon_of("user-ada", 3, 3)] }
+    engine.refresh_receipts(CHAT)?
+    let deleted = engine.open_conversation(CHAT)?[0].clone()
+    deleted.deleted = true
+    assert engine.receipt_state_for(deleted) == ReceiptState.Unknown
+    let _ = err_of(try engine.refresh_receipts(CHANNEL))?
+    assert fake().horizon_calls == 1
+} }
+
+test "read event burst triggers one fetch" { provide { BusyWorld } {
+    let engine = receipt_engine([one_on_one()])?
+    FakeTeams.with { mut f => f.horizons = [horizon_of("user-ada", 1, 4)] }
+    engine.refresh_receipts(CHAT)?
+    let before = fake().horizon_calls
+    FakeTeams.with { mut f => f.horizons = [horizon_of("user-ada", 3, 7)] }
+    let event = read_event(.Some(CHAT))
+    let started = std.sys.Clock.now()
+    let _ = all { engine.handle_receipt_event(event), engine.handle_receipt_event(event), engine.handle_receipt_event(event) }
+    assert std.sys.Clock.now() - started >= 60_000_000
+    assert fake().horizon_calls == before + 1
+    assert (engine.receipt_state(CHAT, "m0003") is ReceiptState.Read { .. })
+} }
+
+fn read_event(conversation_id: Option<str>) -> teams.chatsvc.MessageEvent {
+    teams.chatsvc.MessageEvent { resource_type: "NewMessage", kind: teams.chatsvc.EventKind.ReadReceipt, conversation_id: conversation_id.clone(), message_id: .None, received_at: at_minute(0) }
+}
+
+test "events for other kinds or unopened chats do nothing" { provide { World } {
+    let engine = receipt_engine([one_on_one()])?
+    let typing = read_event(.Some(CHAT))
+    typing.kind = teams.chatsvc.EventKind.Typing
+    engine.handle_receipt_event(typing)
+    engine.handle_receipt_event(read_event(.Some(CHAT)))
+    engine.handle_receipt_event(read_event(.None))
+    assert fake().horizon_calls == 0
+} }
+
+test "reconnect refetches known chats only" { provide { World } {
+    let engine = receipt_engine([one_on_one()])?
+    engine.handle_receipt_status(teams.chatsvc.StatusEvent { kind: .Connected, detail: "" })
+    assert fake().horizon_calls == 0
+    FakeTeams.with { mut f => f.horizons = [horizon_of("user-ada", 1, 4)] }
+    engine.refresh_receipts(CHAT)?
+    engine.handle_receipt_status(teams.chatsvc.StatusEvent { kind: .Disconnected, detail: "" })
+    assert fake().horizon_calls == 1
+    FakeTeams.with { mut f => f.horizons = [horizon_of("user-ada", 3, 7)] }
+    let events = engine.subscribe()
+    engine.handle_receipt_status(teams.chatsvc.StatusEvent { kind: .MessageLoss, detail: "" })
+    assert fake().horizon_calls == 2
+    assert (events.try_recv().get()? is CoreEvent.ReceiptsChanged { .. })
+} }

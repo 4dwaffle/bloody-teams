@@ -1,0 +1,427 @@
+/// Pictures, videos and text files over a window.
+/// `teams.viewers` draws them and says what it wants; here the files are fetched, kept, copied and saved.
+///
+/// Every window has room for one viewer. Window 0 is the main one, the others are chats (`pop_out_part.blood`) and the stages of calls
+/// (`call_viewer`).
+namespace teams.app
+
+enum OpenViewer {
+    Image { viewer: teams.viewers.ImageViewer }
+    Video { viewer: teams.viewers.VideoViewer }
+    /// `key` names the message or the library entry the file belongs to.
+    Text { viewer: teams.viewers.TextViewer, key: str }
+}
+
+/// The viewer of one window.
+struct ViewerPlace {
+    open: Option<OpenViewer> = .None
+    /// Counts what was opened, so that the end of a job finds only the viewer it was started for.
+    serial: u64 = 0
+    /// Where a file comes from, for "Download".
+    source: teams.state.DownloadSource = .Share
+    org: ViewerOrg = ViewerOrg {}
+}
+
+/// What a viewer needs of the organization its message is in.
+struct ViewerOrg {
+    state: teams.state.StateId = teams.state.StateId { raw: 0 }
+    engine: Option<teams.state.EngineId> = .None
+    demo: bool = false
+    read_only: bool = false
+    /// Where the folders of opened pictures go.
+    folder: str = ""
+}
+
+pub enum ViewerMsg {
+    Image { msg: teams.viewers.ImageMsg }
+    Video { msg: teams.viewers.VideoMsg }
+    Text { msg: teams.viewers.TextViewerMsg }
+}
+
+/// What a job brings back for the viewer with that number.
+pub enum ViewerAnswer {
+    Picture { answer: teams.viewers.FileAnswer }
+    Text { text: teams.viewers.FileText }
+    /// From `teams.viewers.run_text_job`, or the pictures of a page.
+    Page { msg: teams.viewers.TextViewerMsg }
+    Copied { clip: teams.ui_kit.clipboard.Clip, picture: bool }
+    Saved { name: Option<str> }
+    Player { update: teams.viewers.PlayerUpdate }
+    /// The user closed the dialog.
+    Nothing
+}
+
+pub enum ViewerWork {
+    /// Without an engine the demo has a picture of its own.
+    Picture { engine: Option<teams.state.EngineId>, card: teams.core.FileCard, source: teams.state.DownloadSource, folder: str }
+    Text { engine: Option<teams.state.EngineId>, card: teams.core.FileCard, source: teams.state.DownloadSource }
+    Page { job: teams.viewers.TextJob }
+    PagePictures { engine: Option<teams.state.EngineId>, serial: u64, urls: Vec<str>, wanted: Vec<str> }
+    Copy { path: str, quarter_turns: u8 }
+    Save { path: str, quarter_turns: u8 }
+}
+
+/// The video that is to play. A thread of its own does it, one after the other.
+pub struct Play { n: u64, serial: u64, playback: teams.viewers.Playback }
+
+fn viewer_org(app: teams.state.AppState, state: teams.state.StateId) -> ViewerOrg needs { teams.store.Native, teams.base.Native, std.sys.Fs } {
+    let folder: str = if app.mode.demo { teams.base.join_path(teams.base.downloads.demo_directory(), teams.viewers.PICTURE_FOLDER) } else { teams.viewers.picture_folder(app.account, app.database) ?? "" }
+    ViewerOrg { state, engine: app.engine, demo: app.mode.demo, read_only: app.mode.read_only, folder }
+}
+
+/// Swaps the viewer of window `n` with `State.viewer`. Called again it puts both back. False when the window is gone.
+fn State.trade_viewer(mut s: State, n: u64) -> bool {
+    if n == 0 { return true }
+    if n >= CALL_VIEWERS {
+        let .Some(ix) = s.calls_place(teams.state.StateId { raw: n - CALL_VIEWERS }) else { return false }
+        std.mem.swap(mut s.viewer, mut s.calls[ix].viewer)
+        return true
+    }
+    let .Some(ix) = s.pop_out_place(n) else { return false }
+    std.mem.swap(mut s.viewer, mut s.pop_outs[ix].viewer)
+    true
+}
+
+/// The windows from here on are those of calls: nobody pops out so many chats.
+priv const CALL_VIEWERS: u64 = 1 << 40
+
+/// The window of the call of an organization, where the pictures of the chat beside it open.
+fn call_viewer(org: teams.state.StateId) -> u64 { CALL_VIEWERS + org.raw }
+
+/// Shows a picture or a clip over window `n`, in place of what was open there.
+fn State.open_viewer(mut s: State, n: u64, org: ViewerOrg, request: teams.state.MediaViewerRequest, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { OnUi } {
+    // Only one video plays at a time.
+    if request is .Video { .. } { s.stop_videos(mut fx) }
+    s.close_viewer(n, mut fx)
+    if !s.trade_viewer(n) { return }
+    s.viewer.serial += 1
+    s.viewer.org = org.clone()
+    let serial = s.viewer.serial
+    match request {
+        .Image { request: wanted } => {
+            s.viewer.source = wanted.source.clone()
+            let viewer = teams.viewers.ImageViewer.new(wanted, org.read_only)
+            if viewer.wants_file() && wanted.file is .Some(card) {
+                if org.engine.is_none() && !org.demo { fx.send(Msg.ViewerAnswer { n, serial, answer: .Picture { answer: .NoPreview } }) }
+                else { fx.run(Job.Viewer { n, serial, work: .Picture { engine: org.engine, card: card.clone(), source: wanted.source.clone(), folder: org.folder.clone() } }) }
+            }
+            s.fetching.push((org.state, viewer.wanted_pictures()))
+            s.viewer.open = .Some(.Image { viewer: move viewer })
+        }
+        .Video { request: clip } => {
+            let viewer = teams.viewers.VideoViewer.open(clip)
+            s.plays.push(Play { n, serial, playback: viewer.playback() })
+            s.viewer.open = .Some(.Video { viewer: move viewer })
+        }
+    }
+    let _ = s.trade_viewer(n)
+    if n == 0 { s.switcher = .None }
+}
+
+/// Shows a text file over window `n`. This runs while the app state on screen is in its place.
+fn State.open_text(mut s: State, n: u64, state: teams.state.StateId, key: str, card: teams.core.FileCard, source: teams.state.DownloadSource, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { OnUi } {
+    if n == 0 && state != s.shown { return }
+    let org = viewer_org(s.app_of(state), state)
+    s.close_viewer(n, mut fx)
+    if !s.trade_viewer(n) { return }
+    s.viewer.serial += 1
+    s.viewer.source = source.clone()
+    let serial = s.viewer.serial
+    let viewer = teams.viewers.TextViewer.new(card, if org.demo { .Demo } else { .Share { file_url: card.open_url.clone() } })
+    if viewer.wants_file() {
+        if org.engine.is_none() && !org.demo { fx.send(Msg.ViewerAnswer { n, serial, answer: .Text { text: .CantPreview } }) }
+        else { fx.run(Job.Viewer { n, serial, work: .Text { engine: org.engine, card: card.clone(), source: source.clone() } }) }
+    }
+    s.viewer.org = move org
+    s.viewer.open = .Some(.Text { viewer: move viewer, key: key.clone() })
+    let _ = s.trade_viewer(n)
+}
+
+/// The window a pane is in.
+pub fn PaneAt.window(at: PaneAt) -> u64 { if at is .Window { n } { n } else { 0 } }
+
+/// Closes the viewer of window `n`, if one is open.
+fn State.close_viewer(mut s: State, n: u64, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { OnUi } {
+    if !s.trade_viewer(n) { return }
+    let taken = std.mem.replace(mut s.viewer.open, .None)
+    let _ = s.trade_viewer(n)
+    match move taken {
+        .Some(.Image { viewer }) => {
+            if viewer.is_fullscreen() { fx.cmds.fullscreen() }
+            if viewer.leftover() is .Some(folder) { fx.run(Job.ForgetPicture { folder }) }
+        }
+        .Some(.Video { viewer }) => fx.scope({ move msg => Msg.Viewer { n, msg: .Video { msg } } }, { move job: Job => job }) { mut inner => { let _ = viewer.on(.Close, mut inner) } }
+        _ => ()
+    }
+}
+
+/// Closes every video: another one starts, or the windows go.
+fn State.stop_videos(mut s: State, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { OnUi } {
+    let windows: Vec<u64> = []
+    if s.viewer.open is .Some(.Video { .. }) { windows.push(0) }
+    for one in s.pop_outs { if one.viewer.open is .Some(.Video { .. }) { windows.push(one.n) } }
+    for one in s.calls { if one.viewer.open is .Some(.Video { .. }) { windows.push(call_viewer(one.state)) } }
+    for n in windows { s.close_viewer(n, mut fx) }
+}
+
+/// The file of a picture on screen: the opened picture itself, or the one in the cache of the app. A message cannot name a file.
+priv fn State.picture_path(s: State, state: teams.state.StateId, viewer: teams.viewers.ImageViewer, key: str) -> Option<str> {
+    if viewer.is_own_file(key) { return .Some(key.clone()) }
+    match s.app_of(state).directory.image(teams.ui_kit.image_memory.source_of(key)) { .Some(known) => .Some(known.path.clone()), .None => .None }
+}
+
+fn on_viewer(mut s: State, n: u64, move msg: ViewerMsg, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { OnUi } {
+    if !s.trade_viewer(n) { return }
+    let taken = std.mem.replace(mut s.viewer.open, .None)
+    let serial = s.viewer.serial
+    let state = s.viewer.org.state
+    let engine = s.viewer.org.engine
+    let source = s.viewer.source.clone()
+    let closes = false
+    match move taken {
+        .None => ()
+        .Some(.Image { viewer }) => {
+            let wanted: teams.viewers.ImageRequest = .None
+            if move msg is .Image { msg: own } { fx.scope({ move m => Msg.Viewer { n, msg: .Image { msg: m } } }, { move job: Job => job }) { mut inner => wanted = viewer.on(move own, mut inner) } }
+            match wanted {
+                .None => ()
+                .Close => { closes = true }
+                .Copy { key, quarter_turns } => { if s.picture_path(state, viewer, key) is .Some(path) { fx.run(Job.Viewer { n, serial, work: .Copy { path, quarter_turns } }) } }
+                .Save { key, quarter_turns } => { if s.picture_path(state, viewer, key) is .Some(path) { fx.run(Job.Viewer { n, serial, work: .Save { path, quarter_turns } }) } }
+                .Forward { conversation_id: _, message_key } => {
+                    // The dialog for it is in the main window.
+                    if n != 0 { s.asks.push(.Raise { n: 0 }) }
+                    closes = true
+                    fx.send(to_pane_of(n, state, .Chat { msg: .Ask { ask: .Forward { keys: [message_key.clone()] } } }))
+                }
+                .OpenExternally { key } => { if s.picture_path(state, viewer, key) is .Some(path) { fx.run(Job.OpenWithSystem { path }) } }
+                .CloseAndBrowse { url } => {
+                    closes = true
+                    fx.run(Job.OpenUrl { url: url.clone() })
+                }
+                .CloseAndDownload { file } => {
+                    closes = true
+                    let key: str = if viewer.request.items.is_empty() { "" } else { viewer.request.items[0].message_key.clone() }
+                    fx.send(to_pane_of(n, state, .Download { key, card: file.clone(), source }))
+                }
+            }
+            s.fetching.push((state, viewer.wanted_pictures()))
+            s.viewer.open = .Some(.Image { viewer: move viewer })
+        }
+        .Some(.Video { viewer }) => {
+            let wanted: teams.viewers.VideoRequest = .None
+            if move msg is .Video { msg: own } { fx.scope({ move m => Msg.Viewer { n, msg: .Video { msg: m } } }, { move job: Job => job }) { mut inner => wanted = viewer.on(move own, mut inner) } }
+            match move wanted {
+                .None => ()
+                .Close => { closes = true }
+                .OpenExternally { path } => fx.run(Job.OpenWithSystem { path })
+                .Frame { key, picture } => {
+                    let _ = s.images.touch([key.clone()], s.now_ms)
+                    s.images.put(key, .Some(move picture), s.now_ms)
+                }
+            }
+            s.viewer.open = .Some(.Video { viewer: move viewer })
+        }
+        .Some(.Text { viewer, key }) => {
+            let wanted: teams.viewers.TextRequest = .None
+            if move msg is .Text { msg: own } { fx.scope({ move m => Msg.Viewer { n, msg: .Text { msg: m } } }, { move job => Job.Viewer { n, serial, work: .Page { job } } }) { mut inner => wanted = viewer.on(move own, mut inner) } }
+            match wanted {
+                .None => ()
+                .Close => { closes = true }
+                .Copy { text } => { let _ = teams.ui_kit.clipboard.Clipboard.write(teams.ui_kit.clipboard.Clip.of_text(text)) }
+                .OpenUrl { url } => fx.run(Job.OpenUrl { url: url.clone() })
+                .CloseAndBrowse { url } => {
+                    closes = true
+                    fx.run(Job.OpenUrl { url: url.clone() })
+                }
+                .CloseAndDownload { file } => {
+                    closes = true
+                    fx.send(to_pane_of(n, state, .Download { key: key.clone(), card: file.clone(), source }))
+                }
+                .Pictures { serial: page, urls, wanted: pictures } => fx.run(Job.Viewer { n, serial, work: .PagePictures { engine, serial: page, urls: urls.clone(), wanted: pictures.clone() } })
+            }
+            s.viewer.open = .Some(.Text { viewer: move viewer, key: move key })
+        }
+    }
+    let _ = s.trade_viewer(n)
+    if closes { s.close_viewer(n, mut fx) }
+}
+
+/// A message for the conversation that window `n` shows.
+priv fn to_pane_of(n: u64, state: teams.state.StateId, move msg: teams.chat_pane.Msg) -> Msg {
+    if n >= CALL_VIEWERS { return .Calls { org: state, msg: .Chat { msg } } }
+    .Pane { at: if n == 0 { .Org { state } } else { .Window { n } }, msg }
+}
+
+/// What a job brought. A viewer that was closed meanwhile wants none of it.
+fn on_viewer_answer(mut s: State, n: u64, serial: u64, move answer: ViewerAnswer, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { OnUi } {
+    let current = false
+    if s.trade_viewer(n) {
+        current = s.viewer.serial == serial && s.viewer.open.is_some()
+        let _ = s.trade_viewer(n)
+    }
+    match move answer {
+        .Picture { answer: found } => {
+            if current { on_viewer(mut s, n, .Image { msg: .File { answer: found } }, mut fx) }
+            else if found is .Ready { saved } { fx.run(Job.ForgetPicture { folder: saved.folder.clone() }) }
+        }
+        .Text { text } => { if current { on_viewer(mut s, n, .Text { msg: .File { text } }, mut fx) } }
+        .Page { msg } => { if current { on_viewer(mut s, n, .Text { msg }, mut fx) } }
+        .Copied { clip, picture } => {
+            let _ = teams.ui_kit.clipboard.Clipboard.write(clip)
+            if current { on_viewer(mut s, n, .Image { msg: .Copied { picture } }, mut fx) }
+        }
+        .Saved { name } => { if current { on_viewer(mut s, n, .Image { msg: .Saved { name } }, mut fx) } }
+        .Player { update } => { if current { on_viewer(mut s, n, .Video { msg: .Update { update } }, mut fx) } }
+        .Nothing => ()
+    }
+}
+
+/// Work of the viewers, on a worker.
+fn run_viewer(move work: ViewerWork) -> ViewerAnswer needs { Work } {
+    match move work {
+        .Picture { engine, card, source, folder } => {
+            let data: Vec<u8> = []
+            if engine is .Some(id) {
+                match fetch_capped(id, card.open_url, source, teams.viewers.PICTURE_MAX_BYTES) {
+                    .Whole { bytes } => { data = bytes.clone() }
+                    .TooLarge => return .Picture { answer: .TooLarge }
+                    .Failed { reason } => return .Picture { answer: .Failed { detail: reason.clone() } }
+                }
+            } else { data = teams.state.demo_picture_file(card.name) }
+            let kept = teams.viewers.save_picture(data, card.name, folder)
+            // Another app may get it, which then knows that it is from the internet.
+            if kept is .Some(saved) { teams.base.downloads.mark_download(saved.original, .None) }
+            .Picture { answer: match kept { .Some(saved) => .Ready { saved }, .None => .NoPreview } }
+        }
+        .Text { engine, card, source } => {
+            let language = teams.viewers.language_of(card)
+            let .Some(id) = engine else { return .Text { text: teams.viewers.read_file_text(text_bytes(if language == "markdown" { teams.state.DEMO_MARKDOWN_TEXT } else { DEMO_FILE_TEXT }), language) } }
+            .Text { text: match fetch_capped(id, card.open_url, source, teams.viewers.TEXT_MAX_BYTES) {
+                .Whole { bytes } => teams.viewers.read_file_text(bytes, language)
+                .TooLarge => .TooLarge
+                .Failed { reason } => .Failed { detail: reason.clone() }
+            } }
+        }
+        .Page { job } => .Page { msg: teams.viewers.run_text_job(job, teams.ui_kit.emoticons.Catalog.load()) }
+        .PagePictures { engine, serial, urls, wanted } => {
+            let loaded: Vec<str> = []
+            for url in wanted { if page_picture(engine, url).is_some() { loaded.push(url.clone()) } }
+            .Page { msg: .PagePictures { serial, urls, loaded } }
+        }
+        .Copy { path, quarter_turns } => {
+            let (clip, picture) = teams.viewers.picture_clip(path, quarter_turns)
+            .Copied { clip, picture }
+        }
+        .Save { path, quarter_turns } => {
+            let start = std.sys.Fs.read(path) ?? []
+            let directory = teams.base.downloads.downloads_directory()
+            let name = teams.base.downloads.free_name(directory, teams.viewers.suggested_name(path, start, quarter_turns != 0))
+            let chosen = teams.file_dialog.FileDialog.save(directory, name) catch { _ => return .Saved { name: .None } }
+            let .Some(target) = chosen else { return .Nothing }
+            .Saved { name: if teams.viewers.write_picture(path, target, quarter_turns) { .Some(teams.base.path_name(target)) } else { .None } }
+        }
+    }
+}
+
+priv fn text_bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(std.bytes.of_str(text))
+    out
+}
+
+enum Fetched { Whole { bytes: Vec<u8> }, TooLarge, Failed { reason: str } }
+
+/// The whole file in memory, unless it is over `limit`. What the server says about its size does not count.
+fn fetch_capped(engine: teams.state.EngineId, open_url: str, source: teams.state.DownloadSource, limit: u64) -> Fetched needs { teams.state.Engines } {
+    let bytes: Vec<u8> = []
+    let over = false
+    let outcome = try teams.state.Engines.download(engine, open_url, source, { part =>
+        if bytes.len() + part.len() > limit { over = true; .Some("too large") } else { bytes.push_bytes(part); .None }
+    }, { _percent => () })
+    if over { return .TooLarge }
+    match outcome { .Ok(_) => .Whole { bytes }, .Err(error) => .Failed { reason: teams.state.short_error(error.reason).clone() } }
+}
+
+/// A picture of a Markdown page, fetched with the account and small enough to draw. The demo has its own.
+fn page_picture(engine: Option<teams.state.EngineId>, url: str) -> Option<teams.ui_kit.image_memory.Decoded> needs { teams.state.Engines, teams.ui_kit.image_memory.Decoder, std.sys.Fs } {
+    let .Some(id) = engine else { return teams.viewers.decode_page_picture(teams.state.demo_markdown_image()) }
+    let image = teams.core.ImageRef { id: url.clone(), url: url.clone(), width: .None, height: .None, alt: .None }
+    let answer = try teams.state.Engines.call(id, .FetchImage { image })
+    if answer.is_err() { return .None }
+    let .Some(stored) = teams.state.Engines.image(id, url) else { return .None }
+    teams.viewers.decode_page_picture(stored.bytes)
+}
+
+/// Plays the videos the windows ask for, one after the other, until `plays` closes.
+fn serve_player(plays: std.sync.Channel<Play>, done: std.sync.Channel<Msg>) needs { ui.Waker, teams.viewers.Mpv } {
+    loop {
+        let one = plays.recv() catch { std.sync.ChannelClosed { .. } => break }
+        teams.viewers.run_player(one.playback.path, one.playback.session) { move update =>
+            let _ = done.send(Msg.ViewerAnswer { n: one.n, serial: one.serial, answer: .Player { update } })
+            let _ = ui.Waker.wake()
+        }
+    }
+}
+
+/// Draws the viewer of window `n`, last in its root.
+fn draw_viewer(place: ViewerPlace, n: u64, app: teams.state.AppState, window: ui.Size, e: teams.ui_kit.Env, mut v: ui.View<Msg>) {
+    let .Some(open) = place.open else { return }
+    match open {
+        .Image { viewer } => v.scope("picture-viewer", { move msg: teams.viewers.ImageMsg => Msg.Viewer { n, msg: .Image { msg } } }) { mut v =>
+            let from = viewer.shown_sender()
+            viewer.draw(sender_of(app, from.0, from.1, e), window, e, mut v)
+            viewer.overlay(e, mut v)
+        }
+        .Video { viewer } => v.scope("clip-viewer", { move msg: teams.viewers.VideoMsg => Msg.Viewer { n, msg: .Video { msg } } }) { mut v => viewer.draw(sender_of(app, viewer.request.sender_id, viewer.request.author, e), window, e, mut v) }
+        .Text { viewer, .. } => v.scope("file-viewer", { move msg: teams.viewers.TextViewerMsg => Msg.Viewer { n, msg: .Text { msg } } }) { mut v => viewer.draw(viewer.file.kind, window, e, mut v) }
+    }
+}
+
+priv fn sender_of(app: teams.state.AppState, user_id: Option<str>, name: str, e: teams.ui_kit.Env) -> teams.viewers.Sender {
+    let photo: Option<str> = match user_id { .Some(id) => teams.chat_pane.picture_of(app.directory, id), .None => .None }
+    teams.viewers.Sender { photo, initials: teams.base.format.initials(name), color: e.palette.avatar_color(teams.ui_kit.theme.palette_index(user_id ?? name.clone())) }
+}
+
+/// The text the viewer shows for a file of the demo.
+const DEMO_FILE_TEXT: str = "use std::collections::HashMap;\n\n/// Counts the words in `text`. This comment is long on purpose, so that the viewer has a line to wrap over several rows.\nfn count_words(text: &str) -> HashMap<&str, usize> {\n    let mut counts = HashMap::new();\n    for word in text.split_whitespace() {\n        *counts.entry(word).or_insert(0) += 1;\n    }\n    counts\n}\n\nfn main() {\n    let counts = count_words(\"to be or not to be\");\n    println!(\"{} distinct words\", counts.len());\n}\n"
+
+/// The app state of `state` was asked to show a picture or a clip over window `n`.
+fn State.show_media(mut s: State, state: teams.state.StateId, n: u64, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { OnUi } {
+    // The main window shows another organization.
+    if n == 0 && state != s.shown { return }
+    let wanted: Option<teams.state.MediaViewerRequest> = .None
+    if state == s.shown { wanted = s.app.take_media_viewer_request(n) }
+    else {
+        let none = teams.app_session.Outcome {}
+        s.loaded.with(state, mut none) { mut app, mut _cx => wanted = app.take_media_viewer_request(n) }
+    }
+    if wanted is .Some(request) { s.open_viewer(n, viewer_org(s.app_of(state), state), request, mut fx) }
+}
+
+/// Asks for the pictures of the viewers that are not here yet. `State.app` is at home.
+fn State.fetch_pictures(mut s: State, mut out: teams.app_session.Outcome) needs { OnUi } {
+    for one in move std.mem.replace(mut s.fetching, []) {
+        let (state, wanted) = move one
+        s.loaded.with(state, mut out) { mut app, mut cx =>
+            let missing = [image.clone() for image in wanted if app.directory.image(image.url).is_none()]
+            if !missing.is_empty() { app.request_images(missing, mut cx) }
+        }
+    }
+}
+
+/// Whether `path` is the picture file this viewer opened.
+fn ViewerPlace.shows_file(p: ViewerPlace, path: str) -> bool { p.open is .Some(.Image { viewer }) && viewer.is_own_file(path) }
+
+/// The engine that fetches the pictures of the Markdown page on screen.
+fn State.page_engine(s: State) -> Option<teams.state.EngineId> {
+    if s.viewer.open is .Some(.Text { .. }) { return s.viewer.org.engine }
+    for one in s.pop_outs { if one.viewer.open is .Some(.Text { .. }) { return one.viewer.org.engine } }
+    .None
+}
+
+/// The windows are gone: ends the player, so that its thread ends too.
+pub fn State.stop_players(mut s: State) needs { teams.viewers.Mpv } {
+    if s.viewer.open is .Some(.Video { viewer }) { viewer.playback().session.close() }
+    for one in s.pop_outs { if one.viewer.open is .Some(.Video { viewer }) { viewer.playback().session.close() } }
+}

@@ -1,0 +1,178 @@
+/// Message and card pictures, downloaded once and kept.
+namespace teams.core
+
+priv const IMAGE_FILES_LOCK: str = "image files"
+
+/// Keeps downloaded images as files in `directory` (least recently used evicted above `max_total_bytes`) instead of the database.
+pub fn SyncEngine.with_image_dir(e: SyncEngine, directory: str, max_total_bytes: u64) needs { EngineIo } fails { Error } {
+    let files: Option<teams.store.ImageFileCache> = .Some(stored(try teams.store.ImageFileCache.open(directory, max_total_bytes))?)
+    EngineState.with(e.id) { mut s =>
+        s.has_image_files = true
+        s.image_files = std.mem.replace(mut files, .None)
+    }
+}
+
+/// Whether images are kept as files. Without a folder they live in the database, and a view that draws
+/// images from a file path cannot show a downloaded public picture.
+pub fn SyncEngine.has_image_dir(e: SyncEngine) -> bool needs { EngineState } {
+    let known = false
+    EngineState.with(e.id) { mut s => known = s.has_image_files }
+    known
+}
+
+/// The image files for one use: they touch the disk, which must not happen inside `EngineState.with`.
+/// Give them back with `return_image_files`.
+priv fn SyncEngine.borrow_image_files(e: SyncEngine) -> Option<teams.store.ImageFileCache> needs { EngineState } {
+    e.enter(IMAGE_FILES_LOCK)
+    let files: Option<teams.store.ImageFileCache> = .None
+    EngineState.with(e.id) { mut s => files = std.mem.replace(mut s.image_files, .None) }
+    files
+}
+
+priv fn SyncEngine.return_image_files(e: SyncEngine, move files: Option<teams.store.ImageFileCache>) needs { EngineState } {
+    let back = move files
+    EngineState.with(e.id) { mut s => s.image_files = std.mem.replace(mut back, .None) }
+    e.leave(IMAGE_FILES_LOCK)
+}
+
+/// The cached file of a picture.
+priv fn SyncEngine.image_file(e: SyncEngine, key: str) -> Option<str> needs { EngineIo } {
+    if !e.has_image_dir() { return .None }
+    let files = e.borrow_image_files()
+    let path: Option<str> = .None
+    let kept: Option<teams.store.ImageFileCache> = .None
+    if move files is .Some(found) {
+        let cache = move found
+        path = cache.path(key)
+        kept = .Some(move cache)
+    }
+    e.return_image_files(move kept)
+    path
+}
+
+/// Cached file of the image, `None` when not downloaded yet or no image directory is set.
+pub fn SyncEngine.image_path(e: SyncEngine, image: ImageRef) -> Option<str> needs { EngineIo } { e.image_file(image.url) }
+
+pub fn SyncEngine.image(e: SyncEngine, key: str) -> Option<StoredImage> needs { EngineIo } {
+    let bytes: Vec<u8> = []
+    let content_type = ""
+    if e.has_image_dir() {
+        let path = e.image_file(key)?
+        let read: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
+        bytes = read?
+    } else {
+        let record = (e.store.image(key) ?? .None)?
+        bytes = record.bytes.clone()
+        content_type = record.content_type.clone()
+    }
+    let size = sniff(bytes)
+    let image = StoredImage { bytes, content_type, width: .None, height: .None }
+    if size is .Some(info) {
+        if image.content_type.is_empty() { image.content_type = info.content_type.clone() }
+        image.width = .Some(info.width)
+        image.height = .Some(info.height)
+    }
+    .Some(image)
+}
+
+/// Whether a download would be for nothing: the picture is already in the database.
+priv fn SyncEngine.is_in_database(e: SyncEngine, key: str) -> bool needs { EngineIo } fails { Error } {
+    !e.has_image_dir() && stored(try e.store.has_image(key))?
+}
+
+/// Downloads once. Returns the local file when an image directory is set; `None` when another fetch of the same image is running.
+/// Emits `ImagesChanged` once stored.
+pub fn SyncEngine.fetch_image(e: SyncEngine, image: ImageRef) -> Option<str> needs { EngineIo } fails { Error } {
+    let known = e.image_file(image.url)
+    if known.is_some() || e.is_in_database(image.url)? || !e.claim_image(image.url) { return known }
+    defer e.unclaim_image(image.url)
+    let photo = if external_image_url(image.url) is .Some(url) { Remote.external_image(e.connection, url)? }
+        else if is_picture_elsewhere(image.url) { e.proxied_picture(image.url)? }
+        else { Remote.hosted_content(e.connection, image.url)? }
+    e.keep_downloaded(image.url, photo)?
+}
+
+/// A public card picture, downloaded through the Teams image proxy, never directly from its host.
+/// Refused for anything but https and for images only the account can load.
+/// Emits `ImagesChanged` once stored, like `fetch_image`.
+pub fn SyncEngine.fetch_public_image(e: SyncEngine, image: ImageRef) -> Option<str> needs { EngineIo } fails { Error } {
+    if !has_scheme(image.url, ["https"]) || is_account_image_url(image.url) { fail .Unsupported { what: "public images" } }
+    let known = e.image_file(image.url)
+    if known.is_some() || e.is_in_database(image.url)? || !e.claim_image(image.url) { return known }
+    defer e.unclaim_image(image.url)
+    let photo = e.proxied_picture(image.url)?
+    e.keep_downloaded(image.url, photo)?
+}
+
+/// A picture of another site through the Teams image proxy.
+priv fn SyncEngine.proxied_picture(e: SyncEngine, url: str) -> teams.graph.Photo needs { EngineIo } fails { Error } {
+    // It is asked for again every minute while it is on screen, so an ended pass costs no request.
+    if picture_pass_ended(url, std.sys.Clock.wall().ns / 1_000_000_000) { fail .Unsupported { what: "a picture whose access has ended" } }
+    match (try Remote.hosted_content(e.connection, teams.chatsvc.card_image_proxy_url(url))) {
+        .Ok(found) => found,
+        // The proxy for pasted internet pictures also keeps the host from seeing the reader.
+        .Err(_) => Remote.hosted_content(e.connection, teams.chatsvc.image_proxy_url(url))?,
+    }
+}
+
+priv fn has_scheme(url: str, schemes: [str]) -> bool { if parse_url(url) is .Some(parsed) { one_of(parsed.scheme, schemes) } else { false } }
+
+priv fn SyncEngine.keep_downloaded(e: SyncEngine, key: str, photo: teams.graph.Photo) -> Option<str> needs { EngineIo } fails { Error } {
+    let path = e.store_image(key, photo.bytes, photo.content_type)?
+    e.emit(.ImagesChanged { keys: [key.clone()] })
+    path
+}
+
+/// Keeps pictures this app just sent, so they are not downloaded back.
+fn SyncEngine.seed_images(e: SyncEngine, images_: Vec<(str, teams.graph.HostedImage)>) needs { EngineIo } fails { Error } {
+    let seeded: Vec<str> = []
+    for entry in images_ {
+        if e.image_file(entry.0).is_some() || e.is_in_database(entry.0)? { continue }
+        let _ = e.store_image(entry.0, entry.1.bytes, entry.1.content_type)?
+        seeded.push(entry.0.clone())
+    }
+    if !seeded.is_empty() { e.emit(.ImagesChanged { keys: seeded }) }
+}
+
+priv fn SyncEngine.store_image(e: SyncEngine, key: str, bytes: Vec<u8>, content_type: str) -> Option<str> needs { EngineIo } fails { Error } {
+    if !e.has_image_dir() {
+        stored(try e.store.put_image(teams.store.ImageRecord { key: key.clone(), bytes: bytes.clone(), content_type: content_type.clone(), fetched_at: std.sys.Clock.wall() }, IMAGE_CACHE_MAX_BYTES))?
+        return .None
+    }
+    let files = e.borrow_image_files()
+    let written: Result<Option<str>, teams.store.Error> = .Ok(.None)
+    let kept: Option<teams.store.ImageFileCache> = .None
+    if move files is .Some(found) {
+        let cache = move found
+        written = match (try cache.put(key, bytes, file_extension(content_type, bytes))) {
+            .Ok(path) => .Ok(.Some(path)),
+            .Err(error) => .Err(error),
+        }
+        kept = .Some(move cache)
+    }
+    e.return_image_files(move kept)
+    stored(written)?
+}
+
+/// The bytes of an image pasted with HTML, fetched like Teams web does before it uploads it
+/// to the chat: a Teams image through AMS, a GIF or sticker straight from its host, an image
+/// from another site through the Teams image proxy unless the messaging policy forbids it.
+pub fn SyncEngine.pasted_image(e: SyncEngine, src: str) -> Vec<u8> needs { EngineIo } fails { Error } {
+    if data_url_image(src) is .Some(bytes) { return bytes.clone() }
+    if external_image_url(src) is .Some(url) { return Remote.external_image(e.connection, url)?.bytes }
+    if teams.chatsvc.is_ams_object_url(teams.chatsvc.hosted_content_image_url(src) ?? src.clone()) { return Remote.hosted_content(e.connection, src)?.bytes }
+    if !has_scheme(src, ["http", "https"]) { fail .Unsupported { what: "pasted image source" } }
+    if !(Remote.allow_paste_internet_image(e.connection) ?? true) { fail .Unsupported { what: "pasting internet images" } }
+    // An image already behind the Teams image proxy is an internet image too.
+    let url = if teams.chatsvc.is_link_image_url(src) { src.clone() } else { teams.chatsvc.image_proxy_url(src) }
+    Remote.hosted_content(e.connection, url)?.bytes
+}
+
+/// Marks the image as being downloaded until `unclaim_image`. False while another download of it runs.
+priv fn SyncEngine.claim_image(e: SyncEngine, key: str) -> bool needs { EngineState } {
+    let mine = false
+    EngineState.with(e.id) { mut s => mine = s.images_in_flight.insert(key.clone()) }
+    mine
+}
+
+priv fn SyncEngine.unclaim_image(e: SyncEngine, key: str) needs { EngineState } { EngineState.with(e.id) { mut s => let _ = s.images_in_flight.remove(key) } }

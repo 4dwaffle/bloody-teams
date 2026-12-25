@@ -1,0 +1,435 @@
+namespace teams.chatsvc
+
+const CALENDARS_SCOPE: str = "Calendars.ReadWrite"
+const CALENDAR_SCHEDULE_TIME_ZONE: str = "UTC"
+const ONLINE_PROVIDER: str = "teamsForBusiness"
+const NOT_FOUND: u32 = 404
+/// Monday to Friday, counted from Monday.
+const WORK_WEEK: [i64; 5] = [0, 1, 2, 3, 4]
+const DAY_NAMES: [str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+@derive(Show, Copy, Eq, std.Default) pub enum Repeat {
+    @std.Default(default) Never
+    Daily
+    Weekdays
+    Weekly
+}
+
+pub const Repeat.ALL: [Repeat; 4] = [Repeat.Never, Repeat.Daily, Repeat.Weekdays, Repeat.Weekly]
+pub fn Repeat.label(me: Repeat) -> str {
+    match me {
+        .Never => "Does not repeat",
+        .Daily => "Daily",
+        .Weekdays => "Weekdays",
+        .Weekly => "Weekly",
+    }
+}
+
+pub const ShowAs.ALL: [ShowAs; 5] = [ShowAs.Free, ShowAs.WorkingElsewhere, ShowAs.Tentative, ShowAs.Busy, ShowAs.OutOfOffice]
+/// Graph `freeBusyStatus` value of the event's `showAs`.
+pub fn ShowAs.graph_value(me: ShowAs) -> str {
+    match me {
+        .Free => "free",
+        .WorkingElsewhere => "workingElsewhere",
+        .Tentative => "tentative",
+        .Busy => "busy",
+        .OutOfOffice => "oof",
+    }
+}
+
+@derive(Show, Eq) pub struct Attendee {
+    pub name: str
+    pub address: str
+}
+
+@derive(Show, Eq) pub struct NewEvent {
+    pub subject: str
+    pub start: std.time.Timestamp
+    pub end: std.time.Timestamp
+    /// What the user's clock shows then, as if it showed UTC.
+    pub local_start: std.time.Timestamp
+    pub local_end: std.time.Timestamp
+    pub time_zone_name: Option<str>
+    /// Days the mailbox-zone date is ahead of the date the user picked (-1, 0 or 1). A
+    /// meeting on weekdays keeps the user's weekdays when the zones fall on other dates.
+    pub day_shift: i64
+    pub attendees: Vec<Attendee>
+    pub repeat: Repeat
+    pub details: str
+    pub show_as: ShowAs
+    /// Rooms to book: each gets the invitation as a resource.
+    pub rooms: Vec<Attendee>
+    /// Typed place that is not a room of the organization.
+    pub location: Option<str>
+}
+
+/// The rooms and the typed place as one line, as Outlook shows them.
+pub fn NewEvent.location_line(me: NewEvent) -> Option<str> {
+    let names = me.rooms.map { room => room.name.clone() }
+    if me.location is .Some(place) { names.push(place.clone()) }
+    if names.is_empty() { .None } else { .Some(std.text.join(names, "; ")) }
+}
+
+@derive(Show, Eq) pub struct CreatedEvent {
+    pub id: str
+    pub join_url: Option<str>
+}
+
+@derive(Show, Copy, Eq) pub enum Reply {
+    Accept
+    Tentative
+    Decline
+}
+
+fn Reply.action(me: Reply) -> str {
+    match me {
+        .Accept => "accept",
+        .Tentative => "tentativelyAccept",
+        .Decline => "decline",
+    }
+}
+
+fn calendar_schedule_graph_time(event: NewEvent, local: std.time.Timestamp, utc: std.time.Timestamp) -> std.json.Value {
+    if event.time_zone_name is .Some(name) && (event.repeat != .Never || is_single_instant(name, local, utc)) {
+        return json_object([("dateTime", jv(time_text(local))), ("timeZone", jv(name))])
+    }
+    json_object([("dateTime", jv(time_text(utc))), ("timeZone", jv(CALENDAR_SCHEDULE_TIME_ZONE))])
+}
+
+/// Whether the zone's clocks show `local` once, at `utc`.
+fn is_single_instant(zone_name: str, local: std.time.Timestamp, utc: std.time.Timestamp) -> bool {
+    let zone = resolve_tzid(zone_name) ?? return false
+    let at = zone.earliest(seconds_of(local)) ?? return false
+    at == seconds_of(utc) && !zone.is_ambiguous(seconds_of(local))
+}
+
+fn attendees(event: NewEvent) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for attendee in event.attendees { out.push(attendee_entry(attendee, "required")) }
+    for room in event.rooms { out.push(attendee_entry(room, "resource")) }
+    json_list(out)
+}
+
+fn attendee_entry(attendee: Attendee, kind: str) -> std.json.Value {
+    json_object([
+        ("type", jv(kind)),
+        ("emailAddress", json_object([("address", jv(attendee.address)), ("name", jv(attendee.name))])),
+    ])
+}
+
+/// Graph keeps `location` and `locations` in step, so only one of them is sent.
+fn set_locations(mut body: std.json.Value, event: NewEvent) {
+    let locations: Vec<std.json.Value> = []
+    for room in event.rooms {
+        locations.push(json_object([("displayName", jv(room.name)), ("locationEmailAddress", jv(room.address))]))
+    }
+    if event.location is .Some(place) { locations.push(json_object([("displayName", jv(place))])) }
+    if locations.len() == 1 {
+        body = json_set(body, "location", locations[0].clone())
+    } else if !locations.is_empty() {
+        body = json_set(body, "locations", json_list(locations))
+    }
+}
+
+fn recurrence(repeat: Repeat, start: std.time.Timestamp, day_shift: i64) -> Option<std.json.Value> {
+    let kind = "weekly"
+    let days: Vec<str> = []
+    match repeat {
+        .Never => return .None,
+        .Daily => { kind = "daily" },
+        .Weekdays => for day in WORK_WEEK { days.push(DAY_NAMES[floor_mod(day + day_shift, 7).to_u64()].clone()) },
+        .Weekly => days.push(DAY_NAMES[ordinal_weekday(floor_div(seconds_of(start), DAY_SECS)).to_u64()].clone()),
+    }
+    let pattern = json_object([("type", jv(kind)), ("interval", json_int(1))])
+    if !days.is_empty() {
+        pattern = json_set(pattern, "daysOfWeek", json_texts(days))
+        pattern = json_set(pattern, "firstDayOfWeek", json_text("monday"))
+    }
+    .Some(json_object([
+        ("pattern", pattern),
+        ("range", json_object([("type", json_text("noEnd")), ("startDate", jv(day_text(start)))])),
+    ]))
+}
+
+pub fn new_event_body(event: NewEvent) -> std.json.Value {
+    let body = json_object([
+        ("subject", jv(event.subject)),
+        ("start", jv(calendar_schedule_graph_time(event, event.local_start, event.start))),
+        ("end", jv(calendar_schedule_graph_time(event, event.local_end, event.end))),
+        ("attendees", jv(attendees(event))),
+        ("isOnlineMeeting", json_bool(true)),
+        ("onlineMeetingProvider", jv(ONLINE_PROVIDER)),
+        ("showAs", jv(event.show_as.graph_value())),
+    ])
+    set_locations(mut body, event)
+    if !event.details.trim().is_empty() {
+        body = json_set(body, "body", json_object([("contentType", json_text("text")), ("content", jv(event.details))]))
+    }
+    if recurrence(event.repeat, event.local_start, event.day_shift) is .Some(recurrence) {
+        body = json_set(body, "recurrence", recurrence)
+    }
+    body
+}
+
+/// Outlook insert when the Teams join URL already exists (multi-target create).
+pub fn new_event_body_with_join(event: NewEvent, join_url: str) -> std.json.Value {
+    let details = event.details.clone()
+    if !details.is_empty() {
+        details.push("\n\n")
+    }
+    details.push(join_url)
+    let body = json_object([
+        ("subject", jv(event.subject)),
+        ("start", jv(calendar_schedule_graph_time(event, event.local_start, event.start))),
+        ("end", jv(calendar_schedule_graph_time(event, event.local_end, event.end))),
+        ("attendees", jv(attendees(event))),
+        ("body", json_object([("contentType", json_text("text")), ("content", jv(details))])),
+        ("isOnlineMeeting", json_bool(false)),
+        ("showAs", jv(event.show_as.graph_value())),
+    ])
+    set_locations(mut body, event)
+    if event.location_line().is_none() {
+        body = json_set(body, "location", json_object([("displayName", jv(join_url))]))
+    }
+    if recurrence(event.repeat, event.local_start, event.day_shift) is .Some(recurrence) {
+        body = json_set(body, "recurrence", recurrence)
+    }
+    body
+}
+
+pub fn parse_created_event(body: std.json.Value) -> Option<CreatedEvent> {
+    .Some(CreatedEvent { id: text_at(body, "id") ?? return .None, join_url: text_at(body, "onlineMeeting/joinUrl") })
+}
+
+fn events_url() -> str {
+    "${teams.session.GRAPH}/v1.0/me/events"
+}
+
+fn event_item_url(event_id: str) -> str {
+    "${events_url()}/${encode(event_id)}"
+}
+
+// Include `body` — series occurrences often have an empty bodyPreview while the
+// full HTML agenda lives in body.content (body_preview_text already falls back).
+const EVENT_DETAIL_SELECT: str = "id,subject,body,bodyPreview,location,attendees,type,seriesMasterId,isOnlineMeeting,onlineMeeting,organizer,isAllDay,isCancelled"
+fn event_details_url(event_id: str) -> str {
+    "${event_item_url(event_id)}?$$select=${encode(EVENT_DETAIL_SELECT)}"
+}
+
+fn reply_url(event_id: str, reply: Reply) -> str {
+    "${event_item_url(event_id)}/${reply.action()}"
+}
+
+fn forward_url(event_id: str) -> str {
+    "${event_item_url(event_id)}/forward"
+}
+
+fn lookup_url(ical_uid: str) -> str {
+    let quoted = ical_uid.replace("'", "''")
+    "${events_url()}?$$filter=${encode("iCalUId eq '${quoted}'")}&$$select=id&$$top=1"
+}
+
+fn calendar_schedule_api_error(answer: teams.session.ApiResponse, url: str) -> Error {
+    api_error(answer.status, url, answer.body)
+}
+
+fn details_have_agenda(entry: std.json.Value) -> bool {
+    for path in ["bodyPreview", "bodyContent", "body/content"] {
+        if text_at(entry, path) is .Some(value) && !value.trim().is_empty() { return true }
+    }
+    false
+}
+
+fn merge_detail_bodies(graph: std.json.Value, teams: std.json.Value) -> std.json.Value {
+    let merged = graph.clone()
+    if at(teams, "bodyContent").is_some() {
+        if !graph.is_object() { return teams.clone() }
+        if at(graph, "bodyContent").is_none() { merged = json_set(merged, "bodyContent", json_at(teams, "bodyContent")) }
+    }
+    if at(teams, "attendees").is_some() && items_at(graph, "attendees").is_empty() && graph.is_object() {
+        merged = json_set(merged, "attendees", json_at(teams, "attendees"))
+    }
+    merged
+}
+
+pub fn Calendar.create_event(me: Calendar, event: NewEvent) -> CreatedEvent needs { CardTransport } fails { Error } {
+    me.create_event_body(event, new_event_body(event))?
+}
+
+pub fn Calendar.create_event_with_join(
+    me: Calendar,
+    event: NewEvent,
+    join_url: str,
+) -> CreatedEvent needs { CardTransport } fails { Error } {
+    let created = me.create_event_body(event, new_event_body_with_join(event, join_url))?
+    if created.join_url.is_none() {
+        created.join_url = .Some(join_url.clone())
+    }
+    created
+}
+
+fn Calendar.create_event_body(
+    me: Calendar,
+    event: NewEvent,
+    body: std.json.Value,
+) -> CreatedEvent needs { CardTransport } fails { Error } {
+    let url = events_url()
+    let request = teams.session.Request.with_body(.Post, url, body)
+    let answer = CardTransport.send(request, teams.session.Scope.graph(CALENDARS_SCOPE))?
+    if !answer.is_success() {
+        fail calendar_schedule_api_error(answer, url)
+    }
+    parse_created_event(answer.body) ?? fail calendar_schedule_api_error(answer, url)
+}
+
+pub fn Calendar.respond(
+    me: Calendar,
+    event_id: str,
+    ical_uid: Option<str>,
+    reply: Reply,
+    send_response: bool,
+    comment: str,
+) needs { CardTransport } fails { Error } {
+    let answer = me.send_reply(event_id, reply, send_response, comment)?
+    if answer.is_success() {
+        return
+    }
+    if answer.status != NOT_FOUND { fail calendar_schedule_api_error(answer, reply_url(event_id, reply)) }
+    let ical_uid = ical_uid.clone() ?? fail calendar_schedule_api_error(answer, reply_url(event_id, reply))
+    let graph_id = me.graph_event_id(ical_uid)?
+    let retried = me.send_reply(graph_id, reply, send_response, comment)?
+    if retried.is_success() {
+        return
+    }
+    fail calendar_schedule_api_error(retried, reply_url(graph_id, reply))
+}
+
+pub fn Calendar.forward(
+    me: Calendar,
+    event_id: str,
+    ical_uid: Option<str>,
+    recipients: Vec<Attendee>,
+    comment: str,
+) needs { CardTransport } fails { Error } {
+    let answer = me.send_forward(event_id, recipients, comment)?
+    if answer.is_success() {
+        return
+    }
+    if answer.status != NOT_FOUND { fail calendar_schedule_api_error(answer, forward_url(event_id)) }
+    let ical_uid = ical_uid.clone() ?? fail calendar_schedule_api_error(answer, forward_url(event_id))
+    let graph_id = me.graph_event_id(ical_uid)?
+    let retried = me.send_forward(graph_id, recipients, comment)?
+    if retried.is_success() {
+        return
+    }
+    fail calendar_schedule_api_error(retried, forward_url(graph_id))
+}
+
+pub fn Calendar.event_details(
+    me: Calendar,
+    event_id: str,
+    ical_uid: Option<str>,
+) -> std.json.Value needs { CardTransport } fails { Error } {
+    let answer = me.fetch_event(event_id)?
+    if answer.is_success() {
+        if details_have_agenda(answer.body) {
+            return answer.body
+        }
+        // Graph can return RSVP fields with an empty body on occurrences;
+        // Teams MT beta carries bodyContent + attendees for the same objectId.
+        if (try me.fetch_teams_event(event_id)) is .Ok(teams) {
+            if teams.is_success() && details_have_agenda(teams.body) {
+                return merge_detail_bodies(answer.body, teams.body)
+            }
+        }
+        return answer.body
+    }
+    if (try me.fetch_teams_event(event_id)) is .Ok(teams) {
+        if teams.is_success() {
+            return teams.body
+        }
+    }
+    if answer.status != NOT_FOUND { fail calendar_schedule_api_error(answer, event_details_url(event_id)) }
+    let ical_uid = ical_uid.clone() ?? fail calendar_schedule_api_error(answer, event_details_url(event_id))
+    let graph_id = me.graph_event_id(ical_uid)?
+    let retried = me.fetch_event(graph_id)?
+    if retried.is_success() {
+        return retried.body
+    }
+    fail calendar_schedule_api_error(retried, event_details_url(graph_id))
+}
+
+fn Calendar.fetch_teams_event(me: Calendar, event_id: str) -> teams.session.ApiResponse needs { CardTransport } fails { Error } {
+    let url = me.teams_event_url(event_id)
+    CardTransport.send(teams.session.Request.get(url), spaces_scope())?
+}
+
+pub fn Calendar.delete_event(
+    me: Calendar,
+    event_id: str,
+    ical_uid: Option<str>,
+) needs { CardTransport } fails { Error } {
+    let answer = me.send_delete(event_id)?
+    if answer.is_success() {
+        return
+    }
+    if answer.status != NOT_FOUND { fail calendar_schedule_api_error(answer, event_item_url(event_id)) }
+    let ical_uid = ical_uid.clone() ?? fail calendar_schedule_api_error(answer, event_item_url(event_id))
+    let graph_id = me.graph_event_id(ical_uid)?
+    let retried = me.send_delete(graph_id)?
+    if retried.is_success() {
+        return
+    }
+    fail calendar_schedule_api_error(retried, event_item_url(graph_id))
+}
+
+fn Calendar.send_delete(me: Calendar, event_id: str) -> teams.session.ApiResponse needs { CardTransport } fails { Error } {
+    CardTransport.send(teams.session.Request.delete(event_item_url(event_id)), teams.session.Scope.graph(CALENDARS_SCOPE))?
+}
+
+fn Calendar.send_reply(
+    me: Calendar,
+    event_id: str,
+    reply: Reply,
+    send_response: bool,
+    comment: str,
+) -> teams.session.ApiResponse needs { CardTransport } fails { Error } {
+    let request = teams.session.Request.with_body(
+        .Post,
+        reply_url(event_id, reply),
+        json_object([("comment", jv(if send_response { comment } else { "" })), ("sendResponse", jv(send_response))]),
+    )
+    CardTransport.send(request, teams.session.Scope.graph(CALENDARS_SCOPE))?
+}
+
+fn Calendar.send_forward(
+    me: Calendar,
+    event_id: str,
+    recipients: Vec<Attendee>,
+    comment: str,
+) -> teams.session.ApiResponse needs { CardTransport } fails { Error } {
+    let request = teams.session.Request.with_body(
+        .Post,
+        forward_url(event_id),
+        json_object([
+            ("toRecipients", json_list(recipients.map { recipient =>
+                json_object([("emailAddress", json_object([("address", jv(recipient.address)), ("name", jv(recipient.name))]))])
+            })),
+            ("comment", jv(comment)),
+        ]),
+    )
+    CardTransport.send(request, teams.session.Scope.graph(CALENDARS_SCOPE))?
+}
+
+fn Calendar.fetch_event(me: Calendar, event_id: str) -> teams.session.ApiResponse needs { CardTransport } fails { Error } {
+    CardTransport.send(teams.session.Request.get(event_details_url(event_id)), teams.session.Scope.graph(CALENDARS_SCOPE))?
+}
+
+fn Calendar.graph_event_id(me: Calendar, ical_uid: str) -> str needs { CardTransport } fails { Error } {
+    let url = lookup_url(ical_uid)
+    let answer = CardTransport.send(teams.session.Request.get(url), teams.session.Scope.graph(CALENDARS_SCOPE))?
+    if !answer.is_success() {
+        fail calendar_schedule_api_error(answer, url)
+    }
+    text_at(answer.body, "value/0/id") ?? fail calendar_schedule_api_error(answer, url)
+}
+

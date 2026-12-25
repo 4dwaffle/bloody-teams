@@ -1,0 +1,232 @@
+/// `@` and the people, channels and bots behind it.
+namespace teams.composer
+
+const MENTION_DEBOUNCE_MS: u64 = 150
+const QUERY_MAX_CHARS: u64 = 32
+const QUERY_MAX_WORDS: u64 = 3
+
+/// The open `@name` before the caret. An address such as ops@acme.com opens none, nor does one inside a token.
+pub fn active_mention(text: str, cursor: u64, tokens: Vec<(u64, u64)>) -> Option<(teams.core.Range, str)> {
+    if cursor > text.len() || !text.is_char_boundary(cursor) { return .None }
+    let before: str = text[0..cursor].clone()
+    let at = teams.core.rfind_in(before, "@")?
+    if teams.core.char_before(before, at) is .Some(c) && !teams.core.is_white(c) && c != 0xfffc { return .None }
+    let query: str = before[at + 1..before.len()].clone()
+    if query.contains("\n") || teams.core.trimmed(query) != query || std.text.char_count(query) > QUERY_MAX_CHARS { return .None }
+    let words: u64 = 0
+    let inside = false
+    for c in teams.core.chars_of(query) {
+        let white = teams.core.is_white(c)
+        if !white && !inside { words += 1 }
+        inside = !white
+    }
+    if words > QUERY_MAX_WORDS { return .None }
+    for (from, to) in tokens { if from < cursor && at < to { return .None } }
+    .Some((teams.core.Range { start: at, end: cursor }, query))
+}
+
+fn candidate_key(c: teams.core.MentionCandidate) -> str {
+    match c {
+        .Person(person) => "p:${person.user_id}"
+        .Channel { channel_id, .. } => "c:$channel_id"
+        .Team { team_id, .. } => "t:$team_id"
+        .Everyone { chat_id } => "e:$chat_id"
+        .Tag { tag_id, .. } => "g:$tag_id"
+        .Bot { bot_id, .. } => "b:$bot_id"
+    }
+}
+
+fn State.mention_input(s: State, id: str) -> Option<teams.core.MentionInput> {
+    for (key, input) in s.mention_inputs { if key == id { return .Some(input.clone()) } }
+    .None
+}
+
+/// Whether the marked text touches the name of a person.
+fn State.mention_touches(s: State, range: teams.core.Range) -> bool { s.input.tokens.any({ t => t.kind == .AsText && t.start < range.end && range.start < t.end }) }
+
+/// The marked text with every name it touches as a whole.
+fn State.mention_format_range(s: State, given: teams.core.Range) -> teams.core.Range {
+    if given.is_empty() { return given }
+    let out = given
+    for t in s.input.tokens {
+        if t.kind == .AsText && t.start < out.end && out.start < t.end { out = teams.core.Range { start: std.num.min(out.start, t.start), end: std.num.max(out.end, t.end) } }
+    }
+    out
+}
+
+/// The words of a name that starts at byte `from` of the message.
+priv fn name_words(name: str, from: u64) -> Vec<(u64, u64, str)> {
+    let words: Vec<(u64, u64, str)> = []
+    let at: u64 = 0
+    while at < name.len() {
+        while at < name.len() && teams.core.is_white(teams.core.scalar(name, at)) { at += std.text.scalar_len(name.byte(at)) }
+        let begin = at
+        while at < name.len() && !teams.core.is_white(teams.core.scalar(name, at)) { at += std.text.scalar_len(name.byte(at)) }
+        if begin < at { words.push((from + begin, from + at, name[begin..at].clone())) }
+    }
+    words
+}
+
+/// The person Backspace or Delete is about.
+priv fn State.touched_token(s: State, from: u64, to: u64, backward: bool, after_space: bool) -> Option<teams.composer.box.Token> {
+    let touched = s.input.tokens.filter({ t => t.start < to && from < t.end }).len()
+    for t in s.input.tokens {
+        let hit = if from == to && backward { t.start < from && from <= t.end || after_space && from == t.end + 1 }
+            else if from == to { t.start <= from && from < t.end }
+            else { t.start <= from && to <= t.end || touched == 1 && t.start < to && from < t.end && (t.start < from || to < t.end) }
+        if hit { return .Some(t.clone()) }
+    }
+    .None
+}
+
+/// Backspace or Delete at a person takes one word of the name away, like Teams; without any word left the mention is
+/// gone. False leaves the key to the text.
+fn State.shorten_mention(mut s: State, backward: bool, app: App) -> bool {
+    if s.focus != .Text { return false }
+    let (from, to) = s.input.selection()
+    let empty = from == to
+    let text = s.input.text.clone()
+    let at_end = from == text.len()
+    // The picker puts a space behind the name.
+    let trailing_space = backward && from > 0 && text.byte(from - 1) == 32u8
+    let .Some(token) = s.touched_token(from, to, backward, trailing_space) else { return false }
+    let .Some(mention) = s.mention_input(token.id) else { return false }
+    if !(mention.target is .User { .. }) { return false }
+    let .Some(name) = teams.core.cut_prefix(token.text, "@") else { return false }
+    let (start, end) = (token.start, token.end)
+    let name_start = start + 1
+    let words = name_words(name, name_start)
+    let first: u64 = 0
+    let last: u64 = 0
+    if empty {
+        let index: Option<u64> = .None
+        for i in 0..words.len() {
+            if backward && words[i].0 < from { index = .Some(i) }
+            if !backward && index.is_none() && words[i].1 > from { index = .Some(i) }
+        }
+        let .Some(i) = index else { return false }
+        first = i
+        last = i + 1
+    } else {
+        for w in words {
+            if w.1 <= from { first += 1 }
+            if w.0 < to { last += 1 }
+        }
+    }
+    let crosses_start = from < start
+    let crosses_end = end < to
+    if first == last && !crosses_start && !crosses_end {
+        // Keep one space between neighbouring words of the name.
+        s.input.select(from, from)
+        return true
+    }
+    if empty && at_end && trailing_space && from == end + 1 { end = from }
+    // The space after the name stays, as the one before the removed words goes with them.
+    let keeps_space = crosses_end && first > 0 && end < text.len() && text.byte(end) == 32u8
+    let beyond: (u64, u64) = if keeps_space { (end + 1, to) } else { (0, 0) }
+    if !empty {
+        start = std.num.min(start, from)
+        if !keeps_space { end = std.num.max(end, to) }
+    }
+    let kept: Vec<str> = []
+    let before: u64 = 0
+    for i in 0..words.len() {
+        if i >= first && i < last { continue }
+        if i < first { before += words[i].2.len() }
+        kept.push(words[i].2.clone())
+    }
+    let caret = if first > 0 { name_start + before + first - 1 + (if last < words.len() || keeps_space { 1 } else { 0 }) } else { start }
+    let shorter = std.text.join(kept, " ")
+    if shorter.is_empty() {
+        s.input.replace(start, end, "")
+        s.changed(app)
+        return true
+    }
+    if beyond.0 < beyond.1 { s.input.replace(beyond.0, beyond.1, "") }
+    s.input.replace_with(start, end, token.id, "@$shorter", .AsText)
+    s.input.select(caret, caret)
+    s.changed(app)
+    true
+}
+
+fn State.update_mention(mut s: State, app: App) {
+    let found = active_mention(s.input.text, s.input.caret, [(t.start, t.end) for t in s.input.tokens])
+    let .Some((range, query)) = found else {
+        s.close_mention_popup()
+        return
+    }
+    let candidates: Vec<teams.core.MentionCandidate> = []
+    let add_someone = false
+    if s.popup is .Some(p) {
+        if p.query == query && p.range == range { return }
+        // Enter before the lookup answers must not pick someone the new text rules out.
+        candidates = p.candidates.filter({ c => c.matches(query) })
+        add_someone = p.add_someone
+    }
+    // Nor everyone, when the text only happens to fit that word.
+    let sure = !candidates.is_empty() && !(candidates[0] is .Everyone { .. })
+    s.popup = .Some(MentionPopup { range, query: query.clone(), candidates, add_someone, highlighted: if sure { .Some(0) } else { .None } })
+    s.request_candidates(query, false)
+}
+fn State.close_mention_popup(mut s: State) {
+    s.popup = .None
+    s.lookup_running = false
+}
+fn State.request_candidates(mut s: State, query: str, keep_selection: bool) {
+    if s.conversation_id.is_none() { return }
+    s.lookup_keeps = keep_selection
+    s.lookup = s.next_generation()
+    s.lookup_running = true
+    s.out.timers.push((MENTION_DEBOUNCE_MS, .MentionsDue { lookup: s.lookup, query: query.clone() }))
+}
+
+/// The answer of a lookup. `keep_selection` for a list that only changed behind the same query.
+pub fn State.apply_candidates(mut s: State, query: str, candidates: Vec<teams.core.MentionCandidate>, keep_selection: bool, app: App) {
+    let .Some(popup) = s.popup.clone() else { return }
+    if popup.query != query { return }
+    let add_someone = app.chat.group && app.chat.member
+    // A late answer must not move the highlight off the row the user went to by key.
+    let on_add_row = popup.highlighted == .Some(popup.candidates.len())
+    let highlighted: Option<u64> = .Some(0)
+    if on_add_row && add_someone { highlighted = .Some(candidates.len()) }
+    else if candidates.is_empty() { highlighted = .None }
+    else if keep_selection && popup.highlighted is .Some(row) && row < popup.candidates.len() {
+        let key = candidate_key(popup.candidates[row])
+        highlighted = .Some(candidates.find_index({ c => candidate_key(c) == key }) ?? 0)
+    }
+    s.popup = .Some(MentionPopup { candidates: candidates.clone(), add_someone, highlighted, ..popup.clone() })
+    let bots: Vec<str> = []
+    for c in candidates { if c is .Bot { bot_id, icon_url, .. } && (icon_url.is_none() || teams.chatsvc.is_ams_object_url(icon_url ?? "")) { bots.push("28:${teams.chatsvc.bot_guid(bot_id)}") } }
+    if !bots.is_empty() { s.out.actions.push(.RequestAvatars { mris: bots }) }
+}
+
+fn State.accept_mention(mut s: State, app: App) {
+    let .Some(popup) = std.mem.replace(mut s.popup, .None) else { return }
+    s.lookup_running = false
+    let .Some(row) = popup.highlighted else { return }
+    if row >= popup.candidates.len() {
+        // What an input method still composes would come back after the dialog.
+        s.input.composing = .None
+        if popup.add_someone && s.conversation_id.clone() is .Some(chat_id) { s.out.actions.push(.AddPeople { chat_id }) }
+        return
+    }
+    // The text may have been replaced since the list opened.
+    if teams.core.part_of(s.input.text, popup.range) != .Some("@${popup.query}") { return }
+    let candidate = popup.candidates[row].clone()
+    s.counter += 1
+    let id = "mention-${s.counter}-${candidate_key(candidate)}"
+    s.mention_inputs.push((id.clone(), candidate.to_mention()))
+    s.input.composing = .None
+    let (from, to) = (popup.range.start, popup.range.end)
+    // The space keeps the mention apart when the picture before it is removed later.
+    if s.input.text[0..from].ends_with(teams.core.OBJECT_MARK) {
+        s.input.replace(from, from, " ")
+        from += 1
+        to += 1
+    }
+    s.input.replace_with(from, to, id, "@${candidate.display_name()}", if candidate is .Person(_) { .AsText } else { .Inline })
+    let at = s.input.caret
+    s.input.replace(at, at, " ")
+    s.changed(app)
+    s.close_popup()
+}

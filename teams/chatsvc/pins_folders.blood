@@ -1,0 +1,300 @@
+namespace teams.chatsvc
+
+@derive(Show, Copy, Eq) pub enum FolderKind {
+    Favorites
+    UserCreated
+    Recent
+    Meeting
+    Muted
+}
+
+@derive(Show, Eq) pub struct Folder {
+    pub id: str
+    pub name: str
+    pub kind: FolderKind
+    pub expanded: bool
+    pub conversation_ids: Vec<str>
+}
+
+@derive(Show, Eq) pub struct Folders {
+    pub hierarchy_version: i64
+    pub folders: Vec<Folder>
+    pub order: Vec<str>
+}
+
+fn Folders.find(me: Folders, folder_id: str) -> Folder fails { Error } {
+    me.folders.find({ folder => folder.id == folder_id }) ?? fail Error.UnknownFolder { value: folder_id.clone() }
+}
+
+fn Folders.user_created(me: Folders, folder_id: str) -> Folder fails { Error } {
+    let folder = me.find(folder_id)?
+    if folder.kind != FolderKind.UserCreated {
+        fail Error.SystemFolder(folder_id.clone())
+    }
+    folder
+}
+
+fn Folders.containing(me: Folders, conversation_id: str) -> Option<Folder> {
+    me.folders.find({ folder =>
+        (folder.kind == .Favorites || folder.kind == .UserCreated) && folder.conversation_ids.any({ id => id == conversation_id })
+    })
+}
+
+pub fn parse_folders(body: std.json.Value) -> Folders fails { Error } {
+    let hierarchy_version = hierarchy_version(body)?
+    let raw = list_at(body, "conversationFolders") ?? fail Error.UnexpectedAnswer("conversationFolders missing")
+    let folders: Vec<Folder> = filter_map(raw, { x => parse_folder(x) })
+    let parsed_ids: Vec<str> = folders.map({ folder => folder.id.clone() })
+    let order: Vec<str> = filter_map(items_at(body, "conversationFolderOrder"), { x => x.as_str() })
+    if order.is_empty() {
+        order = parsed_ids
+    } else {
+        folders.sort_by_key { folder => place_in(order, folder.id) }
+    }
+    Folders { hierarchy_version, folders, order }
+}
+
+fn parse_folder(folder: std.json.Value) -> Option<Folder> {
+    if bool_at(folder, "isDeleted") == .Some(true) {
+        return .None
+    }
+    let kind = match (text_at(folder, "folderType") ?? return .None) {
+        "Favorites" => FolderKind.Favorites,
+        "UserCreated" => FolderKind.UserCreated,
+        "RecentChats" => FolderKind.Recent,
+        "MeetingChats" => FolderKind.Meeting,
+        "MutedChats" => FolderKind.Muted,
+        _ => return .None,
+    }
+    .Some(Folder {
+        id: text_at(folder, "id") ?? return .None,
+        name: text_at(folder, "name") ?? "",
+        kind,
+        expanded: bool_at(folder, "isExpanded") ?? true,
+        conversation_ids: filter_map(items_at(folder, "conversationFolderItems"), { item => text_at(item, "conversationId") }),
+    })
+}
+
+fn expanded_body(hierarchy_version: i64, expanded: bool) -> std.json.Value {
+    json_object([
+        ("folderHierarchyVersion", jv(hierarchy_version)),
+        ("supportsAdditionalSystemGeneratedFolders", json_bool(true)),
+        ("supportsSliceItems", json_bool(true)),
+        ("isExpanded", jv(expanded)),
+    ])
+}
+
+fn add_item(folder_id: str, conversation_id: str, index: Option<u64>) -> std.json.Value {
+    let action = json_object([
+        ("action", json_text("AddItem")),
+        ("folderId", jv(folder_id)),
+        ("itemId", jv(conversation_id)),
+    ])
+    if index is .Some(index) {
+        action = json_set(action, "itemIndex", jv(index))
+    }
+    action
+}
+
+fn reorder_items(folder_id: str, conversation_ids: Vec<str>) -> std.json.Value {
+    json_object([
+        ("action", json_text("ReorderItems")),
+        ("folderId", jv(folder_id)),
+        ("newItemsOrder", jv(conversation_ids)),
+    ])
+}
+
+fn placed_order(conversation_ids: Vec<str>, conversation_id: str, index: u64) -> Vec<str> {
+    let order: Vec<str> = conversation_ids.filter({ id => id != conversation_id })
+    order.insert(std.num.min(index, order.len()), conversation_id.clone()) ?? ()
+    order
+}
+
+fn place_actions(
+    state: Folders,
+    conversation_id: str,
+    target_folder_id: str,
+    index: Option<u64>,
+) -> Vec<std.json.Value> fails { Error } {
+    let target = state.find(target_folder_id)?
+    if target.conversation_ids.any({ id => id == conversation_id }) {
+        let .Some(index) = index else {
+            return []
+        }
+        let order = placed_order(target.conversation_ids, conversation_id, index)
+        if order == target.conversation_ids {
+            return []
+        }
+        return [reorder_items(target_folder_id, order)]
+    }
+    let actions: Vec<std.json.Value> = [add_item(target_folder_id, conversation_id, index)]
+    if state.containing(conversation_id) is .Some(current) {
+        actions.push(remove_item(current.id, conversation_id))
+    }
+    actions
+}
+
+fn remove_item(folder_id: str, conversation_id: str) -> std.json.Value {
+    json_object([
+        ("action", json_text("RemoveItem")),
+        ("folderId", jv(folder_id)),
+        ("itemId", jv(conversation_id)),
+    ])
+}
+
+struct FolderWrite {
+    method: teams.session.Method
+    folder_id: Option<str>
+    fields: std.json.Value
+    answer_is_state: bool
+}
+
+fn FolderWrite.actions(actions: Vec<std.json.Value>) -> FolderWrite {
+    FolderWrite {
+        method: .Post,
+        folder_id: .None,
+        fields: json_object([("actions", jv(actions))]),
+        answer_is_state: true,
+    }
+}
+
+fn FolderWrite.reread(method: teams.session.Method, folder_id: Option<str>, fields: std.json.Value) -> FolderWrite {
+    FolderWrite { method, folder_id: folder_id.clone(), fields: fields.clone(), answer_is_state: false }
+}
+
+fn FolderWrite.body(me: FolderWrite, hierarchy_version: i64) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [
+        ("folderHierarchyVersion", json_int(hierarchy_version)),
+        ("supportsAdditionalSystemGeneratedFolders", json_bool(true)),
+        ("supportsSliceItems", json_bool(true)),
+    ]
+    fields.append_move(fields_of(me.fields))
+    json_object(fields)
+}
+
+fn reordered(order: Vec<str>, folder_id: str, target_folder_id: str) -> Vec<str> fails { Error } {
+    let source = order.find_index({ id => id == folder_id }) ?? fail Error.UnknownFolder { value: folder_id.clone() }
+    let target = order.find_index({ id => id == target_folder_id }) ?? fail Error.UnknownFolder { value: target_folder_id.clone() }
+    let out = order.clone()
+    let _ = out.try_remove(source)
+    out.insert(target, folder_id.clone()) ?? ()
+    out
+}
+
+fn is_full_state(body: std.json.Value) -> bool {
+    bool_at(body, "isPartialResponse") != .Some(true)
+}
+
+/// A write answer may omit folders without the partial flag (seen as a sidebar left with only the
+/// target section after a chat move); it counts as the state only when it keeps every known folder.
+fn keeps_folders(before: Folders, after: Folders) -> bool {
+    before.folders.all({ folder => after.folders.any({ kept => kept.id == folder.id }) })
+}
+
+pub fn Pins.folders(me: Pins) -> Folders needs { CsaTransport } fails { Error } {
+    let url = "${me.base_url}/conversationFolders?${FOLDER_QUERY}"
+    let answer = CsaTransport.send(teams.session.Request.get(url))?
+    csa_ensure_success(answer)?
+    try { parse_folders(answer.body)? } catch { error => fail answer_error(error, answer) }
+}
+
+pub fn Pins.move_to_folder(
+    me: Pins,
+    conversation_id: str,
+    target_folder_id: str,
+    index: Option<u64>,
+) -> Folders needs { CsaTransport } fails { Error } {
+    me.write({ state => FolderWrite.of(place_actions(state, conversation_id, target_folder_id, index)?) })?
+}
+
+pub fn Pins.remove_from_folder(
+    me: Pins,
+    conversation_id: str,
+    folder_id: str,
+) -> Folders needs { CsaTransport } fails { Error } {
+    me.write({ state =>
+        let folder = state.find(folder_id)?
+        if folder.conversation_ids.contains(conversation_id) { FolderWrite.of([remove_item(folder_id, conversation_id)]) } else { .None }
+    })?
+}
+
+pub fn Pins.create_folder(me: Pins, name: str) -> Folders needs { CsaTransport } fails { Error } {
+    let fields = json_object([("folderName", json_text(name)), ("actions", js(r#"[{"action": "AddFolder"}]"#))])
+    me.write({ _ => .Some(FolderWrite.reread(.Post, .None, fields)) })?
+}
+
+pub fn Pins.rename_folder(me: Pins, folder_id: str, name: str) -> Folders needs { CsaTransport } fails { Error } {
+    let fields = json_object([("folderName", json_text(name))])
+    me.write({ state =>
+        if state.user_created(folder_id)?.name == name { return .None }
+        .Some(FolderWrite.reread(.Put, .Some(folder_id.clone()), fields))
+    })?
+}
+
+pub fn Pins.delete_folder(me: Pins, folder_id: str) -> Folders needs { CsaTransport } fails { Error } {
+    me.write({ state =>
+        if (try state.find(folder_id)).is_err() { return .None }
+        let _ = state.user_created(folder_id)?
+        .Some(FolderWrite.reread(.Delete, .Some(folder_id.clone()), json_object([])))
+    })?
+}
+
+pub fn Pins.move_folder(
+    me: Pins,
+    folder_id: str,
+    target_folder_id: str,
+) -> Folders needs { CsaTransport } fails { Error } {
+    me.write({ state =>
+        let order = reordered(state.order, folder_id, target_folder_id)?
+        if order == state.order { return .None }
+        FolderWrite.of([json_object([("action", json_text("ReorderFolders")), ("newFoldersOrder", json_texts(order))])])
+    })?
+}
+
+pub fn Pins.set_folder_expanded(me: Pins, folder_id: str, expanded: bool) needs { CsaTransport } fails { Error } {
+    let hierarchy_version = me.folders()?.hierarchy_version
+    for attempt in 0..2 {
+        let url = "${me.base_url}/conversationFolders/${encode(folder_id)}?${FOLDER_QUERY}"
+        let body = expanded_body(hierarchy_version, expanded)
+        let answer = CsaTransport.send(teams.session.Request.with_body(.Put, url, body))?
+        if answer.is_success() { return }
+        if answer.status != 412 { fail csa_error(answer) }
+        if attempt == 0 {
+            let current = parse_folders(answer.body) ?? me.folders()?
+            hierarchy_version = current.hierarchy_version
+        }
+    }
+    fail Error.VersionConflict
+}
+
+/// The write for `actions`, or `.None` when there is nothing to do.
+fn FolderWrite.of(actions: Vec<std.json.Value>) -> Option<FolderWrite> {
+    if actions.is_empty() { .None } else { .Some(FolderWrite.actions(actions)) }
+}
+
+/// Sends the write `plan` makes from the current folders. When another client changed them in the
+/// meantime (412) it plans once more from the newer state.
+fn Pins.write(me: Pins, plan: |Folders| -> Option<FolderWrite> fails E) -> Folders needs { CsaTransport } fails { Error, E } {
+    let state = me.folders()?
+    for attempt in 0..2 {
+        let .Some(write) = plan(state)? else { return state }
+        let path = if write.folder_id is .Some(folder_id) { "conversationFolders/${encode(folder_id)}" } else { "conversationFolders" }
+        let url = "${me.base_url}/${path}?${FOLDER_QUERY}"
+        let answer = CsaTransport.send(teams.session.Request.with_body(write.method, url, write.body(state.hierarchy_version)))?
+        if answer.is_success() {
+            if write.answer_is_state && is_full_state(answer.body) {
+                if (try parse_folders(answer.body)) is .Ok(current) && keeps_folders(state, current) { return current }
+            }
+            return me.folders()?
+        }
+        if answer.status == 400 && is_no_op(answer.body) { return me.folders()? }
+        if answer.status != 412 { fail csa_error(answer) }
+        if attempt == 0 {
+            state = if is_full_state(answer.body) { parse_folders(answer.body) ?? me.folders()? } else { me.folders()? }
+        }
+    }
+    fail Error.VersionConflict
+}
+
+/// The place of `id` in `order`; one that is not there comes last.
+fn place_in(order: Vec<str>, id: str) -> u64 { order.find_index({ known => known == id }) ?? order.len() }

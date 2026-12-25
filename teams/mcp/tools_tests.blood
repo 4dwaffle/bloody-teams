@@ -1,0 +1,251 @@
+namespace teams.mcp
+
+test "the card name comes from the client handshake" {
+    assert agent_from_client_name("claude-code") == .Some("claude")
+    assert agent_from_client_name("codex-mcp-client") == .Some("codex")
+    assert agent_from_client_name("claude-clone") == .None
+    assert agent_from_client_name("Visual Studio Code") == .None
+}
+
+test "a subject is only for a new channel post" {
+    assert post_subject(.Some(" Release plan "), .Channel, false)? == .Some("Release plan")
+    assert post_subject(.Some("  "), .Chat, false)? == .None
+    assert (try post_subject(.Some("x"), .Chat, false)).is_err()
+    assert (try post_subject(.Some("x"), .Channel, true)).is_err()
+    assert (try post_subject(.Some(std.text.repeat("x", 256)), .Channel, false)).is_err()
+}
+
+test "names match whole words of the display name" {
+    assert name_matches("Ada Example", "ada")
+    assert name_matches("Ada Example", "Ada Example")
+    assert name_matches("J\u{e4}ger, Damian", "J\u{e4}ger")
+    assert !name_matches("Ada Example", "Ad")
+    assert !name_matches("Ada Example", "Example")
+}
+
+test "occurrences need a word boundary on both sides" {
+    assert text_occurrences("@Adam and @Ada!", "Ada", false) == [Span { start: 10, end: 14 }]
+    assert text_occurrences("@Adam", "Ada", false).is_empty()
+    assert text_occurrences("ops@acme.com", "acme", false).is_empty()
+    assert text_occurrences("medium.com/@acme", "acme", false).is_empty()
+    assert text_occurrences("(@acme)", "acme", false) == [Span { start: 1, end: 6 }]
+    assert text_occurrences("@Ada", "Ada", false) == [Span { start: 0, end: 4 }]
+}
+
+test "case insensitive occurrences keep byte offsets after wide letters" {
+    let text = "\u{130} @ADA"
+    let found = text_occurrences(text, "ada", true)
+    assert found.len() == 1
+    assert text[found[0].start..found[0].end] == "@ADA"
+    assert text_occurrences(text, "ada", false).is_empty()
+}
+
+test "an emoji loses its skin tone and variation" {
+    assert base_emoji("\u{1F44D}\u{1F3FD}") == "\u{1F44D}"
+    assert base_emoji("\u{2764}\u{FE0F}") == "\u{2764}"
+}
+
+test "lists all seventeen tools and marks reads read only" {
+    let tools = std.json.Value.parse(tool_list())?
+    let names: Vec<str> = []
+    let writers: Vec<str> = ["write_message", "add_reaction", "edit_message", "delete_message", "remove_reaction", "create_meeting", "schedule_wakeup"]
+    for i in 0..tools.len() {
+        let tool = item(tools, i)
+        let name = part_text(tool, "name")
+        let annotations = part(tool, "annotations")
+        let writes = writers.contains(name)
+        assert (part(annotations, "readOnlyHint").as_bool() == .Some(true)) == !writes
+        if writes {
+            assert part(annotations, "readOnlyHint").as_bool() == .Some(false)
+            assert part(annotations, "destructiveHint").as_bool() == .Some(name == "delete_message")
+        }
+        assert part_text(part(tool, "inputSchema"), "type") == "object"
+        names.push(name)
+    }
+    assert names == [
+        "add_reaction", "create_meeting", "delete_message", "edit_message", "find_availability", "get_image", "get_transcript",
+        "list_channels", "list_chats", "list_meetings", "read_messages", "recent_messages", "remove_reaction", "schedule_wakeup",
+        "search_messages", "wait_for_event", "write_message",
+    ]
+}
+
+test "a cursor comes back as it was" {
+    let cursor = RecentCursor {
+        time: std.time.Timestamp { ns: 1_790_000_000_123_000_000 }
+        message_id: "m\"1"
+        conversation_id: "19:abc@thread.v2"
+        since: std.time.Timestamp { ns: 0 - 1_000_000 }
+    }
+    assert parse_cursor(cursor.encode())? == cursor
+    let small = RecentCursor { time: std.time.Timestamp { ns: 1_000_000_000 }, message_id: "m1", conversation_id: "19:x@thread.v2", since: std.time.Timestamp { ns: 0 } }
+    // Base64 of `[1000,"m1","19:x@thread.v2",0]`.
+    assert small.encode() == "WzEwMDAsIm0xIiwiMTk6eEB0aHJlYWQudjIiLDBd"
+    let broken: Vec<str> = ["", "!", "WzFd", std.enc.base64_str("[1,2,\"c\",3]", .UrlNoPad), std.enc.base64_str("[9223372036854775807,\"m\",\"c\",3]", .UrlNoPad)]
+    for bad in broken {
+        let refused: Result<RecentCursor, Refused> = try parse_cursor(bad)
+        assert refused is .Err(Refused { message }) && message == "invalid cursor, use next_cursor from a previous call"
+    }
+}
+
+/// What the composer would mention: no code, no links, whole words only.
+priv fn plain_spans(markdown: str, names: Vec<str>, ignore_case: bool) -> Vec<Vec<Span>> {
+    names.map { name => text_occurrences(markdown, name, ignore_case).filter({ span => is_plain(markdown, span.start) }) }
+}
+
+priv fn is_plain(markdown: str, at: u64) -> bool {
+    let before: str = markdown[..at].clone()
+    before.split("`").len() % 2 == 1 && !before.ends_with("/")
+}
+
+priv fn members() -> People {
+    People { from_members: true, entries: [Person { user_id: "user-ada", name: "Ada Example" }, Person { user_id: "user-bob", name: "Bob Sample" }] }
+}
+
+priv fn authors() -> People {
+    People {
+        from_members: false
+        entries: [Person { user_id: "user-ada", name: "Ada Example" }, Person { user_id: "user-twin-a", name: "Twin Name" }, Person { user_id: "user-twin-b", name: "Twin Name" }]
+    }
+}
+
+/// Who a text mentions, and what the agent hears about the rest or why it is refused.
+struct Mentioned { names: Vec<str>, told: str }
+
+priv fn mentioned(people: People, text: str, given: Vec<MentionParams>) -> Mentioned {
+    let checked: Result<Vec<PlacedMention>, Refused> = try validate_mentions(people, text, given, plain_spans)
+    match checked {
+        .Ok(placed) => {
+            let auto = auto_mentions(people, text, text, placed, plain_spans)
+            Mentioned { names: auto.mentions.map({ mention => "${mention.user_id} ${mention.name}" }), told: std.text.join(auto.not_mentioned, "|") }
+        }
+        .Err(refused) => Mentioned { names: [], told: refused.message.clone() },
+    }
+}
+
+priv fn person(user_id: str, name: str) -> MentionParams { MentionParams { user_id: user_id.clone(), name: name.clone() } }
+priv fn ada() -> MentionParams { person("user-ada", "Ada Example") }
+priv fn bob() -> MentionParams { person("user-bob", "Bob Sample") }
+
+test "write keeps mentions in text order" {
+    let found = mentioned(members(), "Thanks @Ada Example and @Bob Sample", [ada(), bob()])
+    assert found.names == ["user-ada Ada Example", "user-bob Bob Sample"] && found.told == ""
+}
+
+test "write rejects mentions that do not fit the text or the chat" {
+    assert mentioned(members(), "Hello Ada Example", [ada()]).told.contains("@Ada Example")
+    assert mentioned(members(), "@Bob Sample and @Ada Example", [ada(), bob()]).told.contains("@Bob Sample")
+    assert mentioned(members(), "hi @Eve", [person("user-eve", "Eve")]).told.contains("not a member")
+    assert mentioned(members(), "hi @Bob", [person("user-ada", "Bob")]).told.contains("does not match")
+    assert mentioned(members(), "hi @Ada Examples", [ada()]).told.contains("whole word")
+    assert mentioned(members(), "hi @Ada!", [person("user-ada", "Ada")]).names == ["user-ada Ada"]
+    assert mentioned(members(), "hi @Ada Example", [person(" ", "Ada Example")]).told.contains("user_id and a name")
+    assert mentioned(authors(), "hi @Ada", [person("user-ada", "Ada")]).names == ["user-ada Ada"]
+    assert mentioned(authors(), "hi @Eve", [person("user-eve", "Eve")]).told.contains("not known in this conversation")
+    let many: Vec<MentionParams> = []
+    for _ in 0..21 { many.push(ada()) }
+    assert mentioned(members(), "hi", many).told == "at most 20 mentions"
+}
+
+test "mention names follow whole word and comma rules" {
+    assert mentioned(members(), "@Adam and @Ada", [person("user-ada", "Ada")]).names == ["user-ada Ada"]
+    assert mentioned(members(), "@Adam only", [person("user-ada", "Ada")]).told.contains("whole word")
+    assert mentioned(members(), "ping @Ada", [person("user-ada", "Ada")]).names == ["user-ada Ada"]
+}
+
+test "an exact full name is mentioned without the mentions parameter" {
+    let found = mentioned(members(), "Done, @ada example and @Bob Sample!", [])
+    assert found.names == ["user-ada ada example", "user-bob Bob Sample"] && found.told == ""
+}
+
+test "explicit and automatic mentions merge in text order without duplicates" {
+    let found = mentioned(members(), "@Bob Sample then @Ada Example and @Bob Sample again", [bob()])
+    assert found.names == ["user-bob Bob Sample", "user-ada Ada Example"]
+}
+
+test "a first name alone is not mentioned but reported" {
+    let found = mentioned(members(), "Thanks @Ada, mail me at a@b.example", [])
+    assert found.names.is_empty() && found.told == "@Ada - not mentioned, pass mentions with user_id"
+}
+
+test "people with the same name are not mentioned and are reported" {
+    let found = mentioned(authors(), "@Twin Name please look, @Ada Example too", [])
+    assert found.names == ["user-ada Ada Example"] && found.told == "@Twin Name - ambiguous, pass mentions with user_id"
+}
+
+test "mentions in links code and after words are skipped and reported" {
+    let found = mentioned(members(), "see medium.com/@Ada and ` @Ada Example ` and ops@Bob Sample, but @Ada Example please", [])
+    assert found.names == ["user-ada Ada Example"]
+    assert found.told.contains("inside a link, code or formatting") && !found.told.contains("@Bob Sample")
+}
+
+test "an explicit mention that only sits in code is rejected" {
+    assert mentioned(members(), "run `@Ada Example` now", [ada()]).told.contains("plain text")
+}
+
+test "oversized arguments are refused" {
+    let refused: Result<(), Refused> = try ensure_short("query", std.text.repeat("a", 10_000))
+    assert refused is .Err(Refused { message }) && message == "query is longer than 2000 characters"
+    ensure_short("query", std.text.repeat("\u{e4}", 2_000))?
+}
+
+/// The head of a PNG file of this size in pixels, filled up to `length` bytes.
+priv fn png(width: u32, height: u32, length: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52]
+    for value in [width, height] {
+        bytes.push(((value >> 24) & 255).to_u8())
+        bytes.push(((value >> 16) & 255).to_u8())
+        bytes.push(((value >> 8) & 255).to_u8())
+        bytes.push((value & 255).to_u8())
+    }
+    while bytes.len() < length { bytes.push(0) }
+    bytes.truncate(length)
+    bytes
+}
+
+priv fn big_endian(bytes: Vec<u8>, from: u64) -> u32 {
+    (bytes[from].to_u32() << 24) | (bytes[from + 1].to_u32() << 16) | (bytes[from + 2].to_u32() << 8) | bytes[from + 3].to_u32()
+}
+
+priv fn png_size(bytes: Vec<u8>) -> Option<(u32, u32)> {
+    if bytes.len() < 24 { return .None }
+    .Some((big_endian(bytes, 16), big_endian(bytes, 20)))
+}
+
+priv fn image(bytes: Vec<u8>, mime_type: str) -> ImageParams { ImageParams { data_base64: std.enc.base64_str(bytes, .Standard), mime_type: mime_type.clone() } }
+
+priv fn image_refusal(images: Vec<ImageParams>) -> str {
+    let decoded: Result<Vec<ProposalImage>, Refused> = try decode_images(images, png_size)
+    match decoded {
+        .Ok(_) => "",
+        .Err(refused) => refused.message.clone(),
+    }
+}
+
+test "write stores four images of four megabytes" {
+    let large = png(1, 1, 4_194_304)
+    let images = decode_images([image(large, "image/png"), image(large, "image/png"), image(large, "image/png"), image(large, "image/png")], png_size)?
+    assert images.len() == 4
+    assert images[0].name == "image-1.png" && images[3].name == "image-4.png" && images[3].mime_type == "image/png"
+    assert images[0].bytes.len() == 4_194_304
+}
+
+test "write rejects bad images" {
+    let five: Vec<ImageParams> = []
+    for _ in 0..5 { five.push(image(png(1, 1, 67), "image/png")) }
+    assert image_refusal(five).contains("at most 4")
+    assert image_refusal([image(png(1, 1, 4_194_305), "image/png")]).contains("larger than 4 MB")
+    assert image_refusal([image(std.bytes.of_str("<svg></svg>"), "image/png")]).contains("not a png, jpeg, gif or webp")
+    assert image_refusal([image(png(1, 1, 67), "image/jpeg")]).contains("does not match")
+    assert image_refusal([image(png(9000, 1, 67), "image/png")]).contains("at most 8192 px")
+    assert image_refusal([image(png(8000, 6000, 67), "image/png")]).contains("megapixels")
+    assert image_refusal([image(png(1, 1, 20), "image/png")]).contains("could not be read")
+    assert image_refusal([ImageParams { data_base64: "!!!", mime_type: "image/png" }]).contains("not valid base64")
+}
+
+test "an image is known by its first bytes" {
+    assert sniff_image("GIF89a") is .Some(gif) && gif.extension == "gif"
+    assert sniff_image("RIFF1234WEBPVP8 ") is .Some(webp) && webp.mime_type == "image/webp"
+    assert sniff_image("RIFF1234WAVE") is .None
+    let jpeg_head: Vec<u8> = [0xFF, 0xD8, 0xFF, 0xE0]
+    assert sniff_image(jpeg_head) is .Some(jpeg) && jpeg.extension == "jpg"
+}

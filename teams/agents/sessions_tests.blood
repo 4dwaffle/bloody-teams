@@ -1,0 +1,205 @@
+namespace teams.agents
+
+priv const PLAIN: str = r#"{"type":"user","message":{"role":"user","content":"Fix the build\nplease"}}"#
+
+priv fn session_id_of(number: u64) -> str {
+    let id = "00000000-0000-0000-0000-"
+    id.push_u64_pad_start(number, 12, std.text.Char('0'))
+    id
+}
+
+priv fn user_line(content: str) -> str {
+    "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":${std.json.encode(content)}}}"
+}
+
+priv fn write_session(directory: str, session_id: str, body: str, age_seconds: i64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let path = join_path(directory, "$session_id.jsonl")
+    std.sys.write_text(path, body)?
+    let modified = std.time.Timestamp { ns: std.time.wall_ns() - age_seconds * 1_000_000_000 }
+    std.sys.Fs.set_times(path, .Omit, .At(modified))?
+}
+
+priv fn scan_all(directory: str, limit: u64) -> Vec<ExternalSession> needs { std.sys.Fs } {
+    scan_external_sessions(directory, Map.new(), Set.new(), limit)
+}
+
+priv fn summary(sessions: Vec<ExternalSession>) -> str {
+    let lines: Vec<str> = []
+    for session in sessions {
+        let live = if session.live { " live" } else { "" }
+        lines.push("${session.session_id[34..]} ${session.title}$live")
+    }
+    std.text.join(lines, "\n")
+}
+
+test "encoding replaces every non alphanumeric character" {
+    assert encode_project_dir("/home/damian/Projects/bloody-teams") == "-home-damian-Projects-bloody-teams"
+    assert encode_project_dir("/home/damian/repo/.claude/worktrees/x_y") == "-home-damian-repo--claude-worktrees-x-y"
+    assert encode_project_dir(r"C:\Users\dd") == "C--Users-dd"
+}
+
+test "trailing separators are dropped before encoding" {
+    provide { std.sys.Host } {
+        let projects = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move projects)
+        for working_dir in ["/home/x/repo/", "/home/x/repo", "C:\\x\\repo\\"] {
+            assert !resolve_project_dir(projects.path(), working_dir).ends_with("--")
+        }
+        assert resolve_project_dir(projects.path(), "/home/x/repo/") == join_path(projects.path(), "-home-x-repo")
+        assert resolve_project_dir(projects.path(), "/") == join_path(projects.path(), "-")
+    }
+}
+
+test "a long working dir falls back to the prefix folder" {
+    provide { std.sys.Host } {
+        let projects = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move projects)
+        let long_dir = "/home/damian/${std.text.repeat("deep/", 45)}"
+        let encoded = encode_project_dir(long_dir[..long_dir.len() - 1])
+        assert encoded.len() > PROJECT_DIR_NAME_LIMIT
+        let truncated = join_path(projects.path(), "${encoded[..PROJECT_DIR_NAME_LIMIT]}-abc123")
+        std.sys.Fs.create_dir(truncated)?
+        assert resolve_project_dir(projects.path(), long_dir) == truncated
+        let exact = join_path(projects.path(), encoded)
+        std.sys.Fs.create_dir(exact)?
+        assert resolve_project_dir(projects.path(), long_dir) == exact
+        assert resolve_project_dir(projects.path(), "/short") == join_path(projects.path(), "-short")
+    }
+}
+
+test "scan takes titles from the first plain user line and skips known ids" {
+    provide { std.sys.Host } {
+        let temporary = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temporary)
+        let directory = temporary.path()
+        let meta = r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"meta"}}"#
+        let command = user_line("<command-name>/clear</command-name>")
+        let assistant = r#"{"type":"assistant","message":{"role":"assistant","content":"hi"}}"#
+        let tagged = user_line("<pasted_content id=\"1\">\n<system-reminder>\nReal question here")
+        let parts = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"x"},{"type":"text","text":"Parts title"}]}}"#
+        write_session(directory, session_id_of(1), "$meta\n$command\n$assistant\n$PLAIN\n", 60)?
+        write_session(directory, session_id_of(2), "$tagged\n", 120)?
+        write_session(directory, session_id_of(3), "not json\n$parts\n", 3600)?
+        write_session(directory, session_id_of(4), "", 7200)?
+        write_session(directory, session_id_of(5), assistant, 7300)?
+        write_session(directory, session_id_of(6), PLAIN, 10)?
+        write_session(directory, "agent-notes", PLAIN, 5)?
+        std.sys.write_text(join_path(directory, "notes.txt"), "x")?
+        let known: Set<str> = Set.new()
+        let _ = known.insert(session_id_of(6))
+        let sessions = scan_external_sessions(directory, Map.new(), known, 10)
+        assert summary(sessions) == "01 Fix the build\n02 Real question here\n03 Parts title"
+        let age = std.time.wall_ns() - sessions[0].modified.ns
+        assert age >= 60_000_000_000 && age < 120_000_000_000
+    }
+}
+
+test "enclosed blocks are skipped across lines and parts" {
+    assert plain_line("<system-reminder>\nIDE note\nmore\n</system-reminder>\nFix it") == .Some("Fix it")
+    assert plain_line("<ide_opened_file>The user opened a.rs</ide_opened_file>") == .None
+    assert plain_line("<b>bold</b> text") == .Some("<b>bold</b> text")
+    provide { std.sys.Host } {
+        let directory = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move directory)
+        let body = r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"<ide_opened_file>The user opened a.rs</ide_opened_file>"},{"type":"text","text":"<ide_selection>\nlet x = 1;\n</ide_selection>"},{"type":"text","text":"Refactor this"}]}}"#
+        write_session(directory.path(), session_id_of(1), body, 0)?
+        assert summary(scan_all(directory.path(), 1)) == "01 Refactor this"
+    }
+}
+
+test "lone tags are recognised" {
+    assert is_lone_tag("<system-reminder>")
+    assert is_lone_tag("</system-reminder>")
+    assert is_lone_tag(r#"<pasted_content id="1" size="9">"#)
+    assert !is_lone_tag("<b>bold</b> text")
+    assert !is_lone_tag("a < b > c")
+    assert !is_lone_tag("<>")
+}
+
+test "a title past the first user line is still found and the read is capped" {
+    provide { std.sys.Host } {
+        let directory = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move directory)
+        let filler = "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"x\"}}\n"
+        let body = "${std.text.repeat(filler, 2000)}$PLAIN\n"
+        assert body.len() > 65_536
+        write_session(directory.path(), session_id_of(1), body, 0)?
+        assert summary(scan_all(directory.path(), 1)) == "01 Fix the build"
+        write_session(directory.path(), session_id_of(2), "${std.text.repeat(" ", TITLE_READ_LIMIT)}\n$PLAIN\n", 0)?
+        assert summary(scan_all(directory.path(), 10)) == "01 Fix the build"
+    }
+}
+
+test "scan keeps the newest ten" {
+    provide { std.sys.Host } {
+        let directory = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move directory)
+        for index in 0..12u64 { write_session(directory.path(), session_id_of(index), PLAIN, index.to_i64() * 100)? }
+        let sessions = scan_all(directory.path(), 10)
+        assert sessions.len() == 10
+        assert sessions[0].session_id == session_id_of(0)
+        assert sessions[9].session_id == session_id_of(9)
+    }
+}
+
+test "running sessions carry their socket directory and process id" {
+    provide { std.sys.Host } {
+        let sessions_dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move sessions_dir)
+        let proc = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move proc)
+        std.sys.Fs.create_dir(join_path(proc.path(), "205357"))?
+        std.sys.write_text(
+            join_path(sessions_dir.path(), "205357.json"),
+            r#"{"pid":205357,"sessionId":"abc","name":" Review ","cwd":"/srv/app","status":"busy","messagingSocketPath":"/run/user/1000/cc-socks/205357.sock"}"#,
+        )?
+        std.sys.write_text(join_path(sessions_dir.path(), "999.json"), r#"{"pid":999,"sessionId":"dead","cwd":"/srv/gone"}"#)?
+        assert running_sessions_in(sessions_dir.path(), .Some(proc.path())) == [RunningSession {
+            session_id: "abc"
+            name: .Some("Review")
+            working_dir: "/srv/app"
+            socket_path: .Some("/run/user/1000/cc-socks/205357.sock")
+            process_id: 205357
+        }]
+    }
+}
+
+test "live sessions need a running pid and use their name as title" {
+    provide { std.sys.Host } {
+        let sessions_dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move sessions_dir)
+        let proc = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move proc)
+        std.sys.Fs.create_dir(join_path(proc.path(), "111"))?
+        std.sys.Fs.create_dir(join_path(proc.path(), "222"))?
+        let names: Vec<str> = ["Refactor auth", "", "Dead one"]
+        for i in 0..3u64 {
+            let pid = 111 * (i + 1)
+            let body = "{\"pid\":$pid,\"sessionId\":\"${session_id_of(i + 1)}\",\"name\":\"${names[i]}\"}"
+            std.sys.write_text(join_path(sessions_dir.path(), "$pid.json"), body)?
+        }
+        std.sys.write_text(join_path(sessions_dir.path(), "444.json"), "garbage")?
+        let live = session_names(running_sessions_in(sessions_dir.path(), .Some(proc.path())))
+        assert live.len() == 2
+        assert !live.contains(session_id_of(3))
+        assert running_sessions_in(sessions_dir.path(), .Some("/nonexistent")).len() == 3
+        let directory = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move directory)
+        write_session(directory.path(), session_id_of(1), PLAIN, 5000)?
+        write_session(directory.path(), session_id_of(2), PLAIN, 6000)?
+        write_session(directory.path(), session_id_of(7), PLAIN, 7000)?
+        let sessions = scan_external_sessions(directory.path(), live, Set.new(), 10)
+        assert summary(sessions) == "01 Refactor auth live\n02 Fix the build live\n07 Fix the build"
+        assert live_session_names("/nonexistent").is_empty()
+    }
+}
+
+test "the proc root follows the environment of the sessions dir" {
+    assert proc_root(r"\\wsl.localhost\Ubuntu\home\x\.claude\sessions") == .Some(r"\\wsl.localhost\Ubuntu\proc")
+    assert proc_root(r"\\wsl$\Debian\home\x") == .Some(r"\\wsl$\Debian\proc")
+    assert proc_root("/home/x/.claude/sessions") == (if std.os.windows() { Option<str>.None } else { Option.Some("/proc") })
+}
+
+test "a missing directory yields no sessions" {
+    provide { std.sys.Host } { assert scan_all("/nonexistent/projects", 10).is_empty() }
+}

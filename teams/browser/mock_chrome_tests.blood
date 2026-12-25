@@ -1,0 +1,313 @@
+/// A Chromium with a debugging port, and the launcher that starts it, both in memory and on a virtual clock.
+namespace teams.browser
+
+priv const MOCK_PORT: u16 = 9333
+priv const TEAMS: str = "https://teams.cloud.microsoft/"
+priv const FOREIGN: str = "https://example.com/"
+priv const PARKED_TEAMS: str = "https://teams.cloud.microsoft/robots.txt"
+priv const FOREIGN_ICON: str = "https://example.com/favicon.ico"
+priv const LOGIN: str = "https://login.microsoftonline.com/common/oauth2/authorize?client_id=x"
+
+struct MockTab { id: str, url: str }
+
+struct MockSocket { path: str, waiting: Vec<teams.net.Frame> = [] }
+
+struct MockChrome {
+    running: bool = false
+    tabs: Vec<MockTab> = []
+    requests: Vec<str> = []
+    attached: Vec<str> = []
+    opened: u64 = 0
+    hung: bool = false
+    ignore_close: bool = false
+    /// Earlier pages per tab id, before its current URL.
+    history: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    /// Counts starts, standing in for the listening process's PID.
+    starts: u32 = 0
+    sockets: Map<u64, MockSocket> = Map.new<u64, MockSocket>()
+    /// The address `/json/version` names for the browser's own socket.
+    reported_socket: str = "ws://127.0.0.1:9333/devtools/browser/mock"
+    /// Every address a socket was opened to.
+    dialled: Vec<str> = []
+    next_socket: u64 = 1
+    // The launcher.
+    launches: Vec<LaunchRequest> = []
+    fail_launch: bool = false
+    /// What the next start shows instead of its start URLs.
+    foreign: Option<Vec<str>> = .None
+    kills: u64 = 0
+    own_profile: Option<bool> = .Some(true)
+    /// How often the owner of the port was looked up.
+    owner_checks: u64 = 0
+    /// The browser's process has ended.
+    exited: bool = false
+    files: Map<str, str> = Map.new<str, str>()
+}
+
+shareable service Mock { fn with(body: |mut MockChrome| -> ()) -> () }
+
+layer Mock.Live(): Mock {
+    let cell: std.sync.Shared<std.sync.Mutex<MockChrome>> = std.sync.Shared.new_mutex(MockChrome {})
+    fn with(body: |mut MockChrome| -> ()) -> () { std.sync.Shared.with_mutex(cell, body) }
+}
+
+priv fn numbered(urls: Vec<str>) -> Vec<MockTab> {
+    let tabs: Vec<MockTab> = []
+    for url in urls { tabs.push(MockTab { id: "P${tabs.len()}", url: url.clone() }) }
+    tabs
+}
+
+priv fn start_chrome(mut c: MockChrome, urls: Vec<str>) {
+    c.running = true
+    c.starts += 1
+    c.tabs = numbered(urls)
+    c.hung = false
+    c.ignore_close = false
+}
+
+priv fn stop_chrome(mut c: MockChrome) {
+    c.running = false
+    c.sockets.for_each_mut { _id, mut socket => socket.waiting.push(.Closed(1006)) }
+}
+
+priv fn start(urls: Vec<str>) needs { Mock } { Mock.with { mut c => start_chrome(mut c, urls) } }
+
+priv fn kill() needs { Mock } { Mock.with { mut c => stop_chrome(mut c) } }
+
+priv fn set_urls(urls: Vec<str>) needs { Mock } { Mock.with { mut c => c.tabs = numbered(urls) } }
+
+priv fn stop_answering(ignore_close: bool) needs { Mock } {
+    Mock.with { mut c =>
+        c.hung = true
+        c.ignore_close = ignore_close
+    }
+}
+
+priv fn set_history(id: str, earlier: Vec<str>) needs { Mock } { Mock.with { mut c => c.history.insert(id.clone(), earlier.clone()) } }
+
+priv fn urls() -> str needs { Mock } {
+    let shown = ""
+    Mock.with { mut c => shown = std.text.join(c.tabs.map({ tab => tab.url.clone() }), " ") }
+    shown
+}
+
+priv fn tab_ids() -> str needs { Mock } {
+    let shown = ""
+    Mock.with { mut c => shown = std.text.join(c.tabs.map({ tab => tab.id.clone() }), " ") }
+    shown
+}
+
+priv fn requested(what: str) -> bool needs { Mock } {
+    let found = false
+    Mock.with { mut c => found = c.requests.contains(what) }
+    found
+}
+
+/// `headless` or `visible`, and the start URLs, of every launch.
+priv fn launches() -> Vec<str> needs { Mock } {
+    let shown: Vec<str> = []
+    Mock.with { mut c => for launch in c.launches { shown.push("${if launch.headless { "headless" } else { "visible" }} ${std.text.join(launch.start_urls, " ")}") } }
+    shown
+}
+
+priv fn kills() -> u64 needs { Mock } {
+    let count: u64 = 0
+    Mock.with { mut c => count = c.kills }
+    count
+}
+
+priv fn own_profile(own: Option<bool>) needs { Mock } { Mock.with { mut c => c.own_profile = own } }
+
+priv fn show_instead(urls: Vec<str>) needs { Mock } { Mock.with { mut c => c.foreign = .Some(urls.clone()) } }
+
+priv fn without_query(path: str) -> str { path.split("?")[0].clone() }
+
+layer DebugPort.Mock: DebugPort needs { Mock } {
+    fn answers(port: u16) -> bool {
+        let running = false
+        Mock.with { mut c => running = c.running }
+        running && port == MOCK_PORT
+    }
+    fn request(port: u16, method: str, path: str, _timeout: std.time.Duration) -> HttpResponse fails { BrowserError } {
+        let answer: Option<HttpResponse> = .None
+        Mock.with { mut c => if c.running { answer = .Some(http_answer(mut c, method, path)) } }
+        answer ?? fail .NoBrowser("127.0.0.1:$port")
+    }
+}
+
+priv fn said(status: u16, body: str) -> HttpResponse { HttpResponse { status, body: std.bytes.of_str(body) } }
+
+priv fn http_answer(mut c: MockChrome, method: str, path: str) -> HttpResponse {
+    c.requests.push("$method ${without_query(path)}")
+    if path == "/json/version" { return said(200, "{\"Browser\":\"Chrome/154.0.0.1\",\"webSocketDebuggerUrl\":\"${c.reported_socket}\"}") }
+    if path == "/json/list" {
+        let rows = c.tabs.map { tab => "{\"id\":\"${tab.id}\",\"type\":\"page\",\"url\":\"${tab.url}\"}" }
+        rows.push(r#"{"id":"W","type":"service_worker","url":"https://teams.cloud.microsoft/sw.js"}"#)
+        return said(200, "[${std.text.join(rows, ",")}]")
+    }
+    if method == "PUT" && path.starts_with("/json/new?") {
+        c.opened += 1
+        c.tabs.push(MockTab { id: "N${c.opened}", url: path.replace("/json/new?", "") })
+        return said(200, "{}")
+    }
+    if path.starts_with("/json/close/") {
+        close_mock_tab(mut c, path.replace("/json/close/", ""))
+        return said(200, "Target is closing")
+    }
+    said(404, "not found")
+}
+
+priv fn close_mock_tab(mut c: MockChrome, id: str) { c.tabs.retain { tab => tab.id != id } }
+
+layer MockWs: teams.net.Ws needs { Mock, std.sys.Clock, std.tasks.Tasks } {
+    fn open(url: str, _headers: Vec<teams.net.Header>) -> u64 fails { teams.net.Error } {
+        let id: u64 = 0
+        Mock.with { mut c =>
+            c.dialled.push(url.clone())
+            if c.running {
+                id = c.next_socket
+                c.next_socket += 1
+                c.sockets.insert(id, MockSocket { path: url.replace("ws://127.0.0.1:$MOCK_PORT/devtools/", "") })
+            }
+        }
+        if id == 0 { fail .Connect }
+        id
+    }
+    fn send(id: u64, frame: teams.net.Frame) -> () fails { teams.net.Error } {
+        let .Text(text) = frame else { return }
+        Mock.with { mut c => answer_cdp(mut c, id, json_value(text)) }
+    }
+    fn recv(id: u64, wait_ms: u64) -> teams.net.Frame fails { teams.net.Error } {
+        let deadline = std.sys.Clock.now() + wait_ms * 1_000_000
+        loop {
+            let next: Option<teams.net.Frame> = .None
+            Mock.with { mut c => let _ = c.sockets.modify(id, { mut socket => next = socket.waiting.try_remove(0) }) }
+            if next is .Some(frame) { return frame.clone() }
+            if teams.net.cancelled() { fail .Cancelled }
+            if std.sys.Clock.now() >= deadline { return .Idle }
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+    }
+    fn close(id: u64) -> () { Mock.with { mut c => let _ = c.sockets.remove(id) } }
+}
+
+priv fn answer_cdp(mut c: MockChrome, id: u64, call: std.json.Value) {
+    let path = ""
+    let _ = c.sockets.modify(id, { mut socket => path = socket.path.clone() })
+    let method = json_text(call, "method")
+    c.requests.push("CDP $method")
+    let page = path.replace("page/", "")
+    let on_page = path.starts_with("page/")
+    if method == "Browser.close" {
+        if !c.ignore_close { stop_chrome(mut c) }
+        return
+    }
+    let result = ""
+    if method == "Runtime.evaluate" && on_page {
+        // A hung page never answers.
+        if c.hung { return }
+        result = r#"{"result":{"type":"number","value":2}}"#
+    } else if method == "Page.getNavigationHistory" && on_page {
+        result = navigation_history(c, page)
+    } else if method == "Target.getTargets" && !on_page {
+        let infos = c.tabs.map { tab => "{\"targetId\":\"${tab.id}\",\"attached\":${c.attached.contains(tab.id)}}" }
+        result = "{\"targetInfos\":[${std.text.join(infos, ",")}]}"
+    } else if method == "Page.navigate" && on_page {
+        let url = json_text(member(call, "params"), "url")
+        for i in 0..c.tabs.len() { if c.tabs[i].id == page { c.tabs[i].url = url.clone() } }
+        result = r#"{"frameId":"F"}"#
+    } else if method == "Page.bringToFront" && on_page {
+        result = "{}"
+    }
+    let number = member(call, "id").encode()
+    let reply = if result.is_empty() { teams.net.Frame.Closed(1000) } else { teams.net.Frame.Text("{\"id\":$number,\"result\":$result}") }
+    let _ = c.sockets.modify(id, { mut socket => socket.waiting.push(reply.clone()) })
+}
+
+priv fn navigation_history(c: MockChrome, page: str) -> str {
+    let pages: Vec<str> = c.history.get(page) ?? []
+    for tab in c.tabs { if tab.id == page { pages.push(tab.url.clone()) } }
+    let entries = pages.map { url => "{\"url\":\"$url\"}" }
+    "{\"currentIndex\":${std.num.max(pages.len(), 1) - 1},\"entries\":[${std.text.join(entries, ",")}]}"
+}
+
+layer Launcher.Mock: Launcher needs { Mock } {
+    fn spawn(request: LaunchRequest) -> Option<PipeConnection> fails { BrowserError } {
+        let failed = false
+        Mock.with { mut c =>
+            c.launches.push(request.clone())
+            failed = c.fail_launch
+            if !failed {
+                let shown = c.foreign.clone() ?? request.start_urls.clone()
+                c.foreign = .None
+                start_chrome(mut c, shown)
+            }
+        }
+        if failed { fail .ChromeNotFound("fake failure") }
+        .None
+    }
+    fn stop_profile_holder() -> () {}
+    fn kill_listener(_port: u16) -> () {
+        Mock.with { mut c =>
+            c.kills += 1
+            stop_chrome(mut c)
+        }
+    }
+    fn terminate_listener(_port: u16) -> () {}
+    fn browser_pid(_port: u16) -> Option<str> { .None }
+    fn window_pid(_port: u16) -> Option<u32> {
+        let pid: u32 = 0
+        Mock.with { mut c => pid = c.starts }
+        .Some(pid)
+    }
+    fn stop_pid(_pid: str, _term_at: u64, _give_up: u64) -> () {}
+    fn runs_own_profile(_port: u16) -> Option<Owner> {
+        let owner: Option<Owner> = .None
+        Mock.with { mut c =>
+            c.owner_checks += 1
+            if c.own_profile is .Some(own) { owner = .Some(if own { Owner.This(c.starts) } else { Owner.Other }) }
+        }
+        owner
+    }
+    fn alive(pid: u32) -> bool {
+        let alive = false
+        Mock.with { mut c => alive = !c.exited && pid == c.starts }
+        alive
+    }
+}
+
+layer BrowserFiles.Mock: BrowserFiles needs { Mock } {
+    fn read(path: str) -> Option<str> {
+        let text: Option<str> = .None
+        Mock.with { mut c => if c.files.get_view(path) is .Some(found) { text = .Some(found.to_owned()) } }
+        text
+    }
+    fn write(path: str, text: str) -> () { Mock.with { mut c => c.files.insert(path.clone(), text.clone()) } }
+    fn remove(path: str) -> () { Mock.with { mut c => let _ = c.files.remove(path) } }
+}
+
+/// A browser on a virtual clock, with its mode file in memory.
+bundle MockBrowser = { State.Live, Mock.Live, DebugPort.Mock, MockWs, Launcher.Mock, PipeIo.Unused, std.tasks.Tasks.Deterministic, std.tasks.SimClock, BrowserFiles.Mock, std.sys.Random.Fixed, std.Log.Null }
+
+priv fn mock_browser(directory: str) -> Browser needs { State, BrowserFiles } fails { BrowserError } { mock_browser_with(directory, std.time.millis(10))? }
+
+priv fn mock_browser_with(directory: str, profile_release: std.time.Duration) -> Browser needs { State, BrowserFiles } fails { BrowserError } {
+    let timeouts = Timeouts {
+        start: std.time.seconds(5)
+        stop: std.time.seconds(1)
+        probe: std.time.millis(200)
+        poll: std.time.millis(20)
+        profile_release
+        msal_key: std.time.millis(20)
+        jitter_min: std.time.millis(5)
+        jitter_max: std.time.millis(20)
+    }
+    let inputs = ConfigInputs { linux_data_dir: .Some(directory.clone()) }
+    let config = Config.resolve(.Linux, MOCK_PORT, inputs, { path => path.clone() })?.with_debug_port(MOCK_PORT)
+    Browser.with_timeouts(config, timeouts, APPS())
+}
+
+priv fn write_mode(browser: Browser, mode: str) needs { BrowserFiles } fails { std.sys.IoError } { BrowserFiles.write(browser.config().mode_file, mode)? }
+
+/// Whether the call was refused because another program holds the port.
+priv fn is_port_taken<T>(outcome: Result<T, BrowserError>) -> bool { outcome is .Err(error) && error is .PortTaken(_) }

@@ -1,0 +1,179 @@
+/// The DevTools operations the app needs, over whichever channel the browser was
+/// started with: the private debugging pipe (Chromium on Linux and macOS) or a loopback port
+/// (a developer's `TEAMS_DEBUG_PORT`, and the HTTP endpoints `/json/*` behind it).
+namespace teams.browser
+
+priv const HTTP_TIMEOUT: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+priv const VERSION_TIMEOUT: std.time.Duration = std.time.Duration { ns: 2_000_000_000 }
+priv const CLOSE_ANSWER: std.time.Duration = std.time.Duration { ns: 2_000_000_000 }
+priv const DETACH_TIMEOUT: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+
+@derive(Copy, Eq, Show)
+pub enum Devtools { Port { port: u16 }, Pipe { connection: PipeConnection } }
+
+/// Everything a DevTools call may use.
+pub bundle DevtoolsIo = { State, PipeIo, DebugPort, teams.net.Ws, std.sys.Clock, std.tasks.Tasks }
+
+/// Whether the browser answers at all.
+pub fn Devtools.answers(t: Devtools) -> bool needs { DevtoolsIo } {
+    match t {
+        .Port(port) => version(port).is_some(),
+        .Pipe(pipe) => (try pipe.call("Browser.getVersion", json_value("{}"), .None, VERSION_TIMEOUT)).is_ok(),
+    }
+}
+
+/// The browser's targets in the shape of `/json/list`.
+pub fn Devtools.target_list(t: Devtools) -> Vec<u8> needs { DevtoolsIo } fails { BrowserError } {
+    match t {
+        .Port(port) => DebugPort.request(port, "GET", "/json/list", HTTP_TIMEOUT)?.body.clone(),
+        .Pipe(pipe) => std.bytes.of_str(as_json_list(pipe.call("Target.getTargets", json_value("{}"), .None, HTTP_TIMEOUT)?).encode()),
+    }
+}
+
+/// `method` on the page of target `id`.
+pub fn Devtools.page_call(t: Devtools, id: str, method: str, params: std.json.Value, timeout: std.time.Duration) -> std.json.Value needs { DevtoolsIo } fails { BrowserError } {
+    match t {
+        .Port(port) => cdp_call("ws://127.0.0.1:$port/devtools/page/$id", method, params, timeout)?,
+        .Pipe(pipe) => try { pipe_page_call(pipe, id, method, params, timeout)? } catch { error => fail prefixed(method, error) },
+    }
+}
+
+/// `method` on the browser itself, not on one page.
+pub fn Devtools.browser_call(t: Devtools, method: str, params: std.json.Value, timeout: std.time.Duration) -> std.json.Value needs { DevtoolsIo } fails { BrowserError } {
+    match t {
+        .Port(port) => {
+            let .Some(url) = version(port) else { fail .NoBrowser("$port") }
+            cdp_call(browser_socket(port, url)?, method, params, timeout)?
+        }
+        .Pipe(pipe) => try { pipe.call(method, params, .None, timeout)? } catch { error => fail prefixed(method, error) },
+    }
+}
+
+pub fn Devtools.open_url(t: Devtools, url: str, timeout: std.time.Duration) needs { DevtoolsIo } fails { BrowserError } {
+    match t {
+        .Port(port) => {
+            let response = DebugPort.request(port, "PUT", "/json/new?$url", timeout)?
+            if response.status != 200 { fail .Http("PUT /json/new returned ${response.status}") }
+        }
+        .Pipe(pipe) => { let _ = pipe.call("Target.createTarget", json_value("{\"url\":${std.json.encode(url)}}"), .None, timeout)? }
+    }
+}
+
+pub fn Devtools.close_tab(t: Devtools, id: str) needs { DevtoolsIo } fails { BrowserError } {
+    match t {
+        .Port(port) => { let _ = DebugPort.request(port, "GET", "/json/close/$id", HTTP_TIMEOUT)? }
+        .Pipe(pipe) => { let _ = pipe.call("Target.closeTarget", json_value("{\"targetId\":${std.json.encode(id)}}"), .None, HTTP_TIMEOUT)? }
+    }
+}
+
+/// Asks the browser to quit. Best effort: the caller waits for it to be gone and kills it
+/// when it is not. The browser may quit before it answers: fine either way.
+pub fn Devtools.close_browser(t: Devtools) needs { DevtoolsIo } {
+    match t {
+        .Port(port) => if version(port) is .Some(url) && (try browser_socket(port, url)).ok() is .Some(socket) {
+            let _ = (try cdp_call(socket, "Browser.close", json_value("{}"), CLOSE_ANSWER)).ok()
+        },
+        .Pipe(pipe) => { let _ = (try pipe.call("Browser.close", json_value("{}"), .None, CLOSE_ANSWER)).ok() }
+    }
+}
+
+/// Attaches a flat session to target `id`, runs `method` in it for at most `timeout`, and
+/// detaches again, so no session outlives the call, not even one that got no answer.
+priv fn pipe_page_call(pipe: PipeConnection, id: str, method: str, params: std.json.Value, timeout: std.time.Duration) -> std.json.Value needs { PipeCalls } fails { BrowserError } {
+    let target = json_value("{\"targetId\":${std.json.encode(id)},\"flatten\":true}")
+    let session = json_text(pipe.call("Target.attachToTarget", target, .None, timeout)?, "sessionId")
+    if session.is_empty() { fail .Parse("Target.attachToTarget: no sessionId") }
+    let outcome = try pipe.call(method, params, .Some(session.clone()), timeout)
+    let attached = json_value("{\"sessionId\":${std.json.encode(session)}}")
+    let _ = (try pipe.call("Target.detachFromTarget", attached, .None, DETACH_TIMEOUT)).ok()
+    match move outcome {
+        .Ok(result) => result,
+        .Err(error) => fail error,
+    }
+}
+
+/// `Target.getTargets` as the list `/json/list` gives, with the fields the parsers read.
+priv fn as_json_list(answer: std.json.Value) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    let infos = member(answer, "targetInfos")
+    if infos.is_array() {
+        for i in 0..infos.len() {
+            let info = infos.at(i) ?? std.json.Value.Null
+            let row = std.json.object()
+            row.push("id", member(info, "targetId"))
+            for key in ["type", "url", "title"] { row.push(key, member(info, key)) }
+            rows.push(std.json.ObjectBuilder.finish(move row))
+        }
+    }
+    .List(move rows.items)
+}
+
+/// Errors read as the port path's do: `<method>: <message>`.
+priv fn prefixed(method: str, error: BrowserError) -> BrowserError {
+    if error is .Cdp(message) && !message.starts_with(method) { return .Cdp("$method: $message") }
+    error.clone()
+}
+
+priv const BROWSER_PATH: str = "/devtools/browser/"
+
+/// The address of the browser's own socket. It is always reached on loopback at the known `port`;
+/// only the path comes from the `reported` address.
+priv fn browser_socket(port: u16, reported: str) -> str fails { BrowserError } {
+    let parts = reported.split("://")
+    let path = ""
+    if parts.len() == 2 && (try parts[1].find("/")).ok() is .Some(at) { path = parts[1][at..].clone() }
+    if !path.starts_with(BROWSER_PATH) || !is_socket_id(path[BROWSER_PATH.len()..]) { fail .Parse("/json/version: no DevTools browser path") }
+    "ws://127.0.0.1:$port$path"
+}
+
+/// Letters, digits, `-` and `_`: browsers use a UUID.
+priv fn is_socket_id(id: str) -> bool {
+    for byte in std.bytes.of_str(id) {
+        let known = (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || byte == '-' || byte == '_'
+        if !known { return false }
+    }
+    !id.is_empty()
+}
+
+/// The reported address of the browser's own socket, when a browser answers on `port`.
+priv fn version(port: u16) -> Option<str> needs { DebugPort } {
+    let .Some(response) = (try DebugPort.request(port, "GET", "/json/version", VERSION_TIMEOUT)).ok() else { return .None }
+    (try parse_version(response.body)).ok()
+}
+
+@derive(std.Json)
+priv struct VersionInfo { @std.Json(rename: "webSocketDebuggerUrl") websocket_url: str = "" }
+
+/// The `webSocketDebuggerUrl` of `/json/version`.
+priv fn parse_version(body: [u8]) -> str fails { BrowserError } {
+    try { std.json.decode_bytes<VersionInfo>(body)?.websocket_url.clone() } catch {
+        std.json.Bad { expected, at, .. } => fail .Parse("/json/version: expected $expected at byte $at"),
+    }
+}
+
+/// One command on a socket of its own.
+priv fn cdp_call(websocket_url: str, method: str, params: std.json.Value, timeout: std.time.Duration) -> std.json.Value needs { teams.net.Ws, std.sys.Clock, std.tasks.Tasks } fails { BrowserError } {
+    let deadline = std.sys.Clock.now() + timeout.ns.to_u64()
+    let socket = try { teams.net.Ws.open(websocket_url, [])? } catch { error => fail .Cdp(net_reason(error)) }
+    defer teams.net.Ws.close(socket)
+    let request = "{\"id\":1,\"method\":${std.json.encode(method)},\"params\":${params.encode()}}"
+    try { teams.net.Ws.send(socket, .Text(request))? } catch { error => fail .Cdp(net_reason(error)) }
+    loop {
+        let left = milliseconds_until(deadline)
+        if left == 0 { fail .Cdp("$method timed out") }
+        if teams.net.cancelled() { fail .Cdp("cancelled") }
+        let received = try { teams.net.Ws.recv(socket, std.num.min(left, PUMP_MS))? } catch {
+            teams.net.Error.Cancelled => continue
+            error => fail .Cdp(net_reason(error))
+        }
+        if received is .Closed(_) { fail .Cdp("$method: connection closed") }
+        let .Text(text) = received else { continue }
+        let .Some(reply) = (try std.json.Value.parse(text)).ok() else { continue }
+        if member(reply, "id").as_u64() != .Some(1) { continue }
+        if reply.get_view("error") is .Some(error) {
+            let message = json_text(error, "message")
+            fail .Cdp("$method: ${if message.is_empty() { "error" } else { message }}")
+        }
+        return member(reply, "result")
+    }
+}

@@ -1,0 +1,181 @@
+/// HTTP/1.1 for clients on this computer: one request per connection, and the head is checked before the body is read.
+namespace teams.mcp
+
+priv const MAX_HEAD_BYTES: u64 = 65_536
+/// How long a client may take for its head, and may pause while it sends the body.
+priv const HEAD_TIMEOUT_NS: u64 = 10_000_000_000
+priv const BODY_PAUSE_NS: u64 = 30_000_000_000
+/// How long a wait lasts before the server looks whether it was stopped.
+priv const STOP_CHECK_NS: u64 = 250_000_000
+
+/// Waits until `socket` has something to read, or its peer is gone; false after `timeout_ns`.
+priv fn wait_readable(socket: std.os.Fd, timeout_ns: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller)?
+    std.sys.Poll.register_fd(mut poller, socket.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns))? > 0
+}
+
+struct HttpHead { method: str, path: str, headers: Vec<HttpHeader> }
+
+/// A request that is answered with this status and text instead of being served.
+@derive(Eq, Show)
+struct HttpProblem { status: u32, message: str }
+
+priv fn problem(status: u32, message: str) -> HttpProblem { HttpProblem { status, message: message.clone() } }
+
+/// Reads up to the end of the head; `input` keeps what came after it. `None` when the client went away.
+priv fn read_head(socket: std.os.Fd, mut input: std.bytes.Bytes) -> Option<HttpHead> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { HttpProblem, std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + HEAD_TIMEOUT_NS
+    loop {
+        let end = std.bytes.find(input, 0, input.len(), "\r\n\r\n")
+        if end < input.len() {
+            let head = parse_head(input.view_of()[..end])?
+            input.consume(end + 4)
+            return .Some(head)
+        }
+        if input.len() >= MAX_HEAD_BYTES { fail problem(431, "Request Header Fields Too Large") }
+        let now = std.sys.Clock.now()
+        if now >= deadline || !wait_readable(socket, deadline - now)? { fail problem(408, "Request Timeout") }
+        if std.sys.Net.recv_upto(socket, mut input, 16_384)? == 0 { return .None }
+    }
+}
+
+priv fn is_token(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c <= ' ' || c >= 127 || "()<>@,;:\\\"/[]?={}".contains(std.text.from_scalar(c.to_u32())) { return false }
+    }
+    !text.is_empty()
+}
+
+priv fn parse_head(bytes: [u8]) -> HttpHead fails { HttpProblem } {
+    let .Some(text) = (try std.text.from_utf8_slice(bytes)).ok() else { fail problem(400, "Bad Request") }
+    let lines = text.split("\r\n")
+    let parts = lines[0].split(" ")
+    if parts.len() != 3 || !is_token(parts[0]) || !parts[1].starts_with("/") || !parts[2].starts_with("HTTP/1.") {
+        fail problem(400, "Bad Request")
+    }
+    let headers: Vec<HttpHeader> = []
+    for i in 1..lines.len() {
+        // A name with white space around it, or a folded line, is read differently by different programs.
+        let .Some(pair) = (try lines[i].split_once(":")).ok() else { fail problem(400, "Bad Request") }
+        if !is_token(pair.before) || pair.after.contains("\n") || pair.after.contains("\r") { fail problem(400, "Bad Request") }
+        headers.push(HttpHeader { name: pair.before.clone(), value: pair.after.trim() })
+    }
+    // Two of these would let a proxy and this server see different requests.
+    for name in ["host", "content-length", "transfer-encoding", "authorization", "origin"] {
+        if headers.count({ header => std.text.eq_ignore_ascii_case(header.name, name) }) > 1 { fail problem(400, "Bad Request") }
+    }
+    let path: str = parts[1].split("?")[0].clone()
+    HttpHead { method: parts[0].clone(), path, headers }
+}
+
+/// Appends more of the body to `input`, or fails when the client stopped sending.
+priv fn read_more(socket: std.os.Fd, mut input: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll } fails { HttpProblem, std.sys.IoError } {
+    if !wait_readable(socket, BODY_PAUSE_NS)? { fail problem(408, "Request Timeout") }
+    if std.sys.Net.recv_upto(socket, mut input, 262_144)? == 0 { fail problem(400, "Bad Request: the body ends too early") }
+}
+
+priv fn too_large(limit: u64) -> HttpProblem { problem(413, "Payload Too Large: request body exceeds $limit bytes") }
+
+/// Reads the body the head announces, at most `limit` bytes. `input` holds what came with the head.
+priv fn read_body(socket: std.os.Fd, headers: Vec<HttpHeader>, move input: std.bytes.Bytes, limit: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll } fails { HttpProblem, std.sys.IoError } {
+    let length_text = header_value(headers, "content-length")
+    if header_value(headers, "transfer-encoding") is .Some(encoding) {
+        if length_text.is_some() || !std.text.eq_ignore_ascii_case(encoding, "chunked") { fail problem(400, "Bad Request") }
+        return read_chunked(socket, move input, limit)?
+    }
+    let given = length_text ?? "0"
+    let .Some(length) = (try std.num.parse_u64(given)).ok() else { fail problem(400, "Bad Request") }
+    if length > limit { fail too_large(limit) }
+    while input.len() < length { read_more(socket, mut input)? }
+    input.truncate(length)
+    std.bytes.Bytes.into_vec(move input)
+}
+
+priv fn read_chunked(socket: std.os.Fd, move input: std.bytes.Bytes, limit: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll } fails { HttpProblem, std.sys.IoError } {
+    let body: Vec<u8> = []
+    loop {
+        let end = std.bytes.find(input, 0, input.len(), "\r\n")
+        if end >= input.len() {
+            if input.len() > 1024 { fail problem(400, "Bad Request") }
+            read_more(socket, mut input)?
+            continue
+        }
+        let line = std.text.from_utf8_lossy(input.view_of()[..end])
+        let size = parse_chunk_size(line.split(";")[0])?
+        input.consume(end + 2)
+        // Trailers after the last chunk are not read: the connection closes after the answer.
+        if size == 0 { return body }
+        if size > limit - body.len() { fail too_large(limit) }
+        while input.len() < size + 2 { read_more(socket, mut input)? }
+        body.push_bytes(input.view_of()[..size])
+        input.consume(size + 2)
+    }
+}
+
+priv fn parse_chunk_size(text: str) -> u64 fails { HttpProblem } {
+    if text.is_empty() || text.len() > 8 { fail problem(400, "Bad Request") }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let c = std.text.ascii_lower(text.byte(i))
+        if !std.text.is_ascii_hexdigit(c) { fail problem(400, "Bad Request") }
+        value = value * 16 + (if c <= '9' { c - '0' } else { c - 'a' + 10 }).to_u64()
+    }
+    value
+}
+
+priv fn status_reason(status: u32) -> str {
+    match status {
+        200 => "OK",
+        202 => "Accepted",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        408 => "Request Timeout",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Entity",
+        431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
+        _ => "Internal Server Error",
+    }
+}
+
+/// A whole answer; without a `content_type` it names none. The connection closes after it.
+struct HttpAnswer { status: u32, headers: Vec<HttpHeader> = [], content_type: str = "", body: str = "" }
+
+priv fn answer_text(status: u32, body: str) -> HttpAnswer { HttpAnswer { status, body: body.clone() } }
+
+priv fn head_text(status: u32, headers: Vec<HttpHeader>) -> str {
+    let head = "HTTP/1.1 $status ${status_reason(status)}\r\n"
+    for header in headers { head.push("${header.name}: ${header.value}\r\n") }
+    head.push("Connection: close\r\n\r\n")
+    head
+}
+
+priv fn send_answer(socket: std.os.Fd, answer: HttpAnswer) needs { std.sys.Net } fails { std.sys.IoError } {
+    let headers = answer.headers.clone()
+    if !answer.content_type.is_empty() { headers.push(HttpHeader { name: "Content-Type", value: answer.content_type.clone() }) }
+    headers.push(HttpHeader { name: "Content-Length", value: "${answer.body.len()}" })
+    std.sys.Net.send(socket, "${head_text(answer.status, headers)}${answer.body}")?
+}
+
+/// Starts an answer of server-sent events, with the first one that tells the client when to come back.
+priv fn send_event_head(socket: std.os.Fd, extra: Vec<HttpHeader>) needs { std.sys.Net } fails { std.sys.IoError } {
+    let headers: Vec<HttpHeader> = [
+        HttpHeader { name: "Content-Type", value: "text/event-stream" },
+        HttpHeader { name: "Cache-Control", value: "no-cache" },
+        HttpHeader { name: "X-Accel-Buffering", value: "no" },
+    ]
+    headers.append_cloned(extra)
+    std.sys.Net.send(socket, "${head_text(200, headers)}id: 0\nretry: 3000\ndata: \n\n")?
+}
+
+/// `json` holds no line break: inside JSON text one is always escaped.
+priv fn send_event(socket: std.os.Fd, json: str) needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.send(socket, "data: $json\n\n")? }

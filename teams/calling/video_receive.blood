@@ -1,0 +1,192 @@
+namespace teams.calling
+
+// Which people and screen the receive lines show, and the requests that tell the mixer. Decoding and drawing
+// (`spawn_video_pump`, `VideoCounters`) belong to `teams.media`, which follows `MediaEngine.route_video`.
+
+const HISTORY_LIMIT: u64 = 16
+
+@derive(Eq, Show)
+pub struct ReceiveChange {
+    /// Someone started or stopped sharing.
+    pub changed: bool = false
+    pub screen_sharer: Option<str> = .None
+}
+
+/// Where the source requests go. They are sent one at a time so their sequence numbers stay in order.
+@derive(Eq, Show)
+pub struct SourceRequester { pub id: u64, pub url: str, priv sequence: u64 = 0 }
+
+/// A source request that waits for the mixer. The line shows `route_after` once it answered.
+@derive(Eq, Show)
+pub struct QueuedRequest { pub requester: u64, pub url: str, pub sequence: u64, pub request: SourceRequest, pub route_after: Option<VideoKey> }
+
+@derive(Eq, Show)
+pub struct VideoReceive {
+    priv own_mri: str
+    /// `VideoRouter`: whose pictures each line shows now.
+    priv routes: StrMap<VideoKey> = StrMap { keys: [], values: [] }
+    priv table: SlotTable = SlotTable {}
+    priv held: Vec<Option<Assignment>> = []
+    priv screen_held: Option<Assignment> = .None
+    priv history: Vec<str> = []
+    priv wants: Option<Vec<VideoWant>> = .None
+    priv requester: Option<SourceRequester> = .None
+    priv requesters: u64 = 0
+    priv incoming_enabled: bool = true
+    priv meeting_held: bool = false
+    priv quality: VideoQuality = .Auto
+    priv refresh_limits: bool = false
+}
+
+pub fn VideoReceive.new(own_mri: str) -> VideoReceive { VideoReceive { own_mri: own_mri.clone() } }
+
+pub fn VideoReceive.set_incoming_enabled(mut receive: VideoReceive, enabled: bool) { receive.incoming_enabled = enabled }
+
+pub fn VideoReceive.set_meeting_held(mut receive: VideoReceive, held: bool) { receive.meeting_held = held }
+
+pub fn VideoReceive.set_video_quality(mut receive: VideoReceive, quality: VideoQuality) -> bool {
+    if receive.quality == quality { return false }
+    receive.quality = quality
+    receive.refresh_limits = true
+    true
+}
+
+pub fn VideoReceive.set_wants(mut receive: VideoReceive, wants: Vec<VideoWant>) -> bool {
+    let changed = match receive.wants {
+        .Some(known) => known != wants,
+        .None => true,
+    }
+    receive.wants = .Some(wants.clone())
+    changed
+}
+
+/// `router().set`.
+pub fn VideoReceive.route(mut receive: VideoReceive, mid: str, key: Option<VideoKey>) needs { MediaEngine } {
+    match key {
+        .Some(own) => receive.routes.insert(mid.clone(), own.clone()),
+        .None => { receive.routes.remove(mid) },
+    }
+    MediaEngine.route_video(mid, key)
+}
+
+/// `router().key_for`.
+pub fn VideoReceive.key_for(receive: VideoReceive, mid: str) -> Option<VideoKey> { receive.routes.get_cloned(mid) }
+
+priv fn free_slots(count: u64) -> Vec<Option<Assignment>> {
+    let slots: Vec<Option<Assignment>> = []
+    for _ in 0..count { slots.push(.None) }
+    slots
+}
+
+pub fn VideoReceive.negotiated(mut receive: VideoReceive, table: SlotTable, url: Option<str>) {
+    receive.requester = .None
+    if url is .Some(link) { new_requester(mut receive, link) }
+    receive.held = free_slots(table.people.len())
+    receive.screen_held = .None
+    receive.table = table.clone()
+}
+
+priv fn new_requester(mut receive: VideoReceive, url: str) {
+    receive.requesters += 1
+    receive.requester = .Some(SourceRequester { id: receive.requesters, url: url.clone() })
+}
+
+pub fn VideoReceive.replace_requester(mut receive: VideoReceive, url: str) {
+    new_requester(mut receive, url)
+    receive.held = free_slots(receive.held.len())
+    receive.screen_held = .None
+}
+
+/// The id of the requester in use, or 0: requests of another one are out of date.
+pub fn VideoReceive.requester_id(receive: VideoReceive) -> u64 {
+    match receive.requester {
+        .Some(requester) => requester.id,
+        .None => 0,
+    }
+}
+
+pub fn VideoReceive.is_ready(receive: VideoReceive) -> bool { receive.requester.is_some() && !receive.table.is_empty() }
+
+pub fn VideoReceive.note_speakers(mut receive: VideoReceive, speakers: Vec<str>) -> bool {
+    for mri in speakers {
+        if mri == receive.own_mri { continue }
+        if receive.history.len() > 0 && receive.history[0] == mri { return false }
+        let first = mri.clone()
+        let history: Vec<str> = [first.clone()]
+        for known in receive.history {
+            if known != first && history.len() < HISTORY_LIMIT { history.push(known.clone()) }
+        }
+        receive.history = history
+        return true
+    }
+    false
+}
+
+priv fn queue_request(mut receive: VideoReceive, mut queued: Vec<QueuedRequest>, request: SourceRequest, route_after: Option<VideoKey>) {
+    let .Some(requester) = receive.requester.clone() else { return }
+    requester.sequence += 1
+    queued.push(QueuedRequest { requester: requester.id, url: requester.url.clone(), sequence: requester.sequence, request: request.clone(), route_after: route_after.clone() })
+    receive.requester = .Some(requester)
+}
+
+/// Adds the requests for the mixer to `queued`, in the order they have to go out.
+pub fn VideoReceive.reselect(mut receive: VideoReceive, roster: Roster, mut queued: Vec<QueuedRequest>) -> ReceiveChange needs { MediaEngine } {
+    let change = ReceiveChange {}
+    // The roster knows who shares even when the mixer did not give us a subscription link.
+    // Keep the stage indicator and route in sync regardless of that link.
+    if receive.table.screen.clone() is .Some(slot) {
+        let wanted: Option<Assignment> = .None
+        if !receive.meeting_held && roster.screen_share(receive.own_mri) is .Some(sharer) { wanted = .Some(Assignment { mri: sharer.0.clone(), source: sharer.1, detail: .Stage }) }
+        if wanted != receive.screen_held {
+            let route_after: Option<VideoKey> = if wanted.is_some() { .Some(.Screen) } else { .None }
+            // Both sharers use `VideoKey.Screen`. Unrouting drops the frames fetched from the old
+            // source. With a requester the line stays unrouted until the mixer accepts the switch;
+            // then the old picture is forgotten and the line routed again.
+            let switching = receive.screen_held.is_some()
+            if switching { receive.route(slot.mid, .None) }
+            if !(switching && receive.requester.is_some()) { receive.route(slot.mid, route_after) }
+            let source: Option<u32> = .None
+            if wanted is .Some(assignment) {
+                source = .Some(assignment.source)
+                change.screen_sharer = .Some(assignment.mri.clone())
+            }
+            let request = SourceRequest { mid: slot.mid.clone(), stream_id: slot.stream_id, source, screen: true, detail: .Stage, quality: receive.quality }
+            queue_request(mut receive, mut queued, request, route_after)
+            change.changed = true
+            receive.screen_held = wanted.clone()
+        }
+    }
+    if receive.requester.is_none() { return change }
+    let candidates: Vec<Assignment> = []
+    if receive.incoming_enabled && !receive.meeting_held { candidates = prioritize(roster.video_candidates(receive.own_mri), receive.history, receive.wants) }
+    let next = plan_receive(receive.held, candidates)
+    let current = if receive.refresh_limits { free_slots(receive.held.len()) } else { receive.held.clone() }
+    for request in requests_for(current, next, receive.table.people, receive.quality) {
+        let before: Option<str> = .None
+        let wanted: Option<str> = .None
+        for index in 0..receive.table.people.len() {
+            if receive.table.people[index].mid != request.mid { continue }
+            if receive.held[index] is .Some(assignment) { before = .Some(assignment.mri.clone()) }
+            if next[index] is .Some(assignment) { wanted = .Some(assignment.mri.clone()) }
+        }
+        let same_person = before.is_some() && before == wanted
+        if !same_person { receive.route(request.mid, .None) }
+        let route_after: Option<VideoKey> = match wanted {
+            .Some(mri) => .Some(.Person(mri.clone())),
+            .None => .None,
+        }
+        queue_request(mut receive, mut queued, request, route_after)
+    }
+    receive.held = next
+    receive.refresh_limits = false
+    change
+}
+
+/// The mixer answered a source request, with success or not: the line shows its new source.
+pub fn VideoReceive.source_answered(mut receive: VideoReceive, answered: QueuedRequest) needs { MediaEngine } {
+    // A replaced requester has nothing to say any more.
+    let .Some(requester) = receive.requester.clone() else { return }
+    if requester.id != answered.requester { return }
+    if answered.route_after is .Some(key) && receive.key_for(answered.request.mid) != answered.route_after { MediaEngine.forget_picture(key) }
+    receive.route(answered.request.mid, answered.route_after)
+}

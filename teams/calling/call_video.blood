@@ -1,0 +1,222 @@
+namespace teams.calling
+
+// The camera and the share of a call: the parts that only need the media engine.
+
+/// How long a camera pick waits for the camera list before it restarts
+/// the capture. The call loop waits that long at most.
+pub const CAMERA_PICK_LIST_LIMIT_MS: u64 = 1000
+
+/// Starts the local preview for a camera that waits for media. Returns whether the camera
+/// shows a picture; only then may the start wait.
+pub fn preview_waiting_camera(choice: DeviceChoice) -> bool needs { MediaEngine, CallPipe } {
+    let video = MediaEngine.local_video()
+    if video.camera_on || video.camera_previewing { return true }
+    if !video.available { return false }
+    let started = try MediaEngine.preview_camera(choice)
+    let .Err(error) = started else { return true }
+    tell(.Notice(notice_with_detail(CAMERA_START_NOTICE, error.text())))
+    false
+}
+
+pub fn video_lines_from_answer(peer: u64, answered: AnsweredMedia) -> Option<VideoLines> needs { MediaEngine } {
+    let .Some(camera_mid) = answered.camera_mid else { return .None }
+    let .Some(camera) = peer_line(peer, camera_mid) else { return .None }
+    let share: Option<u64> = .None
+    if share_carrier_mid(answered.remote) is .Some(mid) && peer_line(peer, mid) is .Some(line) { share = .Some(line.line) }
+    .Some(VideoLines { camera: camera.line, share })
+}
+
+/// Whether what the line sends reaches the far side as negotiated.
+pub fn line_sends(peer: u64, line: Option<u64>) -> bool needs { MediaEngine } {
+    let .Some(wanted) = line else { return false }
+    MediaEngine.lines(peer).any({ own => own.line == wanted && sends(own.current_direction ?? .Inactive) })
+}
+
+/// Only a line we send on: Teams ends the call for a receive-only one.
+pub fn mixer_share_update(video: LocalVideoState) -> Option<MediaDescription> {
+    if video.share_sending { .Some(mixer_share_description(video)) } else { .None }
+}
+
+pub fn mixer_share_description(video: LocalVideoState) -> MediaDescription { MediaDescription.share_line(video.share_mid ?? SHARE_MID, video.share_live) }
+
+pub fn bound_camera_description(video: LocalVideoState) -> MediaDescription { MediaDescription.camera_line(video.camera_mid ?? CAMERA_MID, video.camera_on) }
+
+/// What a refused line announces now, or `.None` when it is no longer ours.
+pub fn current_description(video: LocalVideoState, mid: str) -> Option<MediaDescription> {
+    if mid == (video.camera_mid ?? CAMERA_MID) { return .Some(bound_camera_description(video)) }
+    let share = mixer_share_update(video)
+    if share is .Some(description) && description.mid == mid { return .Some(description.clone()) }
+    .None
+}
+
+pub fn attach_share_line(peer: u64, plan: OfferPlan, camera_mid: Option<str>) needs { MediaEngine } fails { Error } {
+    let camera: Option<u64> = .None
+    if camera_mid is .Some(mid) && peer_line(peer, mid) is .Some(line) { camera = .Some(line.line) }
+    let video = MediaEngine.local_video()
+    if !video.has_lines && camera.is_none() { fail .Webrtc("no video line negotiated") }
+    if reusable_presentation_line(peer, plan, camera_mid, video.camera_mid) is .Some(share) {
+        MediaEngine.add_share_line(share, camera)?
+        return
+    }
+    let share = add_share_line(peer)?
+    let bound = try MediaEngine.add_share_line(share, camera)
+    if bound is .Err(error) {
+        MediaEngine.stop_line(share)
+        fail error.clone()
+    }
+}
+
+priv fn reusable_presentation_line(peer: u64, plan: OfferPlan, direct_camera_mid: Option<str>, local_camera_mid: Option<str>) -> Option<u64> needs { MediaEngine } {
+    let .Some(remote_sdp) = MediaEngine.peer_state(peer).remote_sdp else { return .None }
+    let .Some(remote) = try_parse_sdp(remote_sdp) else { return .None }
+    // The plan also remembers earlier mids that Teams has since retired.
+    let shares = [media.clone() for media in remote.media if media.kind == "video" && media.port != "0" && plan.screen_share_mids.contains(media.mid() ?? "")]
+    if shares.len() != 1 { return .None }
+    let mid = shares[0].mid() ?? ""
+    if holds(direct_camera_mid, mid) || holds(local_camera_mid, mid) || plan.fold_groups.any({ group => group.contains(mid) }) { return .None }
+    let .Some(line) = peer_line(peer, mid) else { return .None }
+    let offered = shares[0].direction()
+    let idle = holds(offered, "inactive") && (line.direction == .Inactive || line.direction == .RecvOnly) && line.current_direction == .Some(.Inactive)
+    let receiving = holds(offered, "sendonly") && line.direction == .RecvOnly && line.current_direction == .Some(.RecvOnly)
+    if idle || receiving { .Some(line.line) } else { .None }
+}
+
+pub fn start_camera_line(peer: u64, direct_mid: Option<str>, choice: DeviceChoice) needs { MediaEngine } fails { Error } {
+    if !MediaEngine.local_video().has_lines {
+        let .Some(mid) = direct_mid else { fail .Webrtc("no video line negotiated") }
+        let .Some(camera) = peer_line(peer, mid) else { fail .Webrtc("no transceiver for the camera line") }
+        if !sends(camera.direction) { MediaEngine.add_track(peer, MediaEngine.local_track(.Camera), CAMERA_STREAM)? }
+        MediaEngine.bind_lines(peer, VideoLines { camera: camera.line, share: .None })?
+    }
+    MediaEngine.start_camera(choice)?
+}
+
+pub fn clear_share() needs { CallPipe } { tell(.LocalShare(.None)) }
+
+pub fn drop_local_media() needs { MediaEngine, CallPipe } {
+    let video = MediaEngine.local_video()
+    if video.sharing {
+        MediaEngine.stop_share()
+        clear_share()
+    }
+    if video.camera_on || video.camera_previewing {
+        MediaEngine.stop_camera()
+        tell(.Camera(false))
+    }
+}
+
+/// A queued camera start that the loop refuses must not leave the preview and the camera light on.
+pub fn drop_camera_preview() needs { MediaEngine, CallPipe } {
+    if MediaEngine.local_video().camera_previewing {
+        MediaEngine.stop_camera()
+        tell(.Camera(false))
+    }
+}
+
+/// Stops a picker that is open, or a pick that never reached the line.
+/// Returns whether there was one.
+pub fn drop_unstarted_portal() -> bool needs { MediaEngine } {
+    if !MediaEngine.local_video().portal_awaiting_start { return false }
+    MediaEngine.stop_share()
+    true
+}
+
+/// Switch a running camera or preview to `choice`. If that fails at once,
+/// the camera goes off like an undone change, with the reason in the report.
+pub fn select_camera(choice: DeviceChoice) needs { MediaEngine, CallPipe } {
+    if MediaEngine.keeps_camera(choice, CAMERA_PICK_LIST_LIMIT_MS) { return }
+    let before = MediaEngine.local_video()
+    if !before.camera_previewing && !before.camera_on { return }
+    let switched = if before.camera_previewing { try MediaEngine.preview_camera(choice) } else { try MediaEngine.start_camera(choice) }
+    let .Err(error) = switched else { return }
+    let video = MediaEngine.local_video()
+    if video.camera_on || video.camera_previewing {
+        // Nothing was replaced, e.g. while a peer escalation holds no video
+        // lines: the running camera stays, as before.
+        tell(.Notice(notice_with_detail(CAMERA_START_NOTICE, error.text())))
+    } else { camera_switch_failed(error.text(), before.camera_on) }
+}
+
+/// Stop the camera at once and show it off. A camera that was being sent
+/// (`was_sending`) also takes the normal off path through the call loop, so
+/// the server or the peer learns that the camera line is off, as when a
+/// capture fails later.
+pub fn camera_switch_failed(reason: str, was_sending: bool) needs { MediaEngine, CallPipe } {
+    MediaEngine.camera_failed(reason)
+    tell(.Notice(notice_with_detail(CAMERA_START_NOTICE, reason)))
+    tell(.Camera(false))
+    if was_sending { CallPipe.send_command(.SetCamera(false)) }
+}
+
+pub fn stop_unanswered_share() needs { MediaEngine } {
+    MediaEngine.stop_share()
+    MediaEngine.forget_stopped_share_line()
+}
+
+pub fn stop_removed_share() -> Option<str> needs { MediaEngine } {
+    let video = MediaEngine.local_video()
+    if !video.share_live || video.has_share_line { return .None }
+    stop_unanswered_share()
+    .Some(SHARE_REFUSED_NOTICE)
+}
+
+pub fn finish_share_answer(change: Change, from_mixer: bool) -> Option<str> needs { MediaEngine, Timeline } {
+    if !from_mixer {
+        let removed = stop_removed_share()
+        if removed.is_some() { return removed }
+    }
+    let notice = SHARE_REFUSED_NOTICE
+    if from_mixer || change != .Share(true) || MediaEngine.local_video().share_sending {
+        let settled = try MediaEngine.settle_share_parameters()
+        let .Err(error) = settled else { return .None }
+        Timeline.record("share parameters failed", error.text())
+        if !MediaEngine.local_video().share_live { return .None }
+        // The answer was the retry. Meeting shares need not negotiate another offer.
+        notice = notice_with_detail(SHARING_START_NOTICE, error.text())
+    }
+    stop_unanswered_share()
+    .Some(notice)
+}
+
+pub fn undo_change(change: Change) needs { MediaEngine, CallPipe } {
+    match change {
+        .Camera(on) => {
+            if on { MediaEngine.stop_camera() }
+            tell(.Camera(false))
+        },
+        .Share(on) => {
+            if on {
+                stop_unanswered_share()
+                clear_share()
+                tell(.Notice(notice_with_detail(SHARING_START_NOTICE, "")))
+            }
+        },
+        .IceRestart => (),
+        .Hold(_) => tell(.Notice(HOLD_CHANGE_FAILED_NOTICE)),
+        .Resume => tell(.Notice(HOLD_CHANGE_FAILED_NOTICE)),
+    }
+}
+
+/// Keeps for the new peer what the old one had not settled yet.
+pub fn defer_to_new_peer(change: Change, is_meeting: bool, mut hold: MeetingHold, mut deferred: Vec<Change>) needs { MediaEngine, CallPipe } {
+    if is_meeting && hold.superseded(change) { return }
+    match change {
+        .Camera(on) => {
+            tell(.Camera(on))
+            if on { deferred.push(change.clone()) }
+        },
+        .Share(on) => {
+            if on { deferred.push(change.clone()) }
+        },
+        _ => undo_change(change),
+    }
+}
+
+/// A server escalation that fails leaves the call direct, so only what waited for the new peer is undone.
+pub fn settle_failed_escalation(server: bool, layout: Layout, mut negotiator: MediaNegotiator, mut deferred: Vec<Change>) needs { MediaEngine, CallPipe } {
+    if server {
+        negotiator.server_escalation_failed()
+        for change in deferred { undo_change(change) }
+        deferred.clear()
+    } else if layout == .OneToOne { drop_local_media() }
+}

@@ -1,0 +1,443 @@
+/// Finding, downloading and staging a newer release from GitHub.
+namespace teams.base.release_feed
+
+pub const FIRST_CHECK_DELAY: std.time.Duration = std.time.Duration { ns: 60_000_000_000 }
+pub const CHECK_INTERVAL: std.time.Duration = std.time.Duration { ns: 21_600_000_000_000 }
+const RELEASES_URL: str = "https://api.github.com/repos/4dwaffle/bloody-teams/releases?per_page=10"
+const PARTIAL_SUFFIX: str = ".partial"
+const DOWNLOAD_ATTEMPTS: u32 = 3
+/// A download that brings nothing for this long counts as broken. WinHTTP does not send the pings of
+/// HTTP/2, which would show a dead connection.
+const STALLED_AFTER_MS: u64 = 60_000
+pub const USER_AGENT: str = match std.os.target() { .Windows => "teams-windows", .MacOs => "teams-macos", _ => "teams-linux" }
+const SHA256_PREFIX: str = "sha256:"
+const NO_KEY: str = "this build has no release verification key; use the release page"
+
+/// The release asset a platform installs.
+fn asset_suffix_for(os: str, arch: str) -> str {
+    if os == "windows" { return if arch == "aarch64" { "-windows-arm64.exe" } else { "-windows-amd64.exe" } }
+    if os == "linux" { "-linux-amd64" } else { "-unsupported" }
+}
+
+/// macOS and any other target get a suffix that matches no release asset, so the feed stays idle.
+fn asset_suffix() -> str needs { teams.base.Native } {
+    let arch = if teams.base.Native.arm64() { "aarch64" } else { "x86_64" }
+    match std.os.target() {
+        .Windows => asset_suffix_for("windows", arch),
+        .Linux => asset_suffix_for("linux", arch),
+        _ => asset_suffix_for("other", arch),
+    }
+}
+
+/// The bytes a program of this platform starts with.
+fn executable_magic() -> str {
+    match std.os.target() {
+        .Windows => "MZ",
+        .Linux => "\u{7f}ELF",
+        _ => "\u{0}unsupported",
+    }
+}
+
+@derive(std.Json)
+pub struct Release {
+    pub tag_name: str,
+    pub draft: bool = false,
+    pub prerelease: bool = false,
+    pub assets: Vec<ReleaseAsset> = [],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ReleaseAsset {
+    pub name: str,
+    pub browser_download_url: str,
+    pub size: u64,
+    pub digest: Option<str> = .None,
+}
+
+@derive(Eq)
+struct ReleaseVersion { core: Vec<u64>, pre_release: Vec<str> }
+
+fn parse_version(tag: str) -> Option<ReleaseVersion> {
+    let text = tag.trim().clone()
+    if !text.starts_with("v") { return .None }
+    let dash = text.find("-") ?? text.len()
+    let core: Vec<u64> = []
+    for part in text[1..dash].clone().split(".") { core.push(std.text.parse_u64(part) ?? return .None) }
+    if core.len() != 3 { return .None }
+    let pre_release: Vec<str> = if dash == text.len() { [] } else { text[dash + 1..text.len()].clone().split(".").map { part => part.clone() } }
+    .Some(ReleaseVersion { core, pre_release })
+}
+
+/// Numbers come before words, as in semantic versions.
+fn compare_identifiers(left: str, right: str) -> std.Ordering {
+    let a: Option<u64> = .Some(std.text.parse_u64(left) ?? return if is_number(right) { .Greater } else { left.cmp(right) })
+    let b: Option<u64> = .Some(std.text.parse_u64(right) ?? return .Less)
+    (a ?? 0).cmp(b ?? 0)
+}
+
+fn is_number(text: str) -> bool {
+    let _ = std.text.parse_u64(text) ?? return false
+    true
+}
+
+fn ReleaseVersion.compare(a: ReleaseVersion, b: ReleaseVersion) -> std.Ordering {
+    for i in 0..3 {
+        if a.core[i] != b.core[i] { return a.core[i].cmp(b.core[i]) }
+    }
+    // A release comes after its own pre-releases.
+    if a.pre_release.is_empty() || b.pre_release.is_empty() {
+        return if a.pre_release.is_empty() == b.pre_release.is_empty() { .Equal } else if a.pre_release.is_empty() { .Greater } else { .Less }
+    }
+    let shared = if a.pre_release.len() < b.pre_release.len() { a.pre_release.len() } else { b.pre_release.len() }
+    for i in 0..shared {
+        let order = compare_identifiers(a.pre_release[i], b.pre_release[i])
+        if !(order is .Equal) { return order }
+    }
+    a.pre_release.len().cmp(b.pre_release.len())
+}
+
+/// Whether release `tag` is newer than `running_tag`.
+pub fn is_newer(tag: str, running_tag: str) -> bool {
+    let .Some(offered) = parse_version(tag) else { return false }
+    let .Some(running) = parse_version(running_tag) else { return false }
+    offered.compare(running) is .Greater
+}
+
+const RELEASE_PAGE: str = "https://github.com/4dwaffle/bloody-teams/releases/tag/"
+
+/// The GitHub page for one tag. Installs that must not replace themselves open this.
+pub fn release_page_url(tag: str) -> str { "$RELEASE_PAGE$tag" }
+
+/// A newer tag, even when this platform has no installable asset.
+@derive(Eq, Show)
+pub struct TaggedRelease { pub tag: str }
+
+/// The place in `releases` of the newest one that is newer than `running_tag` and that `usable` takes.
+/// Pre-releases are offered only to a build that runs a pre-release itself.
+fn newest(running_tag: str, releases: Vec<Release>, usable: (Release) -> bool) -> Option<u64> {
+    let .Some(running) = parse_version(running_tag) else { return .None }
+    let best: Option<u64> = .None
+    let best_version = running.clone()
+    for i in 0..releases.len() {
+        if releases[i].draft || (releases[i].prerelease && running.pre_release.is_empty()) { continue }
+        let .Some(version) = parse_version(releases[i].tag_name) else { continue }
+        if !(version.compare(running) is .Greater) || version.compare(best_version) is .Less || !usable(releases[i]) { continue }
+        best = .Some(i)
+        best_version = version
+    }
+    best
+}
+
+/// The newest release newer than `running_tag`, ignoring whether an asset exists.
+pub fn newest_release(running_tag: str, releases: Vec<Release>) -> Option<TaggedRelease> {
+    match newest(running_tag, releases, { _ => true }) {
+        .Some(i) => .Some(TaggedRelease { tag: releases[i].tag_name.clone() }),
+        .None => .None,
+    }
+}
+
+fn installable(release: Release, suffix: str) -> Option<ReleaseAsset> {
+    for asset in release.assets {
+        if asset.name.ends_with(suffix) { return .Some(asset.clone()) }
+    }
+    .None
+}
+
+/// The newest release this platform can install.
+pub fn newest_update(running_tag: str, releases: Vec<Release>) -> Option<AvailableUpdate> needs { teams.base.Native } {
+    let suffix = asset_suffix()
+    let .Some(i) = newest(running_tag, releases, { release => installable(release, suffix).is_some() }) else { return .None }
+    let .Some(asset) = installable(releases[i], suffix) else { return .None }
+    let signature_url = signature_asset(releases[i], asset, teams.base.release_signature.SIGNATURE_SUFFIX)
+    let tag_signature_url = signature_asset(releases[i], asset, teams.base.release_signature.TAG_SIGNATURE_SUFFIX)
+    .Some(AvailableUpdate { tag: releases[i].tag_name.clone(), asset, signature_url, tag_signature_url })
+}
+
+fn refused(message: str) -> teams.base.release_signature.UpdateError { teams.base.release_signature.refused(message) }
+
+pub fn verify_download(asset: ReleaseAsset, bytes: [u8]) needs { teams.base.Native } fails { teams.base.release_signature.UpdateError } {
+    if bytes.len != asset.size { fail refused("size ${bytes.len} instead of ${asset.size}") }
+    let magic: Vec<u8> = std.slice.to_vec<u8>(executable_magic())
+    let starts = bytes.len >= magic.len()
+    for i in 0..magic.len() {
+        if starts && bytes[i] != magic[i] { starts = false }
+    }
+    if !starts { fail refused("not an executable for this platform") }
+    let digest = asset.digest.clone() ?? ""
+    if !digest.starts_with(SHA256_PREFIX) { fail refused("release asset has no sha256 digest") }
+    if !std.text.eq_ignore_ascii_case(digest[SHA256_PREFIX.len()..digest.len()], teams.base.release_signature.sha256_hex(bytes)) {
+        fail refused("sha256 mismatch")
+    }
+}
+
+fn partial_path(path: str) -> str { "$path$PARTIAL_SUFFIX" }
+
+/// Names the asset the partial file belongs to.
+fn identity_path(partial: str) -> str { "$partial.digest" }
+
+fn already_staged(paths: teams.base.updater.UpdatePaths, tag: str) -> bool needs { teams.base.Native, std.sys.Fs } {
+    is_staged(paths, tag) && (try teams.base.release_signature.verify_file(paths.update_exe)) is .Ok { .. }
+}
+
+/// The version is written last, so it names a program that is complete.
+fn is_staged(paths: teams.base.updater.UpdatePaths, tag: str) -> bool needs { std.sys.Fs } {
+    let staged = std.sys.Fs.read_text(paths.version_file) ?? return false
+    teams.base.exists(paths.update_exe) && staged.trim() == tag
+}
+
+fn signature_asset(release: Release, asset: ReleaseAsset, suffix: str) -> Option<str> {
+    let name = "${asset.name}$suffix"
+    for candidate in release.assets {
+        if candidate.name == name { return .Some(candidate.browser_download_url.clone()) }
+    }
+    .None
+}
+
+fn file_error(code: i32) -> teams.base.release_signature.UpdateError needs { teams.base.Native } { refused(teams.base.error_text(code)) }
+
+/// Downloads `asset` into the file `partial` and gives its bytes. A partial file of the same asset is
+/// continued, also after a restart of the app. `progress` gets the number of bytes that are there, with
+/// every piece that arrives.
+fn download_asset(asset: ReleaseAsset, partial: str, progress: (u64) -> ()) -> Vec<u8>
+    needs { teams.net.Http, teams.base.Native, std.sys.Fs }
+    fails { teams.base.release_signature.UpdateError }
+{
+    let size = 0u64
+    let code = 0i32
+    // Another copy of the app that downloads the same update makes this fail.
+    let file = teams.base.Native.open_exclusive(partial, mut size, mut code)
+    if file == 0 { fail file_error(code) }
+    defer teams.base.Native.close(file)
+    let offset = size
+    // Different releases share the same staging path. Discard the old prefix
+    // before recording a new digest, even if the app exits between writes.
+    let .Some(digest) = asset.digest else { fail refused("release asset has no sha256 digest") }
+    if (std.sys.Fs.read_text(identity_path(partial)) ?? "") != digest {
+        empty(file)?
+        offset = 0
+        if (try teams.base.write_text(identity_path(partial), digest)) is .Err { error } { fail refused(teams.base.io_text(error)) }
+    }
+    // A signature request may have failed after the last byte arrived.
+    if offset == asset.size {
+        let bytes = read_back(partial)?
+        if (try verify_download(asset, bytes)) is .Ok { .. } {
+            progress(offset)
+            return bytes
+        }
+    }
+    let state = Download { offset }
+    for _ in 0..DOWNLOAD_ATTEMPTS {
+        if state.offset >= asset.size { state.offset = 0 }
+        progress(state.offset)
+        receive(asset, file, mut state, { done => progress(done) })
+        if state.fatal is .Some(reason) { fail refused(reason) }
+        if state.complete { return read_back(partial)? }
+    }
+    fail refused("${state.failure} (${state.offset}/${asset.size} bytes after $DOWNLOAD_ATTEMPTS attempts)")
+}
+
+/// How far a download is.
+struct Download {
+    /// The bytes in the file.
+    offset: u64,
+    complete: bool = false,
+    /// Why the last try stopped.
+    failure: str = "",
+    /// Set when another try can not help.
+    fatal: Option<str> = .None,
+}
+
+/// One try: appends to the file what the server sends from `state.offset` on.
+fn receive(asset: ReleaseAsset, file: u64, mut state: Download, progress: (u64) -> ()) needs { teams.net.Http, teams.base.Native } {
+    let request = get_request(asset.browser_download_url)
+    request.idle_timeout_ms = STALLED_AFTER_MS
+    request.headers.push(teams.net.Header { name: "Accept-Encoding", value: "identity" })
+    if state.offset > 0 { request.headers.push(teams.net.Header { name: "Range", value: "bytes=${state.offset}-" }) }
+    let accepted = false
+    let sent: Result<teams.net.Response, teams.net.Error> = try teams.net.Http.download(request, { part =>
+        match part {
+            .Head { response } => match check_head(response, state.offset, asset.size) {
+                .Whole => {
+                    // A server may ignore Range and return the whole asset.
+                    state.offset = 0
+                    if teams.base.Native.truncate(file) { accepted = true } else { state.fatal = .Some(last_error_text()) }
+                }
+                .Rest => accepted = true,
+                .Again { reason, from_start } => { state.failure = reason; if from_start { state.offset = 0 } }
+                .Never { reason } => state.fatal = .Some(reason),
+            },
+            .Body { bytes } => if state.offset + bytes.len > asset.size {
+                state.fatal = .Some("download exceeds ${asset.size} bytes")
+            } else if !teams.base.Native.write(file, bytes) {
+                state.fatal = .Some(last_error_text())
+            } else {
+                state.offset += bytes.len
+            },
+        }
+        progress(state.offset)
+        accepted && state.fatal is .None
+    })
+    match sent {
+        .Err { error } => state.failure = net_text(error),
+        .Ok { .. } => if accepted {
+            state.complete = state.offset == asset.size
+            state.failure = "unexpected EOF"
+        },
+    }
+}
+
+/// What the head of an answer means for a download that has `offset` of `size` bytes.
+enum Head {
+    /// The body starts at the first byte.
+    Whole,
+    /// The body goes on at `offset`.
+    Rest,
+    Again { reason: str, from_start: bool },
+    Never { reason: str },
+}
+
+fn check_head(response: teams.net.Response, offset: u64, size: u64) -> Head {
+    let status = response.status
+    if status == 200 { return .Whole }
+    if status == 206 && offset > 0 {
+        let expected = "bytes $offset-${size - 1}/$size"
+        if (teams.net.header(response.headers, "content-range") ?? "") == expected { return .Rest }
+        return .Again { reason: "invalid Content-Range, expected $expected", from_start: true }
+    }
+    if status == 416 && offset > 0 { return .Again { reason: "server rejected download range", from_start: true } }
+    if status >= 500 && status < 600 { return .Again { reason: "status $status", from_start: false } }
+    .Never { reason: "status $status" }
+}
+
+fn last_error_text() -> str needs { teams.base.Native } { teams.base.error_text(teams.base.Native.last_error()) }
+
+/// GitHub refuses a request without a user agent.
+fn get_request(url: str) -> teams.net.Request {
+    teams.net.Request {
+        method: .Get, url: url.clone(), headers: [teams.net.Header { name: "User-Agent", value: USER_AGENT }], body: [], timeout_ms: 0, connect_timeout_ms: 10_000,
+    }
+}
+
+fn empty(file: u64) needs { teams.base.Native } fails { teams.base.release_signature.UpdateError } {
+    if !teams.base.Native.truncate(file) { fail file_error(teams.base.Native.last_error()) }
+}
+
+fn read_back(partial: str) -> Vec<u8> needs { std.sys.Fs } fails { teams.base.release_signature.UpdateError } {
+    match (try std.sys.Fs.read(partial)) {
+        .Ok { value } => value,
+        .Err { error } => fail refused(teams.base.io_text(error)),
+    }
+}
+
+fn net_text(error: teams.net.Error) -> str {
+    match error {
+        .BadUrl => "bad address",
+        .Dns => "host not found",
+        .Connect => "cannot connect",
+        .Tls => "no secure connection",
+        .Timeout => "timeout",
+        .Closed => "connection closed",
+        .Cancelled => "cancelled",
+        .Other { message } => message.clone(),
+    }
+}
+
+fn download_verified(update: AvailableUpdate, paths: teams.base.updater.UpdatePaths, progress: (u64) -> ())
+    needs { teams.net.Http, teams.base.Native, std.sys.Fs }
+    fails { teams.base.release_signature.UpdateError }
+{
+    if !teams.base.release_signature.required() { fail refused(NO_KEY) }
+    let partial = partial_path(paths.update_exe)
+    let .Some(directory) = teams.base.path_parent(partial) else { fail refused("no update directory") }
+    if (try std.sys.Fs.make_dir_all(directory)) is .Err { error } { fail refused(teams.base.io_text(error)) }
+    let bytes = download_asset(update.asset, partial, { done => progress(done) })?
+    verify_download(update.asset, bytes)?
+    let .Some(url) = update.signature_url else { fail refused("release has no signature") }
+    let signature = get_text(url) ?? fail refused("release signature could not be loaded")
+    teams.base.release_signature.verify(bytes, signature)?
+    let .Some(tag_url) = update.tag_signature_url else { fail refused("release has no version signature") }
+    let tag_signature = get_text(tag_url) ?? fail refused("release version signature could not be loaded")
+    teams.base.release_signature.verify_tag(update.tag, bytes, tag_signature)?
+    stage(paths, update.tag, .Some(signature))?
+}
+
+/// Moves the partial file in place. The version comes last: with it the update counts as ready.
+fn stage(paths: teams.base.updater.UpdatePaths, tag: str, signature: Option<str>) needs { std.sys.Fs } fails { teams.base.release_signature.UpdateError } {
+    if (try stage_files(paths, tag, signature)) is .Err { error } { fail refused(teams.base.io_text(error)) }
+}
+
+fn stage_files(paths: teams.base.updater.UpdatePaths, tag: str, signature: Option<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if teams.base.path_parent(paths.update_exe) is .Some(directory) { std.sys.Fs.make_dir_all(directory)? }
+    std.sys.Fs.remove(paths.version_file) ?? ()
+    let partial = partial_path(paths.update_exe)
+    let signature_file = teams.base.release_signature.signature_path(paths.update_exe)
+    std.sys.Fs.remove(signature_file) ?? ()
+    std.sys.Fs.rename(partial, paths.update_exe)?
+    std.sys.Fs.remove(identity_path(partial)) ?? ()
+    if signature is .Some(text) { teams.base.write_text(signature_file, text)? }
+    teams.base.write_text(paths.version_file, tag)?
+}
+
+/// A newer release this platform can install.
+@derive(Eq, Show)
+pub struct AvailableUpdate {
+    pub tag: str,
+    pub asset: ReleaseAsset,
+    pub signature_url: Option<str>,
+    pub tag_signature_url: Option<str>,
+}
+
+/// A release check or asset download failed. The caller decides which message to show.
+@derive(Eq, Show)
+pub enum UpdateFetchError { Check { message: str }, Download { message: str } }
+
+/// Only for the small release feed and detached signatures.
+fn get_text(url: str) -> str needs { teams.net.Http } fails { teams.base.release_signature.UpdateError } {
+    let response = match (try teams.net.Http.send(get_request(url))) {
+        .Ok { value } => value,
+        .Err { error } => fail refused(net_text(error)),
+    }
+    if response.status < 200 || response.status > 299 { fail refused("status ${response.status}") }
+    std.text.from_utf8(response.body) ?? fail refused("the answer is not text")
+}
+
+fn get_releases() -> Vec<Release> needs { teams.net.Http } fails { teams.base.release_signature.UpdateError } {
+    std.json.decode<Vec<Release>>(get_text(RELEASES_URL)?) ?? fail refused("the list of releases cannot be read")
+}
+
+/// Looks for a newer tag, without requiring an asset and without downloading.
+pub fn find_release(running_tag: str) -> Option<TaggedRelease> needs { teams.net.Http } fails { teams.base.release_signature.UpdateError } {
+    newest_release(running_tag, get_releases()?)
+}
+
+/// Looks for a release newer than `running_tag`, without downloading it.
+pub fn find_update(running_tag: str) -> Option<AvailableUpdate> needs { teams.net.Http, teams.base.Native } fails { teams.base.release_signature.UpdateError } {
+    newest_update(running_tag, get_releases()?)
+}
+
+/// Downloads and verifies `update` into the update folder, telling the bytes there to `progress`.
+pub fn download_update(update: AvailableUpdate, paths: teams.base.updater.UpdatePaths, progress: (u64) -> ())
+    needs { teams.net.Http, teams.base.Native, std.sys.Fs }
+    fails { teams.base.release_signature.UpdateError }
+{
+    if already_staged(paths, update.tag) {
+        progress(update.asset.size)
+        return
+    }
+    download_verified(update, paths, { done => progress(done) })?
+}
+
+/// Downloads a newer GitHub release into the update folder; the regular update poll installs it.
+pub fn fetch_update(running_tag: str, paths: teams.base.updater.UpdatePaths) -> Option<str>
+    needs { teams.net.Http, teams.base.Native, std.sys.Fs }
+    fails { UpdateFetchError }
+{
+    let found = match (try find_update(running_tag)) {
+        .Ok { value } => value,
+        .Err { error } => fail UpdateFetchError.Check { message: error.message.clone() },
+    }
+    let .Some(update) = found else { return .None }
+    if already_staged(paths, update.tag) { return .None }
+    if (try download_verified(update, paths, { _ => () })) is .Err { error } { fail UpdateFetchError.Download { message: error.message.clone() } }
+    .Some(update.tag.clone())
+}

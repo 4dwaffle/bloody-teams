@@ -1,0 +1,129 @@
+/// The sync engine of the home organization behind the MCP tools, and the loop that tells the hub what happens there.
+namespace teams.agents_state
+
+/// How long to wait for an image that somebody else loads already.
+priv const IMAGE_WAIT: std.time.Duration = std.time.Duration { ns: 10_000_000_000 }
+priv const IMAGE_LOOK: std.time.Duration = std.time.Duration { ns: 50_000_000 }
+priv const SEED_RETRY: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+/// How often the bridge looks whether it should stop or has a new policy.
+priv const BRIDGE_SLICE: std.time.Duration = std.time.Duration { ns: 250_000_000 }
+/// `teams.core` keeps this many events for a reader and drops the oldest without a word.
+priv const EVENT_CAPACITY: u64 = 64
+
+/// The engine the tools work with: that of the home organization, once it is there. The server starts before the sign-in.
+pub shareable service OpenEngine {
+    /// The first engine stays. A guest organization never takes its place.
+    fn set(engine: teams.state.EngineId) -> bool
+    fn id() -> Option<teams.state.EngineId>
+}
+
+priv fn engine_cell() -> std.sync.Shared<std.sync.Mutex<Option<teams.state.EngineId>>> { std.sync.Shared.new_mutex(Option<teams.state.EngineId>.None) }
+
+priv fn close_engine_cell(move cell: std.sync.Shared<std.sync.Mutex<Option<teams.state.EngineId>>>) { std.sync.Shared.release_mutex(move cell) }
+
+pub layer OpenEngine.Live(): OpenEngine {
+    let cell: std.sync.Shared<std.sync.Mutex<Option<teams.state.EngineId>>> = engine_cell()
+    defer close_engine_cell(move cell)
+    fn set(engine: teams.state.EngineId) -> bool {
+        std.sync.Shared.with_mutex(cell) { mut known =>
+            if known.is_some() { return false }
+            known = .Some(engine)
+            true
+        }
+    }
+    fn id() -> Option<teams.state.EngineId> { std.sync.Shared.with_mutex(cell, { mut known => known }) }
+}
+
+priv fn open_engine() -> teams.state.EngineId needs { OpenEngine } fails { EngineError } { OpenEngine.id() ?? fail .NotConnected }
+
+/// One call to the open engine; its reason is in the language of the app, as every notice.
+priv fn ask_engine(call: teams.state.EngineCall) -> teams.state.Answer needs { OpenEngine, teams.state.Engines } fails { EngineError } {
+    let engine = open_engine()?
+    let answer = try { teams.state.Engines.call(engine, call)? } catch { teams.state.EngineError { reason, .. } => fail .Failed(reason.clone()) }
+    if answer is .Cancelled { fail .Failed("cancelled") }
+    answer
+}
+
+priv fn fetch_image(image: teams.core.ImageRef) needs { OpenEngine, teams.state.Engines } fails { EngineError } {
+    let _ = try { ask_engine(.FetchImage { image: image.clone() })? } catch {
+        EngineError.Failed(message) => fail .Failed("image could not be fetched: $message"),
+        EngineError.NotConnected => fail .NotConnected,
+    }
+}
+
+priv fn kept_image(engine: teams.state.EngineId, key: str) -> Option<Vec<u8>> needs { teams.state.Engines } {
+    if teams.state.Engines.image(engine, key) is .Some(stored) { .Some(stored.bytes.clone()) } else { .None }
+}
+
+priv fn loaded_image(image: teams.core.ImageRef) -> Vec<u8> needs { OpenEngine, teams.state.Engines, std.sys.Clock, std.tasks.Tasks } fails { EngineError } {
+    let engine = open_engine()?
+    let key: str = "${image.key()}"
+    if kept_image(engine, key) is .Some(bytes) { return bytes.clone() }
+    fetch_image(image)?
+    // Somebody else may be loading it: then the call came back at once and without a picture.
+    let deadline = std.sys.Clock.now() + IMAGE_WAIT.ns.to_u64()
+    loop {
+        if kept_image(engine, key) is .Some(bytes) { return bytes.clone() }
+        if std.sys.Clock.now() >= deadline || teams.net.cancelled() { break }
+        std.sys.Clock.sleep(IMAGE_LOOK)
+    }
+    fetch_image(image)?
+    if kept_image(engine, key) is .Some(bytes) { return bytes.clone() }
+    fail .Failed("the image is still loading, try again")
+}
+
+/// The engine of `OpenEngine` through the calls every screen uses.
+pub layer MessageEngine.Open(): MessageEngine needs { OpenEngine, teams.state.Engines, teams.state.Backends, std.sys.Clock, std.tasks.Tasks } {
+    fn is_connected() -> bool { OpenEngine.id().is_some() }
+    fn image(image: teams.core.ImageRef) -> Vec<u8> fails { EngineError } { loaded_image(image)? }
+    fn fetch_newer(conversation_id: str) -> () fails { EngineError } { let _ = ask_engine(.FetchNewer { conversation_id: conversation_id.clone() })? }
+    fn search_people(text: str) -> Vec<str> fails { EngineError } {
+        let names: Vec<str> = []
+        if ask_engine(.SearchPeople { query: text.clone() })? is .Users(users) { for user in users { if user.display_name is .Some(name) { names.push(name.clone()) } } }
+        names
+    }
+    fn session() -> Option<teams.session.Session> {
+        let engine = OpenEngine.id()?
+        let running = teams.state.Backends.engine(engine)?
+        if running.connection.graph is .Some(graph) { .Some(graph.session()) } else { .None }
+    }
+}
+
+pub bundle BridgeIo = { OpenEngine, WatchIo, teams.state.Backends, teams.core.EngineState, std.sys.Clock, std.tasks.Tasks }
+
+/// Tells the hub about messages and reactions of the open organization, until the scope is cancelled. Fork it once per hub.
+pub fn serve_bridge(hub: teams.mcp.AgentHub, store: teams.store.Store) needs { BridgeIo } {
+    let engine: Option<teams.core.SyncEngine> = .None
+    while engine.is_none() {
+        if teams.net.cancelled() { return }
+        if OpenEngine.id() is .Some(id) { engine = teams.state.Backends.engine(id) }
+        if engine.is_none() { std.sys.Clock.sleep(BRIDGE_SLICE) }
+    }
+    let .Some(running) = engine else { return }
+    let bridge = MessageBridge.new(std.sys.Clock.wall())
+    let receiver = running.subscribe()
+    defer receiver.close()
+    let next_seed: u64 = 0
+    while !teams.net.cancelled() && running.is_open() {
+        if std.sys.Clock.now() >= next_seed {
+            // The policy is in memory; the store only when work is due.
+            if bridge.watch.work_due(hub.policy(), false) { bridge.watch.reseed_if_needed(hub, store, my_user_id(store)) }
+            next_seed = std.sys.Clock.now() + SEED_RETRY.ns.to_u64()
+        }
+        let .Some(first) = receiver.recv(BRIDGE_SLICE) else { continue }
+        let events = receiver.drain()
+        // A full queue may have lost some: then every watched conversation gets another look.
+        let lost = events.len() + 1 >= EVENT_CAPACITY
+        bridge.take_event(hub, store, first)
+        for event in events { bridge.take_event(hub, store, event) }
+        if lost { bridge.watch.rescan(hub, store, my_user_id(store)) }
+    }
+}
+
+priv fn MessageBridge.take_event(mut b: MessageBridge, hub: teams.mcp.AgentHub, store: teams.store.Store, event: teams.core.CoreEvent) needs { WatchIo } {
+    match event {
+        .MessagesStoredLate { conversation_id, message_ids } => b.stored_late(conversation_id, message_ids),
+        .MessagesChanged { conversation_id } => b.messages_changed(hub, store, conversation_id, my_user_id(store)),
+        _ => (),
+    }
+}

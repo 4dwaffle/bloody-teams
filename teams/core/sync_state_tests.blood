@@ -1,0 +1,189 @@
+/// The tests of what the engine remembers: activity, channel mentions, confirmed reads, chat settings, line fills and
+/// the directory cache of people.
+namespace teams.core
+
+fn unread_item(message_id: str) -> teams.chatsvc.ActivityItem {
+    let item = teams.chatsvc.ActivityItem.default()
+    item.message_id = message_id.clone()
+    item.timestamp_ms = 20
+    item.version_ms = 20
+    item
+}
+
+fn snapshot_of(items: Vec<teams.chatsvc.ActivityItem>, bookmark_ms: i64) -> teams.chatsvc.ActivitySnapshot {
+    teams.chatsvc.ActivitySnapshot { items: items.clone(), horizons: teams.chatsvc.ActivityHorizons { seen_ms: 0, bookmark_ms } }
+}
+
+test "a push during a refresh runs one more refresh" {
+    let state = ActivityState {}
+    assert state.begin_refresh()
+    assert !state.begin_refresh()
+    assert !state.begin_refresh()
+    assert state.refresh_again()
+    assert !state.refresh_again()
+    assert state.begin_refresh()
+}
+
+test "a local mark survives a stale fetch until the server shows it" {
+    let state = ActivityState { marked_read: ["1"] }
+    let stale = snapshot_of([unread_item("1"), unread_item("2")], 0)
+    state.apply_local_marks(mut stale)
+    assert stale.is_read(stale.items[0])
+    assert !stale.is_read(stale.items[1])
+    assert state.marked_read.contains("1")
+
+    let fresh = snapshot_of([unread_item("1")], 0)
+    fresh.items[0].read_flag = true
+    state.apply_local_marks(mut fresh)
+    assert state.marked_read.is_empty()
+
+    let marked_unread_elsewhere = snapshot_of([unread_item("1")], 0)
+    state.apply_local_marks(mut marked_unread_elsewhere)
+    assert !marked_unread_elsewhere.is_read(marked_unread_elsewhere.items[0])
+}
+
+test "a pending mark all holds until the bookmark reaches it" {
+    let state = ActivityState { marked_all_read_ms: .Some(50) }
+    let stale = snapshot_of([unread_item("1")], 0)
+    state.apply_local_marks(mut stale)
+    assert stale.is_read(stale.items[0])
+    assert state.marked_all_read_ms == .Some(50)
+    let fresh = snapshot_of([unread_item("1")], 50)
+    state.apply_local_marks(mut fresh)
+    assert state.marked_all_read_ms == .None
+}
+
+test "writes start from the snapshot in memory" { provide { teams.store.Native } {
+    let store = teams.store.Store.open_in_memory()?
+    let state = ActivityState {}
+    assert state.commit(store, snapshot_of([unread_item("1")], 0))?
+    assert !state.commit(store, snapshot_of([unread_item("1")], 0))?
+    store.set_meta("activity_feed", "not json")?
+    assert state.current(store).get()?.items.len() == 1
+} }
+
+fn mention_state(id: str, consumed_until_ms: i64, last_message_ms: i64) -> teams.chatsvc.ConversationState {
+    let state = blank_state()
+    state.id = id.clone()
+    state.read.consumed_until_ms = consumed_until_ms
+    state.read.last_message_ms = last_message_ms
+    state.read.last_message_from = .Some("8:orgid:someone")
+    state
+}
+
+fn feed_mention(id: str, thread_id: str, kind: teams.chatsvc.MentionKind, timestamp_ms: i64) -> teams.chatsvc.MentionActivity {
+    teams.chatsvc.MentionActivity { activity_id: id.clone(), kind, source_thread_id: thread_id.clone(), source_message_id: .None, timestamp_ms, is_read: false }
+}
+
+test "counts unread mentions after the horizon per kind" {
+    let states = [mention_state("19:a", 100, 500), mention_state("19:b", 100, 500)]
+    let activities = [
+        feed_mention("1", "19:a", .Personal, 200),
+        feed_mention("2", "19:a", .Personal, 300),
+        feed_mention("2", "19:a", .Personal, 300),
+        feed_mention("3", "19:a", .Channel, 300),
+        feed_mention("4", "19:b", .Team, 400),
+        feed_mention("5", "19:a", .Personal, 50),
+        teams.chatsvc.MentionActivity { is_read: true, ..feed_mention("6", "19:b", .Personal, 400) },
+        feed_mention("7", "19:unknown", .Personal, 400),
+    ]
+    let counted = channel_mentions(activities.to_vec(), states.to_vec(), "8:orgid:me", 0)
+    assert counted.len() == 2
+    assert counted[0].0 == "19:a" && counted[0].1 == teams.store.ChannelMentions { personal: 2, channel: 1, team: 0 }
+    assert counted[1].0 == "19:b" && counted[1].1 == teams.store.ChannelMentions { personal: 0, channel: 0, team: 1 }
+}
+
+test "a read channel has no mentions" { assert channel_mentions([feed_mention("1", "19:a", .Personal, 550)], [mention_state("19:a", 600, 500)], "8:orgid:me", 0).is_empty() }
+
+test "mark all as read hides older mentions" {
+    let states: Vec<teams.chatsvc.ConversationState> = [mention_state("19:a", 100, 900)]
+    let activities: Vec<teams.chatsvc.MentionActivity> = [feed_mention("1", "19:a", .Personal, 300), feed_mention("2", "19:a", .Personal, 800)]
+    let counted = channel_mentions(activities, states, "8:orgid:me", 500)
+    assert counted.len() == 1 && counted[0].0 == "19:a" && counted[0].1 == teams.store.ChannelMentions { personal: 1, channel: 0, team: 0 }
+    assert channel_mentions(activities, states, "8:orgid:me", 950).is_empty()
+}
+
+test "the document survives a restart in the store" { provide { teams.store.Native } {
+    let store = teams.store.Store.open_in_memory()?
+    assert stored_chat_settings(store) == teams.chatsvc.ChatSettingsDocument.default()
+    let document = teams.chatsvc.ChatSettingsDocument.default()
+    document.apply(.MessageDensity { value: .Compact })
+    store_chat_settings(store, document)?
+    assert stored_chat_settings(store) == document
+} }
+
+fn read_listing(last_message: i64, read: i64) -> teams.store.ChatRecord {
+    teams.store.ChatRecord {
+        id: "chat-1",
+        last_message_at: .Some(at_minute(last_message)),
+        last_read_at: .Some(at_minute(read)),
+        unread: last_message > read,
+        read_from_server: true,
+    }
+}
+
+test "a lagging listing keeps the confirmed read" {
+    let confirmed = ConfirmedReads {}
+    confirmed.confirm("chat-1", at_minute(10), 0)
+    let records: Vec<teams.store.ChatRecord> = [read_listing(10, 2)]
+    confirmed.apply(mut records, 0)
+    assert !records[0].unread
+    assert records[0].last_read_at == .Some(at_minute(10))
+}
+
+test "a newer message or a newer listing wins" {
+    let confirmed = ConfirmedReads {}
+    confirmed.confirm("chat-1", at_minute(10), 0)
+    let records: Vec<teams.store.ChatRecord> = [read_listing(20, 2), read_listing(20, 15)]
+    confirmed.apply(mut records, 0)
+    assert records[0].unread
+    assert records[0].last_read_at == .Some(at_minute(10))
+    assert records[1].unread
+    assert records[1].last_read_at == .Some(at_minute(15))
+
+    // A listing that showed the read mark ends the override.
+    let lagging: Vec<teams.store.ChatRecord> = [read_listing(10, 2)]
+    confirmed.apply(mut lagging, 0)
+    assert lagging[0].unread
+}
+
+test "the grace ends and a forgotten read no longer counts" {
+    let confirmed = ConfirmedReads {}
+    confirmed.confirm("chat-1", at_minute(10), 0)
+    let records: Vec<teams.store.ChatRecord> = [read_listing(10, 2)]
+    confirmed.apply(mut records, CONFIRMED_READ_GRACE_MS)
+    assert records[0].unread
+
+    confirmed.confirm("chat-1", at_minute(10), 0)
+    confirmed.forget("chat-1")
+    confirmed.apply(mut records, 0)
+    assert records[0].unread
+}
+
+/// A whole run ends at its first failed read.
+test "a run that ends early can start again" { provide { World } {
+    let engine = engine_with(SyncConfig {})?
+    engine.store.upsert_chats([teams.store.ChatRecord { id: CHAT, title: "Planning", kind: "group", last_message_at: .Some(at_minute(5)) }])?
+    assert engine.store.chats_with_unknown_line(TOP_ROWS)?.len() == 1
+    FakeTeams.with { mut f => f.chat_messages_fail = true }
+    engine.fill_unknown_lines(std.time.millis(0))
+    assert engine.try_enter("line fill")
+    engine.leave("line fill")
+    let asked = fake().chat_calls
+    engine.fill_unknown_lines(std.time.millis(0))
+    assert fake().chat_calls > asked
+} }
+
+test "the directory cache expires and is bounded" { provide { World } {
+    let engine = engine_with(SyncConfig {})?
+    let _ = engine.search_people("ada")?
+    let _ = engine.search_people(" Ada ")?
+    assert fake().calls == ["search ada"]
+    std.sys.Clock.sleep(std.time.seconds(300))
+    let _ = engine.search_people("ada")?
+    assert fake().calls == ["search ada", "search ada"]
+    for index in 0u64..65 { let _ = engine.search_people("q$index")? }
+    let kept = 0u64
+    EngineState.with(engine.id) { mut s => kept = s.directory.len() }
+    assert kept <= 64
+} }

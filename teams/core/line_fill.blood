@@ -1,0 +1,198 @@
+/// Lines of the chat list the listing itself does not give.
+namespace teams.core
+
+/// Only chats in the first rows of the chat list are looked up: about the rows visible at start,
+/// so old meeting chats far down the list cost nothing.
+pub const TOP_ROWS: u64 = 50
+/// Chats looked up in one run, newest first.
+pub const MAX_CHATS_PER_RUN: u64 = 20
+/// Cached messages read before asking the server: enough to pass a few events after the last line.
+pub const CACHED_MESSAGES: u64 = 20
+/// A read that failed is tried once more, on a later run.
+priv const MAX_TRIES: u8 = 2
+/// The chats asked for, kept in the account's local database so a restart does not ask again.
+pub const META_LINES_ASKED: str = "chat_lines_asked"
+
+/// The listed last message a chat's line was asked from the server for.
+@derive(Copy, Eq, Show) pub struct LineAsked { pub listed_at: std.time.Timestamp, pub tries: u8, pub failed: bool }
+
+/// A chat whose line was never known, with its listed last message.
+@derive(Eq, Show) pub struct UnknownLine { pub chat_id: str, pub listed_at: std.time.Timestamp }
+
+/// Up to `limit` of the `unknown` chats (newest first) not asked for that message yet, or whose
+/// one read failed and has a retry left.
+pub fn pick_unknown_lines(unknown: Vec<UnknownLine>, asked: std.BTreeMap<str, LineAsked>, limit: u64) -> Vec<UnknownLine> from {} {
+    let picked: Vec<UnknownLine> = []
+    for line in unknown {
+        if picked.len() >= limit { break }
+        if line.chat_id != NOTES_CHAT_ID && next_ask(asked.get_cloned(line.chat_id), line.listed_at).is_some() { picked.push(line.clone()) }
+    }
+    picked
+}
+
+/// What a chat's next server read for `listed_at` records, or `None` when it must not be asked.
+pub fn next_ask(before: Option<LineAsked>, listed_at: std.time.Timestamp) -> Option<LineAsked> {
+    if before is .Some(last) && last.listed_at == listed_at {
+        return if last.failed && last.tries < MAX_TRIES { .Some(LineAsked { listed_at, tries: last.tries + 1, failed: false }) } else { .None }
+    }
+    .Some(LineAsked { listed_at, tries: 1, failed: false })
+}
+
+/// Listed chats whose line was never known (a call or an event last, a body the listing cannot
+/// read, never opened) get it from their newest messages without being opened: first from the
+/// cache, else from one page of the newest messages, one chat at a time with `pause` after each
+/// page. Only chats in the first `TOP_ROWS` rows of the chat list, at most `MAX_CHATS_PER_RUN` per
+/// run. Only the line is written: chat time and unread stay as the listing set them. Each chat is
+/// asked from the server once per listed last message (a failed read once more on a later run), and
+/// that is stored, so a restart does not ask again. Only one run at a time; it stops at the first
+/// failed read and when the engine is closed.
+pub fn SyncEngine.fill_unknown_lines(e: SyncEngine, pause: std.time.Duration) needs { EngineIo } {
+    if !e.try_enter("line fill") { return () }
+    defer e.leave("line fill")
+    let unknown: Vec<UnknownLine> = []
+    match (try e.store.chats_with_unknown_line(TOP_ROWS)) {
+        .Ok(lines) => {
+            for line in lines { unknown.push(UnknownLine { chat_id: line.0.clone(), listed_at: line.1 }) }
+        }
+        .Err(error) => {
+            e.report("chat list lines not read: ${error.to_string()}")
+            return ()
+        }
+    }
+    // Chats that left the first rows or got their line are forgotten.
+    let asked: std.BTreeMap<str, LineAsked> = std.BTreeMap.new()
+    for entry in e.lines_asked().entries_cloned() {
+        if unknown.any({ line => line.chat_id == entry.0 }) { asked.insert(entry.0.clone(), entry.1) }
+    }
+    // Chats already asked are skipped before the limit, so each run takes the next newest
+    // unknown lines until every unknown line in the first rows was asked once.
+    for line in pick_unknown_lines(unknown, asked, MAX_CHATS_PER_RUN) {
+        if !e.is_open() { return () }
+        match (try e.fill_line(line, mut asked)) {
+            .Ok(filled_line) => {
+                // The line shows as soon as it is known.
+                if filled_line.changed { e.emit(.SidebarChanged) }
+                if filled_line.asked_server { std.sys.Clock.sleep(pause) }
+            }
+            .Err(error) => {
+                // A throttled or failing server is not asked for the next chats in this run.
+                e.report("chat list line not loaded: $error")
+                mark_failed(mut asked, line.chat_id)
+                e.save_lines_asked(asked)
+                return ()
+            }
+        }
+    }
+}
+
+priv fn mark_failed(mut asked: std.BTreeMap<str, LineAsked>, chat_id: str) {
+    if asked.get_cloned(chat_id) is .Some(entry) { asked.insert(chat_id.clone(), LineAsked { failed: true, ..entry }) }
+}
+
+/// The times are stored as RFC 3339 text.
+fn lines_asked_from_text(text: str) -> std.BTreeMap<str, LineAsked> {
+    let asked: std.BTreeMap<str, LineAsked> = std.BTreeMap.new()
+    if parse_json(text) is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            let listed_at = time_field(values[i], "listed_at")
+            let tries = json_field(values[i], "tries").as_u64()
+            let failed = flag_field(values[i], "failed")
+            if listed_at is .Some(at) && tries is .Some(count) && failed is .Some(flag) {
+                asked.insert(keys[i].clone(), LineAsked { listed_at: at, tries: std.num.min(count, 255).to_u8(), failed: flag })
+            } else {
+                return std.BTreeMap.new()
+            }
+        }
+    }
+    asked
+}
+
+fn lines_asked_to_text(asked: std.BTreeMap<str, LineAsked>) -> str {
+    let entries: Vec<(str, std.json.Value)> = []
+    for entry in asked.entries_cloned() {
+        entries.push((entry.0.clone(), object_of([
+            ("listed_at", json_str(std.time.format_rfc3339(entry.1.listed_at))), ("tries", json_u64(entry.1.tries.to_u64())), ("failed", json_bool(entry.1.failed)),
+        ])))
+    }
+    object_of(entries).encode()
+}
+
+priv fn SyncEngine.lines_asked(e: SyncEngine) -> std.BTreeMap<str, LineAsked> needs { EngineIo } {
+    match (try e.store.meta(META_LINES_ASKED)) {
+        .Ok(text) => lines_asked_from_text(text ?? "{}"),
+        .Err(error) => {
+            e.report("chat list lines asked not read: ${error.to_string()}")
+            std.BTreeMap.new()
+        }
+    }
+}
+
+priv fn SyncEngine.save_lines_asked(e: SyncEngine, asked: std.BTreeMap<str, LineAsked>) needs { EngineIo } {
+    if (try e.store.set_meta(META_LINES_ASKED, lines_asked_to_text(asked))) is .Err(error) { e.report("chat list lines asked not saved: ${error.to_string()}") }
+}
+
+/// What one chat's lookup did.
+@derive(Copy, Eq) struct FilledLine { asked_server: bool, changed: bool }
+
+priv fn SyncEngine.fill_line(e: SyncEngine, line: UnknownLine, mut asked: std.BTreeMap<str, LineAsked>) -> FilledLine needs { EngineIo } fails { Error } {
+    if e.fill_line_from_cache(line.chat_id)? { return FilledLine { asked_server: false, changed: true } }
+    if e.line_known(line.chat_id)? { return FilledLine { asked_server: false, changed: false } }
+    // Stored before the request, so a restart while it runs does not ask again.
+    if next_ask(asked.get_cloned(line.chat_id), line.listed_at) is .Some(next) { asked.insert(line.chat_id.clone(), next) }
+    e.save_lines_asked(asked)
+    // Read only: the page is not stored, so the chat's own sync state and unread stay as they are.
+    let page = Remote.chat_messages(e.connection, line.chat_id, .None, e.config.page_size)?
+    // Signed out or switched while the page loaded: nothing is written, and the next session of
+    // this account tries the chat once more.
+    if !e.is_open() {
+        mark_failed(mut asked, line.chat_id)
+        e.save_lines_asked(asked)
+        return FilledLine { asked_server: true, changed: false }
+    }
+    // An empty page is not stored as "known empty": it may be a passing error or history the
+    // account cannot see, and a stored empty line would hide the real line until a newer message
+    // is listed. A page of only calls or departures has no line yet either. In both cases the
+    // line stays unknown (and asked), and the row shows nothing until the chat opens.
+    let records: Vec<teams.store.MessageRecord> = []
+    for message in page.items {
+        if message_record(line.chat_id, message) is .Some(record) { records.push(record.clone()) }
+    }
+    FilledLine { asked_server: true, changed: e.store_line(line.chat_id, records, .None)? }
+}
+
+/// Fills a line never known from the cached messages, when they hold the chat's newest messages:
+/// the sync boundary (`newest_seen`) or the newest cached row reaches the chat's last message. A
+/// cache from an earlier visit, a window around an older message or older pages would give an
+/// older line than the opened chat.
+fn SyncEngine.fill_line_from_cache(e: SyncEngine, chat_id: str) -> bool needs { EngineIo } fails { Error } {
+    let cached = stored(try e.store.messages(chat_id, .None, CACHED_MESSAGES))?
+    let newest_seen: Option<std.time.Timestamp> = .None
+    if e.sync_state(chat_id)? is .Some(state) { newest_seen = state.newest_seen }
+    e.store_line(chat_id, cached, newest_seen)?
+}
+
+/// Writes only the line of the newest message in `records` that has one and is not newer than
+/// the chat's last message. `seen_until`: where a sync read the chat's newest messages, when
+/// `records` are the top of that read. The store keeps the line only when `records` or
+/// `seen_until` reach that last message and no newer line is stored. Returns whether the row
+/// changed.
+priv fn SyncEngine.store_line(e: SyncEngine, chat_id: str, records: Vec<teams.store.MessageRecord>, seen_until: Option<std.time.Timestamp>) -> bool needs { EngineIo } fails { Error } {
+    if records.is_empty() { return false }
+    let read_until = seen_until
+    for record in records { read_until = latest(read_until, .Some(record.created_at)) }
+    let .Some(chat) = stored(try e.store.chat(chat_id))? else { return false }
+    let line: Option<teams.store.MessageRecord> = .None
+    for record in records {
+        if chat.last_message_at is .Some(last) && record.created_at.ns > last.ns { continue }
+        if !moves_the_chat(record) || keeps_previous_line(record) { continue }
+        if line is .Some(known) && known.created_at.ns > record.created_at.ns { continue }
+        line = .Some(record.clone())
+    }
+    let .Some(found) = line else { return false }
+    stored(try e.store.fill_chat_line(chat_id, read_until ?? found.created_at, found.created_at, OwnedPreview.from_record(found).as_store()))?
+}
+
+priv fn SyncEngine.line_known(e: SyncEngine, chat_id: str) -> bool needs { teams.store.Native } fails { Error } {
+    let .Some(chat) = stored(try e.store.chat(chat_id))? else { return true }
+    chat.preview_at.is_some() || chat.last_message_preview.is_some() || chat.last_message_deleted
+}

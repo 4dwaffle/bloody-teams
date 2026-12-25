@@ -1,0 +1,267 @@
+/// Formatted pieces of a message or of the clipboard as a draft.
+namespace teams.core
+
+priv fn custom_emoji_key(name: str, source: str) -> Option<str> from {} {
+    let image = source.clone()
+    if source.starts_with("https://graph.microsoft.com/") { image = teams.chatsvc.hosted_content_image_url(source) ?? image }
+    if !teams.chatsvc.is_ams_object_url(image) { return .None }
+    let url = parse_url(image)?
+    let id = cut(cut_prefix(url.path, "/v1/objects/")?, "/views/")?
+    let key = "$name;${id.0}"
+    let _ = teams.chatsvc.custom_emoji(key)?
+    .Some(key)
+}
+
+priv fn cell_content(spans: Vec<Span>, pasted: bool) -> RichCell from {} {
+    let builder = SpanLines { pasted }
+    builder.walk(spans, .Text, [])
+    let cell = RichCell { text: "", marks: [] }
+    let lines = builder.finish()
+    for i in 0..lines.len() {
+        if i > 0 { cell.text.push("\n") }
+        let offset = cell.text.len()
+        cell.text.push(lines[i].content)
+        for mark in lines[i].marks {
+            cell.marks.push(Mark { range: Range { start: mark.range.start + offset, end: mark.range.end + offset }, kind: mark.kind.clone() })
+        }
+    }
+    cell
+}
+
+/// A mention with an id in the message: its line, its byte column before list markers are
+/// inserted, its id and the name shown after the `@`.
+@derive(Eq, Show) pub struct PlacedMention { pub line: u64, pub column: u64, pub id: i64, pub name: str }
+
+struct SpanLines {
+    lines: Vec<DraftLine> = []
+    open: bool = false
+    mentions: Vec<PlacedMention> = []
+    /// Whether images are kept as an `IMAGE_SLOT` each; otherwise they are dropped.
+    keeps_images: bool = false
+    /// The sources of the images kept.
+    images: Vec<str> = []
+    /// Clipboard HTML: colours snap to the Teams palettes or go, as the Teams compose box
+    /// pastes them.
+    pasted: bool = false
+}
+
+fn SpanLines.start_line(mut b: SpanLines, kind: LineKind, number: Option<u32>) {
+    b.lines.push(DraftLine { kind: kind.clone(), number, content: "", marks: [] })
+    b.open = true
+}
+
+fn SpanLines.append(mut b: SpanLines, given: str, kind: LineKind, marks: Vec<MarkKind>) {
+    let text = if b.keeps_images { replaced(given, IMAGE_SLOT, "") } else { given.clone() }
+    let pieces = text.split("\n")
+    for i in 0..pieces.len() {
+        if i > 0 || !b.open { b.start_line(continue_or_keep(kind), .None) }
+        let last = b.lines.len() - 1
+        let start = b.lines[last].content.len()
+        b.lines[last].content.push(pieces[i])
+        let end = b.lines[last].content.len()
+        if end > start {
+            for mark in marks { b.lines[last].marks.push(Mark { range: Range { start, end }, kind: mark.clone() }) }
+        }
+    }
+}
+
+priv fn with_mark(marks: Vec<MarkKind>, move extra: MarkKind) -> Vec<MarkKind> from {} {
+    let more = marks.clone()
+    more.push(extra)
+    more
+}
+
+/// A block that starts a line of its own in a draft.
+priv fn is_block_span(span: Span) -> bool {
+    span is .List { .. } | .BlockQuote(_) | .CodeBlock { .. } | .Heading { .. } | .Table { .. } | .Rule | .Indent { .. }
+}
+
+fn SpanLines.walk(mut b: SpanLines, spans: Vec<Span>, kind: LineKind, marks: Vec<MarkKind>) {
+    for index in 0..spans.len() {
+        let block_follows = index + 1 < spans.len() && is_block_span(spans[index + 1])
+        match spans[index] {
+            .Text(text) => b.append(text, kind, marks),
+            .Bold(children) => b.walk(children, kind, with_mark(marks, .Bold)),
+            .Italic(children) => b.walk(children, kind, with_mark(marks, .Italic)),
+            .Strike(children) => b.walk(children, kind, with_mark(marks, .Strike)),
+            .Underline(children) => b.walk(children, kind, with_mark(marks, .Underline)),
+            .Superscript(children) => b.walk(children, kind, with_mark(marks, .Superscript)),
+            .Subscript(children) => b.walk(children, kind, with_mark(marks, .Subscript)),
+            .Sized(size, children) => {
+                if size == .Small {
+                    b.walk(children, kind, with_mark(marks, .Size(.Small)))
+                } else if size == .Large {
+                    b.walk(children, kind, with_mark(marks, .Size(.Large)))
+                } else {
+                    b.walk(children, kind, marks)
+                }
+            }
+            .Colored { color, background, children } => {
+                // Teams snaps each element's colour before nesting applies: a colour
+                // that goes leaves the outer one, one that stays replaces it.
+                let colored = marks.clone()
+                if color is .Some(value) {
+                    let kept: Option<u32> = if b.pasted { paste_text_color(value) } else { .Some(value) }
+                    if kept is .Some(own) {
+                        colored.retain { mark => !(mark is .Color(_)) }
+                        colored.push(.Color(own))
+                    }
+                }
+                if background is .Some(value) {
+                    let kept: Option<u32> = if b.pasted { paste_highlight(value) } else { .Some(value) }
+                    if kept is .Some(own) {
+                        colored.retain { mark => !(mark is .Highlight(_)) }
+                        colored.push(.Highlight(own))
+                    }
+                }
+                b.walk(children, kind, colored)
+            }
+            .Code(text) => b.append(text, kind, with_mark(marks, .Code)),
+            .Link { url, children } => b.walk(children, kind, with_mark(marks, .Link(url.clone()))),
+            .Mention { name, id } => {
+                let shown = trimmed_start_of(name, "@")
+                let label = "@$shown"
+                b.append(label, kind, marks)
+                let last = b.lines.len() - 1
+                if parse_signed(id ?? "") is .Some(number) && b.lines[last].content.ends_with(label) {
+                    b.mentions.push(PlacedMention { line: last, column: b.lines[last].content.len() - label.len(), id: number, name: shown })
+                }
+            }
+            .Rule => {
+                if kind is .Text {
+                    b.lines.push(DraftLine { kind: .Rule, number: .None, content: RULE_MARK, marks: [] })
+                    b.open = false
+                } else {
+                    b.line_break(kind, block_follows)
+                }
+            }
+            .LineBreak => {
+                // A break after a block starts the next paragraph; one more is an empty line.
+                let after_block = !b.open && !block_follows && kind is .Text | .Quote
+                    && b.lines.len() > 0 && b.lines[b.lines.len() - 1].kind != kind
+                if after_block { b.start_line(kind, .None) } else { b.line_break(kind, block_follows) }
+            }
+            .Indent { level, children } => {
+                if kind is .Text && !children.any({ child => child is .Heading { .. } }) {
+                    b.block(.Indent(std.num.clamp(level, 1, MAX_INDENT)), children, marks)
+                } else {
+                    b.walk(children, kind, marks)
+                }
+            }
+            .Heading { level, children } => b.block(.Heading(std.num.clamp(level, 1, MAX_HEADING)), children, marks),
+            .CodeBlock { language, code } => {
+                let code_kind: LineKind = .Code(language.clone())
+                for line in trimmed_end_of(code, "\n").split("\n") {
+                    b.start_line(code_kind, .None)
+                    b.append(line, code_kind, [])
+                }
+                b.open = false
+            }
+            .BlockQuote(children) => {
+                b.open = false
+                if children.is_empty() { b.start_line(.Quote, .None) }
+                b.walk(children, .Quote, marks)
+                b.open = false
+            }
+            .List { ordered, start, items } => {
+                let depth = if kind.is_in_list() { std.num.min(kind.depth() + 1, MAX_DEPTH) } else { 0 }
+                let item_kind = LineKind.list_item(ordered, depth, kind.is_quoted())
+                for position in 0..items.len() {
+                    b.start_line(item_kind, if position == 0 { .Some(start) } else { .None })
+                    b.walk(items[position], item_kind, marks)
+                }
+                b.open = false
+            }
+            .Table { header_rows, rows, .. } => {
+                let pasted = b.pasted
+                let cells: Vec<Vec<RichCell>> = rows.map { row => row.map { cell => cell_content(cell, pasted) } }
+                b.lines.push(table_line(Table.from_rich_rows(cells).with_header_rows(header_rows)))
+                b.open = false
+            }
+            .Image { hosted_content_url } => {
+                if b.keeps_images && fetchable_image(hosted_content_url) {
+                    if !b.open { b.start_line(continue_or_keep(kind), .None) }
+                    let last = b.lines.len() - 1
+                    b.lines[last].content.push(IMAGE_SLOT)
+                    b.images.push(trimmed(hosted_content_url))
+                }
+            }
+            .CustomEmoji { name, url, .. } => {
+                if custom_emoji_key(name, url) is .Some(key) {
+                    b.append(CUSTOM_EMOJI_MARK, kind, with_mark(marks, .CustomEmoji(key.clone())))
+                } else {
+                    b.append(":$name:", kind, marks)
+                }
+            }
+            .Quote { .. } => {}
+        }
+    }
+}
+
+/// A heading or an indented paragraph: a line of its own kind.
+fn SpanLines.block(mut b: SpanLines, kind: LineKind, children: Vec<Span>, marks: Vec<MarkKind>) {
+    b.start_line(kind, .None)
+    b.walk(children, kind, marks)
+    b.open = false
+}
+
+fn SpanLines.line_break(mut b: SpanLines, kind: LineKind, block_follows: bool) {
+    if !b.open || block_follows { return }
+    let continued = if kind is .Quote | .Code(_) | .Indent(_) { kind.clone() } else { kind.as_continuation() ?? .Text }
+    b.start_line(continued, .None)
+}
+
+priv fn is_blank_text_line(line: DraftLine) -> bool { line.kind is .Text && is_blank_str(line.content) }
+
+/// The lines without blank ones around them.
+fn SpanLines.finish(b: SpanLines) -> Vec<DraftLine> from {} {
+    let lines = b.lines.clone()
+    while lines.len() > 1 && is_blank_text_line(lines[lines.len() - 1]) { lines.truncate(lines.len() - 1) }
+    let blank: u64 = 0
+    while blank + 1 < lines.len() && is_blank_text_line(lines[blank]) { blank += 1 }
+    if blank > 0 { lines.drop_front(blank) }
+    if lines.is_empty() { lines.push(DraftLine.text("")) }
+    lines
+}
+
+priv fn continue_or_keep(kind: LineKind) -> LineKind from {} { kind.as_continuation() ?? kind.clone() }
+
+priv fn fetchable_image(given: str) -> bool {
+    let src = trimmed(given)
+    if cut_prefix(lowered(src[..std.text.floor_char_boundary(src, std.num.min(src.len(), 40))].clone()), "data:") is .Some(media) {
+        for kind in ["image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp", "image/bmp"] {
+            if media.starts_with(kind) { return data_url_image(src).is_some() }
+        }
+        return false
+    }
+    if parse_url(src) is .Some(url) { (url.scheme == "http" || url.scheme == "https") && !url.host.is_empty() } else { false }
+}
+
+/// The HTML a browser or Office puts on the clipboard, when it has more than colors: an
+/// editor's colored code (VS Code) is better served by the plain text.
+pub fn Draft.from_pasted_html(html: str) -> Option<PastedHtml> from {} needs { LocalTime } {
+    let builder = SpanLines { keeps_images: true, pasted: true }
+    builder.walk(pasted_html_to_spans(html), .Text, [])
+    let d = Draft.from_lines(builder.finish())
+    let images = builder.images.clone()
+    let formatted = !images.is_empty() || d.lines.any({ kind => !(kind is .Text) })
+        || d.marks.any({ mark => !(mark.kind is .Color(_) | .Highlight(_) | .Size(_)) })
+    if formatted { .Some(PastedHtml { draft: d, images }) } else { .None }
+}
+
+pub fn Draft.from_spans(spans: Vec<Span>) -> Draft from {} {
+    let builder = SpanLines {}
+    builder.walk(spans, .Text, [])
+    Draft.from_lines(builder.finish())
+}
+
+/// The draft before `trimmed`, and each mention that has an id with its offset in that draft: the
+/// part of `from_spans_with_mentions` that needs no other package.
+pub fn Draft.from_spans_placed(spans: Vec<Span>) -> (Draft, Vec<(PlacedMention, u64)>) from {} {
+    let builder = SpanLines {}
+    builder.walk(spans, .Text, [])
+    let d = Draft.from_lines(builder.lines)
+    let placed: Vec<(PlacedMention, u64)> = []
+    for mention in builder.mentions { placed.push((mention.clone(), d.content_range(mention.line).start + mention.column)) }
+    (d, placed)
+}

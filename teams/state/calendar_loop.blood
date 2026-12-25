@@ -1,0 +1,97 @@
+/// Reads the agenda of the account's calendars every five minutes and when something asks for it.
+/// Only the home organization runs it: a guest has no calendar in the org it visits.
+namespace teams.state
+
+const CALENDAR_INTERVAL: std.time.Duration = std.time.seconds(5 * 60)
+const CALENDAR_FAILING_INTERVAL: std.time.Duration = std.time.seconds(20 * 60)
+const CALENDAR_MIN_GAP: std.time.Duration = std.time.seconds(30)
+
+/// When the next read is due. A nudge right after a read waits for the end of the gap.
+@derive(Copy, Eq, Show)
+pub struct CalendarPace { failures: u32 = 0, next_tick: std.time.Instant, last_fetch: Option<std.time.Instant>, deferred: Option<std.time.Instant> }
+
+pub fn CalendarPace.new(now: std.time.Instant) -> CalendarPace { CalendarPace { next_tick: now, last_fetch: .None, deferred: .None } }
+
+pub fn CalendarPace.next(p: CalendarPace) -> std.time.Instant { if p.deferred is .Some(at) && at < p.next_tick { at } else { p.next_tick } }
+
+/// Whether a nudge reads now.
+pub fn CalendarPace.nudged(mut p: CalendarPace, now: std.time.Instant) -> bool {
+    if p.last_fetch is .Some(fetched) && std.time.since(fetched, now) < CALENDAR_MIN_GAP {
+        p.deferred = .Some(instant_after(fetched, CALENDAR_MIN_GAP))
+        return false
+    }
+    true
+}
+
+/// Whether the agenda was read. Failures in a row double the wait for the next tick.
+fn CalendarPace.ended(mut p: CalendarPace, worked: bool) {
+    p.failures = if worked { 0 } else { std.u32.saturating_add(p.failures, 1) }
+    if p.last_fetch is .Some(at) && p.failures > 1 { p.next_tick = std.num.max(p.next_tick, instant_after(at, doubling(CALENDAR_INTERVAL, CALENDAR_FAILING_INTERVAL, p.failures))) }
+}
+
+pub fn CalendarPace.started(mut p: CalendarPace, now: std.time.Instant) {
+    if now >= p.next_tick { p.next_tick = instant_after(now, CALENDAR_INTERVAL) }
+    p.deferred = .None
+    p.last_fetch = .Some(now)
+}
+
+/// `built_in` is the Google client of the environment or the build.
+fn calendar_loop(id: BackendId, account: teams.store.account.Account, store: teams.store.Store, built_in: Option<teams.chatsvc.GoogleOAuth>) needs { BackendNeeds, teams.chatsvc.CardTransport, teams.chatsvc.SessionApi, teams.base.Locale } {
+    if !id.wait_turn(.Agenda, { s => s.poll_calendar }) { return }
+    let pace = CalendarPace.new(instant_now())
+    loop {
+        let ended = id.wait_until(std.time.since(instant_now(), pace.next()), { mut s => std.mem.replace(mut s.poll_calendar, false) })
+        match ended {
+            .Stopped => return,
+            .Resumed => {
+                if !id.wait_turn_after_wake(.Agenda) { return }
+                continue
+            }
+            .Ready => if !pace.nudged(instant_now()) { continue }
+            .TimedOut => {}
+        }
+        pace.started(instant_now())
+        let agenda = read_agenda(account, store, built_in)
+        pace.ended(agenda.is_some())
+        if agenda is .Some(events) { id.send(.Calendar { events: events.clone() }) }
+    }
+}
+
+/// The merged events of Outlook and Google, `.None` when nothing could be read.
+fn read_agenda(account: teams.store.account.Account, store: teams.store.Store, built_in: Option<teams.chatsvc.GoogleOAuth>) -> Option<Vec<teams.chatsvc.CalendarEvent>> needs { BackendNeeds, teams.chatsvc.CardTransport, teams.chatsvc.SessionApi, teams.base.Locale } {
+    let now = std.sys.Clock.wall()
+    let (start, end) = teams.call_model.fetch_window(now, teams.core.LocalTime.offset(now))
+    let accounts = teams.store.load_calendar_accounts(store)
+    if (try teams.store.finish_google_token_cleanup(store)) is .Err(error) { teams.base.diagnostics.record("calls: Google credential cleanup deferred: ${error.to_string()}") }
+    let fetched = accounts.clone()
+    let combined: Vec<teams.chatsvc.CalendarEvent> = []
+    let outlook_failed = false
+    if accounts.outlook_selected {
+        match (try teams.chatsvc.Calendar.new().calendar_view(start, end)) {
+            .Ok(events) => combined.append_cloned(events),
+            .Err(error) => {
+                outlook_failed = true
+                teams.base.diagnostics.record("calls: outlook calendar not loaded: ${shorten("$error")}")
+            }
+        }
+    }
+    let google = teams.state.calendar_sync.saved_google_client(account, store)
+    if google.is_none() { google = built_in.clone() }
+    let failed: Vec<teams.state.calendar_sync.FailedCalendar> = []
+    match (try teams.state.calendar_sync.fetch_google_events(google, mut fetched, start, end, mut failed)) {
+        .Ok(found) => {
+            // Only refreshed tokens: a calendar toggle made during the fetch stays.
+            let _ = try teams.store.merge_google_tokens(store, fetched)
+            combined.append_cloned(found.events)
+            for message in found.failures { teams.base.diagnostics.record("calls: google account not loaded: ${shorten(message)}") }
+        }
+        .Err(error) => teams.base.diagnostics.record("calls: google calendar not loaded: ${shorten(error.message)}"),
+    }
+    if combined.is_empty() && outlook_failed && !accounts.has_google() { return .None }
+    .Some(teams.chatsvc.merge_calendar_events(combined, .Some(home_calendar(accounts.home))))
+}
+
+fn home_calendar(home: teams.store.CalendarRef) -> teams.chatsvc.HomeCalendar {
+    let source: teams.chatsvc.CalendarSource = match home.provider { .Outlook => .Outlook, .Google => .Google, .CalDav => .CalDav }
+    teams.chatsvc.HomeCalendar { source, account_id: home.account_id.clone(), calendar_id: home.calendar_id.clone() }
+}

@@ -1,0 +1,164 @@
+namespace teams.browser
+
+/// What a scripted browser answers: for a command whose text contains `on`, the messages `say`, where
+/// `ID` stands for the command's id.
+priv struct Line { on: str, say: Vec<str> }
+
+/// The messages the scripted browser still has to deliver, and how many sockets it opened.
+priv struct Script { waiting: Vec<str>, opened: u64, closed: bool }
+
+/// One browser on a WebSocket that follows `lines`.
+layer FakeWs(move lines: Vec<Line>): teams.net.Ws needs { std.sys.Clock } {
+    let cell: std.sync.Shared<std.sync.Mutex<Script>> = std.sync.Shared.new_mutex(Script { waiting: [], opened: 0, closed: false })
+
+    fn open(_url: str, _headers: Vec<teams.net.Header>) -> u64 fails { teams.net.Error } {
+        std.sync.Shared.with_mutex(cell) { mut s =>
+            s.opened += 1
+            s.closed = false
+            s.waiting.clear()
+            s.opened
+        }
+    }
+    fn send(_id: u64, frame: teams.net.Frame) -> () fails { teams.net.Error } {
+        let .Text(text) = frame else { return }
+        let id = member(json_value(text), "id").encode()
+        for line in lines {
+            if !text.contains(line.on) { continue }
+            std.sync.Shared.with_mutex(cell) { mut s => for message in line.say { s.waiting.push(message.replace("ID", id)) } }
+            return
+        }
+    }
+    fn recv(_id: u64, wait_ms: u64) -> teams.net.Frame fails { teams.net.Error } {
+        for _ in 0..wait_ms + 1 {
+            let next = std.sync.Shared.with_mutex(cell, { mut s => s.waiting.try_remove(0) })
+            if next is .Some(text) { return if text == "CLOSE" { .Closed(1000) } else { .Text(text.clone()) } }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        .Idle
+    }
+    fn close(_id: u64) -> () { std.sync.Shared.with_mutex(cell, { mut s => s.closed = true }) }
+}
+
+priv fn says(on: str, message: str) -> Line { Line { on: on.clone(), say: [message.clone()] } }
+
+/// The lines of a browser that accepts a session, then `more`.
+priv fn accepting(more: Vec<Line>) -> Vec<Line> {
+    let lines: Vec<Line> = [
+        says("session.new", r#"{"id":ID,"type":"success","result":{}}"#),
+        says("session.subscribe", r#"{"id":ID,"type":"success","result":{}}"#),
+    ]
+    lines.append_cloned(more)
+    // The first line that fits a command answers it.
+    lines.push(says("browsingContext.getTree", r#"{"id":ID,"type":"success","result":{"contexts":[]}}"#))
+    lines
+}
+
+test "an answer larger than sixteen megabytes arrives" {
+    let picture = std.text.repeat("A", 27 * 1024 * 1024)
+    provide { std.sys.Host, std.tasks.PoolTasks, State.Live(), FakeWs(accepting([says("script.evaluate", "{\"id\":ID,\"type\":\"success\",\"result\":{\"base64\":\"$picture\"}}")])) } {
+        let answer = Bidi.new(9).call("script.evaluate", json_value("{}"))?
+        assert json_text(answer, "base64").len() == picture.len()
+    }
+}
+
+test "remote values become plain json" {
+    let remote = json_value(r#"{"type":"object","value":[["a",{"type":"array","value":[{"type":"number","value":1},{"type":"number","value":"NaN"},{"type":"undefined"},{"type":"string","value":"x"}]}],["b",{"type":"object","value":[["c",{"type":"boolean","value":true}]]}],["d",{"type":"null"}],["e",{"type":"function"}]]}"#)
+    assert remote_value_to_json(remote).encode() == r#"{"a":[1,null,null,"x"],"b":{"c":true},"d":null,"e":null}"#
+}
+
+test "evaluation answers value or exception text" {
+    assert evaluation_value(json_value(r#"{"type":"success","result":{"type":"number","value":2}}"#)) is .Ok(value) && value.encode() == "2"
+    assert evaluation_value(json_value(r#"{"type":"exception","exceptionDetails":{"text":"Error: boom"}}"#)) is .Err(text) && text == "Error: boom"
+}
+
+test "reads top level contexts" {
+    let tree = json_value(r#"{"contexts":[{"context":"a","url":"about:blank","children":[]},{"context":"b","url":"https://teams.cloud.microsoft/","children":[]}]}"#)
+    assert contexts_of(tree) == [Context { id: "a", url: "about:blank" }, Context { id: "b", url: "https://teams.cloud.microsoft/" }]
+}
+
+test "a session another process holds is told apart from other failures" {
+    provide { std.sys.Host, std.tasks.PoolTasks, State.Live(), FakeWs([says("session.new", r#"{"id":ID,"type":"error","error":"session not created","message":"Maximum number of active sessions"}"#)]) } {
+        assert (try Bidi.new(9221).connect()).err() == .Some(BrowserError.SessionTaken(9221))
+    }
+}
+
+test "an event reaches its listener and an error names its method" {
+    let lines = accepting([
+        Line {
+            on: "browsingContext.navigate"
+            say: [
+                r#"{"type":"event","method":"browsingContext.load","params":{"context":"a","url":"https://teams.cloud.microsoft/"}}"#,
+                r#"{"id":ID,"type":"success","result":{}}"#,
+            ]
+        },
+        says("browsingContext.close", r#"{"id":ID,"type":"error","error":"no such frame","message":"gone"}"#),
+    ])
+    provide { std.sys.Host, std.tasks.PoolTasks, State.Live(), FakeWs(lines) } {
+        let bidi = Bidi.new(9)
+        let events = bidi.events()?
+        bidi.navigate("a", "https://teams.cloud.microsoft/")?
+        assert event_method(events.recv(SOON)) == "browsingContext.load"
+        assert events.recv(std.time.millis(5)) is .Idle
+        assert (try bidi.close_tab("a")).err() == .Some(BrowserError.Cdp("browsingContext.close: no such frame: gone"))
+    }
+}
+
+test "events end with their connection and the next call connects again" {
+    let lines = accepting([
+        says("script.evaluate", "CLOSE"),
+        says("browsingContext.getTree", r#"{"id":ID,"type":"success","result":{"contexts":[{"context":"a","url":"about:blank"}]}}"#),
+    ])
+    provide { std.sys.Host, std.tasks.PoolTasks, State.Live(), FakeWs(lines) } {
+        let bidi = Bidi.new(9)
+        let events = bidi.events()?
+        assert (try bidi.evaluate("a", "1")).err() == .Some(BrowserError.Cdp("script.evaluate: BiDi connection closed"))
+        assert events.recv(SOON) is .Closed
+        assert bidi.contexts()? == [Context { id: "a", url: "about:blank" }]
+    }
+}
+
+test "a page call over a port uses a socket of its own" {
+    let lines: Vec<Line> = [
+        Line { on: "Runtime.evaluate", say: [r#"{"method":"Runtime.consoleAPICalled"}"#, r#"{"id":1,"result":{"value":42}}"#] },
+        says("Page.crash", r#"{"id":1,"error":{"message":"no"}}"#),
+        says("Browser.close", "CLOSE"),
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks, FakeWs(lines) } {
+        let result = cdp_call("ws://127.0.0.1:9/devtools/page/T", "Runtime.evaluate", json_value(r#"{"expression":"6 * 7"}"#), SOON)?
+        assert member(result, "value").as_u64() == .Some(42)
+        assert (try cdp_call("ws://127.0.0.1:9/x", "Page.crash", json_value("{}"), SOON)).err() == .Some(BrowserError.Cdp("Page.crash: no"))
+        assert (try cdp_call("ws://127.0.0.1:9/x", "Browser.close", json_value("{}"), SOON)).err() == .Some(BrowserError.Cdp("Browser.close: connection closed"))
+        assert (try cdp_call("ws://127.0.0.1:9/x", "Page.silent", json_value("{}"), std.time.millis(30))).err() == .Some(BrowserError.Cdp("Page.silent timed out"))
+    }
+}
+
+test "the browser socket is always reached on loopback" {
+    let own = "ws://127.0.0.1:9222/devtools/browser/abc-1"
+    for reported in [own.clone(), "ws://localhost:9222/devtools/browser/abc-1", "ws://example.com/devtools/browser/abc-1", "wss://user@example.com:1/devtools/browser/abc-1"] {
+        assert browser_socket(9222, reported)? == own
+    }
+}
+
+test "a path that is no devtools browser path is refused" {
+    let refused: Vec<str> = [
+        "",
+        "ws://127.0.0.1:9222",
+        "ws://127.0.0.1:9222/",
+        "/devtools/browser/abc",
+        "ws://127.0.0.1:9222/devtools/browser/",
+        "ws://127.0.0.1:9222/devtools/page/abc",
+        "ws://example.com/other/devtools/browser/abc",
+        "ws://127.0.0.1:9222/devtools/browser/../page/abc",
+        "ws://127.0.0.1:9222/devtools/browser/%2e%2e",
+        "ws://127.0.0.1:9222/devtools/browser/abc?x=1",
+        "ws://127.0.0.1:9222/devtools/browser/abc#x",
+        "ws://example.com/?ws://example.com/devtools/browser/abc",
+    ]
+    for reported in refused { assert (try browser_socket(9222, reported)) is .Err(.Parse(_)) }
+}
+
+test "parses version" {
+    let body = r#"{"Browser":"Chrome/154.0.8037.98","Protocol-Version":"1.3","webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/browser/abc"}"#
+    assert parse_version(body)?.ends_with("/devtools/browser/abc")
+    assert (try parse_version("<html>")) is .Err(.Parse(_))
+}

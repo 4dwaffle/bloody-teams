@@ -1,0 +1,556 @@
+/// Cameras: the list, what a saved choice opens, the format to capture in, the statistics of the
+/// call report, and raw frames as widescreen I420. `teams.media.camera_capture` runs one.
+///
+/// Only Windows is supported: V4L2 and AVFoundation are not here.
+namespace teams.media.camera
+
+pub const CAPTURE_FPS: u32 = 30u32
+pub const ASPECT_WIDTH: u32 = 16u32
+pub const ASPECT_HEIGHT: u32 = 9u32
+
+@derive(Eq, Show) pub struct CameraDevice {
+    pub key: str
+    pub name: str
+    /// The DirectShow key of this same camera, which an older save can still hold.
+    pub dshow_alias: Option<str>
+}
+
+priv fn same(a: str, b: str) -> bool { teams.media.camera_dshow.same(a, b) }
+priv fn is_dshow(key: str) -> bool { teams.media.camera_dshow.is_dshow_key(key) }
+priv fn has_alias(c: CameraDevice, key: str) -> bool { if c.dshow_alias is .Some(alias) { same(alias, key) } else { false } }
+
+// ---- statistics ----
+
+/// Where the capture spent one frame, in nanoseconds.
+@derive(Copy) pub struct FrameTimes {
+    /// Waiting for the camera and copying its frame.
+    pub wait: u64 = 0
+    pub decode: u64 = 0
+    /// Cropping and scaling to the capture size.
+    pub fit: u64 = 0
+}
+
+/// Luma range up to which a sampled picture counts as one flat colour.
+const FLAT_LUMA_RANGE: u8 = 6u8
+const FLAT_SAMPLE_STEP: u64 = 16
+
+/// The luma of a picture that is one flat colour, as a camera behind a closed privacy shutter
+/// can send; `None` for any other picture.
+pub fn flat_luma(buffer: teams.media.webrtc.I420Buffer) -> Option<u8> {
+    let width = buffer.width.to_u64()
+    let low: u8 = 255
+    let high: u8 = 0
+    let row: u64 = 0
+    while row < buffer.height.to_u64() {
+        let column: u64 = 0
+        while column < width {
+            let v = buffer.y[row * width + column]
+            low = std.num.min(low, v)
+            high = std.num.max(high, v)
+            column += FLAT_SAMPLE_STEP
+        }
+        row += FLAT_SAMPLE_STEP
+    }
+    if low <= high && high - low <= FLAT_LUMA_RANGE { .Some(low) } else { .None }
+}
+
+/// Shared capture counters for call-report stats (format + fps + decode time). `shared` puts them
+/// behind a lock for the capture and the call.
+pub struct CameraCaptureStats {
+    priv format: str = ""
+    priv started: u64 = 0
+    priv frames: u64 = 0
+    priv decoded: u64 = 0
+    priv skipped: u64 = 0
+    priv times: FrameTimes = FrameTimes {}
+    priv failed_reads: u64 = 0
+    priv flat_frames: u64 = 0
+    priv flat_luma: u8 = 0u8
+    priv delivered: u64 = 0
+}
+
+pub fn CameraCaptureStats.new() -> CameraCaptureStats { CameraCaptureStats {} }
+pub fn CameraCaptureStats.shared() -> std.sync.Shared<std.sync.Mutex<CameraCaptureStats>> { std.sync.Shared.new_mutex(CameraCaptureStats {}) }
+
+pub fn CameraCaptureStats.set_format(mut s: CameraCaptureStats, label: str, now: u64) { s = CameraCaptureStats { format: label.clone(), started: now } }
+/// A failed open must not leave the previous camera's format in the report.
+pub fn CameraCaptureStats.reset(mut s: CameraCaptureStats) { s = CameraCaptureStats {} }
+pub fn CameraCaptureStats.note_frame(mut s: CameraCaptureStats, times: FrameTimes, flat: Option<u8>) {
+    s.frames += 1
+    s.decoded += 1
+    s.times = FrameTimes { wait: s.times.wait + times.wait, decode: s.times.decode + times.decode, fit: s.times.fit + times.fit }
+    if flat is .Some(luma) {
+        s.flat_frames += 1
+        s.flat_luma = luma
+    }
+}
+pub fn CameraCaptureStats.note_skipped(mut s: CameraCaptureStats, wait: u64) {
+    s.frames += 1
+    s.skipped += 1
+    s.times = FrameTimes { wait: s.times.wait + wait, ..s.times }
+}
+pub fn CameraCaptureStats.note_failed_reads(mut s: CameraCaptureStats, count: u64) { s.failed_reads += count }
+/// A frame left the effects for the self view and the encoder.
+pub fn CameraCaptureStats.note_delivered(mut s: CameraCaptureStats) { s.delivered += 1 }
+pub fn CameraCaptureStats.format_label(s: CameraCaptureStats) -> str { s.format.clone() }
+
+/// One decimal, rounded.
+priv fn tenth(value: f64) -> str {
+    let tenths = std.f64.round(value * 10.0).to_u64()
+    "${tenths / 10}.${tenths % 10}"
+}
+priv fn per_frame(total: u64, count: u64) -> str { if count == 0 { "0.0" } else { tenth(total.to_f64() / count.to_f64() / 1000000.0) } }
+
+/// The line for the call report about the time since the last one, which starts the counters anew.
+pub fn CameraCaptureStats.summary(mut s: CameraCaptureStats, now: u64) -> Option<str> {
+    if s.format == "" { return .None }
+    let seconds = std.f64.max(std.u64.saturating_sub(now, s.started).to_f64() / 1000000000.0, 0.001)
+    let out = " camera=${s.format} capture=${tenth(s.frames.to_f64() / seconds)}fps decode=${per_frame(s.times.decode, s.decoded)}ms wait=${per_frame(s.times.wait, s.frames)}ms fit=${per_frame(s.times.fit, s.decoded)}ms delivered=${tenth(s.delivered.to_f64() / seconds)}fps"
+    if s.skipped > 0 { out = "$out skipped=${s.skipped}" }
+    if s.failed_reads > 0 { out = "$out failed_reads=${s.failed_reads}" }
+    if s.flat_frames > 0 { out = "$out flat=${s.flat_frames}/${s.decoded} luma=${s.flat_luma}" }
+    s = CameraCaptureStats { format: s.format.clone(), started: now }
+    .Some(out)
+}
+
+// ---- the list and a saved choice ----
+
+/// Camera list together with whether each backend enumerated without error,
+/// so callers can tell confirmed absence apart from discovery failure.
+@derive(Eq, Show) pub struct CameraInventory { pub cameras: Vec<CameraDevice>, pub media_foundation_ok: bool = true, pub directshow_ok: bool = true }
+
+pub fn CameraInventory.from_cameras(cameras: Vec<CameraDevice>) -> CameraInventory { CameraInventory { cameras: cameras.clone() } }
+
+/// A camera of Media Foundation. `link` names it in every list, its position does not.
+@derive(Eq, Show) pub struct CameraInfo { pub name: str, pub link: str, pub index: u32 }
+
+priv fn camera_device(info: CameraInfo) -> CameraDevice { CameraDevice { key: if info.link.trim() == "" { "${info.index}" } else { info.link.clone() }, name: info.name.clone(), dshow_alias: .None } }
+
+/// Both lists as one: `None` is a backend that failed. DirectShow adds the cameras only it has.
+priv fn merged(infos: Option<Vec<CameraInfo>>, devices: Option<Vec<teams.media.camera_dshow.DShowDeviceInfo>>) -> (CameraInventory, Vec<teams.media.camera_dshow.DShowDeviceInfo>) {
+    let cameras: Vec<CameraDevice> = []
+    if infos is .Some(list) { for info in list { cameras.push(camera_device(info)) } }
+    let directshow: Vec<teams.media.camera_dshow.DShowDeviceInfo> = if devices is .Some(list) { list.clone() } else { [] }
+    teams.media.camera_dshow.note_dshow_aliases(mut cameras, directshow)
+    let only = teams.media.camera_dshow.unique_dshow_devices(cameras, directshow)
+    for device in only { cameras.push(device.to_camera_device()) }
+    (CameraInventory { cameras, media_foundation_ok: infos.is_some(), directshow_ok: devices.is_some() }, only)
+}
+pub fn camera_inventory(infos: Option<Vec<CameraInfo>>, devices: Option<Vec<teams.media.camera_dshow.DShowDeviceInfo>>) -> CameraInventory {
+    let (inventory, _) = merged(infos, devices)
+    inventory
+}
+
+/// A list index as older saves hold it ("0", "1"). A longer number is a device id, never an index.
+pub fn legacy_index(key: str) -> Option<u32> {
+    if key == "" || key.len() > 3 { return .None }
+    let value: u32 = 0
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        value = value * 10u32 + (b - 48u8).to_u32()
+    }
+    .Some(value)
+}
+
+/// A saved list index becomes the stable key of the camera at that index,
+/// so the pickers find it and a new camera cannot shift it. The same goes for a saved
+/// DirectShow camera that Media Foundation lists now.
+pub fn migrated_camera_choice(choice: teams.media.devices.DeviceChoice, cameras: Vec<CameraDevice>) -> Option<teams.media.devices.DeviceChoice> {
+    let .Device { key } = choice else { return .None }
+    for c in cameras { if c.key == key { return .None } }
+    for c in cameras { if has_alias(c, key) { return .Some(.Device { key: c.key.clone() }) } }
+    let at = (legacy_index(key)?).to_u64()
+    if at >= cameras.len() { return .None }
+    // Legacy numeric indices belong to Media Foundation lists
+    // and must not migrate to an appended DirectShow virtual camera.
+    if legacy_index(cameras[at].key).is_some() || is_dshow(cameras[at].key) { .None } else { .Some(.Device { key: cameras[at].key.clone() }) }
+}
+
+/// The call report line for a saved camera that is not present. It names no device.
+pub const MISSING_CAMERA_DETAIL: str = "saved camera not present, using the default camera"
+
+priv fn listed_camera(cameras: Vec<CameraDevice>, key: str) -> Option<CameraDevice> {
+    let position = legacy_index(key)
+    for c in cameras {
+        let allow_name = !is_dshow(c.key) || position.is_none()
+        if same(c.key, key) || (allow_name && same(c.name, key)) { return .Some(c.clone()) }
+    }
+    for c in cameras { if has_alias(c, key) { return .Some(c.clone()) } }
+    // An old save holds the list position; it counts where the keys are not
+    // positions themselves and excludes appended DirectShow virtual cameras.
+    let at = (position?).to_u64()
+    if at >= cameras.len() || legacy_index(cameras[at].key).is_some() || is_dshow(cameras[at].key) { .None } else { .Some(cameras[at].clone()) }
+}
+
+/// The camera to open for a saved choice. A saved camera that is not listed
+/// is the default camera, without a message, as for microphones. The saved
+/// key itself stays, so the camera is used again once it is back. An empty
+/// list means the cameras could not be listed, so the choice is kept.
+pub fn camera_present_or_default(cameras: Vec<CameraDevice>, choice: teams.media.devices.DeviceChoice) -> teams.media.devices.DeviceChoice {
+    if choice is .Device { key } && !cameras.is_empty() && listed_camera(cameras, key).is_none() { .SystemDefault } else { choice.clone() }
+}
+
+/// Like `camera_present_or_default`, but keeps `choice` when the backend
+/// responsible for `choice` failed to enumerate rather than confirming absence.
+pub fn resolved_choice_for_inventory(inventory: CameraInventory, choice: teams.media.devices.DeviceChoice) -> teams.media.devices.DeviceChoice {
+    if choice is .Device { key } {
+        let listed = if is_dshow(key) { inventory.directshow_ok } else { inventory.media_foundation_ok }
+        if !listed { return choice.clone() }
+    }
+    camera_present_or_default(inventory.cameras, choice)
+}
+
+/// The camera key that the default choice selects given `inventory`. `None` when
+/// enumeration failed and no replacement default can be established.
+pub fn default_camera_key_for_inventory(inventory: CameraInventory) -> Option<str> {
+    if !inventory.media_foundation_ok { return .None }
+    for c in inventory.cameras { if !is_dshow(c.key) { return .Some(c.key.clone()) } }
+    if !inventory.directshow_ok || inventory.cameras.is_empty() { .None } else { .Some(inventory.cameras[0].key.clone()) }
+}
+
+/// Resolve a preview against the live list: a busy camera can disappear from
+/// a second enumeration.
+pub fn preview_camera_key(cameras: Vec<CameraDevice>, choice: teams.media.devices.DeviceChoice) -> Option<str> {
+    if choice is .Device { key } {
+        if cameras.is_empty() { return .Some(key.clone()) }
+        if listed_camera(cameras, key) is .Some(c) { return .Some(c.key.clone()) }
+    }
+    let keys: Vec<str> = [c.key.clone() for c in cameras]
+    let at = teams.media.camera_default.default_position(keys, [])?
+    .Some(keys[at].clone())
+}
+
+/// Whether the call report gets the missing camera line: once per change.
+/// `reported` holds the choice last named as missing; a camera that is
+/// present again, or another choice, clears it.
+pub fn missing_camera_changed(mut reported: Option<teams.media.devices.DeviceChoice>, choice: teams.media.devices.DeviceChoice, missing: bool) -> bool {
+    if !missing {
+        reported = .None
+        return false
+    }
+    if reported == .Some(choice.clone()) { return false }
+    reported = .Some(choice.clone())
+    true
+}
+
+/// Whether picking `wanted` needs a restart of the capture that opened
+/// `running`: the camera it resolved to, `None` while it is still listing.
+/// Resolving to the same camera keeps it, so a missing camera while the
+/// default camera runs does not restart the default camera, as for microphones.
+pub fn camera_restart_needed(cameras: Vec<CameraDevice>, running: Option<teams.media.devices.DeviceChoice>, wanted: teams.media.devices.DeviceChoice) -> bool { running != .Some(camera_present_or_default(cameras, wanted)) }
+
+/// What the capture found before opening: whether the saved camera
+/// was missing so the default camera opens, and the camera list it saw.
+@derive(Eq, Show) pub struct CameraCheck {
+    /// Physical camera selected for this open, even for a default choice.
+    pub capture_key: Option<str>
+    pub saved_missing: bool = false
+    pub cameras: Vec<CameraDevice> = []
+}
+
+/// A device approved by the preview.
+@derive(Eq, Show) pub struct CameraBinding { pub key: str }
+
+/// A Media Foundation list position is not an identity across opens.
+pub fn CameraBinding.for_capture(key: str) -> Option<CameraBinding> { if key == "" || legacy_index(key).is_some() { .None } else { .Some(CameraBinding { key: key.clone() }) } }
+
+@derive(Eq, Show) pub enum CameraStart { Off, Saved, Preview { binding: CameraBinding } }
+
+/// An ordinary selection follows the system default if missing. A preview
+/// alongside a live camera may open only the device its guard approved.
+@derive(Eq, Show) pub enum CameraSelection { Saved { choice: teams.media.devices.DeviceChoice }, Exact { key: str }, Bound { binding: CameraBinding } }
+
+/// What an open uses: the Media Foundation link (or list position) or the DirectShow camera, the ids an
+/// open error may carry, and what the check before the open found.
+pub struct ResolvedCamera {
+    pub target: str
+    pub dshow_device: Option<teams.media.camera_dshow.DShowDeviceInfo>
+    pub masked: Vec<str>
+    pub check: CameraCheck
+}
+
+/// Whether the cameras have to be listed first. A bound preview never looks for another camera.
+pub fn CameraSelection.needs_list(s: CameraSelection) -> bool { s is .Saved { .. } }
+
+/// Both lists are empty for a selection that needs none.
+pub fn CameraSelection.resolve(s: CameraSelection, infos: Option<Vec<CameraInfo>>, devices: Option<Vec<teams.media.camera_dshow.DShowDeviceInfo>>) -> ResolvedCamera {
+    let key = match s {
+        .Saved { choice } => return resolve_with_dshow(choice, infos, devices)
+        .Exact { key } => key.clone()
+        .Bound { binding } => binding.key.clone()
+    }
+    let check = CameraCheck { capture_key: .Some(key.clone()) }
+    if teams.media.camera_dshow.strip_dshow_key_prefix(key) is .Some(display_name) {
+        return ResolvedCamera { target: "", dshow_device: .Some(unnamed_device(display_name)), masked: [key.clone(), display_name.clone()], check }
+    }
+    ResolvedCamera { target: key.clone(), dshow_device: .None, masked: [key.clone()], check }
+}
+
+priv fn unnamed_device(display_name: str) -> teams.media.camera_dshow.DShowDeviceInfo { teams.media.camera_dshow.DShowDeviceInfo { display_name: display_name.clone(), friendly_name: "", device_path: .None } }
+
+priv fn match_dshow_device(target: teams.media.devices.DeviceChoice, media_foundation_ok: bool, cameras: Vec<CameraDevice>, only: Vec<teams.media.camera_dshow.DShowDeviceInfo>) -> Option<teams.media.camera_dshow.DShowDeviceInfo> {
+    let .Device { key } = target else {
+        return if media_foundation_ok && cameras.is_empty() && !only.is_empty() { .Some(only[0].clone()) } else { .None }
+    }
+    // Prefer an exact DirectShow key; fall back to non-numeric friendly name
+    // only if no Media Foundation camera already matches the choice.
+    for d in only { if same(d.key(), key) { return .Some(d.clone()) } }
+    if legacy_index(key).is_some() || !media_foundation_ok { return .None }
+    for c in cameras { if same(c.key, key) || same(c.name, key) { return .None } }
+    for d in only { if same(d.friendly_name, key) { return .Some(d.clone()) } }
+    .None
+}
+
+priv fn resolve_with_dshow(choice: teams.media.devices.DeviceChoice, infos: Option<Vec<CameraInfo>>, devices: Option<Vec<teams.media.camera_dshow.DShowDeviceInfo>>) -> ResolvedCamera {
+    let (inventory, only) = merged(infos, devices)
+    let listed: Vec<CameraInfo> = if infos is .Some(list) { list.clone() } else { [] }
+    let media_foundation: Vec<CameraDevice> = [camera_device(i) for i in listed]
+    // If a previously saved DirectShow camera is now also exposed in Media
+    // Foundation (verified via path or filter CLSID), resolve to its Media
+    // Foundation counterpart instead of treating the preference as missing.
+    let wanted = choice.clone()
+    if choice is .Device { key } && is_dshow(key) && devices is .Some(list) {
+        for d in list { if same(d.key(), key) && teams.media.camera_dshow.matching_media_foundation_camera(media_foundation, d) is .Some(at) { wanted = .Device { key: media_foundation[at].key.clone() } } }
+    }
+    let target = resolved_choice_for_inventory(inventory, wanted)
+    let dshow_device = match_dshow_device(target, inventory.media_foundation_ok, media_foundation, only)
+    // Keep any retained `dshow:` key on the DirectShow open path even
+    // when enumeration failed or both backends returned empty lists.
+    if dshow_device.is_none() && target is .Device { key } && teams.media.camera_dshow.strip_dshow_key_prefix(key) is .Some(name) { dshow_device = .Some(unnamed_device(name)) }
+    let masked: Vec<str> = []
+    let open_target = windows_camera_target(target, listed)
+    let capture_key: Option<str> = .Some(open_target.clone())
+    // A camera opened by list position can show any id in an error.
+    if legacy_index(open_target).is_some() {
+        capture_key = .None
+        for i in 0..listed.len() {
+            masked.push(listed[i].link.clone())
+            if "${listed[i].index}" == open_target { capture_key = .Some(media_foundation[i].key.clone()) }
+        }
+    } else {
+        masked.push(open_target.clone())
+    }
+    if dshow_device is .Some(d) {
+        capture_key = .Some(d.key())
+        masked.push(d.key())
+        masked.push(d.display_name.clone())
+    }
+    for d in only {
+        masked.push(d.key())
+        masked.push(d.display_name.clone())
+        if d.device_path is .Some(path) { masked.push(path.clone()) }
+    }
+    ResolvedCamera { target: open_target, dshow_device, masked, check: CameraCheck { capture_key, saved_missing: target != wanted, cameras: inventory.cameras } }
+}
+
+/// The link of the camera to open, or its list position when it has none.
+priv fn windows_camera_target(choice: teams.media.devices.DeviceChoice, infos: Vec<CameraInfo>) -> str {
+    let found: Option<u64> = .None
+    if choice is .Device { key } {
+        for i in 0..infos.len() { if found.is_none() && ((infos[i].link != "" && same(infos[i].link, key)) || same(infos[i].name, key)) { found = .Some(i) } }
+        if found.is_none() && legacy_index(key) is .Some(position) { for i in 0..infos.len() { if infos[i].index == position { found = .Some(i) } } }
+        if found.is_none() { return key.clone() }
+    } else if !infos.is_empty() {
+        found = .Some(0)
+    }
+    let .Some(at) = found else { return "0" }
+    if infos[at].link.trim() == "" { "${infos[at].index}" } else { infos[at].link.clone() }
+}
+
+// ---- formats ----
+
+@derive(Copy, Eq, Show) pub enum FrameFormat { NV12, YUYV, MJPEG, RAWBGR }
+@derive(Copy, Eq, Show) pub struct CameraFormat { pub width: u32, pub height: u32, pub format: FrameFormat, pub frame_rate: u32 }
+
+priv fn format_rank(f: FrameFormat) -> u64 { match f { .NV12 => 3, .YUYV => 2, .MJPEG => 1, .RAWBGR => 0 } }
+priv fn format_short_name(f: FrameFormat) -> str { match f { .NV12 => "NV12", .YUYV => "YUYV", .MJPEG => "MJPG", .RAWBGR => "RAWBGR" } }
+pub fn CameraFormat.label(f: CameraFormat) -> str { "${format_short_name(f.format)} ${f.width}x${f.height} @${f.frame_rate}" }
+
+/// Each name and size once, with its highest rate.
+pub fn note_size(mut sizes: Vec<(str, u32, u32, u32)>, name: str, width: u32, height: u32, rate: u32) {
+    for i in 0..sizes.len() {
+        let (known, w, h, highest) = sizes[i].clone()
+        if known == name && w == width && h == height {
+            sizes[i] = (known, w, h, std.num.max(highest, rate))
+            return
+        }
+    }
+    sizes.push((name.clone(), width, height, rate))
+}
+/// By name, the largest size first.
+pub fn sizes_label(sizes: Vec<(str, u32, u32, u32)>) -> str {
+    let sorted = sizes.clone()
+    for i in 1..sorted.len() {
+        let at = i
+        while at > 0 {
+            let (name, w, h, _) = sorted[at].clone()
+            let (before, bw, bh, _) = sorted[at - 1].clone()
+            if name > before || (name == before && (h, w) <= (bh, bw)) { break }
+            let kept = sorted[at].clone()
+            sorted[at] = sorted[at - 1].clone()
+            sorted[at - 1] = kept
+            at -= 1
+        }
+    }
+    std.text.join(["$name ${w}x$h @$rate" for (name, w, h, rate) in sorted], ", ")
+}
+/// The formats a camera lists, each size once with its highest rate, for the call report.
+pub fn offered_label(formats: Vec<CameraFormat>) -> str {
+    let sizes: Vec<(str, u32, u32, u32)> = []
+    for f in formats { note_size(mut sizes, format_short_name(f.format), f.width, f.height, f.frame_rate) }
+    sizes_label(sizes)
+}
+
+pub fn is_widescreen(width: u32, height: u32) -> bool { width.to_u64() * ASPECT_HEIGHT.to_u64() == height.to_u64() * ASPECT_WIDTH.to_u64() }
+pub fn widescreen_tier(width: u32, height: u32, capture_height: u32) -> u64 { if !is_widescreen(width, height) { 0 } else if height == capture_height { 3 } else if height > capture_height { 2 } else { 1 } }
+pub fn apart(a: u32, b: u32) -> u64 { (if a > b { a - b } else { b - a }).to_u64() }
+
+/// The place in the list of the best format for a call.
+pub fn pick_format(formats: Vec<CameraFormat>, quality: teams.media.video_quality.VideoQuality) -> Option<u64> {
+    let wanted = quality.capture_height()
+    let best: Option<(u64, [u64; 5])> = .None
+    for i in 0..formats.len() {
+        let f = formats[i]
+        if f.format == .RAWBGR || f.frame_rate < CAPTURE_FPS { continue }
+        if f.height > wanted && !(is_widescreen(f.width, f.height) && f.height <= quality.largest_sensor_height()) { continue }
+        // Ties go to the wider format.
+        let key = [widescreen_tier(f.width, f.height, wanted), 1000000 - apart(f.height, wanted), format_rank(f.format), 1000000 - std.num.min(f.frame_rate.to_u64(), 1000000u64), f.width.to_u64()]
+        let wins = true
+        if best is .Some((_, held)) {
+            for n in 0..5u64 {
+                if key[n] != held[n] {
+                    wins = key[n] > held[n]
+                    break
+                }
+            }
+        }
+        if wins { best = .Some((i, key)) }
+    }
+    if best is .Some((at, _)) { .Some(at) } else { .None }
+}
+
+/// The offered format next to `wanted`: the nearest size of its kind, at the nearest rate.
+priv fn closest(formats: Vec<CameraFormat>, wanted: CameraFormat) -> Option<u64> {
+    let best: Option<u64> = .None
+    let distance: u64 = 0
+    for i in 0..formats.len() {
+        let f = formats[i]
+        if f.format != wanted.format { continue }
+        let x = apart(f.width, wanted.width)
+        let y = apart(f.height, wanted.height)
+        if best.is_none() || x * x + y * y < distance {
+            best = .Some(i)
+            distance = x * x + y * y
+        }
+    }
+    let .Some(size) = best else { return .None }
+    for i in 0..formats.len() {
+        let f = formats[i]
+        if f.format != wanted.format || f.width != formats[size].width || f.height != formats[size].height { continue }
+        if best is .Some(held) && apart(f.frame_rate, wanted.frame_rate) < apart(formats[held].frame_rate, wanted.frame_rate) { best = .Some(i) }
+    }
+    best
+}
+
+priv fn candidate_heights(quality: teams.media.video_quality.VideoQuality) -> Vec<u32> { if quality == .P1080 { [1080u32, 720u32, 540u32, 360u32] } else { [720u32, 540u32, 360u32] } }
+
+/// The formats to try, best first, and whether one may run below 30 fps. First the pick; when
+/// the camera does not run it, the nearest to each usual size; last the fastest it has at all.
+/// The list is known, so the camera needs to be opened only once.
+pub fn open_order(formats: Vec<CameraFormat>, quality: teams.media.video_quality.VideoQuality) -> Vec<(u64, bool)> {
+    let out: Vec<(u64, bool)> = []
+    if pick_format(formats, quality) is .Some(at) { out.push((at, false)) }
+    for height in candidate_heights(quality) {
+        for kind in [FrameFormat.MJPEG, FrameFormat.NV12, FrameFormat.YUYV] {
+            if closest(formats, CameraFormat { width: height * ASPECT_WIDTH / ASPECT_HEIGHT, height, format: kind, frame_rate: CAPTURE_FPS }) is .Some(at) {
+                if formats[at].frame_rate >= CAPTURE_FPS && !out.contains((at, false)) { out.push((at, false)) }
+            }
+        }
+    }
+    let fastest: Option<u64> = .None
+    for i in 0..formats.len() {
+        if fastest is .Some(held) {
+            let a = formats[i]
+            let b = formats[held]
+            if (a.frame_rate, a.width, a.height) <= (b.frame_rate, b.width, b.height) { continue }
+        }
+        fastest = .Some(i)
+    }
+    if fastest is .Some(at) { out.push((at, true)) }
+    out
+}
+
+// ---- frames ----
+
+/// `None` for a picture with an odd side and for anything that is no JPEG picture.
+pub fn i420_from_mjpeg(data: [u8]) -> Option<teams.media.webrtc.I420Buffer> needs { teams.media.background.Native } {
+    let .Some((bgra, width, height)) = teams.media.background.decode_jpeg(data) else { return .None }
+    if width < 2u32 || height < 2u32 || width % 2u32 != 0u32 || height % 2u32 != 0u32 { return .None }
+    .Some(teams.media.yuv.argb_to_i420(bgra, width.to_u64() * 4, width, height))
+}
+
+priv fn even(value: u32) -> u32 { value / 2u32 * 2u32 }
+
+priv fn cut(plane: [u8], stride: u64, left: u64, top: u64, width: u64, height: u64) -> Vec<u8> {
+    let out = Vec.filled(width * height, 0u8)
+    for row in 0..height { std.buf.copy_from_slice(mut out.items, row * width, plane, (top + row) * stride + left, width) }
+    out
+}
+priv fn crop_i420(b: teams.media.webrtc.I420Buffer, left: u32, top: u32, width: u32, height: u32) -> teams.media.webrtc.I420Buffer {
+    let out = teams.media.webrtc.I420Buffer { width, height, y: cut(b.y, b.width.to_u64(), left.to_u64(), top.to_u64(), width.to_u64(), height.to_u64()), u: [], v: [] }
+    let stride = b.chroma_width().to_u64()
+    let w = out.chroma_width().to_u64()
+    let h = out.chroma_height().to_u64()
+    out.u = cut(b.u, stride, left.to_u64() / 2, top.to_u64() / 2, w, h)
+    out.v = cut(b.v, stride, left.to_u64() / 2, top.to_u64() / 2, w, h)
+    out
+}
+
+/// Cut to 16:9 around the centre and no higher than the capture height.
+pub fn fit_widescreen(move given: teams.media.webrtc.I420Buffer, quality: teams.media.video_quality.VideoQuality) -> teams.media.webrtc.I420Buffer {
+    let buffer = move given
+    let width = buffer.width
+    let height = buffer.height
+    let crop_width = width
+    let crop_height = height
+    if width * ASPECT_HEIGHT > height * ASPECT_WIDTH { crop_width = even(height * ASPECT_WIDTH / ASPECT_HEIGHT) } else { crop_height = even(width * ASPECT_HEIGHT / ASPECT_WIDTH) }
+    if (crop_width, crop_height) != (width, height) && crop_width >= 2u32 && crop_height >= 2u32 {
+        buffer = crop_i420(buffer, even((width - crop_width) / 2u32), even((height - crop_height) / 2u32), crop_width, crop_height)
+    }
+    let limit = quality.capture_height()
+    if buffer.height <= limit { return buffer }
+    teams.media.yuv.scale_i420(buffer, even(buffer.width * limit / buffer.height), limit)
+}
+
+// ---- a camera that stops ----
+
+/// How long an open camera may deliver nothing before the capture fails.
+pub const STALL_LIMIT_NS: u64 = 5_000_000_000
+/// How long a camera may take for its first frame after it opened. Some
+/// warm up slowly, such as a virtual camera.
+pub const FIRST_FRAME_LIMIT_NS: u64 = 10_000_000_000
+
+/// `since_last_frame` counts from the open until the first frame arrives.
+pub fn capture_stalled(since_last_frame: u64, had_frame: bool) -> bool { since_last_frame >= (if had_frame { STALL_LIMIT_NS } else { FIRST_FRAME_LIMIT_NS }) }
+
+/// Error text for the notice and the call report. Errors can carry the
+/// device id; reports name a camera only by its format, so every id in
+/// `ids` is masked.
+pub fn failure_detail(reason: str, ids: Vec<str>) -> str {
+    let text = reason.clone()
+    for raw in ids {
+        let id = raw.trim()
+        if id != "" { text = std.text.replace(text, id, "<camera>") }
+    }
+    text
+}
+
+pub const DEFAULT_CAMERA_LABEL: str = "Default camera"
+
+/// The rows of the camera menu: the default first, cameras without a name left out.
+pub fn camera_entries(cameras: Vec<CameraDevice>) -> Vec<(teams.media.devices.DeviceChoice, str)> {
+    let out: Vec<(teams.media.devices.DeviceChoice, str)> = [(.SystemDefault, DEFAULT_CAMERA_LABEL)]
+    for c in cameras { if c.name.trim() != "" { out.push((.Device { key: c.key.clone() }, c.name.clone())) } }
+    out
+}

@@ -1,0 +1,434 @@
+/// Runs the call engine of the account (`CallEngine` of `teams.calling`): its start, the rings, and one task for each call.
+namespace teams.state
+
+const CALL_WORKERS: u64 = 4
+const RING_WORKERS: u64 = 3
+const WEBRTC_LOG_WAIT_MS: i32 = 200
+const DESK_WAIT: std.time.Duration = std.time.seconds(60)
+/// How often the rings and notes of the calling socket are looked for; it has queues of its own.
+const SOCKET_LOOK: std.time.Duration = std.time.millis(20)
+
+/// The calling part of an account, so an organization can run without the devices behind it.
+pub shareable service CallService {
+    /// Runs until the home organization `id` stops.
+    fn run(id: BackendId, account: teams.store.account.Account) -> ()
+}
+
+/// What the engine needs of the program.
+pub bundle CallEngineNeeds = {
+    Backends, Diagnostics, teams.base.Locale, teams.session.Io, teams.chatsvc.SessionCache, teams.chatsvc.RealtimeHub, teams.net.Ws, teams.store.Native,
+    teams.calling.Rings, teams.calling.RelayProbe, std.sys.Random, std.sys.Fs,
+}
+
+/// The devices and the native libraries of a call.
+pub bundle CallMediaNeeds = {
+    teams.media.host.MediaHost, teams.media.webrtc.Native, teams.media.mic_chain.Native, teams.media.sound_capture.Native, teams.media.devices.Native,
+    teams.media.device_watch.Native, teams.media.mic_warm.Native, teams.media.awake.Native, teams.media.win_timer.Native, teams.media.camera_capture.Native,
+    teams.media.screen.Native, teams.media.background.Native, teams.media.segmentation.Models,
+}
+
+/// Read from the environment before a task starts.
+pub struct CallOptionsOfApp {
+    pub session: teams.session.SessionConfig
+    pub media: teams.media.engine.MediaOptions
+    /// `TEAMS_RELAY_HOST`
+    pub relay_host: Option<str> = .None
+    pub ringable: bool = true
+    /// See `BackendOptions.native_live`.
+    pub native_live: bool = true
+    /// Off with `CALLING_DATA_CHANNEL=0`.
+    pub data_channel: bool = true
+}
+
+pub fn CallOptionsOfApp.from_env(ladder: Vec<teams.media.segmentation.Rung>) -> CallOptionsOfApp needs { std.sys.Env } {
+    CallOptionsOfApp { session: teams.session.SessionConfig.for_app(), native_live: teams.chatsvc.RealtimeConfig.from_env().native, media: teams.media.engine.MediaOptions.from_env(ladder), relay_host: std.sys.Env.var(teams.calling.RELAY_HOST_ENV), data_channel: teams.calling.data_channel_wanted(std.sys.Env.var(teams.calling.DATA_CHANNEL_ENV)) }
+}
+
+pub layer CallService.Live(move options: CallOptionsOfApp): CallService needs { CallEngineNeeds, CallMediaNeeds } { fn run(id: BackendId, account: teams.store.account.Account) -> () { run_calls(id, account, options) } }
+
+/// No calls: a run without the devices.
+pub layer CallService.Off: CallService { fn run(id: BackendId, account: teams.store.account.Account) -> () {} }
+
+/// The app's end of one call is a line of the desk. Pictures and camera picks go past it: see `carry_media`.
+layer DeskPipe(owner: BackendId, call_id: u64): teams.calling.CallPipe needs { Backends } {
+    fn send_command(command: teams.calling.CallCommand) -> () { owner.desk({ mut d => d.command(owner, call_id, command) }) }
+    fn try_recv_command() -> Option<teams.calling.CallCommand> {
+        let next: Option<teams.calling.CallCommand> = .None
+        // The command that switches the camera comes after the pick, so it waits until `carry_media` took that.
+        owner.look_desk({ mut d => if d.line_at(owner, call_id) is .Some(at) && !d.lines[at].pick_queued { next = d.lines[at].commands.try_remove(0) } })
+        next
+    }
+    fn terminal_sent(meeting: bool) -> bool {
+        let sent = false
+        owner.look_desk({ mut d => if d.line_at(owner, call_id) is .Some(at) { sent = d.lines[at].hangup || (meeting && d.lines[at].ended) } })
+        sent
+    }
+    fn send_update(update: teams.calling.CallUpdate) -> () {
+        if update is .VideoReady {
+            owner.look_desk({ mut d => if d.line_at(owner, call_id) is .Some(at) { d.lines[at].video_ready = true } })
+            return ()
+        }
+        if update is .VideoStopped { key } { owner.look_desk({ mut d => if d.line_at(owner, call_id) is .Some(at) { d.lines[at].forget_picture(key) } }) }
+        owner.send(.CallUpdate { call_id, update: update.clone() })
+    }
+    fn try_recv_update() -> Option<teams.calling.CallUpdate> { .None }
+}
+
+const CARRY_POLL: std.time.Duration = std.time.millis(8)
+
+/// Runs beside a call until its scope ends: brings the pictures of the engine to the desk, where the window takes them, and
+/// the user's camera picks to the engine. The window hears of pictures once until it took them.
+///
+/// A `CallPipe` that does this itself would be simpler, but Blood 0.0.19 does not build a call with one over `MediaEngine.Live`.
+fn carry_media(owner: BackendId, call_id: u64) needs { Backends, teams.media.engine.MediaWork, std.sys.Clock, std.tasks.Tasks } {
+    while !std.tasks.scope_cancelled() {
+        let running = teams.media.engine.MediaWork.camera_pick_pending()
+        let camera = teams.call_model.CallCamera { running: teams.media.engine.MediaWork.running_camera(), bound: teams.media.engine.MediaWork.bound_camera() }
+        let picked = false
+        let ready = false
+        owner.look_desk { mut d =>
+            if d.line_at(owner, call_id) is .Some(at) {
+                picked = d.lines[at].pick_queued
+                ready = std.mem.replace(mut d.lines[at].video_ready, false)
+                if !picked { d.lines[at].pick_pending = running }
+                d.lines[at].camera = camera.clone()
+            }
+        }
+        if picked {
+            teams.media.engine.MediaWork.queue_camera_pick()
+            owner.look_desk({ mut d => if d.line_at(owner, call_id) is .Some(at) { d.lines[at].pick_queued = false } })
+        }
+        if ready {
+            let pictures = teams.media.engine.MediaWork.drain_pictures()
+            let tell = false
+            // Not a copy: a picture of 720p has 3.6 MB.
+            owner.look_desk({ mut d => if d.line_at(owner, call_id) is .Some(at) { tell = d.lines[at].keep_pictures(std.mem.replace(mut pictures, [])) } })
+            if tell { owner.send(.CallUpdate { call_id, update: .VideoReady }) }
+        }
+        std.time.sleep(CARRY_POLL)
+    }
+}
+
+/// Starts the engine until it runs, then runs it. Microsoft refusing the account as a personal one is permanent, so
+/// retrying would only spin: the engine may be the only part of the app that sees it.
+fn run_calls(id: BackendId, account: teams.store.account.Account, options: CallOptionsOfApp) needs { CallEngineNeeds, CallMediaNeeds } {
+    // Kept across retries: a fresh session would forget the token cooldown and reload the tabs each try.
+    let sessions: Option<CallSessions> = .None
+    let last_failure = ""
+    let dumps = teams.base.support.call_dumps_dir(account)
+    let failures: u64 = 0
+    scope {
+        let giving_up = fork { end_waiting_calls(id) }
+        while !id.is_stopped() {
+            id.desk({ mut d => d.starts.begin() })
+            let failure = match (try engine_sessions(mut sessions, options.session)) {
+                .Ok(both) => run_engine(id, both, options, dumps),
+                .Err(error) => Option<StartError>.Some(StartError.Session { error }),
+            }
+            // It ran and was stopped.
+            let .Some(error) = failure else { break }
+            let text = error.text()
+            let refused = start_refused(error)
+            let now = instant_now()
+            id.desk({ mut d => d.starts.fail_with(refused, now) })
+            if teams.session.is_consumer_token_refused(text) {
+                teams.base.diagnostics.record("calls: engine not started: personal account")
+                id.send(.Connection { state: .UnsupportedAccount })
+                refuse_consumer_token(id, account)
+                break
+            }
+            failures += 1
+            let delay = engine_retry(failures)
+            if text != last_failure { teams.base.diagnostics.record("calls: engine start failed, retrying in ${whole_seconds(delay)}s: $text") }
+            last_failure = text
+            if id.wait_until(delay, { mut s => std.mem.replace(mut s.desk.wake, false) }) is .Stopped { break }
+        }
+        std.tasks.Task.cancel(move giving_up)
+    }
+    if sessions is .Some(both) {
+        both.main.release()
+        both.poll.release()
+    }
+}
+
+fn engine_sessions(mut kept: Option<CallSessions>, config: teams.session.SessionConfig) -> CallSessions needs { teams.session.Io } fails { teams.session.Error } {
+    if kept is .Some(both) { return both.clone() }
+    let main = teams.session.Session.connect_with(config)?
+    let both = CallSessions { main, poll: teams.session.Session.connect_with(config)? }
+    kept = .Some(both.clone())
+    both
+}
+
+/// Ends the calls that wait for an engine which does not come, and those the user hung up meanwhile.
+fn end_waiting_calls(id: BackendId) needs { Backends, teams.base.Locale, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        let found: Option<(QueuedCall, GivenUp)> = .None
+        let now = instant_now()
+        id.look_desk({ mut d => found = d.take_given_up(now) })
+        if found is .Some(entry) {
+            let (call, why) = entry.clone()
+            let reason: teams.calling.EndReason = match why { .Cancelled => .Cancelled, .NotReady { why: cause } => .Failed { message: cause.text() } }
+            call.owner.send(.CallUpdate { call_id: call.call_id, update: .State { state: .Ended { reason } } })
+            finish_line(call)
+            continue
+        }
+        if !id.pause(std.time.millis(200)) { return }
+    }
+}
+
+fn finish_line(call: QueuedCall) needs { Backends } {
+    call.owner.desk({ mut d => d.close_line(call.owner, call.call_id) })
+    call.owner.send(.CallStopped { call_id: call.call_id })
+}
+
+/// What the tasks of a running engine share.
+struct EngineRun { id: BackendId, identity: teams.calling.CallIdentity, sessions: CallSessions, media: teams.media.engine.MediaOptions, epconv_url: str, dumps: Option<str>, data_channel: bool }
+
+fn EngineRun.signaling(e: EngineRun) -> teams.calling.Signaling needs { std.sys.Random } { teams.calling.Signaling.with_epconv(teams.calling.TenantRouting.default(), e.epconv_url) }
+
+/// Runs the engine until the organization stops. The reason comes back when it did not start.
+fn run_engine(id: BackendId, sessions: CallSessions, options: CallOptionsOfApp, dumps: Option<str>) -> Option<StartError> needs { CallEngineNeeds, CallMediaNeeds } {
+    let long_runs = sessions.main.with_independent_page_queue()
+    defer long_runs.close()
+    provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(sessions.main.clone(), long_runs.clone()), teams.chatsvc.RealtimeTab = teams.chatsvc.RealtimeTab.Of(sessions.main.clone()) } {
+        let config = teams.chatsvc.RealtimeConfig { native: options.native_live, ..teams.calling.calling_realtime_config(options.ringable, teams.calling.calling_instance_names()) }
+        let started = race {
+            Option<Result<teams.chatsvc.Realtime, teams.chatsvc.Error>>.Some(try teams.chatsvc.Realtime.start_with(config)),
+            { wait_for_end(id, .None); Option<Result<teams.chatsvc.Realtime, teams.chatsvc.Error>>.None },
+        }
+        match started {
+            .None => .None,
+            .Some(.Err(error)) => .Some(StartError.Chat { error: error.clone() }),
+            .Some(.Ok(realtime)) => scope {
+                let running = fork { realtime.run() }
+                let failure = run_on_socket(id, sessions, options, dumps, realtime)
+                std.tasks.Task.join_ok(move running)
+                failure
+            }
+        }
+    }
+}
+
+/// Waits for the address of the socket, then serves rings and calls. The socket is stopped at the end.
+fn run_on_socket(id: BackendId, sessions: CallSessions, options: CallOptionsOfApp, dumps: Option<str>, realtime: teams.chatsvc.Realtime) -> Option<StartError> needs { CallEngineNeeds, CallMediaNeeds, teams.chatsvc.SessionApi } {
+    let endpoint = match (try teams.calling.await_endpoint(realtime)) {
+        .Ok(found) => found.clone(),
+        .Err(error) => return .Some(StartError.Calling { error: error.clone() }),
+    }
+    let started = std.sys.Clock.now()
+    provide { teams.calling.Timeline = teams.calling.Timeline.Live(started) } {
+        provide { teams.calling.SessionWire = teams.calling.SessionWire.Live(sessions.main.clone(), sessions.poll.clone()) } {
+            let identity = match (try teams.calling.engine_identity(realtime, endpoint)) {
+                .Ok(found) => found.clone(),
+                .Err(error) => return .Some(StartError.Calling { error: error.clone() }),
+            }
+            let endpoints = teams.chatsvc.endpoints_resolve()
+            teams.base.diagnostics.record("calls: engine ready, registered with the registrar (host ${endpoints.trouter_host ?? teams.chatsvc.DEFAULT_TROUTER_HOST}, registrar ${teams.chatsvc.registrar_host(endpoints.registrar)})")
+            let e = EngineRun { id, identity, sessions: sessions.clone(), media: options.media.clone(), epconv_url: endpoints.conversation_service_url.clone(), dumps: dumps.clone(), data_channel: options.data_channel }
+            provide { teams.chatsvc.MessageTransport = teams.chatsvc.SessionMessageTransport(teams.chatsvc.messages_scope()) } {
+                provide {
+                    teams.calling.CallRoutes.Live(realtime, endpoint), teams.calling.ChatDirectory.Live, teams.calling.CallGate.Live(),
+                    teams.calling.RelayCache.Live(options.relay_host.clone(), teams.calling.relay_candidates()),
+                } { serve_calls(e, realtime, options.ringable) }
+            }
+        }
+    }
+    .None
+}
+
+/// What a task of the engine needs.
+bundle EngineTask = { CallEngineNeeds, teams.calling.CallRoutes, teams.calling.CallSocket, teams.calling.ChatDirectory, teams.calling.CallGate, teams.calling.RelayCache, teams.calling.SessionWire, teams.calling.Timeline }
+
+fn serve_calls(e: EngineRun, realtime: teams.chatsvc.Realtime, ringable: bool) needs { EngineTask, CallMediaNeeds } {
+    let id = e.id
+    id.desk({ mut d => d.ready = .Some(e.sessions.clone()) })
+    scope {
+        let pump = fork { teams.calling.pump_calling_socket(realtime, ringable) }
+        let rings = fork { let _ = std.tasks.run_workers(RING_WORKERS) { _ix => ring_worker(e) } }
+        let calls = fork { let _ = std.tasks.run_workers(CALL_WORKERS) { _ix => call_worker(e) } }
+        let questions = fork { meeting_worker(e) }
+        let media_log = fork { keep_webrtc_log(id) }
+        scope {
+            let relay = fork { teams.calling.prefetch_relay(teams.calling.DEFAULT_RELAY_HOST) }
+            watch_socket(id)
+            std.tasks.Task.cancel(move relay)
+        }
+        id.desk { mut d =>
+            d.ready = .None
+            d.hang_up_all()
+        }
+        std.tasks.Task.join_ok(move calls)
+        std.tasks.Task.join_ok(move rings)
+        std.tasks.Task.join_ok(move questions)
+        std.tasks.Task.join_ok(move media_log)
+        teams.calling.stop_calling_socket(realtime)
+        std.tasks.Task.join_ok(move pump)
+    }
+}
+
+/// Writes what libwebrtc says about the calls to the diagnostics log, from the first call on.
+fn keep_webrtc_log(id: BackendId) needs { Backends, Diagnostics, teams.media.host.MediaHost, teams.media.webrtc.Native, std.tasks.Tasks } {
+    let begun = false
+    while !begun { if id.wait_until(DESK_WAIT, { mut s => begun = s.desk.uses_media; begun }) is .Stopped { return } }
+    let _ = teams.media.host.MediaHost.factory() ?? return
+    let lines = teams.media.webrtc.LogSink.open() ?? return
+    while !id.is_stopped() && !std.tasks.scope_cancelled() {
+        let .Some((severity, text)) = lines.next(WEBRTC_LOG_WAIT_MS) else { continue }
+        let level: teams.base.diagnostics.Level = match severity { .Error => .Error, .Warning => .Warn, .Info => .Info, .Verbose | .None => .Debug }
+        teams.base.diagnostics.log(level, "libwebrtc", text)
+    }
+    teams.media.webrtc.release_handle(lines.handle)
+}
+
+/// Hands on what the socket brings until the organization stops.
+fn watch_socket(id: BackendId) needs { Backends, Diagnostics, teams.calling.Rings, teams.calling.CallSocket, std.tasks.Tasks } {
+    loop {
+        while teams.calling.Rings.next_event() is .Some(event) { id.send(.Ring { event: event.clone() }) }
+        while teams.calling.Rings.next_ring() is .Some(ring) {
+            let (ring_id, notification) = ring.clone()
+            id.desk({ mut d => d.rings.push(WaitingRing { ring_id, notification: notification.clone() }) })
+        }
+        while teams.calling.CallSocket.next_note() is .Some(note) { teams.base.diagnostics.record("calls: trouter recovery: $note") }
+        if id.is_stopped() || std.tasks.scope_cancelled() { return }
+        std.time.sleep(SOCKET_LOOK)
+    }
+}
+
+/// Attaches to one ring after the other and keeps the call when the user answers it.
+fn ring_worker(e: EngineRun) needs { EngineTask } {
+    loop {
+        let next: Option<WaitingRing> = .None
+        let ended = e.id.wait_until(DESK_WAIT) { mut s =>
+            next = s.desk.rings.try_remove(0)
+            next.is_some()
+        }
+        if ended is .Stopped { return }
+        if next is .Some(ring) && teams.calling.ring_task(e.identity, ring.notification, ring.ring_id, e.signaling()) is .Some(call) { e.id.desk({ mut d => d.accepted.push(AcceptedRing { ring_id: ring.ring_id, call: call.clone() }) }) }
+    }
+}
+
+/// Looks up the meetings behind meeting ids.
+fn meeting_worker(e: EngineRun) needs { EngineTask } {
+    loop {
+        let next: Option<MeetingQuestion> = .None
+        let ended = e.id.wait_until(DESK_WAIT) { mut s =>
+            next = s.desk.questions.try_remove(0)
+            next.is_some()
+        }
+        if ended is .Stopped { return }
+        if next is .Some(question) {
+            let target: Result<teams.calling.MeetingTarget, str> = match (try teams.calling.resolve_meeting(e.identity, e.signaling(), question.data)) {
+                .Ok(found) => .Ok(found.clone()),
+                .Err(error) => .Err(error.text()),
+            }
+            e.id.desk({ mut d => d.answers.push(MeetingAnswer { id: question.id, target: target.clone() }) })
+        }
+    }
+}
+
+fn call_worker(e: EngineRun) needs { EngineTask, CallMediaNeeds } {
+    loop {
+        let next: Option<QueuedCall> = .None
+        let ended = e.id.wait_until(DESK_WAIT) { mut s =>
+            next = s.desk.take_call()
+            next.is_some()
+        }
+        if ended is .Stopped { return }
+        if next is .Some(call) {
+            run_one_call(e, call)
+            finish_line(call)
+        }
+    }
+}
+
+fn run_one_call(e: EngineRun, call: QueuedCall) needs { EngineTask, CallMediaNeeds } {
+    let (camera, mic, ring) = (teams.calling.DeviceChoice.SystemDefault, teams.calling.MicSettings {}, Option<teams.calling.IncomingCall>.None)
+    e.id.look_desk { mut d =>
+        if d.default_camera is .Some(choice) { camera = choice.clone() }
+        if d.default_mic is .Some(settings) { mic = settings }
+        if call.start is .Ring { ring_id } { ring = d.take_accepted(ring_id) }
+    }
+    let options = teams.calling.CallOptions { camera, mic, wait_for_background: true, data_channel: e.data_channel }
+    let plan: Option<teams.calling.CallPlan> = .None
+    match call.start {
+        .Place { spec, concurrent, camera: wanted } => {
+            options.concurrent = concurrent
+            options.start_camera = wanted != .Off
+            if wanted is .Preview { key } { options.preview_camera = .Some(key.clone()) }
+            plan = .Some(.Outgoing { spec: spec.clone() })
+        }
+        .Ring { .. } => if ring is .Some(incoming) { plan = .Some(.Incoming { call: incoming.clone() }) }
+        .Demo { script } => {
+            run_demo_line(call, script, .Plain)
+            return
+        }
+        .DemoScene { script, scene } => {
+            run_demo_line(call, script, scene)
+            return
+        }
+    }
+    let .Some(known) = plan else {
+        call.owner.send(.CallUpdate { call_id: call.call_id, update: .State { state: .Ended { reason: .Cancelled } } })
+        return
+    }
+    run_media_call(e, call.owner, call.call_id, options, known)
+}
+
+/// Runs one call over the devices, with a report and queues of its own.
+fn run_media_call(e: EngineRun, owner: BackendId, call_id: u64, options: teams.calling.CallOptions, plan: teams.calling.CallPlan) needs { EngineTask, CallMediaNeeds } {
+    e.id.desk({ mut d => d.uses_media = true })
+    provide { teams.calling.Timeline = teams.calling.Timeline.Live(std.sys.Clock.now()), teams.calling.CallPipe = DeskPipe(owner, call_id) } {
+        provide { teams.calling.SessionWire = teams.calling.SessionWire.Live(e.sessions.main.clone(), e.sessions.poll.clone()), teams.media.engine.MediaEngine.Live(e.media.clone()), teams.calling.CallJobs.Live() } {
+            let outcome = teams.media.engine.with_media { =>
+                scope {
+                    let carrying = fork { carry_media(owner, call_id) }
+                    let ended = teams.calling.run_call(e.identity, options, plan, e.signaling())
+                    std.tasks.Task.cancel(move carrying)
+                    ended
+                }
+            }
+            let dumps = teams.calling.Timeline.dumps()
+            if e.dumps is .Some(base) && !dumps.is_empty() { teams.calling.write_call_dumps(teams.calling.next_call_dump_dir(base), dumps) ?? () }
+            if outcome.failure is .Some(error) { teams.base.diagnostics.record("calls: call failed: ${error.text()}") }
+        }
+    }
+}
+
+fn run_demo_line(call: QueuedCall, script: teams.call_model.DemoCall, scene: teams.call_model.DemoScene) needs { Backends, std.sys.Clock, std.tasks.Tasks } {
+    provide { teams.calling.CallPipe = DeskPipe(call.owner, call.call_id), teams.call_model.DemoMedia } {
+        scope {
+            let carrying = fork { carry_media(call.owner, call.call_id) }
+            teams.call_model.run_demo_scene_call(script, scene)
+            std.tasks.Task.cancel(move carrying)
+        }
+    }
+}
+
+/// Runs the invented calls of the demo for a home organization that `run_home` does not run, until it stops.
+pub fn run_demo_calls(id: BackendId) needs { Backends, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let workers = fork { let _ = std.tasks.run_workers(CALL_WORKERS) { _ix => demo_worker(id) } }
+        while id.pause(DESK_WAIT) {}
+        id.desk({ mut d => d.hang_up_all() })
+        std.tasks.Task.join_ok(move workers)
+    }
+}
+
+fn demo_worker(id: BackendId) needs { Backends, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        let next: Option<QueuedCall> = .None
+        let ended = id.wait_until(DESK_WAIT) { mut s =>
+            next = s.desk.queued.try_remove(0)
+            next.is_some()
+        }
+        if ended is .Stopped { return }
+        if next is .Some(call) {
+            match call.start {
+                .Demo { script } => run_demo_line(call, script, .Plain),
+                .DemoScene { script, scene } => run_demo_line(call, script, scene),
+                .Place { .. } | .Ring { .. } => {}
+            }
+            finish_line(call)
+        }
+    }
+}

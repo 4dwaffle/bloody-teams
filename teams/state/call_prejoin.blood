@@ -1,0 +1,170 @@
+/// The window before a meeting, with camera, microphone and background.
+namespace teams.state
+
+const JOIN_OPTIONS_META_KEY: str = "prejoin_options"
+
+@derive(Copy, Eq, Show, std.Default) pub enum AudioChoice { @std.Default(default) Computer, NoAudio }
+
+pub fn AudioChoice.label(a: AudioChoice) -> str needs { teams.base.Locale } { tr(if a == .Computer { "calls.model.audio_computer" } else { "calls.model.audio_none" }) }
+
+@derive(Copy, Eq, Show)
+pub struct JoinOptions {
+    pub camera_on: bool = false
+    pub mic_on: bool = true
+    pub audio: AudioChoice = .Computer
+}
+
+pub fn JoinOptions.to_meta(o: JoinOptions) -> str { "camera=${flag_meta(o.camera_on)}\nmic=${flag_meta(o.mic_on)}" }
+
+pub fn JoinOptions.from_meta(text: str) -> JoinOptions {
+    let options = JoinOptions {}
+    for line in text.lines() {
+        if line.starts_with("camera=") { options.camera_on = line == "camera=1" }
+        if line.starts_with("mic=") { options.mic_on = line == "mic=1" }
+    }
+    options
+}
+
+pub fn JoinOptions.commands_after_join(o: JoinOptions) -> Vec<teams.calling.CallCommand> {
+    if o.audio == .NoAudio { return [.DisableAudio] }
+    if o.mic_on { [.Mute { command: .Unmute }] } else { [] }
+}
+
+pub fn load_join_options(store: teams.store.Store) -> JoinOptions needs { teams.store.Native } { JoinOptions.from_meta(stored_meta(store, JOIN_OPTIONS_META_KEY) ?? "") }
+
+/// What the scripted meeting of the demo is like.
+@derive(Copy, Eq, Show) pub struct DemoMeeting { pub guests: u64, pub lobby: bool, pub organizer: bool }
+
+@derive(Eq)
+pub struct MeetingJoin {
+    pub target: teams.calling.MeetingTarget
+    pub title: str
+    pub organizer: bool
+    pub conversation_id: Option<str>
+    pub demo: DemoMeeting
+}
+
+/// `binding` is the camera that the preview has open.
+@derive(Eq, Show)
+struct PreviewDevices { camera: teams.calling.DeviceChoice, binding: Option<str>, input: teams.calling.DeviceChoice, output: teams.calling.DeviceChoice }
+
+@derive(Eq)
+pub struct PendingJoin {
+    devices: PreviewDevices
+    pub id: u64
+    pub join: MeetingJoin
+    pub separate_window: bool
+    pub background: teams.call_model.BackgroundPick
+    pub quality: teams.calling.VideoQuality
+}
+
+fn PendingJoin.camera_start(p: PendingJoin, camera_on: bool) -> CameraStart {
+    if !camera_on { return .Off }
+    // A separate preview can outlive its original call. Even if Hold is
+    // no longer needed, never re-resolve its choice after Join.
+    if p.separate_window { return if p.devices.binding is .Some(key) { .Preview { key: key.clone() } } else { .Off } }
+    .Saved
+}
+
+/// Changes the open preview in place. Says whether it is the one with this id.
+fn AppState.with_prejoin(mut s: AppState, id: u64, change: |mut PendingJoin| -> ()) -> bool {
+    let .Some(pending) = std.mem.replace(mut s.prejoin, .None) else { return false }
+    let wanted = pending.id == id
+    if wanted { change(mut pending) }
+    s.prejoin = .Some(pending)
+    wanted
+}
+
+fn AppState.stage_meeting_join(mut s: AppState, join: MeetingJoin, mut cx: Cx) needs { teams.base.Locale } {
+    if s.call_elsewhere {
+        s.raise_notice(tr("calls.notice.call_elsewhere"), .None, mut cx)
+        return
+    }
+    if s.call.is_some() && !s.can_join_target(join.target) {
+        s.show_call(true, mut cx)
+        return
+    }
+    s.prejoin_count += 1
+    s.call_end = .None
+    s.prejoin = .Some(PendingJoin {
+        id: s.prejoin_count, join: join.clone(), separate_window: s.call.is_some(),
+        devices: PreviewDevices { camera: s.call_camera.clone(), binding: .None, input: s.call_input.clone(), output: s.call_output.clone() },
+        background: s.call_background.clone(), quality: s.call_video_quality,
+    })
+    s.new_chat = false
+    cx.notify()
+}
+
+/// The preview's camera under the key it has in this list.
+pub fn AppState.adopt_preview_camera_list(mut s: AppState, preview: teams.calling.DeviceChoice, cameras: Vec<teams.calling.CameraDevice>) -> teams.calling.DeviceChoice needs { teams.store.Native } {
+    // The preview picker may have changed independently while enumeration ran.
+    let _ = s.adopt_camera_list(cameras)
+    if migrated_camera(preview, cameras) is .Some(choice) { choice.clone() } else { preview.clone() }
+}
+
+pub fn AppState.set_preview_devices(mut s: AppState, id: u64, camera: teams.calling.DeviceChoice, binding: Option<str>, input: teams.calling.DeviceChoice, output: teams.calling.DeviceChoice) {
+    let _ = s.with_prejoin(id, { mut pending =>
+        pending.devices = PreviewDevices { camera: camera.clone(), binding: binding.clone(), input: input.clone(), output: output.clone() }
+    })
+}
+
+pub fn AppState.confirm_prejoin(mut s: AppState, id: u64, options: JoinOptions, mut cx: Cx) needs { Ui } {
+    let open = if s.prejoin is .Some(shown) { shown.id == id } else { false }
+    if !open { return }
+    let .Some(pending) = std.mem.replace(mut s.prejoin, .None) else { return }
+    save_meta(s.store, JOIN_OPTIONS_META_KEY, options.to_meta())
+    s.join_options = options
+    if s.call.is_none() { s.connect_pending(pending, options, mut cx) }
+    else if s.can_join_target(pending.join.target) { s.switch_meeting(.Join { pending, options }, mut cx) }
+    else { s.show_call(true, mut cx) }
+}
+
+pub fn AppState.cancel_pending_join(mut s: AppState, id: u64, mut cx: Cx) -> bool {
+    let open = if s.prejoin is .Some(pending) { pending.id == id } else { false }
+    if open { s.cancel_prejoin(mut cx) }
+    open
+}
+
+pub fn AppState.cancel_prejoin(mut s: AppState, mut cx: Cx) {
+    if s.prejoin.is_none() { return }
+    s.prejoin = .None
+    cx.notify()
+}
+
+fn AppState.connect_pending(mut s: AppState, pending: PendingJoin, options: JoinOptions, mut cx: Cx) needs { Ui } {
+    // Apply the devices shown in this preview only after Hold is acknowledged.
+    // The live meeting may have changed the defaults in the meantime.
+    let camera = pending.camera_start(options.camera_on)
+    s.save_call_camera(pending.devices.camera)
+    s.save_call_input(pending.devices.input)
+    s.save_call_output(pending.devices.output)
+    let video: Option<(teams.call_model.BackgroundPick, teams.calling.VideoQuality)> = if pending.separate_window { .Some((pending.background.clone(), pending.quality)) } else { .None }
+    s.connect_meeting(pending.join, options, video, camera, mut cx)
+}
+
+fn AppState.connect_meeting(
+    mut s: AppState,
+    join: MeetingJoin,
+    options: JoinOptions,
+    video: Option<(teams.call_model.BackgroundPick, teams.calling.VideoQuality)>,
+    camera: CameraStart,
+    mut cx: Cx,
+) needs { Ui } {
+    let demo: teams.call_model.DemoCall = .Meeting { guests: teams.call_model.demo_guests(join.demo.guests), lobby: join.demo.lobby, organizer: join.demo.organizer }
+    let preview_bound = camera is .Preview { .. }
+    let .Some(start) = s.place_call(.Meeting { meeting: join.target.clone() }, demo, camera, mut cx) else { return }
+    let model = teams.call_model.CallModel.meeting(join.title, join.organizer)
+    if teams.call_model.join_tone(model.kind) is .Some(tone) { cx.emit(.CallTone { tone }) }
+    if s.call.is_some() { s.park_meeting() }
+    if video is .Some(chosen) {
+        s.save_call_background(chosen.0)
+        s.call_video_quality = chosen.1
+        save_video_quality(s.store, chosen.1)
+    }
+    s.begin_call_with_camera(start, model, join.conversation_id, preview_bound, mut cx)
+    let _ = s.with_call({ mut call =>
+        call.meeting_target = .Some(join.target.clone())
+        call.model.audio_off = options.audio == .NoAudio
+    })
+    for command in options.commands_after_join() { s.send_call_command(command) }
+}

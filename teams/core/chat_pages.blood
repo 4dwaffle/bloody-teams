@@ -1,0 +1,331 @@
+/// The pages of the chat list on their way into the store: one task lists them, one behind the other, because each names the next; another
+/// reads who is in the chats and what they are called. A first read stores a row as soon as it is listed, any other read only with its names.
+namespace teams.core
+
+/// A listed page for the lookups.
+struct ListedWork {
+    chats: Vec<ListedChat> = []
+    /// Another page is read after it.
+    more: bool = false
+    /// The window is told when it is stored.
+    changed: bool = false
+    /// Who is in each chat, once read.
+    rosters: Vec<Vec<teams.core.native.NativeMember>> = []
+}
+
+/// What was listed. `next_link` leads to the chats that were left for later.
+struct ChatListed { fetched: u64 = 0, pages: u64 = 0, next_link: Option<str> = .None }
+
+/// The ids of the stored chats and of those that the list leaves out.
+struct FinishedChats { kept: Vec<str> = [], hidden: Vec<str> = [] }
+
+fn FinishedChats.add(mut finished: FinishedChats, more: FinishedChats) {
+    finished.kept.append_cloned(more.kept)
+    finished.hidden.append_cloned(more.hidden)
+}
+
+/// Reads page after page and hands each on. Without `full` it stops at a page where nothing is new.
+fn SyncEngine.list_pages(e: SyncEngine, pages: std.sync.Channel<ListedWork>, read: u64, my_user_id: str, full: bool) -> ChatListed needs { EngineIo } fails { Error } {
+    e.begin_listing()
+    defer e.end_listing()
+    let is_first = if e.look_at_read(read) is .Some(now) { now.first } else { false }
+    let listed = ChatListed {}
+    let link: Option<str> = .None
+    loop {
+        let page = Remote.listed_chats(e.connection, link, e.config.chat_page_size)?
+        listed.pages += 1
+        listed.fetched += page.chats.len()
+        listed.next_link = page.next_link.clone()
+        let changed = true
+        if is_first {
+            e.store_first_rows(read, my_user_id, page.chats)?
+            e.step("page ${listed.pages} of the chats is stored, ${page.chats.len()} chats")
+        } else {
+            let _ = e.wait_step(read, .States)
+            changed = e.any_listed_changed(page.chats, my_user_id)?
+        }
+        let more = page.next_link.is_some() && (full || changed) && listed.fetched < e.config.chat_limit
+        let _ = std.sync.Channel.send(pages, ListedWork { chats: page.chats.clone(), more, changed })
+        if !more { break }
+        link = page.next_link.clone()
+    }
+    e.change_read(read) { mut r => r.all_listed = true }
+    listed
+}
+
+/// Whether a chat of the page is new or has a newer message than its row.
+priv fn SyncEngine.any_listed_changed(e: SyncEngine, chats: Vec<ListedChat>, my_user_id: str) -> bool needs { EngineIo } fails { Error } {
+    let shown = e.not_hidden(chats)
+    e.any_chat_changed(shown.map({ listed => chat_record(listed.chat, my_user_id) }))?
+}
+
+/// The chats that the list shows, by what the service says about each and what was hidden here.
+priv fn SyncEngine.not_hidden(e: SyncEngine, chats: Vec<ListedChat>) -> Vec<ListedChat> needs { EngineState, teams.store.Native, std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let states: std.BTreeMap<str, teams.chatsvc.ConversationState> = std.BTreeMap.new()
+    EngineState.look(e.id) { s => states = s.chat_states.clone() }
+    // Only looked at: `split_page` is the one that keeps what the service has confirmed.
+    let locally = LocallyHidden.from_text(e.known_meta(META_LOCALLY_HIDDEN) ?? "")
+    let shown: Vec<ListedChat> = []
+    for listed in chats {
+        let state = states.get_cloned(listed.chat.id)
+        if state.is_none() && listed.conversation is .Some(conversation) { state = teams.chatsvc.ConversationState.from_conversation(conversation) }
+        if !resolve_hidden(listed.chat, state, mut locally, now) { shown.push(listed.clone()) }
+    }
+    shown
+}
+
+/// Stores the chats of a page that have no row yet with what the list itself says. A row that is there stays: it has its names.
+priv fn SyncEngine.store_first_rows(e: SyncEngine, read: u64, my_user_id: str, chats: Vec<ListedChat>) needs { EngineIo } fails { Error } {
+    let shown = e.not_hidden(chats)
+    let partners = e.known_partners()
+    e.enter(CHAT_ROWS_LOCK)
+    defer e.leave(CHAT_ROWS_LOCK)
+    let there = stored(try e.store.existing_chat_ids(shown.map({ listed => listed.chat.id.clone() })))?
+    let records: Vec<teams.store.ChatRecord> = []
+    let muted: Vec<(str, bool)> = []
+    for listed in shown {
+        if there.contains(listed.chat.id) { continue }
+        records.push(partners.first_record(listed, my_user_id))
+        if listed.conversation is .Some(conversation) && teams.chatsvc.ConversationState.from_conversation(conversation) is .Some(state) { muted.push((state.id.clone(), state.muted)) }
+    }
+    e.keep_confirmed_reads(mut records)
+    stored(try e.store.upsert_chats(records))?
+    stored(try e.store.apply_muted_states(muted))?
+    EngineState.with(e.id) { mut s => for record in records { let _ = s.unfinished_chats.insert(record.id.clone()) } }
+    e.change_read(read) { mut r =>
+        r.pages += 1
+        r.done.push(.Rows)
+    }
+    e.emit_rows(read)
+}
+
+/// The row of a chat whose people are not all known. What is not known is left empty, never a placeholder that looks like a name.
+priv fn BotPartners.first_record(partners: BotPartners, listed: ListedChat, my_user_id: str) -> teams.store.ChatRecord from {} needs { LocalTime } {
+    let record = partners.chat_record(listed.chat, my_user_id)
+    let partner = listed.chat.memberless_partner_id(my_user_id)
+    if listed.known && (partner.is_none() || partners.is_known(partner ?? "")) { return record }
+    let writer = if same_ignoring_case(listed.chat.chat_type, "oneOnOne") { listed.chat.preview_sender_name(my_user_id) ?? "" } else { "" }
+    if (listed.chat.topic.clone() ?? "").is_empty() { record.title = writer.clone() }
+    record.member_summary = writer.clone()
+    for i in 0..record.members.len() {
+        if record.members[i].display_name != teams.store.UNKNOWN_USER_NAME { continue }
+        record.members[i].display_name = if record.members[i].user_id == .Some(my_user_id.clone()) { "" } else { writer.clone() }
+    }
+    record
+}
+
+/// The pages between the list and the store.
+struct PagesOnTheWay {
+    /// Listed, and nobody asked who is in their groups.
+    waiting: Vec<ListedWork> = []
+    /// Everybody in them is known by id, but their names were not asked for.
+    counted: Vec<ListedWork> = []
+    /// How many pages came, how many there are at least, and how often names were asked for.
+    listed: u64 = 0
+    pages: u64 = 0
+    lookups: u64 = 0
+}
+
+/// People whose names are asked for together. `counted` is stored for good then; of the chats in `ahead` those whose people are known get
+/// their names already.
+struct NameLookup { counted: Vec<ListedWork> = [], ahead: Vec<ListedWork> = [] }
+
+priv fn PagesOnTheWay.add(mut way: PagesOnTheWay, page: ListedWork) {
+    way.listed += 1
+    way.pages = way.listed + (if page.more { 1 } else { 0 })
+    way.waiting.push(page.clone())
+}
+
+/// Takes what was listed meanwhile.
+priv fn PagesOnTheWay.take(mut way: PagesOnTheWay, pages: std.sync.Channel<ListedWork>) {
+    loop {
+        match (std.sync.Channel.try_recv(pages)) {
+            .Ok(page) => way.add(page),
+            .Err(_) => return,
+        }
+    }
+}
+
+/// The names to ask for now. They are asked for no more often than there are pages, so as long as pages follow, one time is left for the last
+/// one. The first time is for the chats of two on the first page: their partners are in the list itself. `closed` says that nothing follows.
+priv fn PagesOnTheWay.next_lookup(mut way: PagesOnTheWay, is_first: bool, closed: bool) -> Option<NameLookup> from {} {
+    let early = way.counted.is_empty() && is_first && way.lookups == 0 && !way.waiting.is_empty() && way.waiting[0].more
+    if way.counted.is_empty() && !early { return .None }
+    let ends = closed || (if last_of(way.counted) is .Some(page) { !page.more } else { false })
+    if !ends && way.lookups + 2 > way.pages { return .None }
+    way.lookups += 1
+    let lookup = NameLookup { counted: way.counted.clone(), ahead: if is_first { way.waiting.clone() } else { [] } }
+    way.counted = []
+    .Some(lookup)
+}
+
+/// Takes the pages of the channel, reads who is in their chats, and stores them. While the names of one page are asked for, the members of the
+/// next are read.
+fn SyncEngine.finish_pages(e: SyncEngine, pages: std.sync.Channel<ListedWork>, read: u64, my_user_id: str) -> FinishedChats needs { EngineIo } fails { Error } {
+    let is_first = if e.look_at_read(read) is .Some(now) { now.first } else { false }
+    let way = PagesOnTheWay {}
+    let finished = FinishedChats {}
+    let closed = false
+    while !std.tasks.scope_cancelled() {
+        way.take(pages)
+        if way.waiting.is_empty() && way.counted.is_empty() {
+            if closed { break }
+            match (try std.sync.Channel.recv(pages)) {
+                .Ok(page) => way.add(page),
+                .Err(_) => break,
+            }
+        }
+        let lookup = way.next_lookup(is_first, closed)
+        let page = way.waiting.try_remove(0)
+        if lookup.is_none() && page.is_none() {
+            // The names wait for another page.
+            match (try std.sync.Channel.recv(pages)) {
+                .Ok(next) => way.add(next),
+                .Err(_) => closed = true,
+            }
+            continue
+        }
+        let chats: Vec<ListedChat> = if page is .Some(next) { next.chats.clone() } else { [] }
+        let (rosters, stored_) = all { e.read_rosters(chats), try e.name_chats(read, my_user_id, lookup.clone() ?? NameLookup {}) }
+        finished.add(stored_?)
+        if page is .Some(next) {
+            let counted = next.clone()
+            counted.rosters = rosters
+            way.counted.push(counted)
+        }
+    }
+    // What is missing was not read, so the list must not count as complete.
+    if std.tasks.scope_cancelled() { fail Error.Graph { error: .Session { error: .Cdp { reason: "cancelled" } } } }
+    finished
+}
+
+/// Who is in each of the chats, a few read at the same time. Groups without a name of their own come first: only their members name them.
+priv fn SyncEngine.read_rosters(e: SyncEngine, chats: Vec<ListedChat>) -> Vec<Vec<teams.core.native.NativeMember>> needs { EngineIo } {
+    let rosters: Vec<Vec<teams.core.native.NativeMember>> = []
+    let unread: Vec<RosterToRead> = []
+    let later: Vec<RosterToRead> = []
+    for i in 0..chats.len() {
+        rosters.push([])
+        let .Some(conversation) = chats[i].conversation else { continue }
+        if teams.core.native.known_roster(e.id, conversation) is .Some(known) {
+            rosters[i] = known.clone()
+        } else {
+            let one = RosterToRead { index: i, conversation: conversation.clone() }
+            if (chats[i].chat.topic.clone() ?? "").is_empty() { unread.push(one) } else { later.push(one) }
+        }
+    }
+    unread.append_cloned(later)
+    let answers = std.tasks.par_map(unread, { one => e.read_roster(one.conversation) })
+    for i in 0..unread.len() { rosters[unread[i].index] = answers[i].clone() }
+    rosters
+}
+
+struct RosterToRead { index: u64, conversation: std.json.Value }
+
+priv fn SyncEngine.read_roster(e: SyncEngine, conversation: std.json.Value) -> Vec<teams.core.native.NativeMember> needs { EngineState, Remote } {
+    e.take_slot(true)
+    defer e.free_slot()
+    if std.tasks.scope_cancelled() { return [] }
+    Remote.listed_roster(e.connection, conversation)
+}
+
+/// Asks for the names of everybody in the pages of `lookup`, and stores what is known then.
+priv fn SyncEngine.name_chats(e: SyncEngine, read: u64, my_user_id: str, lookup: NameLookup) -> FinishedChats needs { EngineIo } fails { Error } {
+    let finished = FinishedChats {}
+    if lookup.counted.is_empty() && lookup.ahead.is_empty() { return finished }
+    let members: Vec<str> = []
+    for page in lookup.counted {
+        for roster in page.rosters { for member in roster { members.push(member.user_id.clone()) } }
+    }
+    let early: Vec<str> = []
+    for page in lookup.ahead {
+        for listed in page.chats {
+            let .Some(conversation) = listed.conversation else { continue }
+            if teams.core.native.known_roster(e.id, conversation) is .Some(roster) { for member in roster { early.push(member.user_id.clone()) } }
+        }
+    }
+    let people: Vec<str> = []
+    EngineState.look(e.id) { s =>
+        people = s.people.unknown(members)
+        // The later pages only fill up a request that goes out anyway.
+        for user_id in s.people.unknown(early) {
+            if !people.is_empty() && people.len() % teams.chatsvc.PROFILES_PER_REQUEST == 0 { break }
+            if !people.contains(user_id) { people.push(user_id.clone()) }
+        }
+    }
+    e.take_slot(false)
+    Remote.learn_people(e.connection, people)
+    e.free_slot()
+    // At once: after a stop the names come from the cache, and nobody asks again who is from outside.
+    e.store_external_people()?
+    // What waits for the service hides chats, so nothing is stored for good before.
+    if !lookup.counted.is_empty() { let _ = e.wait_step(read, .States) }
+    for page in lookup.counted {
+        // The answers of a cancelled task are missing, not empty.
+        if std.tasks.scope_cancelled() { return finished }
+        finished.add(e.finish_page(read, my_user_id, page)?)
+    }
+    for page in lookup.ahead { e.store_known_names(read, my_user_id, page.chats)? }
+    finished
+}
+
+/// Stores the chats of a page with their names and members.
+priv fn SyncEngine.finish_page(e: SyncEngine, read: u64, my_user_id: str, page: ListedWork) -> FinishedChats needs { EngineIo } fails { Error } {
+    let items: Vec<teams.graph.Chat> = []
+    for i in 0..page.chats.len() {
+        if page.chats[i].conversation is .Some(conversation) {
+            if teams.core.native.described(e.id, conversation, .Some(page.rosters[i].clone())) is .Some(described) { items.push(described.chat.clone()) }
+        } else {
+            items.push(page.chats[i].chat.clone())
+        }
+    }
+    e.resolve_bot_partners(items, my_user_id)
+    let split = e.split_page(ChatsPage { items }, my_user_id)?
+    let records = split.records.clone()
+    e.keep_set_pictures(mut records)
+    e.store_finished(records)?
+    // A first read has stored them before it knew.
+    if e.look_at_read(read) is .Some(now) && now.first { let _ = stored(try e.store.remove_chats(split.hidden))? }
+    e.fill_kept_previews(records)?
+    let muted: Vec<(str, bool)> = []
+    EngineState.look(e.id) { s =>
+        for record in records {
+            if s.chat_states.get_cloned(record.id) is .Some(state) { muted.push((state.id.clone(), state.muted)) }
+        }
+    }
+    if (try e.store.apply_muted_states(muted)) is .Err(error) { e.report("cannot refresh muted chats: ${error.to_string()}") }
+    if page.changed { e.emit_rows(read) }
+    FinishedChats { kept: records.map({ record => record.id.clone() }), hidden: split.hidden }
+}
+
+priv fn SyncEngine.store_finished(e: SyncEngine, records: Vec<teams.store.ChatRecord>) needs { EngineIo } fails { Error } {
+    e.enter(CHAT_ROWS_LOCK)
+    defer e.leave(CHAT_ROWS_LOCK)
+    stored(try e.store.upsert_chats(records))?
+    EngineState.with(e.id) { mut s => for record in records { let _ = s.unfinished_chats.remove(record.id) } }
+}
+
+/// Gives the rows of a first read their names as soon as everybody in the chat is known. They stay unfinished until their page is.
+priv fn SyncEngine.store_known_names(e: SyncEngine, read: u64, my_user_id: str, chats: Vec<ListedChat>) needs { EngineIo } fails { Error } {
+    let named: Vec<ListedChat> = []
+    for listed in chats {
+        if listed.known { continue }
+        let .Some(conversation) = listed.conversation else { continue }
+        if teams.core.native.described(e.id, conversation, .None) is .Some(described) && described.known { named.push(described.clone()) }
+    }
+    if named.is_empty() { return () }
+    e.resolve_bot_partners(named.map({ listed => listed.chat.clone() }), my_user_id)
+    let partners = e.known_partners()
+    e.enter(CHAT_ROWS_LOCK)
+    defer e.leave(CHAT_ROWS_LOCK)
+    let unfinished: std.BTreeSet<str> = std.BTreeSet.new()
+    EngineState.look(e.id) { s => unfinished = s.unfinished_chats.clone() }
+    let records: Vec<teams.store.ChatRecord> = []
+    for listed in e.not_hidden(named) {
+        if unfinished.contains(listed.chat.id) { records.push(partners.first_record(listed, my_user_id)) }
+    }
+    e.keep_confirmed_reads(mut records)
+    stored(try e.store.upsert_chats(records))?
+    e.emit_rows(read)
+}

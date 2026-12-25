@@ -1,0 +1,605 @@
+namespace teams.store
+
+const MESSAGE_COLUMNS: str = "conversation_id, message_id, reply_to_id, sender_id, sender_name, created_at, edited_at, deleted, body_html, attachments_json, reactions_json, mentions_json, sender_application_id, links_json, subject, call_event_json, importance"
+
+const LOWEST: i64 = -9223372036854775808
+
+@derive(Eq, Show)
+pub struct MessageChanges {
+    added: Vec<MessageRecord> = []
+    updated: Vec<MessageRecord> = []
+    /// Message ids, each once.
+    kept: Vec<str> = []
+}
+
+pub fn Store.upsert_messages(s: Store, messages: [MessageRecord]) needs { Native } fails { Error } {
+    let _ = s.upsert_message_changes(messages, false)?
+}
+
+/// Like [[Store.upsert_messages]] for an older page of a list ordered by last change: a row
+/// stored with a later edit, or deleted since, is newer than the copy on the older page and is
+/// kept. Returns the ids of the rows kept. The stored rows are read in the write transaction,
+/// so the comparison cannot miss a write made in between.
+pub fn Store.upsert_older_messages(s: Store, messages: [MessageRecord]) -> Vec<str> needs { Native } fails { Error } {
+    let changes = s.upsert_message_changes(messages, true)?
+    changes.kept
+}
+
+struct StoredRow { deleted: bool, edited_at: Option<i64>, sender_name: Option<str>, body_html: str }
+
+fn upsert_message_sql() -> str {
+    "INSERT INTO messages ($MESSAGE_COLUMNS)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+     ON CONFLICT (conversation_id, message_id) DO UPDATE SET
+        reply_to_id = excluded.reply_to_id, sender_id = excluded.sender_id,
+        sender_name = excluded.sender_name, created_at = excluded.created_at,
+        edited_at = excluded.edited_at, deleted = excluded.deleted, body_html = excluded.body_html,
+        attachments_json = excluded.attachments_json, reactions_json = excluded.reactions_json,
+        mentions_json = excluded.mentions_json,
+        sender_application_id = excluded.sender_application_id,
+        subject = COALESCE(excluded.subject, messages.subject),
+        importance = COALESCE(excluded.importance, messages.importance),
+        call_event_json = excluded.call_event_json,
+        links_json = CASE WHEN excluded.links_json IN ('', '[]')
+            THEN messages.links_json ELSE excluded.links_json END
+     WHERE messages.reply_to_id IS NOT excluded.reply_to_id
+        OR messages.sender_id IS NOT excluded.sender_id
+        OR messages.sender_name IS NOT excluded.sender_name
+        OR messages.created_at IS NOT excluded.created_at
+        OR messages.edited_at IS NOT excluded.edited_at
+        OR messages.deleted IS NOT excluded.deleted
+        OR messages.body_html IS NOT excluded.body_html
+        OR messages.attachments_json IS NOT excluded.attachments_json
+        OR messages.reactions_json IS NOT excluded.reactions_json
+        OR messages.mentions_json IS NOT excluded.mentions_json
+        OR messages.sender_application_id IS NOT excluded.sender_application_id
+        OR (excluded.subject IS NOT NULL AND messages.subject IS NOT excluded.subject)
+        OR (excluded.importance IS NOT NULL AND messages.importance IS NOT excluded.importance)
+        OR messages.call_event_json IS NOT excluded.call_event_json
+        OR (excluded.links_json NOT IN ('', '[]') AND messages.links_json IS NOT excluded.links_json)
+     RETURNING $MESSAGE_COLUMNS"
+}
+
+fn bind_message(q: Stmt, message: MessageRecord) needs { Native } {
+    q.text(message.conversation_id)
+    q.text(message.message_id)
+    q.opt_text(message.reply_to_id)
+    q.opt_text(message.sender_id)
+    q.opt_text(message.sender_name)
+    q.time(message.created_at)
+    q.opt_time(message.edited_at)
+    q.bool(message.deleted)
+    q.text(message.body_html)
+    q.text(message.attachments_json)
+    q.text(message.reactions_json)
+    q.text(message.mentions_json)
+    q.opt_text(message.sender_application_id)
+    q.text(message.links_json)
+    q.opt_text(message.subject)
+    q.opt_text(message.call_event_json)
+    q.opt_text(message.importance.stored())
+}
+
+fn stored_row(c: Conn, message: MessageRecord) -> Option<StoredRow> needs { Native } fails { Error } {
+    let q = c.prepare(
+        "SELECT deleted, edited_at, sender_name, body_html FROM messages
+         WHERE conversation_id = ?1 AND message_id = ?2",
+    )?
+    defer Stmt.finish(move q)
+    q.text(message.conversation_id)
+    q.text(message.message_id)
+    if !q.next()? { return .None }
+    .Some(StoredRow {
+        deleted: q.get_bool(0)?,
+        edited_at: q.get_opt_int(1)?,
+        sender_name: q.get_opt_text(2)?,
+        body_html: q.get_text(3)?,
+    })
+}
+
+/// Whether the search index already holds what `message` would put there.
+fn search_unchanged(stored: Option<StoredRow>, message: MessageRecord) -> bool {
+    let .Some(row) = stored else { return false }
+    if row.deleted != message.deleted { return false }
+    message.deleted || ((row.sender_name.clone() ?? "") == (message.sender_name.clone() ?? "") && row.body_html == message.body_html)
+}
+
+/// The actual committed changes, including merged optional metadata. Unchanged rows
+/// produce no delta; each changed message is returned once in its final stored version.
+pub fn Store.upsert_message_changes(s: Store, messages: [MessageRecord], keep_newer: bool) -> MessageChanges needs { Native } fails { Error } {
+    let changes = MessageChanges {}
+    if messages.is_empty() { return changes }
+    // Extract plain text for FTS5 before taking the SQLite writer lock.
+    let plain_bodies: Vec<str> = []
+    for message in messages { plain_bodies.push(if message.deleted { "" } else { plain_text(message.body_html) }) }
+    // The place of a message in `written`, by its two ids.
+    let places: std.SecureMap<str, u64> = new_map()?
+    let written: Vec<(bool, MessageRecord)> = []
+    let c = s.lock("upsert_message_changes")?
+    defer Conn.unlock(move c)
+    // Reserve the WAL writer before the first read so another connection cannot
+    // commit a newer snapshot that would make our transaction fail on promotion.
+    c.begin_immediate()?
+    {
+        let upsert = c.prepare(upsert_message_sql())?
+        defer Stmt.finish(move upsert)
+        for i in 0..messages.len() {
+            let message = messages[i]
+            let stored = stored_row(c, message)?
+            if keep_newer && is_newer(stored, message) {
+                if !changes.kept.contains(message.message_id) { changes.kept.push(message.message_id.clone()) }
+                continue
+            }
+            bind_message(upsert, message)
+            if upsert.next()? {
+                let record = message_from_row(upsert)?
+                upsert.finish_rows()?
+                let key = "${message.conversation_id}\u{0}${message.message_id}"
+                if places.get_cloned_str(key) is .Some(place) {
+                    written[place].1 = record
+                } else {
+                    places.insert(key, written.len())
+                    written.push((stored.is_none(), record))
+                }
+            }
+            if !search_unchanged(stored, message) { index_message(c, message, plain_bodies[i])? }
+        }
+    }
+    c.commit()?
+    for entry in move written {
+        let (added, record) = move entry
+        if added { changes.added.push(record) } else { changes.updated.push(record) }
+    }
+    changes
+}
+
+fn is_newer(stored: Option<StoredRow>, listed: MessageRecord) -> bool {
+    match stored {
+        .Some(row) => newer_than(row.deleted, row.edited_at, listed),
+        .None => false,
+    }
+}
+
+/// Whether the stored row (`deleted`, `edited_at` in milliseconds) is a later version than
+/// `listed`: edited later, or deleted while `listed` is not. Without a version column, changes that
+/// touch neither (reactions) cannot be ordered.
+fn newer_than(deleted: bool, edited_at: Option<i64>, listed: MessageRecord) -> bool {
+    if deleted && !listed.deleted { return true }
+    let .Some(stored) = edited_at else { return false }
+    match optional_to_millis(listed.edited_at) {
+        .Some(edited) => stored > edited,
+        .None => true,
+    }
+}
+
+pub fn Store.clear_message_subject(s: Store, conversation_id: str, message_id: str) needs { Native } fails { Error } {
+    let c = s.lock("clear_message_subject")?
+    defer Conn.unlock(move c)
+    let _ = c.run_text(
+        "UPDATE messages SET subject = NULL WHERE conversation_id = ?1 AND message_id = ?2",
+        [conversation_id, message_id],
+    )?
+}
+
+pub fn Store.set_message_links(s: Store, conversation_id: str, message_id: str, links_json: str) -> bool needs { Native } fails { Error } {
+    let c = s.lock("set_message_links")?
+    defer Conn.unlock(move c)
+    c.run_text(
+        "UPDATE messages SET links_json = ?3
+         WHERE conversation_id = ?1 AND message_id = ?2 AND links_json <> ?3",
+        [conversation_id, message_id, links_json],
+    )? > 0
+}
+
+/// Whether `user_id` wrote in the conversation, over the whole cached history.
+pub fn Store.has_message_from(s: Store, conversation_id: str, user_id: str) -> bool needs { Native } fails { Error } {
+    let c = s.read("has_message_from")?
+    defer Conn.unlock(move c)
+    c.one_int(
+        "SELECT EXISTS(SELECT 1 FROM messages
+         WHERE conversation_id = ?1 AND sender_id = ?2 AND call_event_json IS NULL)",
+        [conversation_id, user_id],
+    )? != 0
+}
+
+/// How many recording events of the conversation are cached, when the newest arrived, and
+/// the total size of their event data: it changes when a recording event arrives, and when
+/// Teams updates one in place (a recording that finishes moves from `initial` to `success`).
+pub fn Store.recording_events(s: Store, conversation_id: str) -> (u64, Option<std.time.Timestamp>, u64) needs { Native } fails { Error } {
+    let c = s.read("recording_events")?
+    defer Conn.unlock(move c)
+    let q = c.prepare(
+        "SELECT COUNT(*), MAX(created_at), SUM(length(call_event_json)) FROM messages
+         WHERE conversation_id = ?1 AND call_event_json IS NOT NULL
+           AND json_valid(call_event_json)
+           AND json_extract(call_event_json, '$$.recording') IS NOT NULL",
+    )?
+    defer Stmt.finish(move q)
+    q.text(conversation_id)
+    q.one()?
+    let count = q.get_int(0)?
+    let size = q.get_opt_int(2)? ?? 0
+    (count.to_u64(), q.get_time(1)?, size.to_u64())
+}
+
+/// The call events of the conversation that name `user_id`, over the whole cached history.
+pub fn Store.call_events_naming(s: Store, conversation_id: str, user_id: str) -> Vec<str> needs { Native } fails { Error } {
+    let c = s.read("call_events_naming")?
+    defer Conn.unlock(move c)
+    let quoted = "\"$user_id\""
+    c.texts(
+        "SELECT call_event_json FROM messages
+         WHERE conversation_id = ?1 AND call_event_json IS NOT NULL
+           AND instr(call_event_json, ?2) > 0",
+        [conversation_id, quoted],
+    )?
+}
+
+pub fn Store.count_messages_after(
+    s: Store,
+    conversation_id: str,
+    after: Option<std.time.Timestamp>,
+    not_from_user_id: str,
+) -> u64 needs { Native } fails { Error } {
+    let c = s.read("count_messages_after")?
+    defer Conn.unlock(move c)
+    let q = c.prepare(
+        "SELECT COUNT(*) FROM messages
+         WHERE conversation_id = ?1 AND deleted = 0 AND created_at > ?2
+           AND call_event_json IS NULL
+           AND (sender_id IS NULL OR sender_id != ?3)",
+    )?
+    defer Stmt.finish(move q)
+    q.text(conversation_id)
+    q.int(optional_to_millis(after) ?? LOWEST)
+    q.text(not_from_user_id)
+    q.one()?
+    let count = q.get_int(0)?
+    count.to_u64()
+}
+
+/// Teams marks a chat in the list by the importance of its last message while it is unread and from someone else.
+pub fn Store.unread_last_message_importance(
+    s: Store,
+    conversation_id: str,
+    after: Option<std.time.Timestamp>,
+    not_from_user_id: str,
+) -> MessageImportance needs { Native } fails { Error } {
+    let c = s.read("unread_last_message_importance")?
+    defer Conn.unlock(move c)
+    let q = c.prepare(
+        "SELECT importance, sender_id, created_at FROM messages
+         WHERE conversation_id = ?1 AND deleted = 0 AND call_event_json IS NULL
+         ORDER BY created_at DESC, message_id DESC LIMIT 1",
+    )?
+    defer Stmt.finish(move q)
+    q.text(conversation_id)
+    if !q.next()? { return .Normal }
+    let importance = q.get_opt_text(0)?
+    let from_others = match q.get_opt_text(1)? {
+        .Some(sender) => sender != not_from_user_id,
+        .None => true,
+    }
+    let unread = q.get_int(2)? > (optional_to_millis(after) ?? LOWEST)
+    if unread && from_others { MessageImportance.from_stored(importance) } else { .Normal }
+}
+
+pub fn Store.first_message_after_from_others(
+    s: Store,
+    conversation_id: str,
+    after: Option<std.time.Timestamp>,
+    not_from_user_id: str,
+) -> Option<str> needs { Native } fails { Error } {
+    let c = s.read("first_message_after_from_others")?
+    defer Conn.unlock(move c)
+    let q = c.prepare(
+        "SELECT message_id FROM messages
+         WHERE conversation_id = ?1 AND deleted = 0 AND created_at > ?2
+           AND call_event_json IS NULL
+           AND (sender_id IS NULL OR sender_id != ?3)
+         ORDER BY created_at ASC, message_id ASC LIMIT 1",
+    )?
+    defer Stmt.finish(move q)
+    q.text(conversation_id)
+    q.int(optional_to_millis(after) ?? LOWEST)
+    q.text(not_from_user_id)
+    if q.next()? { .Some(q.get_text(0)?) } else { .None }
+}
+
+fn message_rows(q: Stmt) -> Vec<MessageRecord> needs { Native } fails { Error } {
+    let out: Vec<MessageRecord> = []
+    while q.next()? { out.push(message_from_row(q)?) }
+    out
+}
+
+/// Oldest-first page of the `limit` newest messages strictly older than `before` (all when `.None`).
+pub fn Store.messages(
+    s: Store,
+    conversation_id: str,
+    before: Option<std.time.Timestamp>,
+    limit: u64,
+) -> Vec<MessageRecord> needs { Native } fails { Error } {
+    let c = s.read("messages")?
+    defer Conn.unlock(move c)
+    let older = if before is .Some(_) { "AND created_at < ?3" } else { "" }
+    let q = c.prepare(
+        "SELECT $MESSAGE_COLUMNS FROM messages
+         WHERE conversation_id = ?1 $older
+         ORDER BY created_at DESC, message_id DESC LIMIT ?2",
+    )?
+    defer Stmt.finish(move q)
+    q.text(conversation_id)
+    q.size(limit)
+    if before is .Some(time) { q.time(time) }
+    let out = message_rows(q)?
+    out.reverse()
+    out
+}
+
+pub fn Store.messages_between(
+    s: Store,
+    conversation_id: str,
+    since: std.time.Timestamp,
+    to: std.time.Timestamp,
+) -> Vec<MessageRecord> needs { Native } fails { Error } {
+    let c = s.read("messages_between")?
+    defer Conn.unlock(move c)
+    let q = c.prepare(
+        "SELECT $MESSAGE_COLUMNS FROM messages
+         WHERE conversation_id = ?1 AND created_at >= ?2 AND created_at <= ?3
+         ORDER BY created_at ASC, message_id ASC",
+    )?
+    defer Stmt.finish(move q)
+    q.text(conversation_id)
+    q.time(since)
+    q.time(to)
+    message_rows(q)?
+}
+
+/// Oldest-first page of the `limit` oldest messages strictly newer than `after`.
+pub fn Store.messages_after(
+    s: Store,
+    conversation_id: str,
+    after: std.time.Timestamp,
+    limit: u64,
+) -> Vec<MessageRecord> needs { Native } fails { Error } {
+    let c = s.read("messages_after")?
+    defer Conn.unlock(move c)
+    let q = c.prepare(
+        "SELECT $MESSAGE_COLUMNS FROM messages
+         WHERE conversation_id = ?1 AND created_at > ?2
+         ORDER BY created_at ASC, message_id ASC LIMIT ?3",
+    )?
+    defer Stmt.finish(move q)
+    q.text(conversation_id)
+    q.time(after)
+    q.size(limit)
+    message_rows(q)?
+}
+
+pub fn Store.message_in_thread(s: Store, conversation_id: str, root_id: str, message_id: str) -> bool needs { Native } fails { Error } {
+    let c = s.read("message_in_thread")?
+    defer Conn.unlock(move c)
+    c.one_int(
+        "SELECT EXISTS (SELECT 1 FROM messages WHERE conversation_id = ?1
+         AND message_id = ?2 AND COALESCE(reply_to_id, message_id) = ?3)",
+        [conversation_id, message_id, root_id],
+    )? != 0
+}
+
+/// Oldest-first root and replies of one channel thread.
+pub fn Store.thread_messages(s: Store, conversation_id: str, root_id: str) -> Vec<MessageRecord> needs { Native } fails { Error } {
+    let c = s.read("thread_messages")?
+    defer Conn.unlock(move c)
+    let q = c.prepare(
+        "SELECT $MESSAGE_COLUMNS FROM messages
+         WHERE conversation_id = ?1 AND message_id = ?2
+         UNION ALL
+         SELECT $MESSAGE_COLUMNS FROM messages
+         WHERE conversation_id = ?1 AND reply_to_id = ?2 AND message_id != ?2
+         ORDER BY created_at ASC, message_id ASC",
+    )?
+    defer Stmt.finish(move q)
+    q.text(conversation_id)
+    q.text(root_id)
+    message_rows(q)?
+}
+
+/// `before` is (time, message id, conversation id).
+pub fn Store.recent_messages(
+    s: Store,
+    scopes: [RecentScope],
+    before: Option<(std.time.Timestamp, str, str)>,
+    limit: u64,
+) -> Vec<MessageRecord> needs { Native } fails { Error } {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for scope in scopes {
+        w.begin_object()
+        w.field_str("conversation_id", scope.conversation_id)
+        w.field_i64("after", to_millis(scope.after))
+        w.end_object()
+    }
+    w.end_array()
+    let c = s.read("recent_messages")?
+    defer Conn.unlock(move c)
+    let q = c.prepare(
+        "SELECT $MESSAGE_COLUMNS FROM messages
+         JOIN json_each(?1) AS scope
+           ON messages.conversation_id = json_extract(scope.value, '$$.conversation_id')
+         WHERE deleted = 0 AND created_at > json_extract(scope.value, '$$.after')
+           AND (?2 IS NULL OR (created_at, message_id, messages.conversation_id) < (?2, ?3, ?4))
+         ORDER BY created_at DESC, message_id DESC, messages.conversation_id DESC LIMIT ?5",
+    )?
+    defer Stmt.finish(move q)
+    q.text(w.finish())
+    if before is .Some(at) {
+        q.time(at.0)
+        q.text(at.1)
+        q.text(at.2)
+    } else {
+        for _ in 0..3 { q.opt_int(.None) }
+    }
+    q.size(limit)
+    message_rows(q)?
+}
+
+pub fn Store.messages_with_attachment_type(s: Store, conversation_id: str, content_type: str) -> Vec<MessageRecord> needs { Native } fails { Error } {
+    let c = s.read("messages_with_attachment_type")?
+    defer Conn.unlock(move c)
+    let q = c.prepare(
+        "SELECT $MESSAGE_COLUMNS FROM messages
+         WHERE conversation_id = ?1 AND instr(attachments_json, ?2) > 0",
+    )?
+    defer Stmt.finish(move q)
+    q.text(conversation_id)
+    q.text("\"content_type\":\"$content_type\"")
+    message_rows(q)?
+}
+
+/// Chats, newest first, holding an attachment of `content_type` without content that is not marked unavailable.
+pub fn Store.conversations_with_stale_attachments(s: Store, content_type: str) -> Vec<str> needs { Native } fails { Error } {
+    let c = s.read("conversations_with_stale_attachments")?
+    defer Conn.unlock(move c)
+    let needle = "\"content_type\":\"$content_type\""
+    c.texts(
+        "SELECT chats.id FROM chats
+         WHERE EXISTS (
+            SELECT 1 FROM messages, json_each(messages.attachments_json) AS attachment
+            WHERE messages.conversation_id = chats.id
+              AND instr(messages.attachments_json, ?1) > 0
+              AND json_extract(attachment.value, '$$.content_type') = ?2
+              AND json_extract(attachment.value, '$$.content') IS NULL
+              AND NOT coalesce(json_extract(attachment.value, '$$.unavailable'), 0)
+         )
+         ORDER BY chats.last_message_at DESC",
+        [needle, content_type],
+    )?
+}
+
+pub fn Store.messages_by_id(s: Store, conversation_id: str, message_ids: [str]) -> std.SecureMap<str, MessageRecord> needs { Native } fails { Error } {
+    let c = s.read("messages_by_id")?
+    defer Conn.unlock(move c)
+    let q = c.prepare(
+        "SELECT $MESSAGE_COLUMNS FROM messages
+         WHERE conversation_id = ?1 AND message_id IN (SELECT value FROM json_each(?2))",
+    )?
+    defer Stmt.finish(move q)
+    q.text(conversation_id)
+    q.text(json_ids(message_ids))
+    let out: std.SecureMap<str, MessageRecord> = new_map()?
+    while q.next()? {
+        let message = message_from_row(q)?
+        out.insert(message.message_id.clone(), message)
+    }
+    out
+}
+
+/// Newest first: (message_id, reactions_json) of the sender's undeleted messages.
+pub fn Store.reaction_state_of_sender(s: Store, conversation_id: str, sender_id: str, limit: u64) -> Vec<(str, str)> needs { Native } fails { Error } {
+    let c = s.read("reaction_state_of_sender")?
+    defer Conn.unlock(move c)
+    let q = c.prepare(
+        "SELECT message_id, reactions_json FROM messages
+         WHERE conversation_id = ?1 AND sender_id = ?2 AND deleted = 0
+         ORDER BY created_at DESC, message_id DESC LIMIT ?3",
+    )?
+    defer Stmt.finish(move q)
+    q.text(conversation_id)
+    q.text(sender_id)
+    q.size(limit)
+    let out: Vec<(str, str)> = []
+    while q.next()? { out.push((q.get_text(0)?, q.get_text(1)?)) }
+    out
+}
+
+/// (user_id, display name) of the senders and mentioned people in the newest `scan` messages.
+pub fn Store.conversation_people(s: Store, conversation_id: str, scan: u64) -> Vec<(str, str)> needs { Native } fails { Error } {
+    let c = s.read("conversation_people")?
+    defer Conn.unlock(move c)
+    let q = c.prepare(
+        "WITH recent AS (
+            SELECT sender_id, sender_name, mentions_json FROM messages
+            WHERE conversation_id = ?1 ORDER BY created_at DESC, message_id DESC LIMIT ?2)
+         SELECT DISTINCT sender_id, sender_name FROM recent
+         WHERE sender_id IS NOT NULL AND sender_name IS NOT NULL
+         UNION
+         SELECT DISTINCT json_extract(mention.value, '$$.user_id'), json_extract(mention.value, '$$.name')
+         FROM recent, json_each(CASE WHEN json_valid(mentions_json) THEN mentions_json ELSE '[]' END) AS mention
+         WHERE json_extract(mention.value, '$$.user_id') IS NOT NULL
+           AND json_extract(mention.value, '$$.name') IS NOT NULL",
+    )?
+    defer Stmt.finish(move q)
+    q.text(conversation_id)
+    q.size(scan)
+    let out: Vec<(str, str)> = []
+    while q.next()? { out.push((q.get_text(0)?, q.get_text(1)?)) }
+    out
+}
+
+pub fn Store.display_names(s: Store, user_ids: [str]) -> std.SecureMap<str, str> needs { Native } fails { Error } {
+    let names: std.SecureMap<str, str> = new_map()?
+    if user_ids.is_empty() { return names }
+    let c = s.read("display_names")?
+    defer Conn.unlock(move c)
+    let q = c.prepare(
+        "SELECT value, COALESCE(
+             (SELECT display_name FROM chat_members
+              WHERE user_id = value AND display_name NOT IN ('', '?', ?2) LIMIT 1),
+             (SELECT sender_name FROM messages
+              WHERE sender_id = value AND sender_name NOT IN ('', '?', ?2)
+              ORDER BY created_at DESC LIMIT 1))
+         FROM json_each(?1)",
+    )?
+    defer Stmt.finish(move q)
+    q.text(json_ids(user_ids))
+    q.text(UNKNOWN_USER_NAME)
+    while q.next()? {
+        if !q.is_null(1) { names.insert(q.get_text(0)?, q.get_text(1)?) }
+    }
+    names
+}
+
+pub fn Store.thread_has_sender(s: Store, conversation_id: str, root_id: str, user_id: str) -> bool needs { Native } fails { Error } {
+    let c = s.read("thread_has_sender")?
+    defer Conn.unlock(move c)
+    c.one_int(
+        "SELECT EXISTS (
+            SELECT 1 FROM messages
+            WHERE conversation_id = ?1 AND message_id = ?2 AND sender_id = ?3 AND deleted = 0
+         ) OR EXISTS (
+            SELECT 1 FROM messages
+            WHERE conversation_id = ?1 AND reply_to_id = ?2 AND sender_id = ?3 AND deleted = 0
+         )",
+        [conversation_id, root_id, user_id],
+    )? != 0
+}
+
+pub fn Store.message_count(s: Store, conversation_id: str) -> u64 needs { Native } fails { Error } {
+    let c = s.read("message_count")?
+    defer Conn.unlock(move c)
+    let count = c.one_int("SELECT COUNT(*) FROM messages WHERE conversation_id = ?1", [conversation_id])?
+    count.to_u64()
+}
+
+fn message_from_row(q: Stmt) -> MessageRecord needs { Native } fails { Error } {
+    MessageRecord {
+        conversation_id: q.get_text(0)?,
+        message_id: q.get_text(1)?,
+        reply_to_id: q.get_opt_text(2)?,
+        sender_id: q.get_opt_text(3)?,
+        sender_name: q.get_opt_text(4)?,
+        created_at: q.need_time(5)?,
+        edited_at: q.get_time(6)?,
+        deleted: q.get_bool(7)?,
+        body_html: q.get_text(8)?,
+        attachments_json: q.get_text(9)?,
+        reactions_json: q.get_text(10)?,
+        mentions_json: q.get_text(11)?,
+        sender_application_id: q.get_opt_text(12)?,
+        links_json: q.get_text(13)?,
+        subject: q.get_opt_text(14)?,
+        call_event_json: q.get_opt_text(15)?,
+        importance: MessageImportance.from_stored(q.get_opt_text(16)?),
+    }
+}

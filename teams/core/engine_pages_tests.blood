@@ -1,0 +1,842 @@
+namespace teams.core
+
+/// `MAX_EMPTY_OLDER_PAGES` of `chat_history.blood`.
+const EMPTY_PAGES_A_LOAD: u64 = 5
+
+test "older chats load page by page until the list ends" { provide { World } {
+    FakeTeams.with { mut f => f.chats = numbered_chats(25) }
+    let engine = engine_with(SyncConfig { chat_limit: 10, chat_page_size: 5 })?
+    let _ = engine.refresh_sidebar()?
+    assert engine.sidebar()?.chats.len() == 10
+    assert engine.has_older_chats()
+    assert !engine.is_loading_older_chats()
+
+    let loaded: Vec<u64> = []
+    while engine.has_older_chats() { loaded.push(engine.load_older_chats()?) }
+    assert loaded == [5, 5, 5]
+    assert engine.sidebar()?.chats.len() == 25
+    assert engine.load_older_chats()? == 0
+} }
+
+test "the older chat continuation survives a restart" { provide { World } {
+    FakeTeams.with { mut f => f.chats = numbered_chats(12) }
+    let store = teams.store.Store.open_in_memory()?
+    let config = SyncConfig { chat_limit: 4, chat_page_size: 4 }
+    let engine = SyncEngine.new(Connection {}, store, config)
+    let _ = engine.refresh_sidebar()?
+    let _ = engine.load_older_chats()?
+    assert store.chat_count()? == 8
+
+    let restarted = SyncEngine.new(Connection {}, store, config)
+    assert restarted.has_older_chats()
+    assert restarted.load_older_chats()? == 4
+    assert !restarted.has_older_chats()
+    assert store.chat_count()? == 12
+} }
+
+test "a failed older page drops the link and the next refresh records a fresh one" { provide { World } {
+    FakeTeams.with { mut f => f.chats = numbered_chats(8) }
+    let engine = engine_with(SyncConfig { chat_limit: 4, chat_page_size: 4 })?
+    let _ = engine.refresh_sidebar()?
+    FakeTeams.with { mut f => f.chats_fail = true }
+    assert (try engine.load_older_chats()).is_err()
+    assert !engine.is_loading_older_chats()
+    assert !engine.has_older_chats()
+    assert engine.load_older_chats()? == 0
+
+    FakeTeams.with { mut f => f.chats_fail = false }
+    let _ = engine.refresh_sidebar()?
+    assert engine.has_older_chats()
+    assert engine.load_older_chats()? == 4
+} }
+
+test "older pages use fresh chat states when none were loaded yet" { provide { World } {
+    FakeTeams.with { mut f => f.chats = numbered_chats(8) }
+    FakeTeams.with { mut f => f.hidden_states.push(("19:c005@thread.v2", true)) }
+    let store = teams.store.Store.open_in_memory()?
+    store.set_meta("chats_next_link", "chats:4:4")?
+    let engine = SyncEngine.new(Connection {}, store, small_pages())
+
+    assert engine.load_older_chats()? == 4
+    assert store.chat_count()? == 3
+} }
+
+test "cold open then delta" { provide { World } {
+    FakeTeams.with { mut f => f.chat_messages = numbered(25) }
+    let engine = chat_engine(small_pages())?
+    let events = engine.subscribe()
+
+    assert engine.open_conversation(CHAT)?.is_empty()
+    let first = engine.fetch_newer(CHAT)?
+    assert first.added.len() == 10
+    assert first.updated.is_empty()
+    assert events.try_recv().get()? == CoreEvent.MessagesChanged { conversation_id: CHAT }
+
+    let cached = engine.open_conversation(CHAT)?
+    assert cached.len() == 10
+    assert first_of(cached).get()?.message_id == "m0016"
+    assert last_of(cached).get()?.message_id == "m0025"
+    FakeTeams.with { mut f => f.chat_calls = 0 }
+
+    let all = numbered(25)
+    for index in 26u64..29 { all.push(fake_message(index, index.to_i64(), "<p>fresh</p>")) }
+    all[24] = fake_message(25, 25, "<p>edited</p>")
+    FakeTeams.with { mut f => f.chat_messages = all.clone() }
+    let delta = engine.fetch_newer(CHAT)?
+    let added: Vec<str> = delta.added.map({ record => record.message_id.clone() })
+    assert added == ["m0026", "m0027", "m0028"]
+    assert delta.updated.len() == 1
+    assert delta.updated[0].body_html == "<p>edited</p>"
+    assert fake().chat_calls == 1
+
+    let _ = events.drain()
+    let unchanged = engine.fetch_newer(CHAT)?
+    assert unchanged.is_empty()
+    assert events.try_recv().is_none()
+} }
+
+test "catch up walks several pages until the known message" { provide { World } {
+    FakeTeams.with { mut f => f.chat_messages = numbered(5) }
+    let engine = chat_engine(small_pages())?
+    let _ = engine.fetch_newer(CHAT)?
+
+    FakeTeams.with { mut f => f.chat_messages = numbered(35) }
+    FakeTeams.with { mut f => f.chat_calls = 0 }
+    let delta = engine.fetch_newer(CHAT)?
+    assert delta.added.len() == 30
+    assert fake().chat_calls == 4
+    assert engine.store.message_count(CHAT)? == 35
+} }
+
+test "load older pages back to the start" { provide { World } {
+    FakeTeams.with { mut f => f.chat_messages = numbered(25) }
+    let engine = chat_engine(small_pages())?
+
+    let older = engine.load_older(CHAT)?
+    assert older.len() == 10
+    assert older[0].message_id == "m0006"
+
+    let older = engine.load_older(CHAT)?
+    assert first_of(older).get()?.message_id == "m0001"
+    assert older.len() == 5
+    assert !engine.store.sync_state(CHAT)?.get()?.has_more
+    assert engine.store.message_count(CHAT)? == 25
+
+    FakeTeams.with { mut f => f.chat_calls = 0 }
+    assert engine.load_older(CHAT)?.is_empty()
+    assert fake().chat_calls == 0
+} }
+
+test "load older follows the stored older page link" { provide { World } {
+    FakeTeams.with { mut f => f.chat_messages = numbered(25) }
+    let engine = chat_engine(small_pages())?
+    let _ = engine.fetch_newer(CHAT)?
+    let state = engine.store.sync_state(CHAT)?.get()?
+    let link = "${CHAT_LINK_PREFIX}${std.time.format_rfc3339(at_minute(16))}"
+    assert state.older_cursor == .Some(link.clone())
+    assert state.has_more
+
+    let older = engine.load_older(CHAT)?
+    assert first_of(older).get()?.message_id == "m0006"
+    assert last_of(fake().chat_links) == .Some(.Some(link))
+    let state = engine.store.sync_state(CHAT)?.get()?
+    assert state.older_cursor.get()?.starts_with(CHAT_LINK_PREFIX)
+} }
+
+test "a page without an older link ends the history" { provide { World } {
+    FakeTeams.with { mut f => f.chat_messages = numbered(5) }
+    let engine = chat_engine(small_pages())?
+    let _ = engine.fetch_newer(CHAT)?
+    let state = engine.store.sync_state(CHAT)?.get()?
+    assert !state.has_more
+    assert state.older_cursor.is_none()
+
+    FakeTeams.with { mut f => f.chat_calls = 0 }
+    assert engine.load_older(CHAT)?.is_empty()
+    assert fake().chat_calls == 0
+} }
+
+test "a chat stored without a link walks from the newest page to its oldest message" { provide { World } {
+    FakeTeams.with { mut f => f.chat_messages = numbered(25) }
+    let engine = chat_engine(small_pages())?
+    let _ = engine.fetch_newer(CHAT)?
+    let state = engine.store.sync_state(CHAT)?.get()?
+    engine.store.set_sync_state(CHAT, teams.store.SyncState { older_cursor: .None, has_more: true, ..state })?
+    FakeTeams.with { mut f => f.chat_links.clear() }
+
+    let older = engine.load_older(CHAT)?
+    let ids: Vec<str> = older.map({ record => record.message_id.clone() })
+    assert first_of(ids) == .Some("m0006")
+    assert ids.len() == 10
+    let links = fake().chat_links
+    assert links.len() == 2
+    assert links[0].is_none()
+    let state = engine.store.sync_state(CHAT)?.get()?
+    assert state.has_more
+    assert state.older_cursor.is_some()
+    assert state.oldest_loaded == .Some(at_minute(6))
+} }
+
+test "an edited old message keeps its newest version and does not move the boundary" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    FakeTeams.with { mut f => f.chat_pages.push(RemotePage { items: [fake_message(20, 20, "<p>new</p>"), fake_message(3, 3, "<p>v1</p>")], next_link: .Some("link-2"), older_unfollowed: false, oldest_at: .Some(at_minute(20)) }) }
+    let _ = engine.fetch_newer(CHAT)?
+    let state = engine.store.sync_state(CHAT)?.get()?
+    assert state.oldest_loaded == .Some(at_minute(20))
+    assert state.older_cursor == .Some("link-2")
+
+    // The catch-up lists the newest change first: the second edit, then the old version again.
+    FakeTeams.with { mut f => f.chat_links.clear() }
+    FakeTeams.with { mut f => f.chat_pages.append_cloned([
+        RemotePage { items: [fake_message(21, 21, "<p>newer</p>"), fake_message(3, 3, "<p>v2</p>")], next_link: .Some("link-3"), older_unfollowed: false, oldest_at: .Some(at_minute(21)) },
+        RemotePage { items: [fake_message(3, 3, "<p>v1</p>"), fake_message(20, 20, "<p>new</p>")], next_link: .Some("link-4"), older_unfollowed: false, oldest_at: .Some(at_minute(19)) },
+    ]) }
+    let delta = engine.fetch_newer(CHAT)?
+    assert delta.added.len() == 1
+    let stored = engine.open_conversation(CHAT)?
+    let edited = stored.find({ record => record.message_id == "m0003" }).get()?
+    assert edited.body_html == "<p>v2</p>"
+    let state = engine.store.sync_state(CHAT)?.get()?
+    assert state.oldest_loaded == .Some(at_minute(20))
+    assert state.older_cursor == .Some("link-2")
+    assert fake().chat_links == [.None, .Some("link-3")]
+} }
+
+fn hidden_event(minute: u64) -> teams.graph.Message {
+    graph_message("{\"id\":\"e${padded(minute)}\",\"messageType\":\"systemEventMessage\",\"createdDateTime\":\"${minute_text(minute.to_i64())}\",\"body\":{\"contentType\":\"html\",\"content\":\"<systemEventMessage/>\"}}")
+}
+
+test "load older walks past pages of hidden events" { provide { World } {
+    let all = numbered(3)
+    for index in 4u64..64 { all.push(hidden_event(index)) }
+    for index in 64u64..74 { all.push(fake_message(index, index.to_i64(), "<p>new</p>")) }
+    FakeTeams.with { mut f => f.chat_messages = all.clone() }
+    let engine = chat_engine(small_pages())?
+    let _ = engine.fetch_newer(CHAT)?
+    FakeTeams.with { mut f => f.chat_calls = 0 }
+
+    assert engine.load_older(CHAT)?.is_empty()
+    assert fake().chat_calls == 5
+    assert engine.store.sync_state(CHAT)?.get()?.has_more
+
+    let older = engine.load_older(CHAT)?
+    let ids: Vec<str> = older.map({ record => record.message_id.clone() })
+    assert ids == ["m0001", "m0002", "m0003"]
+    assert !engine.store.sync_state(CHAT)?.get()?.has_more
+} }
+
+test "a failed older page can be retried" { provide { World } {
+    FakeTeams.with { mut f => f.chat_messages = numbered(25) }
+    let engine = chat_engine(small_pages())?
+    let _ = engine.fetch_newer(CHAT)?
+
+    FakeTeams.with { mut f => f.chat_messages_fail = true }
+    assert (try engine.load_older(CHAT)).is_err()
+    assert engine.store.sync_state(CHAT)?.get()?.has_more
+
+    FakeTeams.with { mut f => f.chat_messages_fail = false }
+    let older = engine.load_older(CHAT)?
+    assert first_of(older).get()?.message_id == "m0006"
+} }
+
+test "load window ingests found messages oldest first and keeps cursors" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    FakeTeams.with { mut f => f.chat_messages = [fake_message(3, 3, "<p>c</p>"), fake_message(1, 1, "<p>a</p>")] }
+    FakeTeams.with { mut f => f.window_answer = .Some(teams.chatsvc.MessageWindow { message_ids: ["m0003", "m0002", "m0001"], older_cursor: .Some("100"), newer_cursor: .None }) }
+
+    let page = engine.load_window(CHAT, "m0003")?
+
+    let ids: Vec<str> = page.records.map({ record => record.message_id.clone() })
+    assert ids == ["m0001", "m0003"]
+    assert page.oldest == .Some(at_minute(1))
+    assert page.newest == .Some(at_minute(3))
+    assert page.older_cursor == .Some("100")
+    assert page.newer_cursor.is_none()
+    assert engine.store.message_count(CHAT)? == 2
+    assert fake().window_requests == [("m0003", teams.chatsvc.WindowDirection.Bidirectional)]
+} }
+
+test "fetch chat message does not store the message" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    FakeTeams.with { mut f => f.chat_messages = [fake_message(7, 7, "<p>pinned</p>")] }
+
+    let record = engine.fetch_chat_message(CHAT, "m0007")?.get()?
+
+    assert record.message_id == "m0007"
+    assert engine.store.message_count(CHAT)? == 0
+} }
+
+fn chat_page(items: Vec<teams.graph.Message>, next_link: Option<str>, oldest_minute: Option<i64>) -> RemotePage {
+    let page = RemotePage { items: items.clone(), next_link: next_link.clone() }
+    if oldest_minute is .Some(minute) { page.oldest_at = .Some(at_minute(minute)) }
+    page
+}
+
+fn edited(id: u64, minute: i64, edit_minute: i64, body: str) -> teams.graph.Message {
+    let message = fake_message(id, minute, body)
+    message.last_edited_date_time = .Some(at_minute(edit_minute))
+    message
+}
+
+fn stored_body(engine: SyncEngine, message_id: str) -> str needs { EngineIo, FakeTeams } fails { Error, teams.store.Error, std.NotFound } {
+    engine.store.messages_by_id(CHAT, [message_id.clone()])?.get_cloned_str(message_id).get()?.body_html.clone()
+}
+
+test "an older link the client does not follow keeps the history open without spinning" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    let unfollowed = RemotePage { older_unfollowed: true, ..chat_page([fake_message(20, 20, "<p>new</p>")], .None, .Some(20)) }
+    FakeTeams.with { mut f => f.chat_pages.append_cloned([unfollowed.clone(), unfollowed.clone()]) }
+    let _ = engine.fetch_newer(CHAT)?
+    let state = engine.store.sync_state(CHAT)?.get()?
+    assert state.has_more
+    assert state.older_cursor.is_none()
+
+    FakeTeams.with { mut f => f.chat_links.clear() }
+    assert engine.load_older(CHAT)?.is_empty()
+    // One walk from the newest page; nothing moved, so the load stops instead of rereading it.
+    assert fake().chat_links == [.None]
+    assert engine.store.sync_state(CHAT)?.get()?.has_more
+} }
+
+test "an older link cycle ends the load" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    FakeTeams.with { mut f => f.chat_pages.append_cloned([
+        chat_page([fake_message(20, 20, "<p>new</p>")], .Some("link-a"), .Some(20)),
+        // Empty pages with a link are not the end, but a link back to one read is a cycle.
+        chat_page([], .Some("link-b"), .None),
+        chat_page([], .Some("link-a"), .None),
+    ]) }
+    let _ = engine.fetch_newer(CHAT)?
+    FakeTeams.with { mut f => f.chat_links.clear() }
+
+    assert engine.load_older(CHAT)?.is_empty()
+    assert fake().chat_links == [.Some("link-a"), .Some("link-b")]
+    let state = engine.store.sync_state(CHAT)?.get()?
+    assert !state.has_more
+    assert state.older_cursor.is_none()
+} }
+
+test "an older page keeps a newer stored version and returns a message at the boundary" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    FakeTeams.with { mut f => f.chat_pages.append_cloned([
+        chat_page([fake_message(20, 20, "<p>new</p>"), edited(3, 3, 25, "<p>v2</p>")], .Some("link-a"), .Some(20)),
+        chat_page([ fake_message(19, 20, "<p>same minute</p>"), fake_message(3, 3, "<p>v1</p>"), ], .None, .Some(3)),
+    ]) }
+    let _ = engine.fetch_newer(CHAT)?
+
+    let older = engine.load_older(CHAT)?
+    let ids: Vec<str> = older.map({ record => record.message_id.clone() })
+    // m0003 was stored before (the view shows it already) and keeps its newer version.
+    assert ids == ["m0019"]
+    assert stored_body(engine, "m0003")? == "<p>v2</p>"
+} }
+
+test "a walk without a stored link stores the pages it walks past" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    FakeTeams.with { mut f => f.chat_pages.push(chat_page([fake_message(20, 20, "<p>new</p>")], .Some("link-a"), .Some(20))) }
+    let _ = engine.fetch_newer(CHAT)?
+    let state = engine.store.sync_state(CHAT)?.get()?
+    engine.store.set_sync_state(CHAT, teams.store.SyncState { older_cursor: .None, ..state })?
+
+    // The newest page lists an old message edited since; the walk passes it on the way back.
+    FakeTeams.with { mut f => f.chat_pages.append_cloned([
+        chat_page([ edited(3, 3, 25, "<p>edited</p>"), fake_message(20, 20, "<p>new</p>"), ], .Some("link-b"), .Some(20)),
+        chat_page([fake_message(10, 10, "<p>old</p>")], .None, .Some(10)),
+    ]) }
+    let older = engine.load_older(CHAT)?
+    let ids: Vec<str> = older.map({ record => record.message_id.clone() })
+    assert ids == ["m0003", "m0010"]
+    assert stored_body(engine, "m0003")? == "<p>edited</p>"
+} }
+
+test "an expired older link is dropped and the history walks from the newest page" { provide { World } {
+    FakeTeams.with { mut f => f.chat_messages = numbered(25) }
+    let engine = chat_engine(small_pages())?
+    let _ = engine.fetch_newer(CHAT)?
+    let link = engine.store.sync_state(CHAT)?.get()?.older_cursor.get()?
+    FakeTeams.with { mut f => f.expired_chat_link = .Some(link.clone()) }
+    FakeTeams.with { mut f => f.chat_links.clear() }
+
+    let older = engine.load_older(CHAT)?
+    assert first_of(older).get()?.message_id == "m0006"
+    assert older.len() == 10
+    // The link refused, then a walk from the newest page, which hands out a fresh link.
+    assert fake().chat_links == [.Some(link.clone()), .None, .Some(link.clone())]
+    let state = engine.store.sync_state(CHAT)?.get()?
+    assert state.has_more
+    assert state.older_cursor.is_some()
+} }
+
+test "a failure that is not a client error keeps the older link" { provide { World } {
+    FakeTeams.with { mut f => f.chat_messages = numbered(25) }
+    let engine = chat_engine(small_pages())?
+    let _ = engine.fetch_newer(CHAT)?
+    let state = engine.store.sync_state(CHAT)?.get()?
+    FakeTeams.with { mut f => f.expired_chat_link = state.older_cursor.clone() }
+    // A failure that is not a client error keeps the link.
+    FakeTeams.with { mut f => f.chat_messages_fail = true }
+    assert (try engine.load_older(CHAT)).is_err()
+    assert engine.store.sync_state(CHAT)?.get()?.older_cursor == state.older_cursor
+    FakeTeams.with { mut f => f.chat_messages_fail = false }
+    assert engine.load_older(CHAT)?.len() == 10
+} }
+
+test "a cycle longer than one load ends on a later scroll" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    FakeTeams.with { mut f => f.chat_pages.push(chat_page([fake_message(20, 20, "<p>new</p>")], .Some("link-0"), .Some(20))) }
+    let _ = engine.fetch_newer(CHAT)?
+    // Seven empty pages, the last one linking back to the first: longer than one load walks.
+    FakeTeams.with { mut f =>
+        for index in 0..14 { f.chat_pages.push(chat_page([], .Some("link-${(index + 1) % 7}"), .None)) }
+    }
+    FakeTeams.with { mut f => f.chat_links.clear() }
+
+    assert engine.load_older(CHAT)?.is_empty()
+    assert fake().chat_links.len() == EMPTY_PAGES_A_LOAD
+    assert engine.store.sync_state(CHAT)?.get()?.has_more
+
+    // The next scroll reads the two pages left and stops at the link back to link-0.
+    assert engine.load_older(CHAT)?.is_empty()
+    let links = fake().chat_links
+    assert links.len() == 7
+    assert last_of(links) == .Some(.Some("link-6"))
+    let state = engine.store.sync_state(CHAT)?.get()?
+    assert !state.has_more
+    assert state.older_cursor.is_none()
+    assert engine.load_older(CHAT)?.is_empty()
+    assert fake().chat_links.len() == 7
+} }
+
+test "an older page returns only the messages it added" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    FakeTeams.with { mut f => f.chat_pages.push(chat_page([ fake_message(20, 20, "<p>new</p>"), edited(5, 5, 21, "<p>edited</p>"), ], .Some("link-a"), .Some(20))) }
+    let _ = engine.fetch_newer(CHAT)?
+    assert engine.store.message_count(CHAT)? == 2
+
+    // m0005 was stored by the catch-up; the older page lists it again with m0010.
+    FakeTeams.with { mut f => f.chat_pages.push(chat_page([ fake_message(10, 10, "<p>old</p>"), edited(5, 5, 21, "<p>edited</p>"), ], .None, .Some(5))) }
+    let older = engine.load_older(CHAT)?
+    let ids: Vec<str> = older.map({ record => record.message_id.clone() })
+    assert ids == ["m0010"]
+    assert engine.store.message_count(CHAT)? == 3
+} }
+
+test "a walk reaching its page cap stores the link to go on from" { provide { World } {
+    FakeTeams.with { mut f => f.chat_messages = numbered(150) }
+    let engine = chat_engine(small_pages())?
+    // State from before chats kept the link: loaded back to minute 6, no link.
+    let loaded: Vec<teams.store.MessageRecord> = [teams.store.MessageRecord { conversation_id: CHAT, message_id: "m${padded(minute)}", created_at: at_minute(minute.to_i64()), body_html: "<p>n$minute</p>" } for minute in 6..151]
+    engine.store.upsert_messages(loaded)?
+    engine.store.set_sync_state(CHAT, teams.store.SyncState { newest_seen: .Some(at_minute(150)), oldest_loaded: .Some(at_minute(6)), has_more: true, older_cursor: .None, delta_link: .None })?
+    FakeTeams.with { mut f => f.chat_links.clear() }
+
+    // Ten pages walked from the newest (minutes 150 down to 51) do not reach minute 6.
+    assert engine.load_older(CHAT)?.is_empty()
+    let links = fake().chat_links
+    assert links[0].is_none()
+    assert links.len() == 10 + EMPTY_PAGES_A_LOAD - 1
+    let state = engine.store.sync_state(CHAT)?.get()?
+    assert state.has_more
+    assert state.older_cursor == .Some("${CHAT_LINK_PREFIX}${std.time.format_rfc3339(at_minute(11))}")
+
+    // The next load goes on from the stored link instead of walking again.
+    FakeTeams.with { mut f => f.chat_links.clear() }
+    let older = engine.load_older(CHAT)?
+    assert fake().chat_links.len() == 1
+    let ids: Vec<str> = older.map({ record => record.message_id.clone() })
+    let expected: Vec<str> = ["m${padded(minute)}" for minute in 1..6]
+    assert ids == expected
+    assert !engine.store.sync_state(CHAT)?.get()?.has_more
+} }
+
+fn ids_of(records: Vec<teams.store.MessageRecord>) -> Vec<str> { records.map({ record => record.message_id.clone() }) }
+
+fn shown(engine: SyncEngine) -> Vec<str> needs { EngineIo, FakeTeams } fails { Error, teams.store.Error, std.NotFound } {
+    let state = engine.store.sync_state(CHAT)?.get()?
+    let records = engine.store.messages(CHAT, .None, 100)?
+    let ids: Vec<str> = without_islands(records, state.oldest_loaded).map({ record => record.message_id.clone() })
+    ids.sort()
+    ids
+}
+
+test "an old message edited recently stays in view and older paging goes on" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    FakeTeams.with { mut f => f.chat_pages.append_cloned([
+        // The list is ordered by last change: m0003, edited at minute 25, is on the newest page.
+        chat_page([ fake_message(20, 20, "<p>new</p>"), edited(3, 3, 25, "<p>edited</p>"), ], .Some("link-a"), .Some(20)),
+        chat_page([fake_message(15, 15, "<p>mid</p>"), fake_message(10, 10, "<p>old</p>")], .Some("link-b"), .Some(10)),
+        chat_page([fake_message(2, 2, "<p>first</p>")], .None, .Some(2)),
+    ]) }
+    let _ = engine.fetch_newer(CHAT)?
+    let state = engine.store.sync_state(CHAT)?.get()?
+    // The boundary stays at the page's oldest change; the edit keeps m0003 in view.
+    assert state.oldest_loaded == .Some(at_minute(20))
+    assert state.older_cursor == .Some("link-a")
+    assert shown(engine)? == ["m0003", "m0020"]
+
+    // Older pages still follow the link; the messages between are new to the view.
+    let older = engine.load_older(CHAT)?
+    assert ids_of(older) == ["m0010", "m0015"]
+    let state = engine.store.sync_state(CHAT)?.get()?
+    assert state.older_cursor == .Some("link-b")
+    assert state.has_more
+    assert state.oldest_loaded == .Some(at_minute(10))
+    assert shown(engine)? == ["m0003", "m0010", "m0015", "m0020"]
+
+    let older = engine.load_older(CHAT)?
+    assert ids_of(older) == ["m0002"]
+    let state = engine.store.sync_state(CHAT)?.get()?
+    assert !state.has_more
+    assert state.oldest_loaded == .Some(at_minute(2))
+    assert shown(engine)?.len() == 5
+    assert stored_body(engine, "m0003")? == "<p>edited</p>"
+} }
+
+test "the catch up follows an empty page with a link" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    FakeTeams.with { mut f => f.chat_pages.push(chat_page([fake_message(10, 10, "<p>known</p>")], .Some("link-0"), .Some(10))) }
+    let _ = engine.fetch_newer(CHAT)?
+
+    FakeTeams.with { mut f => f.chat_links.clear() }
+    FakeTeams.with { mut f => f.chat_pages.append_cloned([
+        chat_page([fake_message(20, 20, "<p>new</p>")], .Some("link-a"), .Some(20)),
+        // No boundary on an empty page: not the known message, so the catch-up goes on.
+        chat_page([], .Some("link-b"), .None),
+        chat_page([ fake_message(11, 11, "<p>gap</p>"), fake_message(10, 10, "<p>known</p>"), ], .Some("link-c"), .Some(10)),
+    ]) }
+    let delta = engine.fetch_newer(CHAT)?
+    assert ids_of(delta.added) == ["m0011", "m0020"]
+    assert fake().chat_links == [.None, .Some("link-a"), .Some("link-b")]
+    let state = engine.store.sync_state(CHAT)?.get()?
+    assert state.older_cursor == .Some("link-0")
+} }
+
+test "a catch up ending on a cycle keeps the gap open" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    FakeTeams.with { mut f => f.chat_pages.push(chat_page([fake_message(10, 10, "<p>known</p>")], .Some("link-0"), .Some(10))) }
+    let _ = engine.fetch_newer(CHAT)?
+
+    FakeTeams.with { mut f => f.chat_pages.append_cloned([
+        chat_page([fake_message(20, 20, "<p>new</p>")], .Some("link-a"), .Some(20)),
+        chat_page([], .Some("link-b"), .None),
+        chat_page([], .Some("link-a"), .None),
+    ]) }
+    let _ = engine.fetch_newer(CHAT)?
+    // The walk never got back to minute 10: the history stays open from the newest page.
+    let state = engine.store.sync_state(CHAT)?.get()?
+    assert state.has_more
+    assert state.older_cursor.is_none()
+    assert state.oldest_loaded == .Some(at_minute(20))
+
+    FakeTeams.with { mut f => f.chat_links.clear() }
+    FakeTeams.with { mut f => f.chat_pages.append_cloned([
+        chat_page([fake_message(20, 20, "<p>new</p>")], .Some("link-a"), .Some(20)),
+        chat_page([fake_message(15, 15, "<p>gap</p>"), fake_message(11, 11, "<p>gap</p>")], .None, .Some(11)),
+    ]) }
+    let older = engine.load_older(CHAT)?
+    assert ids_of(older) == ["m0011", "m0015"]
+    assert fake().chat_links == [.None, .Some("link-a")]
+} }
+
+test "a service refusing every older link drops one and then answers an error" { provide { World } {
+    FakeTeams.with { mut f => f.chat_messages = numbered(25) }
+    let engine = chat_engine(small_pages())?
+    let _ = engine.fetch_newer(CHAT)?
+    FakeTeams.with { mut f => f.refused_chat_links = .Some(404) }
+    FakeTeams.with { mut f => f.chat_links.clear() }
+
+    // The stored link, the newest page, and the fresh link, refused too: no second drop.
+    assert (try engine.load_older(CHAT)).is_err()
+    assert fake().chat_links.len() == 3
+    let state = engine.store.sync_state(CHAT)?.get()?
+    assert state.has_more
+    assert state.older_cursor.is_none()
+
+    // Each later scroll costs the walk to the refused link, not a run of walks.
+    FakeTeams.with { mut f => f.chat_links.clear() }
+    assert (try engine.load_older(CHAT)).is_err()
+    assert fake().chat_links.len() == 2
+
+    FakeTeams.with { mut f => f.refused_chat_links = .None }
+    assert engine.load_older(CHAT)?.len() == 10
+} }
+
+test "a forbidden older link is kept" { provide { World } {
+    FakeTeams.with { mut f => f.chat_messages = numbered(25) }
+    let engine = chat_engine(small_pages())?
+    let _ = engine.fetch_newer(CHAT)?
+    let link = engine.store.sync_state(CHAT)?.get()?.older_cursor
+    FakeTeams.with { mut f => f.refused_chat_links = .Some(403) }
+    FakeTeams.with { mut f => f.chat_links.clear() }
+
+    assert (try engine.load_older(CHAT)).is_err()
+    assert fake().chat_links.len() == 1
+    let state = engine.store.sync_state(CHAT)?.get()?
+    assert state.older_cursor == link
+} }
+
+test "a link the client no longer follows is dropped as stale" { provide { World } {
+    FakeTeams.with { mut f => f.chat_messages = numbered(25) }
+    let engine = chat_engine(small_pages())?
+    let _ = engine.fetch_newer(CHAT)?
+    let link = engine.store.sync_state(CHAT)?.get()?.older_cursor
+    // As a link refused by validation, or a page answered without a message list.
+    FakeTeams.with { mut f => f.refused_chat_links = .Some(0) }
+    FakeTeams.with { mut f => f.chat_links.clear() }
+
+    assert (try engine.load_older(CHAT)) is .Err(.StaleOlderLink)
+    assert fake().chat_links[..2] == [link.clone(), .None]
+    assert engine.store.sync_state(CHAT)?.get()?.older_cursor.is_none()
+
+    FakeTeams.with { mut f => f.refused_chat_links = .None }
+    let older = engine.load_older(CHAT)?
+    assert first_of(older).get()?.message_id == "m0006"
+} }
+
+test "a catch up short of the stored messages keeps them apart from an edited old message" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    FakeTeams.with { mut f => f.chat_pages.push(chat_page([fake_message(10, 10, "<p>known</p>")], .Some("link-0"), .Some(10))) }
+    let _ = engine.fetch_newer(CHAT)?
+
+    // The catch-up ends on a cycle before minute 10; its newest page lists m0005, edited since.
+    FakeTeams.with { mut f => f.chat_pages.append_cloned([
+        chat_page([ fake_message(30, 30, "<p>new</p>"), edited(5, 5, 31, "<p>edited</p>"), ], .Some("link-a"), .Some(30)),
+        chat_page([fake_message(25, 25, "<p>new</p>")], .Some("link-a"), .Some(25)),
+    ]) }
+    let _ = engine.fetch_newer(CHAT)?
+    let state = engine.store.sync_state(CHAT)?.get()?
+    assert state.has_more
+    assert state.oldest_loaded == .Some(at_minute(25))
+    // m0010 is behind the gap, so it is not shown as if it followed m0025.
+    assert shown(engine)? == ["m0005", "m0025", "m0030"]
+} }
+
+test "stored islands stay hidden after an edited old message arrives" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    FakeTeams.with { mut f => f.chat_pages.push(chat_page([fake_message(20, 20, "<p>known</p>")], .Some("link-0"), .Some(20))) }
+    let _ = engine.fetch_newer(CHAT)?
+    // A row stored around a pinned message, older than the loaded history.
+    engine.store.upsert_messages([teams.store.MessageRecord { conversation_id: CHAT, message_id: "m0012", created_at: at_minute(12), body_html: "<p>island</p>" }])?
+
+    FakeTeams.with { mut f => f.chat_pages.push(chat_page([ fake_message(21, 21, "<p>new</p>"), edited(3, 3, 22, "<p>edited</p>"), fake_message(20, 20, "<p>known</p>"), ], .Some("link-x"), .Some(20))) }
+    let _ = engine.fetch_newer(CHAT)?
+    let state = engine.store.sync_state(CHAT)?.get()?
+    assert state.oldest_loaded == .Some(at_minute(20))
+    assert state.older_cursor == .Some("link-0")
+    assert shown(engine)? == ["m0003", "m0020", "m0021"]
+} }
+
+test "a second stale link is dropped after progress" { provide { World } {
+    FakeTeams.with { mut f => f.chat_messages = numbered(25) }
+    let engine = chat_engine(small_pages())?
+    let _ = engine.fetch_newer(CHAT)?
+    let first_link = engine.store.sync_state(CHAT)?.get()?.older_cursor
+    FakeTeams.with { mut f => f.expired_chat_link = first_link.clone() }
+    assert engine.load_older(CHAT)?.len() == 10
+
+    let link = engine.store.sync_state(CHAT)?.get()?.older_cursor
+    FakeTeams.with { mut f => f.expired_chat_link = link.clone() }
+    FakeTeams.with { mut f => f.chat_links.clear() }
+    let older = engine.load_older(CHAT)?
+    assert ids_of(older) == ["m0001", "m0002", "m0003", "m0004", "m0005"]
+    assert fake().chat_links[..2] == [link.clone(), .None]
+} }
+
+test "the drop allowance returns once a stored link answers" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    FakeTeams.with { mut f => f.chat_pages.push(chat_page([fake_message(20, 20, "<p>known</p>")], .Some("link-a"), .Some(20))) }
+    let _ = engine.fetch_newer(CHAT)?
+
+    // link-a is refused and dropped; the walk finds only stored messages; the link it stored
+    // answers, with pages that hold nothing for us.
+    FakeTeams.with { mut f => f.expired_chat_link = .Some("link-a") }
+    FakeTeams.with { mut f => f.chat_pages.append_cloned([
+        chat_page([fake_message(20, 20, "<p>known</p>")], .Some("link-b"), .Some(19)),
+        chat_page([], .Some("link-c"), .None),
+        chat_page([], .Some("link-d"), .None),
+        chat_page([], .Some("link-e"), .None),
+    ]) }
+    assert engine.load_older(CHAT)?.is_empty()
+    let state = engine.store.sync_state(CHAT)?.get()?
+    assert state.older_cursor == .Some("link-e")
+
+    // A later expired link is dropped again instead of failing.
+    FakeTeams.with { mut f => f.expired_chat_link = .Some("link-e") }
+    FakeTeams.with { mut f => f.chat_pages.push(chat_page([fake_message(30, 30, "<p>new</p>")], .None, .Some(30))) }
+    let older = engine.load_older(CHAT)?
+    assert ids_of(older) == ["m0030"]
+} }
+
+test "a bad request or gone older link is stale" { provide { World } {
+    let gone: [u32; 2] = [400, 410]
+    for status in gone {
+        fresh_fake()
+        FakeTeams.with { mut f => f.chat_messages = numbered(25) }
+        let engine = chat_engine(small_pages())?
+        let _ = engine.fetch_newer(CHAT)?
+        FakeTeams.with { mut f => f.refused_chat_links = .Some(status) }
+        FakeTeams.with { mut f => f.chat_links.clear() }
+
+        // Dropped, then the walk reaches the refused link again and answers the error.
+        assert (try engine.load_older(CHAT)).is_err()
+        assert fake().chat_links.len() == 3
+        let state = engine.store.sync_state(CHAT)?.get()?
+        assert state.older_cursor.is_none()
+        assert state.has_more
+    }
+} }
+
+test "a different refused link is dropped in a later load" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    FakeTeams.with { mut f => f.chat_pages.push(chat_page([fake_message(20, 20, "<p>known</p>")], .Some("link-a"), .Some(20))) }
+    let _ = engine.fetch_newer(CHAT)?
+
+    // link-a is dropped; the walk brings nothing new and stores link-b, refused too: the load
+    // ends on the error with link-b kept.
+    FakeTeams.with { mut f => f.refused_chat_links = .Some(404) }
+    FakeTeams.with { mut f => f.chat_links.clear() }
+    FakeTeams.with { mut f => f.chat_pages.push(chat_page([fake_message(20, 20, "<p>known</p>")], .Some("link-b"), .Some(19))) }
+    assert (try engine.load_older(CHAT)).is_err()
+    assert fake().chat_links == [.Some("link-a"), .None, .Some("link-b")]
+    let state = engine.store.sync_state(CHAT)?.get()?
+    assert state.older_cursor == .Some("link-b")
+
+    // A later scroll: link-b is not the link dropped before, so it is dropped and walked past.
+    FakeTeams.with { mut f => f.chat_pages.push(chat_page([fake_message(30, 30, "<p>new</p>")], .None, .Some(30))) }
+    let older = engine.load_older(CHAT)?
+    assert ids_of(older) == ["m0030"]
+} }
+
+test "a catch up without any boundary keeps the stored messages in view" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    FakeTeams.with { mut f => f.chat_pages.push(chat_page([fake_message(10, 10, "<p>known</p>")], .Some("link-0"), .Some(10))) }
+    let _ = engine.fetch_newer(CHAT)?
+
+    // The newest page is empty and names an older page through a link this client does not follow.
+    FakeTeams.with { mut f => f.chat_pages.push(RemotePage { older_unfollowed: true, ..chat_page([], .None, .None) }) }
+    let _ = engine.fetch_newer(CHAT)?
+    let state = engine.store.sync_state(CHAT)?.get()?
+    assert state.has_more
+    assert state.oldest_loaded == .Some(at_minute(10))
+    assert shown(engine)? == ["m0010"]
+} }
+
+test "folder chats load once without advancing recent pages" { provide { World } {
+    FakeTeams.with { mut f => f.chats = numbered_chats(10) }
+    let engine = engine_with(SyncConfig { chat_limit: 5, chat_page_size: 5 })?
+    let _ = engine.refresh_sidebar()?
+    let id = "19:older@unq.gbl.spaces"
+    FakeTeams.with { mut f => f.fetchable_chats.push(fake_chat(id.clone(), .Some("Older"), 1, 0, ME, false)) }
+    engine.store.replace_folders([teams.store.FolderRecord { id: "folder", name: "Folder", kind: "UserCreated", expanded: true, conversation_ids: [id.clone(), id.clone(), "19:channel@thread.tacv2"] }], [])?
+    let _ = engine.fill_folder_chats()?
+    let _ = engine.fill_folder_chats()?
+    assert engine.store.chat(id)?.is_some()
+    assert fake().single_chat_calls == 1
+    assert engine.load_older_chats()? == 5
+} }
+
+test "folder chat missing from lookup uses history" { provide { World } {
+    let id = "19:older@unq.gbl.spaces"
+    let chats = numbered_chats(15)
+    chats[8].id = id.clone()
+    FakeTeams.with { mut f => f.chats = chats.clone() }
+    let engine = engine_with(SyncConfig { chat_limit: 5, chat_page_size: 5 })?
+    let _ = engine.refresh_sidebar()?
+    engine.store.replace_folders([teams.store.FolderRecord { id: "folder", name: "Folder", kind: "UserCreated", expanded: true, conversation_ids: [id.clone(), id.clone(), "19:channel@thread.tacv2"] }], [])?
+    let _ = engine.fill_folder_chats()?
+    let _ = engine.fill_folder_chats()?
+    assert engine.store.chat(id)?.is_some()
+    assert fake().single_chat_calls == 1
+    assert engine.load_older_chats()? == 5
+} }
+
+test "folder group chat loads and a channel does not" { provide { World } {
+    FakeTeams.with { mut f => f.chats = numbered_chats(5) }
+    let engine = engine_with(SyncConfig {})?
+    let _ = engine.refresh_sidebar()?
+    let id = "19:group@thread.v2"
+    FakeTeams.with { mut f => f.fetchable_chats.push(fake_chat(id.clone(), .Some("Group"), 1, 0, ME, false)) }
+    engine.store.replace_folders([teams.store.FolderRecord { id: "folder", name: "Folder", kind: "Favorites", expanded: true, conversation_ids: [id.clone(), "19:channel@thread.tacv2"] }], [])?
+    let _ = engine.fill_folder_chats()?
+    let _ = engine.fill_folder_chats()?
+    assert engine.store.chat(id)?.is_some()
+    assert engine.store.chat("19:channel@thread.tacv2")?.is_none()
+    assert fake().single_chat_calls == 1
+} }
+
+test "folder chat on a later page is not forgotten after the first page" { provide { World } {
+    let id = "19:later@unq.gbl.spaces"
+    let chats = numbered_chats(15)
+    chats[12].id = id.clone()
+    FakeTeams.with { mut f => f.chats = chats.clone() }
+    let engine = engine_with(SyncConfig { chat_limit: 5, chat_page_size: 5 })?
+    let _ = engine.refresh_sidebar()?
+    engine.store.replace_folders([teams.store.FolderRecord { id: "folder", name: "Folder", kind: "UserCreated", expanded: true, conversation_ids: [id.clone()] }], [])?
+    assert !engine.fill_folder_chats()?
+    assert engine.store.chat(id)?.is_none()
+    assert fake().single_chat_calls == 1
+    let _ = engine.fill_folder_chats()?
+    assert engine.store.chat(id)?.is_some()
+    assert fake().single_chat_calls == 2
+    assert engine.load_older_chats()? == 5
+    let _ = engine.fill_folder_chats()?
+    assert fake().single_chat_calls == 2
+} }
+
+test "folder chat waits out an older page already in flight" { provide { BusyWorld } {
+    let id = "19:later@unq.gbl.spaces"
+    let chats = numbered_chats(15)
+    chats[12].id = id.clone()
+    FakeTeams.with { mut f => f.chats = chats.clone() }
+    let engine = engine_with(SyncConfig { chat_limit: 5, chat_page_size: 5 })?
+    let _ = engine.refresh_sidebar()?
+    engine.store.replace_folders([teams.store.FolderRecord { id: "folder", name: "Folder", kind: "UserCreated", expanded: true, conversation_ids: [id.clone()] }], [])?
+    hold("older pages")
+    let loaded: Result<u64, Error> = .Ok(0)
+    let filled: Result<bool, Error> = .Ok(false)
+    let stored_early = true
+    scope {
+        let loading = fork { engine.load_older_chats()? }
+        wait_entered("older pages")
+        filled = try engine.fill_folder_chats()
+        stored_early = engine.known_chat(id).is_some()
+        release("older pages")
+        loaded = std.tasks.Task.join(move loading)
+    }
+    let _ = filled?
+    assert !stored_early
+    let _ = loaded?
+    let _ = engine.fill_folder_chats()?
+    let _ = engine.fill_folder_chats()?
+    assert engine.store.chat(id)?.is_some()
+} }
+
+test "a generic folder chat 403 is retried once it clears" { provide { World } {
+    FakeTeams.with { mut f => f.chats = numbered_chats(5) }
+    let engine = engine_with(SyncConfig {})?
+    let _ = engine.refresh_sidebar()?
+    let id = "19:held@unq.gbl.spaces"
+    FakeTeams.with { mut f => f.chat_failures.insert(id.clone(), 403) }
+    engine.store.replace_folders([teams.store.FolderRecord { id: "folder", name: "Folder", kind: "UserCreated", expanded: true, conversation_ids: [id.clone()] }], [])?
+    assert (try engine.fill_folder_chats()).is_err()
+    FakeTeams.with { mut f => let _ = f.chat_failures.remove(id) }
+    FakeTeams.with { mut f => f.fetchable_chats.push(fake_chat(id.clone(), .Some("Held"), 1, 0, ME, false)) }
+    let _ = engine.fill_folder_chats()?
+    assert engine.store.chat(id)?.is_some()
+    assert fake().single_chat_calls == 2
+} }
+
+test "a failed folder history page is read again" { provide { World } {
+    let id = "19:older@unq.gbl.spaces"
+    let chats = numbered_chats(15)
+    chats[8].id = id.clone()
+    FakeTeams.with { mut f => f.chats = chats.clone() }
+    let engine = engine_with(SyncConfig { chat_limit: 5, chat_page_size: 5 })?
+    let _ = engine.refresh_sidebar()?
+    engine.store.replace_folders([teams.store.FolderRecord { id: "folder", name: "Folder", kind: "UserCreated", expanded: true, conversation_ids: [id.clone()] }], [])?
+    FakeTeams.with { mut f => f.chats_fail = true }
+    assert (try engine.fill_folder_chats()).is_err()
+    FakeTeams.with { mut f => f.chats_fail = false }
+    assert engine.fill_folder_chats()?
+    assert engine.store.chat(id)?.is_some()
+} }

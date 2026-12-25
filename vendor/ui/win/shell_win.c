@@ -27,6 +27,8 @@
 #include <objbase.h>
 #include <dwmapi.h>
 #include <imm.h>
+#include <ole2.h>
+#include <shellapi.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -72,6 +74,7 @@ _Static_assert(EV_QUIT == UI_INBOX_EV_QUIT, "EV_QUIT must match UI_INBOX_EV_QUIT
 #define TICK_NS                   8333333uLL // ~120 Hz fallback pacing while animating
 #define FRAME_LATENCY_POLL_CAP_MS 50u        // Bounds waitable-swapchain poll sleep if occluded
 #define WM_APP_WAKE       (WM_APP + 1u)
+#define WIN_TURN_TIMER    0xB10Du
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
@@ -188,6 +191,8 @@ static uint32_t             g_wndclass_refs = 0u;
 static bool                 g_wndclass_owned = false;
 
 static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+static bool on_pump_fiber(void);
+static void pump_yield(void);
 
 static BOOL CALLBACK win_global_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     (void)once; (void)param; (void)ctx;
@@ -335,6 +340,20 @@ typedef struct WinShell {
     bool              prefer_warp;
     bool              hidden;
     bool              is_panel;
+    // Custom title bar: the client area covers the caption; areas below drive WM_NCHITTEST.
+    bool              borderless;
+    ClipRect         *areas;
+    uint32_t         *area_kinds;
+    uint32_t          area_n;
+    size_t            areas_cap;
+    size_t            area_kinds_cap;
+    int               nc_pressed;
+    bool              nc_tracked;
+    // Files dragged in from another program: NUL-separated UTF-8 paths.
+    IDropTarget      *drop_target;
+    bool              ole_init;
+    char             *drop_paths;
+    uint32_t          drop_len;
     bool              is_overlay;
     bool              no_key;
     bool              ignores_mouse;
@@ -353,7 +372,7 @@ typedef struct WinShell {
     float             min_w_pt;
     float             min_h_pt;
     float             scale;    // Monitor DPI scale (dpi / 96.0f)
-    float             ui_scale; // User logical UI scale (0.75..1.60)
+    float             ui_scale; // User logical UI scale (0.5..4)
     float             win_x;
     float             win_y;
     WINDOWPLACEMENT   saved_placement;
@@ -422,6 +441,13 @@ typedef struct WinShell {
     ClipRect         *icon_clips;
     size_t            icon_clips_cap;
 } WinShell;
+
+// AdjustWindowRectExForDpi, minus the caption a custom title bar draws over.
+static void adjust_window_rect(const WinShell *s, RECT *rc, DWORD style, DWORD ex_style, UINT dpi) {
+    LONG top = rc->top;
+    (void)AdjustWindowRectExForDpi(rc, style, FALSE, ex_style, dpi);
+    if (s->borderless) rc->top = top;
+}
 
 static UiHostTable g_shells = UI_HOST_TABLE_INIT;
 
@@ -639,6 +665,25 @@ uint32_t ui_win_repeat_mod(uint64_t lparam_bits) {
     return ((lparam_bits & ((1uLL << 30) | (1uLL << 31))) == (1uLL << 30)) ? UI_MOD_REPEAT : 0u;
 }
 
+// The character a US keyboard has on a punctuation key. A shortcut names its key like that, so it stays on the
+// same key in every layout; letters follow their label.
+static uint32_t us_key_char(uint32_t vk) {
+    switch (vk) {
+        case VK_OEM_PLUS:   return '=';
+        case VK_OEM_MINUS:  return '-';
+        case VK_OEM_COMMA:  return ',';
+        case VK_OEM_PERIOD: return '.';
+        case VK_OEM_1:      return ';';
+        case VK_OEM_2:      return '/';
+        case VK_OEM_3:      return '`';
+        case VK_OEM_4:      return '[';
+        case VK_OEM_5:      return 0x5Cu;
+        case VK_OEM_6:      return ']';
+        case VK_OEM_7:      return 0x27u;
+        default:            return 0u;
+    }
+}
+
 static inline uint32_t win_repeat_mod(LPARAM lp) {
     return ui_win_repeat_mod((uint64_t)(uintptr_t)lp);
 }
@@ -694,6 +739,8 @@ int32_t ui_win_mapvk_char_to_scalar(uint32_t raw) {
 static int32_t win_vk_base_scalar(uint32_t vk) {
     if (vk >= 'A' && vk <= 'Z') return (int32_t)(vk + 32u);
     if (vk >= '0' && vk <= '9') return (int32_t)vk;
+    uint32_t us = us_key_char(vk);
+    if (us != 0u) return (int32_t)us;
     return ui_win_mapvk_char_to_scalar((uint32_t)MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR));
 }
 
@@ -1129,7 +1176,7 @@ static void resize_hwnd_for_shell(WinShell *s) {
     DWORD ex_style = (DWORD)GetWindowLongPtrW(s->hwnd, GWL_EXSTYLE);
     UINT dpi = GetDpiForWindow(s->hwnd);
     if (dpi < 48u) dpi = 96u;
-    (void)AdjustWindowRectExForDpi(&rc, style, FALSE, ex_style, dpi);
+    adjust_window_rect(s, &rc, style, ex_style, dpi);
     s->resizing_programmatic_depth++;
     SetWindowPos(s->hwnd, NULL, 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     if (s->resizing_programmatic_depth > 0u) s->resizing_programmatic_depth--;
@@ -1178,6 +1225,62 @@ static inline LRESULT def_window_proc_unborrowed(
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+static void push_button_event(WinShell *s, uint32_t kind, UINT msg, LPARAM lp) {
+    uint32_t button = 0u;
+    if (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP) button = 1u;
+    else if (msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP) button = 2u;
+    float es = effective_scale(s);
+    (void)push_event_shell(s, (HostEvent){
+        .kind = kind,
+        .mods = win_current_mods() | (button << UI_BUTTON_SHIFT),
+        .a = clamp_fp16((double)win_lparam_x(lp) / (double)es),
+        .b = clamp_fp16((double)win_lparam_y(lp) / (double)es),
+        .t_ns = mono_ns(),
+    });
+}
+
+// Without a move outside the client area the last control stays hovered.
+static void push_pointer_gone(WinShell *s) {
+    (void)push_event_shell(s, (HostEvent){
+        .kind = EV_MOVE,
+        .mods = win_current_mods(),
+        .a = clamp_fp16(-1000.0),
+        .b = clamp_fp16(-1000.0),
+        .t_ns = mono_ns(),
+    });
+}
+
+// Whether the window has areas of its own: a borderless one, or a panel the user can drag.
+static inline bool has_areas(const WinShell *s) { return s->borderless || (s->is_panel && s->area_n > 0u); }
+
+// The last matching area wins, so a button declared inside a drag area stays clickable.
+static LRESULT borderless_hit(WinShell *s, HWND hwnd, WPARAM wp, LPARAM lp) {
+    LRESULT def = DefWindowProcW(hwnd, WM_NCHITTEST, wp, lp);
+    if (def != HTCLIENT) return def;
+    POINT pt = { win_lparam_x(lp), win_lparam_y(lp) };
+    (void)ScreenToClient(hwnd, &pt);
+    UINT dpi = GetDpiForWindow(hwnd);
+    int edge = GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+    float es = effective_scale(s);
+    float x = (float)pt.x / es, y = (float)pt.y / es;
+    LRESULT hit = HTCLIENT;
+    for (uint32_t i = 0u; i < s->area_n; i++) {
+        const ClipRect *r = &s->areas[i];
+        if (x < r->rect[0] || y < r->rect[1] || x >= r->rect[0] + r->rect[2] || y >= r->rect[1] + r->rect[3]) continue;
+        switch (s->area_kinds[i]) {
+            case UI_AREA_DRAG:     hit = HTCAPTION; break;
+            case UI_AREA_MINIMIZE: hit = HTMINBUTTON; break;
+            case UI_AREA_MAXIMIZE: hit = HTMAXBUTTON; break;
+            case UI_AREA_CLOSE:    hit = HTCLOSE; break;
+            default:               hit = HTCLIENT; break;
+        }
+    }
+    if (!s->borderless) return hit;
+    bool sized = !s->fullscreen && !IsZoomed(hwnd);
+    if (sized && pt.y >= 0 && pt.y < (hit == HTCLIENT || hit == HTCAPTION ? edge : edge / 2)) return HTTOP;
+    return hit;
+}
+
 static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     UiHostBorrow wb __attribute__((cleanup(ui_host_borrow_end))) = { &g_shells, 0uLL, NULL };
     if (msg == WM_NCCREATE) {
@@ -1204,6 +1307,8 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     switch (msg) {
         case WM_APP_WAKE:
             ui_shell_wake_clear(&s->core.wake);
+            ui_host_borrow_end(&wb);
+            pump_yield();
             return 0;
 
         case WM_CLOSE:
@@ -1212,7 +1317,82 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
         case WM_NCHITTEST:
             if (s->ignores_mouse) return HTTRANSPARENT;
+            if (has_areas(s)) return borderless_hit(s, hwnd, wp, lp);
             return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+
+        case WM_NCCALCSIZE: {
+            if (!s->borderless || !wp) return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+            if (s->fullscreen) return 0;
+            // Keep the invisible left, right and bottom resize frame; the client area takes the caption.
+            NCCALCSIZE_PARAMS *cp = (NCCALCSIZE_PARAMS *)lp;
+            UINT dpi = GetDpiForWindow(hwnd);
+            int pad = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+            int fx = GetSystemMetricsForDpi(SM_CXFRAME, dpi) + pad;
+            int fy = GetSystemMetricsForDpi(SM_CYFRAME, dpi) + pad;
+            cp->rgrc[0].left += fx;
+            cp->rgrc[0].right -= fx;
+            cp->rgrc[0].bottom -= fy;
+            // A maximized window hangs over the monitor by its frame.
+            if (IsZoomed(hwnd)) cp->rgrc[0].top += fy;
+            return 0;
+        }
+
+        case WM_NCMOUSEMOVE: {
+            if (!has_areas(s)) return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+            if (!s->nc_tracked) {
+                TRACKMOUSEEVENT tme = {
+                    .cbSize = sizeof(TRACKMOUSEEVENT),
+                    .dwFlags = TME_LEAVE | TME_NONCLIENT,
+                    .hwndTrack = hwnd,
+                    .dwHoverTime = HOVER_DEFAULT,
+                };
+                if (TrackMouseEvent(&tme)) s->nc_tracked = true;
+            }
+            POINT pt = { win_lparam_x(lp), win_lparam_y(lp) };
+            (void)ScreenToClient(hwnd, &pt);
+            float es = effective_scale(s);
+            (void)push_event_shell(s, (HostEvent){
+                .kind = EV_MOVE,
+                .mods = win_current_mods(),
+                .a = clamp_fp16((double)pt.x / (double)es),
+                .b = clamp_fp16((double)pt.y / (double)es),
+                .t_ns = mono_ns(),
+            });
+            return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+        }
+
+        case WM_NCMOUSELEAVE:
+            s->nc_tracked = false;
+            s->nc_pressed = 0;
+            if (has_areas(s) && !s->mouse_tracked) push_pointer_gone(s);
+            return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+
+        // Windows acts on the caption buttons itself, so the maximize button keeps its snap menu.
+        case WM_NCLBUTTONDOWN:
+        case WM_NCLBUTTONDBLCLK:
+            if (s->borderless && (wp == HTMINBUTTON || wp == HTMAXBUTTON || wp == HTCLOSE)) {
+                s->nc_pressed = (int)wp;
+                return 0;
+            }
+            {
+                // Windows waits here for the first move or the release; the timer gives the app its turns.
+                (void)SetTimer(hwnd, WIN_TURN_TIMER, USER_TIMER_MINIMUM, NULL);
+                LRESULT done = def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+                (void)KillTimer(hwnd, WIN_TURN_TIMER);
+                return done;
+            }
+
+        case WM_NCLBUTTONUP: {
+            int pressed = s->nc_pressed;
+            s->nc_pressed = 0;
+            if (s->borderless && pressed != 0 && (WPARAM)pressed == wp) {
+                if (pressed == HTMINBUTTON) (void)PostMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+                else if (pressed == HTMAXBUTTON) (void)PostMessageW(hwnd, WM_SYSCOMMAND, IsZoomed(hwnd) ? SC_RESTORE : SC_MAXIMIZE, 0);
+                else (void)PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                return 0;
+            }
+            return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+        }
 
         case WM_SYSCOMMAND:
             // Suppress menu-less Alt modal freeze while preserving Alt+Space (system menu) and Alt+F4.
@@ -1273,7 +1453,7 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                 DWORD ex_style = (DWORD)GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
                 UINT dpi = GetDpiForWindow(hwnd);
                 if (dpi < 48u) dpi = 96u;
-                (void)AdjustWindowRectExForDpi(&rc, style, FALSE, ex_style, dpi);
+                adjust_window_rect(s, &rc, style, ex_style, dpi);
                 if (s->min_w_pt > 0.0f) mmi->ptMinTrackSize.x = rc.right - rc.left;
                 if (s->min_h_pt > 0.0f) mmi->ptMinTrackSize.y = rc.bottom - rc.top;
                 return 0;
@@ -1320,6 +1500,21 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             return 0;
         }
 
+        // One of Windows' own loops runs from here on.
+        case WM_ENTERSIZEMOVE:
+        case WM_ENTERMENULOOP:
+            (void)SetTimer(hwnd, WIN_TURN_TIMER, USER_TIMER_MINIMUM, NULL);
+            return 0;
+        case WM_EXITSIZEMOVE:
+        case WM_EXITMENULOOP:
+            (void)KillTimer(hwnd, WIN_TURN_TIMER);
+            return 0;
+        case WM_TIMER:
+            if (wp != WIN_TURN_TIMER) return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+            ui_host_borrow_end(&wb);
+            pump_yield();
+            return 0;
+
         case WM_SIZE: {
             if (wp == SIZE_MINIMIZED) return 0;
             uint32_t px_w = (uint32_t)LOWORD(lp);
@@ -1343,6 +1538,16 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                     .t_ns = mono_ns(),
                 };
                 uint64_t target = s->self_handle;
+                if (on_pump_fiber()) {
+                    // The app draws the new size before the window goes on.
+                    AcquireSRWLockExclusive(&s->mu);
+                    inbox_drop_resize_locked(s);
+                    ReleaseSRWLockExclusive(&s->mu);
+                    (void)push_event_shell(s, ev);
+                    ui_host_borrow_end(&wb);
+                    pump_yield();
+                    return 0;
+                }
                 if (tl_win_live_fn && !tl_win_in_live_cb && target != 0uLL &&
                     !ui_shell_core_is_closing(&s->core)) {
                     // Pin sibling handles across the live callback (poll_internal only borrows the
@@ -1410,46 +1615,25 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
         case WM_MOUSELEAVE:
             s->mouse_tracked = false;
-            // Match macOS/Wayland: move pointer off-window to clear hover unless captured by a drag.
-            if (GetCapture() != hwnd) {
-                (void)push_event_shell(s, (HostEvent){
-                    .kind = EV_MOVE,
-                    .mods = win_current_mods(),
-                    .a = clamp_fp16(-1.0),
-                    .b = clamp_fp16(-1.0),
-                    .t_ns = mono_ns(),
-                });
-            }
+            // A press holds the pointer, also outside the window.
+            if (!s->nc_tracked && GetCapture() != hwnd) push_pointer_gone(s);
             return 0;
 
-        // Primary button only until the host event wire carries button identity (matches macOS/X11/Wayland).
-        case WM_LBUTTONDOWN: {
+        // Button identity rides in mods bits 16..17 (ui.engine.BUTTON_SHIFT: 0 left, 1 right, 2 middle).
+        case WM_LBUTTONDOWN:
+        case WM_RBUTTONDOWN:
+        case WM_MBUTTONDOWN: {
             SetCapture(hwnd);
-            float es = effective_scale(s);
-            double x_pt = (double)win_lparam_x(lp) / (double)es;
-            double y_pt = (double)win_lparam_y(lp) / (double)es;
-            (void)push_event_shell(s, (HostEvent){
-                .kind = EV_DOWN,
-                .mods = win_current_mods(),
-                .a = clamp_fp16(x_pt),
-                .b = clamp_fp16(y_pt),
-                .t_ns = mono_ns(),
-            });
+            push_button_event(s, EV_DOWN, msg, lp);
             return 0;
         }
 
-        case WM_LBUTTONUP: {
-            if (GetCapture() == hwnd) ReleaseCapture();
-            float es = effective_scale(s);
-            double x_pt = (double)win_lparam_x(lp) / (double)es;
-            double y_pt = (double)win_lparam_y(lp) / (double)es;
-            (void)push_event_shell(s, (HostEvent){
-                .kind = EV_UP,
-                .mods = win_current_mods(),
-                .a = clamp_fp16(x_pt),
-                .b = clamp_fp16(y_pt),
-                .t_ns = mono_ns(),
-            });
+        case WM_LBUTTONUP:
+        case WM_RBUTTONUP:
+        case WM_MBUTTONUP: {
+            // Keep the capture while another button is still down, or its release would be lost.
+            if ((wp & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON)) == 0u && GetCapture() == hwnd) ReleaseCapture();
+            push_button_event(s, EV_UP, msg, lp);
             return 0;
         }
 
@@ -1458,7 +1642,18 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             uint64_t ts = mono_ns();
             push_wheel_pointer(s, hwnd, lp, mods, ts);
             short delta = (short)HIWORD(wp);
-            double dy = ((double)delta / (double)WHEEL_DELTA) * 24.0;
+            // The wheel turns what is under the pointer, also when the pointer has not moved since it came.
+            if (!s->mouse_tracked) {
+                POINT at = { win_lparam_x(lp), win_lparam_y(lp) };
+                (void)ScreenToClient(hwnd, &at);
+                float es = effective_scale(s);
+                (void)push_event_shell(s, (HostEvent){ .kind = EV_MOVE, .mods = win_current_mods(), .a = clamp_fp16((double)at.x / es), .b = clamp_fp16((double)at.y / es), .t_ns = mono_ns() });
+            }
+            // As far as a browser: a line is a third of 100 pixels, and Windows says how many lines.
+            UINT lines = 3u;
+            (void)SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
+            if (lines > 20u) lines = 20u;
+            double dy = ((double)delta / (double)WHEEL_DELTA) * (double)lines * 100.0 / 3.0;
             (void)push_event_shell(s, (HostEvent){
                 .kind = EV_SCROLL,
                 .mods = mods,
@@ -1510,13 +1705,6 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                         s->consumed_keys |= cbit;
                         win_clear_pending_char(s);
                         return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp); // Alt+F4 / Alt+Space
-                    }
-                    if (vk == VK_F11 && mods == 0u) {
-                        s->consumed_keys |= cbit;
-                        win_clear_pending_char(s);
-                        uint64_t self = s->self_handle;
-                        if (self != 0uLL) (void)blood_ui_toggle_fullscreen(self);
-                        return 0;
                     }
                     if (win_is_alt_numpad(vk, mods, altgr)) {
                         s->consumed_keys |= cbit;
@@ -1905,6 +2093,148 @@ static void clamp_window_to_work(
     }
 }
 
+// -----------------------------------------------------------------------------
+// Files dragged in from another program (OLE drop target)
+// -----------------------------------------------------------------------------
+typedef struct WinDropTarget {
+    IDropTarget iface;
+    LONG        refs;
+    HWND        hwnd;
+    bool        accepts;
+    POINTL      last;
+} WinDropTarget;
+
+static HRESULT STDMETHODCALLTYPE drop_qi(IDropTarget *self, REFIID riid, void **out) {
+    if (!out) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IDropTarget)) {
+        *out = self;
+        (void)self->lpVtbl->AddRef(self);
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE drop_addref(IDropTarget *self) {
+    return (ULONG)InterlockedIncrement(&((WinDropTarget *)self)->refs);
+}
+static ULONG STDMETHODCALLTYPE drop_release(IDropTarget *self) {
+    LONG n = InterlockedDecrement(&((WinDropTarget *)self)->refs);
+    if (n == 0) free(self);
+    return (ULONG)n;
+}
+
+static void drop_event(HWND hwnd, uint32_t phase, POINTL at) {
+    UiHostBorrow wb __attribute__((cleanup(ui_host_borrow_end))) = { &g_shells, 0uLL, NULL };
+    WinShell *s = borrow_shell_for_hwnd(hwnd, &wb.handle);
+    wb.ptr = s;
+    if (!s || ui_shell_core_is_closing(&s->core)) return;
+    POINT pt = { at.x, at.y };
+    (void)ScreenToClient(hwnd, &pt);
+    float es = effective_scale(s);
+    (void)push_event_shell(s, (HostEvent){
+        .kind = UI_EV_FILES,
+        .mods = win_current_mods() | (phase << UI_BUTTON_SHIFT),
+        .a = clamp_fp16((double)pt.x / (double)es),
+        .b = clamp_fp16((double)pt.y / (double)es),
+        .t_ns = mono_ns(),
+    });
+    signal_wake(s);
+}
+
+// Reads the dragged paths into the shell. Returns false when the drag carries no files.
+static bool drop_take_paths(HWND hwnd, IDataObject *data) {
+    FORMATETC fmt = { .cfFormat = CF_HDROP, .dwAspect = DVASPECT_CONTENT, .lindex = -1, .tymed = TYMED_HGLOBAL };
+    STGMEDIUM med = { 0 };
+    if (!data || FAILED(data->lpVtbl->GetData(data, &fmt, &med))) return false;
+    char *buf = NULL;
+    uint32_t len = 0u;
+    HDROP drop = (HDROP)GlobalLock(med.hGlobal);
+    if (drop) {
+        UINT count = DragQueryFileW(drop, 0xFFFFFFFFu, NULL, 0u);
+        for (UINT i = 0u; i < count; i++) {
+            UINT chars = DragQueryFileW(drop, i, NULL, 0u);
+            WCHAR *wide = malloc(((size_t)chars + 1u) * sizeof(WCHAR));
+            if (!wide) break;
+            (void)DragQueryFileW(drop, i, wide, chars + 1u);
+            int bytes = WideCharToMultiByte(CP_UTF8, 0u, wide, (int)chars, NULL, 0, NULL, NULL);
+            char *grown = bytes > 0 && len < 0x1000000u ? realloc(buf, (size_t)len + (size_t)bytes + 1u) : NULL;
+            if (grown) {
+                buf = grown;
+                (void)WideCharToMultiByte(CP_UTF8, 0u, wide, (int)chars, buf + len, bytes, NULL, NULL);
+                len += (uint32_t)bytes;
+                buf[len++] = '\0';
+            }
+            free(wide);
+        }
+        (void)GlobalUnlock(med.hGlobal);
+    }
+    ReleaseStgMedium(&med);
+    if (len == 0u) { free(buf); return false; }
+    UiHostBorrow wb __attribute__((cleanup(ui_host_borrow_end))) = { &g_shells, 0uLL, NULL };
+    WinShell *s = borrow_shell_for_hwnd(hwnd, &wb.handle);
+    wb.ptr = s;
+    if (!s) { free(buf); return false; }
+    AcquireSRWLockExclusive(&s->mu);
+    free(s->drop_paths);
+    s->drop_paths = buf;
+    s->drop_len = len;
+    ReleaseSRWLockExclusive(&s->mu);
+    return true;
+}
+
+static HRESULT STDMETHODCALLTYPE drop_enter(IDropTarget *self, IDataObject *data, DWORD keys, POINTL at, DWORD *effect) {
+    (void)keys;
+    WinDropTarget *t = (WinDropTarget *)self;
+    t->accepts = drop_take_paths(t->hwnd, data);
+    if (effect) *effect = t->accepts ? (*effect & DROPEFFECT_COPY) : DROPEFFECT_NONE;
+    if (t->accepts) drop_event(t->hwnd, UI_FILES_OVER, at);
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE drop_over(IDropTarget *self, DWORD keys, POINTL at, DWORD *effect) {
+    (void)keys;
+    WinDropTarget *t = (WinDropTarget *)self;
+    if (effect) *effect = t->accepts ? (*effect & DROPEFFECT_COPY) : DROPEFFECT_NONE;
+    // OLE repeats DragOver while the pointer rests.
+    if (t->accepts && (at.x != t->last.x || at.y != t->last.y)) drop_event(t->hwnd, UI_FILES_OVER, at);
+    t->last = at;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE drop_leave(IDropTarget *self) {
+    WinDropTarget *t = (WinDropTarget *)self;
+    POINTL gone = { -32000, -32000 };
+    if (t->accepts) drop_event(t->hwnd, UI_FILES_LEAVE, gone);
+    t->accepts = false;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE drop_drop(IDropTarget *self, IDataObject *data, DWORD keys, POINTL at, DWORD *effect) {
+    (void)keys;
+    WinDropTarget *t = (WinDropTarget *)self;
+    t->accepts = false;
+    bool ok = drop_take_paths(t->hwnd, data);
+    if (effect) *effect = ok ? (*effect & DROPEFFECT_COPY) : DROPEFFECT_NONE;
+    if (ok) drop_event(t->hwnd, UI_FILES_DROP, at);
+    return S_OK;
+}
+
+static IDropTargetVtbl g_drop_vtbl = {
+    .QueryInterface = drop_qi, .AddRef = drop_addref, .Release = drop_release,
+    .DragEnter = drop_enter, .DragOver = drop_over, .DragLeave = drop_leave, .Drop = drop_drop,
+};
+
+static void register_drop_target(WinShell *s) {
+    if (!s->hwnd || s->is_overlay) return;
+    HRESULT hr = OleInitialize(NULL);
+    if (FAILED(hr)) return;
+    s->ole_init = true;
+    WinDropTarget *t = calloc(1u, sizeof(*t));
+    if (!t) return;
+    t->iface.lpVtbl = &g_drop_vtbl;
+    t->refs = 1;
+    t->hwnd = s->hwnd;
+    if (SUCCEEDED(RegisterDragDrop(s->hwnd, &t->iface))) s->drop_target = &t->iface;
+    else (void)drop_release(&t->iface);
+}
+
 static bool init_windowed_surface(WinShell *s) {
     if (!win_wndclass_acquire()) return false;
 
@@ -1927,7 +2257,7 @@ static bool init_windowed_surface(WinShell *s) {
         DWORD ex_style = ex_base | (use_dcomp ? (DWORD)WS_EX_NOREDIRECTIONBITMAP : 0u);
 
         RECT wr = { 0, 0, (LONG)s->w_pt, (LONG)s->h_pt };
-        (void)AdjustWindowRectExForDpi(&wr, style, FALSE, ex_style, 96u);
+        adjust_window_rect(s, &wr, style, ex_style, 96u);
         tl_win_creating_hwnd = NULL;
         HWND hwnd = CreateWindowExW(
             ex_style,
@@ -1958,7 +2288,7 @@ static bool init_windowed_surface(WinShell *s) {
                 (LONG)llround((double)s->w_pt * (double)s->scale),
                 (LONG)llround((double)s->h_pt * (double)s->scale),
             };
-            (void)AdjustWindowRectExForDpi(&dr, style, FALSE, ex_style, dpi);
+            adjust_window_rect(s, &dr, style, ex_style, dpi);
             s->resizing_programmatic_depth++;
             SetWindowPos(hwnd, NULL, 0, 0, dr.right - dr.left, dr.bottom - dr.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
             if (s->resizing_programmatic_depth > 0u) s->resizing_programmatic_depth--;
@@ -2083,10 +2413,21 @@ static void destroy_shell(WinShell *s, bool save_png) {
         s->gpu = NULL;
     }
 
+    if (s->drop_target) {
+        (void)RevokeDragDrop(s->hwnd);
+        (void)s->drop_target->lpVtbl->Release(s->drop_target);
+        s->drop_target = NULL;
+    }
+
     if (s->hwnd) {
         DestroyWindow(s->hwnd);
         s->hwnd = NULL;
         win_wndclass_release();
+    }
+
+    if (s->ole_init) {
+        OleUninitialize();
+        s->ole_init = false;
     }
 
     if (s->wake_event) {
@@ -2099,6 +2440,9 @@ static void destroy_shell(WinShell *s, bool save_png) {
         s->com_init = false;
     }
 
+    free(s->areas);
+    free(s->area_kinds);
+    free(s->drop_paths);
     free(s->icon_runs);
     free(s->icon_text);
     free(s->icon_clips);
@@ -2168,7 +2512,39 @@ UiWinSpaceAction ui_win_classify_space_key(uint32_t mods, bool altgr, bool kbd_o
     return UI_WIN_SPACE_PASS;
 }
 
+// While the user moves or resizes a window, Windows runs a message loop of its own inside DefWindowProc and
+// returns when the button is up. So that the app goes on meanwhile, messages are pumped on a fiber: `pump_yield`
+// goes back to the app out of the middle of that loop, and the next pump goes on where it was. No Blood code runs
+// on the fiber.
+static _Thread_local void *tl_app_fiber = NULL;
+static _Thread_local void *tl_pump_fiber = NULL;
+
+static void pump_messages_here(void);
+
+static void CALLBACK pump_fiber_main(void *arg) {
+    (void)arg;
+    for (;;) {
+        pump_messages_here();
+        SwitchToFiber(tl_app_fiber);
+    }
+}
+
+static bool on_pump_fiber(void) { return tl_pump_fiber != NULL && IsThreadAFiber() && GetCurrentFiber() == tl_pump_fiber; }
+
+static void pump_yield(void) {
+    if (on_pump_fiber()) SwitchToFiber(tl_app_fiber);
+}
+
 static void pump_win_messages(void) {
+    if (on_pump_fiber()) { pump_messages_here(); return; }
+    void *self = IsThreadAFiber() ? GetCurrentFiber() : ConvertThreadToFiberEx(NULL, FIBER_FLAG_FLOAT_SWITCH);
+    if (self != NULL && tl_pump_fiber == NULL) tl_pump_fiber = CreateFiberEx(64u * 1024u, 1024u * 1024u, FIBER_FLAG_FLOAT_SWITCH, pump_fiber_main, NULL);
+    if (self == NULL || tl_pump_fiber == NULL) { pump_messages_here(); return; }
+    tl_app_fiber = self;
+    SwitchToFiber(tl_pump_fiber);
+}
+
+static void pump_messages_here(void) {
     MSG msg;
     while (PeekMessageW(&msg, NULL, 0u, 0u, PM_REMOVE)) {
         if (msg.message == WM_QUIT) break;
@@ -2290,6 +2666,14 @@ uint64_t blood_ui_now_ns(void) {
 static void close_shell_discard(void *ptr) { destroy_shell((WinShell *)ptr, false); }
 
 // 2. blood_ui_open
+// The thread that runs the event loop, for blood_ui_wake.
+static volatile LONG g_ui_tid = 0;
+
+uint64_t blood_ui_wake(void) {
+    LONG tid = InterlockedCompareExchange(&g_ui_tid, 0, 0);
+    return tid != 0 && PostThreadMessageW((DWORD)tid, WM_NULL, 0, 0) ? 1uLL : 0uLL;
+}
+
 uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
     ensure_win_init();
     WinShell *s = calloc(1u, sizeof(WinShell));
@@ -2304,6 +2688,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
     s->hidden = (kind & UI_WINDOW_START_HIDDEN) != 0uLL;
     s->is_overlay = (base_kind == UI_WINDOW_OVERLAY_HUD);
     s->is_panel = (base_kind == UI_WINDOW_FLOATING_PANEL) || s->is_overlay;
+    s->borderless = (kind & UI_WINDOW_BORDERLESS) != 0uLL && !s->is_panel;
     s->no_key = ((kind & UI_WINDOW_NO_KEY) != 0uLL) || s->is_overlay;
     s->ignores_mouse = (kind & UI_WINDOW_IGNORES_MOUSE) != 0uLL;
     if ((kind & UI_WINDOW_HEADLESS_DAEMON) != 0uLL) {
@@ -2356,12 +2741,14 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         ok = (s->gpu != NULL);
     } else {
         s->headless = false;
+        (void)InterlockedExchange(&g_ui_tid, (LONG)GetCurrentThreadId());
         // Keep headless shells thread-agile (no STA COM, HWND, DComp, or HWND-bound UIA).
         HRESULT com_hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         s->com_init = (com_hr == S_OK || com_hr == S_FALSE);
         tl_win_creating_shell = s;
         tl_win_creating_hwnd = NULL;
         ok = init_windowed_surface(s);
+        if (ok) register_drop_target(s);
         if (ok && s->a11y) {
             ui_win_a11y_set_hwnd(s->a11y, s->hwnd);
             ui_win_a11y_set_scale(s->a11y, s->scale, ui_scale_of(s));
@@ -3244,6 +3631,7 @@ static void win_lower_icons(
 
         const uint8_t *name = text_bytes + ic->byte_off;
         const char *glyph = NULL;
+        char svg_text[4];
         uint8_t face = 0u;
         bool passthrough = (base_kind == UI_ICON_EMOJI)
                         || (base_kind == UI_ICON_SYMBOL && ((name[0] & 0x80u) != 0u || win_is_ascii_keycap(name, ic->byte_len)));
@@ -3260,7 +3648,18 @@ static void win_lower_icons(
                 glyph = is_dir ? "\xE2\x96\xA0" : "\xE2\x96\xA1";
             }
         } else {
-            glyph = win_lookup_symbol(name, ic->byte_len, has_icon_face, &face);
+            int32_t svg = ui_icon_find(name, ic->byte_len);
+            if (svg >= 0) {
+                uint32_t cp = 0xE000u + (uint32_t)svg;
+                svg_text[0] = (char)(0xE0u | (cp >> 12));
+                svg_text[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+                svg_text[2] = (char)(0x80u | (cp & 0x3Fu));
+                svg_text[3] = '\0';
+                glyph = svg_text;
+                face = (uint8_t)UI_FACE_SVG;
+            } else {
+                glyph = win_lookup_symbol(name, ic->byte_len, has_icon_face, &face);
+            }
         }
         tr.face = face;
 
@@ -3284,6 +3683,8 @@ static void win_lower_icons(
             float adv = ui_text_measure(ui_gpu_text(s->gpu), 0.0f, gb, gl_m, fit_pt, 0u, NULL, 0u);
             if (isfinite(adv) && adv > side) pt = fit_pt * (side * 0.96f) / adv;
         }
+        // An SVG icon fills the size it was asked for.
+        if (face == UI_FACE_SVG) pt = ic->size_milli != 0u ? (float)ic->size_milli / 16.0f : side;
         tr.size_milli = win_pack_size_milli(pt);
 
         size_t gl = glyph ? strlen(glyph) : 0u;
@@ -3486,7 +3887,7 @@ uint64_t blood_ui_present_frame(
 uint64_t blood_ui_font(uint64_t host, uint64_t face, const uint8_t *spec, uint64_t spec_len, uint64_t weight) {
     BORROW_SHELL(s, host);
     if (!s || !s->gpu || face > 255uLL) return 0uLL;
-    return ui_gpu_register_face(s->gpu, (uint32_t)face, spec, spec_len, (uint32_t)(weight > 4uLL ? 4u : weight)) ? 1uLL : 0uLL;
+    return ui_gpu_register_face(s->gpu, (uint32_t)face, spec, spec_len, (uint32_t)(weight > 15uLL ? 4u : weight)) ? 1uLL : 0uLL;
 }
 
 // 14. blood_ui_measure_text
@@ -3574,14 +3975,30 @@ uint64_t blood_ui_window_display(uint64_t host, UiDisplayMetrics *out, uint64_t 
 uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli) {
     BORROW_SHELL(s, host);
     if (!s || scale_milli == 0uLL) return 0uLL;
-    if (scale_milli < 750uLL) scale_milli = 750uLL;
-    if (scale_milli > 1600uLL) scale_milli = 1600uLL;
+    if (scale_milli < 500uLL) scale_milli = 500uLL;
+    if (scale_milli > 4000uLL) scale_milli = 4000uLL;
     float next_ui = (float)scale_milli / 1000.0f;
     if (fabsf(next_ui - ui_scale_of(s)) < 0.0005f) return 1uLL;
     s->ui_scale = next_ui;
     AcquireSRWLockShared(&s->a11y_mu);
     if (s->a11y) ui_win_a11y_set_scale(s->a11y, s->scale, next_ui);
     ReleaseSRWLockShared(&s->a11y_mu);
+    RECT cr = { 0 };
+    if (!s->is_panel && !s->headless && s->hwnd && GetClientRect(s->hwnd, &cr) && cr.right > cr.left && cr.bottom > cr.top) {
+        // Zoom as a browser does: the window keeps its size and the content gets more or less room.
+        float es = effective_scale(s);
+        long nw = lroundf((float)(cr.right - cr.left) / es), nh = lroundf((float)(cr.bottom - cr.top) / es);
+        s->w_pt = nw < 1L ? 1u : (uint32_t)nw;
+        s->h_pt = nh < 1L ? 1u : (uint32_t)nh;
+        resize_gpu_for_shell(s);
+        (void)push_event_shell(s, (HostEvent){
+            .kind = EV_RESIZE,
+            .a = (int32_t)(s->w_pt * 16u),
+            .b = (int32_t)(s->h_pt * 16u),
+            .t_ns = mono_ns(),
+        });
+        return 1uLL;
+    }
     resize_hwnd_for_shell(s);
     if (!win_shell_alive(s)) return 0uLL;
     resize_gpu_for_shell(s);
@@ -3884,6 +4301,7 @@ uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *fea
 
 // 48. blood_ui_wait
 void blood_ui_wait(uint64_t wait_ms) {
+    (void)InterlockedExchange(&g_ui_tid, (LONG)GetCurrentThreadId());
     if (wait_ms == 0uLL || tl_win_in_live_cb) return;
     DWORD timeout = wait_ms > 2000uLL ? 2000u : (DWORD)wait_ms;
     (void)MsgWaitForMultipleObjectsEx(0u, NULL, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
@@ -3895,8 +4313,10 @@ void blood_ui_wait(uint64_t wait_ms) {
 uint64_t blood_ui_field_offsets(uint64_t host, const uint8_t *text, uint64_t len, float size,
                                 uint64_t face, const uint64_t *bytes, uint64_t count,
                                 float *out, uint64_t cap) {
-    (void)host; (void)text; (void)len; (void)size; (void)face; (void)bytes; (void)count; (void)out; (void)cap;
-    return 0uLL;
+    BORROW_SHELL(s, host);
+    if (!s || !s->gpu || !text || !bytes || !out || count == 0uLL || cap < count || len > 0x10000uLL) return 0uLL;
+    // 0 sends the caller to its own layout over measure_text.
+    return ui_text_offsets(ui_gpu_text(s->gpu), text, (uint32_t)len, size, (uint32_t)face, bytes, count, out) ? count : 0uLL;
 }
 
 uint64_t blood_ui_clipboard_read(uint64_t host, uint8_t *out, uint64_t cap) {
@@ -3904,4 +4324,115 @@ uint64_t blood_ui_clipboard_read(uint64_t host, uint8_t *out, uint64_t cap) {
 }
 uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text, uint64_t len) {
     return ui_win_clipboard_set_utf8(host, text, len) ? 1 : 0;
+}
+
+// -----------------------------------------------------------------------------
+// Window state, caption areas and dropped files (bloody-teams patch, see PATCH.md)
+// -----------------------------------------------------------------------------
+uint64_t blood_ui_window_state(uint64_t host) {
+    BORROW_SHELL(s, host);
+    if (!s || s->headless || !s->hwnd) return 0uLL;
+    uint64_t bits = 0uLL;
+    if (IsZoomed(s->hwnd)) bits |= UI_STATE_MAXIMIZED;
+    if (IsIconic(s->hwnd)) bits |= UI_STATE_MINIMIZED;
+    if (s->fullscreen) bits |= UI_STATE_FULLSCREEN;
+    if (IsWindowVisible(s->hwnd)) bits |= UI_STATE_VISIBLE;
+    if (GetForegroundWindow() == s->hwnd) bits |= UI_STATE_FOREGROUND;
+    return bits;
+}
+
+// The HWND, for calls of the app itself that the toolkit has no name for. 0 when headless.
+uint64_t blood_ui_native_window(uint64_t host) {
+    BORROW_SHELL(s, host);
+    return s && !s->headless ? (uint64_t)(uintptr_t)s->hwnd : 0uLL;
+}
+
+uint64_t blood_ui_window_op(uint64_t host, uint64_t op) {
+    BORROW_SHELL(s, host);
+    if (!s || s->headless || !s->hwnd) return 0uLL;
+    switch (op) {
+        case UI_OP_MINIMIZE: (void)PostMessageW(s->hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0); return 1uLL;
+        case UI_OP_TOGGLE_MAXIMIZE:
+            (void)PostMessageW(s->hwnd, WM_SYSCOMMAND, IsZoomed(s->hwnd) ? SC_RESTORE : SC_MAXIMIZE, 0);
+            return 1uLL;
+        case UI_OP_CLOSE: (void)PostMessageW(s->hwnd, WM_CLOSE, 0, 0); return 1uLL;
+        case UI_OP_ACTIVATE:
+            s->hidden = false;
+            ShowWindow(s->hwnd, IsIconic(s->hwnd) ? SW_RESTORE : SW_SHOW);
+            (void)SetForegroundWindow(s->hwnd);
+            return 1uLL;
+        case UI_OP_FLASH:
+        case UI_OP_STOP_FLASH: {
+            FLASHWINFO info = {
+                .cbSize = sizeof(info),
+                .hwnd = s->hwnd,
+                .dwFlags = op == UI_OP_FLASH ? (FLASHW_TRAY | FLASHW_TIMERNOFG) : FLASHW_STOP,
+            };
+            (void)FlashWindowEx(&info);
+            return 1uLL;
+        }
+        // Full screen by name: blood_ui_toggle_fullscreen needs the state first, which can change in between.
+        case UI_OP_ENTER_FULLSCREEN: return s->fullscreen ? 1uLL : toggle_fullscreen_shell(s);
+        case UI_OP_LEAVE_FULLSCREEN: return s->fullscreen ? toggle_fullscreen_shell(s) : 1uLL;
+        default: return 0uLL;
+    }
+}
+
+uint64_t blood_ui_set_window_areas(uint64_t host, const ClipRect *rects, uint64_t rects_len, const uint32_t *kinds, uint64_t kinds_len) {
+    if (rects_len != kinds_len || rects_len > (uint64_t)UI_OVERLAY_HIT_CAP) return 0uLL;
+    if (rects_len > 0uLL && (!rects || !kinds)) return 0uLL;
+    BORROW_SHELL(s, host);
+    if (!s) return 0uLL;
+    if (rects_len > 0uLL) {
+        s->areas = win_ensure_buf(s->areas, &s->areas_cap, (size_t)rects_len, sizeof(ClipRect));
+        s->area_kinds = win_ensure_buf(s->area_kinds, &s->area_kinds_cap, (size_t)rects_len, sizeof(uint32_t));
+        if (!s->areas || !s->area_kinds) { s->area_n = 0u; return 0uLL; }
+        memcpy(s->areas, rects, (size_t)rects_len * sizeof(ClipRect));
+        memcpy(s->area_kinds, kinds, (size_t)rects_len * sizeof(uint32_t));
+    }
+    s->area_n = (uint32_t)rects_len;
+    return 1uLL;
+}
+
+uint64_t blood_ui_drop_paths(uint64_t host, uint8_t *out, uint64_t out_cap) {
+    BORROW_SHELL(s, host);
+    if (!s) return 0uLL;
+    AcquireSRWLockShared(&s->mu);
+    uint64_t len = s->drop_len;
+    if (out && out_cap >= len && len > 0uLL) memcpy(out, s->drop_paths, (size_t)len);
+    ReleaseSRWLockShared(&s->mu);
+    return len;
+}
+
+// out: x, y, width and height in pixels of the restored window, then 1 when it is maximized.
+uint64_t blood_ui_window_placement(uint64_t host, int32_t *out, uint64_t out_cap) {
+    BORROW_SHELL(s, host);
+    if (!s || s->headless || !s->hwnd || !out || out_cap < 5uLL) return 0uLL;
+    WINDOWPLACEMENT wp = { .length = sizeof(wp) };
+    if (s->fullscreen) wp = s->saved_placement;
+    else if (!GetWindowPlacement(s->hwnd, &wp)) return 0uLL;
+    out[0] = wp.rcNormalPosition.left;
+    out[1] = wp.rcNormalPosition.top;
+    out[2] = wp.rcNormalPosition.right - wp.rcNormalPosition.left;
+    out[3] = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top;
+    out[4] = wp.showCmd == SW_SHOWMAXIMIZED || (wp.flags & WPF_RESTORETOMAXIMIZED) != 0u ? 1 : 0;
+    return 1uLL;
+}
+
+uint64_t blood_ui_set_window_placement(uint64_t host, int32_t x, int32_t y, int32_t w, int32_t h, uint64_t maximized) {
+    BORROW_SHELL(s, host);
+    if (!s || s->headless || !s->hwnd || w < 1 || h < 1) return 0uLL;
+    RECT want = { x, y, x + w, y + h };
+    // A monitor may be gone since the placement was saved.
+    if (!MonitorFromRect(&want, MONITOR_DEFAULTTONULL)) return 0uLL;
+    WINDOWPLACEMENT wp = { .length = sizeof(wp) };
+    if (!GetWindowPlacement(s->hwnd, &wp)) return 0uLL;
+    wp.rcNormalPosition = want;
+    if (s->hidden) {
+        wp.showCmd = SW_HIDE;
+        wp.flags = maximized ? WPF_RESTORETOMAXIMIZED : 0u;
+    } else {
+        wp.showCmd = maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+    }
+    return SetWindowPlacement(s->hwnd, &wp) ? 1uLL : 0uLL;
 }

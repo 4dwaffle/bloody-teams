@@ -1,0 +1,339 @@
+/// The methods that fetch photos, pictures, the organization's emoji and the status of people.
+namespace teams.state
+
+/// How many addresses of one event are looked up at once.
+const ADDRESS_LOOKUP_GROUP: u64 = 8
+/// Marks a person without a picture. Rows saved as `not-found` came from a lookup without the
+/// profile's picture address, so they are asked again.
+pub const NO_PERSONAL_PICTURE: str = "no-picture"
+const NO_PICTURE_LIFETIME: std.time.Duration = std.time.seconds(3 * 86_400)
+
+/// Photos for people known only by email address, such as a calendar event's organizer and
+/// attendees: looks each address up in the directory, then asks for the photos found. Large
+/// meetings are looked up a few addresses at a time, each group shown as soon as it is back.
+pub fn AppState.request_address_avatars(mut s: AppState, addresses: Vec<str>, mut cx: Cx) needs { Ui } {
+    let wanted = s.directory.addresses_to_resolve(addresses)
+    if wanted.is_empty() { return }
+    if s.mode.demo {
+        s.apply_address_ids([(address.clone(), demo_user_id_for_address(address)) for address in wanted], mut cx)
+        return
+    }
+    let .Some(engine) = s.engine else {
+        // Not signed in yet: asked for again once the card is shown with an engine.
+        for address in wanted { let _ = s.directory.address_ids.remove(address) }
+        return
+    }
+    let at: u64 = 0
+    while at < wanted.len() {
+        let group = wanted.slice(at, std.num.min(at + ADDRESS_LOOKUP_GROUP, wanted.len()))
+        cx.call(engine, .LookupAddresses { addresses: group.clone() }, .AddressIds { addresses: group })
+        at = at + ADDRESS_LOOKUP_GROUP
+    }
+}
+
+/// Stores what the lookups found; an address with no user id is asked for again later.
+fn AppState.apply_address_ids(mut s: AppState, found: Vec<(str, Option<str>)>, mut cx: Cx) needs { Ui } {
+    let user_ids: Vec<str> = []
+    for entry in found {
+        if entry.1 is .Some(user_id) {
+            user_ids.push(user_id.clone())
+            s.directory.address_ids.insert(entry.0.clone(), .Found { user_id: user_id.clone() })
+        } else {
+            s.directory.address_ids.insert(entry.0.clone(), .Missing { at: instant_now() })
+        }
+    }
+    if user_ids.is_empty() { return }
+    s.request_avatars(user_ids, mut cx)
+    cx.emit(.Directory)
+    cx.notify()
+}
+
+pub fn AppState.request_avatars(mut s: AppState, user_ids: Vec<str>, mut cx: Cx) needs { Ui } {
+    let wanted = s.directory.missing_avatars(user_ids)
+    if wanted.is_empty() { return }
+    // Marked pending up front so scrolling does not queue duplicate loads. The database reads and any
+    // >480 px shrink run in a job. A photo already on disk therefore paints on the next frame instead
+    // of in this one.
+    s.directory.mark_avatars_pending(wanted)
+    cx.start(.CachedAvatars { store: s.store, personal: s.is_personal(), user_ids: wanted })
+}
+
+fn AppState.is_personal(s: AppState) -> bool { s.mode.context is .Personal }
+
+fn AppState.take_cached_avatars(mut s: AppState, move cached: Vec<CachedAvatar>, uncached: Vec<str>, mut cx: Cx) needs { Ui } {
+    let changed = !cached.is_empty()
+    for one in move cached {
+        let CachedAvatar { user_id, avatar } = move one
+        s.directory.set_avatar(user_id, avatar)
+    }
+    if !uncached.is_empty() {
+        if s.engine is .Some(engine) {
+            cx.call(engine, .FetchAvatars { user_ids: uncached.clone() }, .Avatars { user_ids: uncached.clone() })
+            changed = true
+        } else if s.personal is .Some(page) {
+            // Each on its own, so a picture shows as soon as it is there.
+            for key in uncached { cx.call(page, .FetchAvatars { user_ids: [key.clone()] }, .Avatars { user_ids: [key.clone()] }) }
+            changed = true
+        } else {
+            s.directory.drop_pending_avatars(uncached)
+        }
+    }
+    if changed {
+        cx.emit(.Directory)
+        cx.notify()
+    }
+}
+
+/// Fetches these ahead, one at a time.
+fn AppState.prefetch_images(mut s: AppState, images: Vec<teams.core.ImageRef>, mut cx: Cx) needs { Ui } {
+    let .Some(engine) = s.engine else { return }
+    let queue = [image.url.clone() for image in images]
+    if s.directory.next_image_prefetch(mut queue, { key => Engines.image_path(engine, key).is_some() }).is_none() { return }
+    let taken = images.len() - queue.len()
+    let image = images[taken - 1].clone()
+    cx.call(engine, .FetchImage { image: image.clone() }, .ImagePrefetch { image, rest: images.slice(taken, images.len()) })
+}
+
+fn AppState.finish_image_prefetch(mut s: AppState, image: teams.core.ImageRef, rest: Vec<teams.core.ImageRef>, succeeded: bool, mut cx: Cx) needs { Ui } {
+    if s.directory.finish_image_prefetch(image.url, succeeded) {
+        if succeeded { s.request_images([image.clone()], mut cx) } else { s.changed(mut cx) }
+    }
+    s.prefetch_images(rest, mut cx)
+}
+
+pub fn AppState.request_images(mut s: AppState, images: Vec<teams.core.ImageRef>, mut cx: Cx) needs { Ui } { s.request_images_by(images, false, mut cx) }
+
+/// Like [[AppState.request_images]] for pictures nobody looks at yet (a toast's org emoji). Its
+/// outcome never puts the chat's own request on cooldown, see [[Directory.start_quiet_image]].
+pub fn AppState.prefetch_images_quietly(mut s: AppState, images: Vec<teams.core.ImageRef>, mut cx: Cx) needs { Ui } {
+    let .Some(engine) = s.engine else {
+        // The demo draws its emoji from bundled files. Teams Free has no org emoji.
+        if s.mode.demo { s.request_images(images, mut cx) }
+        return
+    }
+    for image in images {
+        if s.directory.start_quiet_image(image.url) { cx.call(engine, .FetchImage { image: image.clone() }, .QuietImage { image: image.clone() }) }
+    }
+}
+
+/// The stored file of an image with its size, `None` when it is not there.
+fn AppState.engine_image(s: AppState, key: str) -> Option<ImageEntry> needs { Engines, std.sys.Fs } {
+    let source = if s.engine.is_some() { s.engine } else { s.personal }
+    let .Some(engine) = source else { return .None }
+    let .Some(path) = Engines.image_path(engine, key) else { return .None }
+    .Some(image_entry(path))
+}
+
+pub fn image_entry(path: str) -> ImageEntry needs { std.sys.Fs } {
+    let size: Option<ImageSize> = .None
+    if teams.core.sniff(std.sys.Fs.read(path) ?? []) is .Some(info) { size = .Some(ImageSize { width: info.width, height: info.height }) }
+    ImageEntry { path: path.clone(), size }
+}
+
+fn AppState.finish_quiet_image(mut s: AppState, image: teams.core.ImageRef, mut cx: Cx) needs { Ui } {
+    // Another fetch of the same picture answers at once without it: look for the file.
+    if !s.directory.finish_quiet_image(image.url, s.engine_image(image.key())) { return }
+    cx.emit(.Images { keys: [image.url.clone()] })
+    s.changed(mut cx)
+}
+
+pub fn AppState.custom_emoji_loading(s: AppState) -> bool { s.custom_emoji_deferred || s.custom_emoji_requested }
+
+fn AppState.custom_emoji_engine(mut s: AppState, now: std.time.Instant) -> Option<EngineId> {
+    if s.mode.demo || s.personal.is_some() || s.custom_emoji_requested { return .None }
+    let too_early = s.custom_emoji_next_request is .Some(next) && now.ns < next.ns
+    if too_early { return .None }
+    // A cached chat can accept input before we know the account type.
+    s.custom_emoji_deferred = s.engine.is_none()
+    s.engine
+}
+
+fn AppState.finish_custom_emoji(mut s: AppState, keys: Option<Vec<str>>, now: std.time.Instant) {
+    s.custom_emoji_requested = false
+    // After a failure keep the previous catalog and avoid retrying on every colon or picker open.
+    let delay = std.time.seconds(30)
+    if keys is .Some(found) {
+        s.custom_emoji = found.clone()
+        delay = std.time.seconds(300)
+    }
+    s.custom_emoji_next_request = .Some(instant_after(now, delay))
+}
+
+/// All composers and reaction pickers in this account share one catalog and request.
+pub fn AppState.load_custom_emoji(mut s: AppState, mut cx: Cx) needs { std.sys.Clock } {
+    let .Some(engine) = s.custom_emoji_engine(instant_now()) else { return }
+    s.custom_emoji_requested = true
+    cx.call(engine, .CustomEmoji, .CustomEmoji)
+}
+
+/// Whether public card pictures can be fetched: the view only draws cached files.
+pub fn AppState.loads_public_images(s: AppState) -> bool needs { Engines } { if s.engine is .Some(engine) { Engines.has_image_dir(engine) } else { false } }
+
+fn AppState.without_known_images(s: AppState, move images: Vec<teams.core.ImageRef>) -> Vec<teams.core.ImageRef> {
+    images.retain({ image => s.directory.image(image.url).is_none() })
+    images
+}
+
+/// Fetches the pictures of a card outside a message row (a task dialog): the account's ones and,
+/// see [[AppState.request_public_card_images]], the public ones.
+pub fn AppState.request_card_images(mut s: AppState, cards: [teams.core.AdaptiveCard], mut cx: Cx) needs { Ui } {
+    let account = s.without_known_images(account_card_images(cards))
+    if !account.is_empty() { s.request_images(account, mut cx) }
+    s.request_public_card_images(cards, mut cx)
+}
+
+/// Public pictures (a card's hero image) that are not in yet: fetched through the Teams proxy,
+/// so the row knows their size and is measured again once they are in.
+pub fn AppState.request_public_card_images(mut s: AppState, cards: [teams.core.AdaptiveCard], mut cx: Cx) needs { Ui } {
+    if !s.loads_public_images() { return }
+    let missing = s.without_known_images(public_card_images(cards))
+    if !missing.is_empty() { s.request_images_by(missing, true, mut cx) }
+}
+
+fn AppState.request_images_by(mut s: AppState, images: Vec<teams.core.ImageRef>, through_proxy: bool, mut cx: Cx) needs { Ui } {
+    let source = if s.engine.is_some() { s.engine } else { s.personal }
+    let .Some(engine) = source else {
+        if s.mode.demo { s.request_demo_emoticons(images) }
+        return
+    }
+    let wanted = s.directory.images_to_request([image.url.clone() for image in images])
+    let changed = false
+    for image in images {
+        if !wanted.contains(image.url) { continue }
+        if s.engine_image(image.key()) is .Some(entry) {
+            s.directory.set_image(image.url, entry.clone())
+            changed = true
+            continue
+        }
+        let call: EngineCall = if through_proxy { .FetchPublicImage { image: image.clone() } } else { .FetchImage { image: image.clone() } }
+        cx.call(engine, call, .Image { image: image.clone(), started: instant_now() })
+    }
+    if changed {
+        cx.emit(.Images { keys: wanted })
+        cx.notify()
+    }
+}
+
+/// A fetched image comes with [[teams.core.CoreEvent.ImagesChanged]]; only a failure is told here.
+fn AppState.finish_image(mut s: AppState, image: teams.core.ImageRef, started: std.time.Instant, answer: Answer, mut cx: Cx) needs { Ui } {
+    let elapsed = std.time.since(started, instant_now())
+    if elapsed >= std.time.seconds(5) {
+        teams.base.diagnostics.record("images: preview fetch took ${elapsed.ns / 1_000_000} ms, success=${!answer.is_failure()}")
+    }
+    let .Some(failure) = answer.failure() else { return }
+    log_warning("image from ${host_of(image.url)} not loaded: $failure")
+    s.directory.mark_image_failed(image.url)
+    // Redraw the failed-image placeholder.
+    cx.emit(.Images { keys: [image.url.clone()] })
+    s.changed(mut cx)
+}
+
+fn host_of(url: str) -> str {
+    let parts = url.split("://")
+    if parts.len() < 2 { return "" }
+    parts[1].split("/")[0].clone()
+}
+
+pub fn log_warning(text: str) needs { teams.base.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    teams.base.diagnostics.log(.Warn, "app_state", text)
+}
+
+/// The demo has no account to fetch images with, so an emoji shows as text, as it does when the download fails.
+fn AppState.request_demo_emoticons(mut s: AppState, images: Vec<teams.core.ImageRef>) needs { std.sys.Clock } {
+    let urls = [image.url.clone() for image in images if image.url.starts_with(teams.chatsvc.EMOTICON_BASE_URL)]
+    for url in s.directory.images_to_request(urls) { s.directory.mark_image_failed(url) }
+}
+
+pub fn cached_avatar_from_store(store: teams.store.Store, personal: bool, user_id: str) -> Option<AvatarState> needs { teams.image.Native, teams.store.Native, teams.base.Native, std.sys.Clock } {
+    if !personal { return cached_avatar(store, user_id) }
+    let .Some(record) = (store.avatar(user_id) ?? .None) else { return .None }
+    if record.bytes is .Some(bytes) {
+        return if bytes.is_empty() { .None } else { .Some(avatar_state_from(record.content_type, bytes, teams.store.is_bot_id(user_id))) }
+    }
+    if record.content_type == NO_PERSONAL_PICTURE && std.time.between(record.fetched_at, now_utc()) < NO_PICTURE_LIFETIME { .Some(.Missing) } else { .None }
+}
+
+fn AppState.cached_avatar_for_mode(s: AppState, user_id: str) -> Option<AvatarState> needs { teams.image.Native, teams.store.Native, teams.base.Native, std.sys.Clock } {
+    cached_avatar_from_store(s.store, s.is_personal(), user_id)
+}
+
+/// Reads the photos that a download stored for people who wait for theirs. A job does it: sixty photos are read, and the large ones
+/// scaled down, which the window must not wait for.
+fn AppState.read_fetched_avatars(mut s: AppState, user_ids: Vec<str>, asked: bool, mut cx: Cx) {
+    let waiting = [user_id.clone() for user_id in user_ids if s.directory.avatar_is_pending(user_id)]
+    if !waiting.is_empty() { cx.start(.FetchedAvatars { store: s.store, personal: s.is_personal(), user_ids: waiting, asked }) }
+}
+
+fn AppState.take_fetched_avatars(mut s: AppState, move cached: Vec<CachedAvatar>, asked: Vec<str>, mut cx: Cx) needs { std.sys.Clock } {
+    for one in move cached {
+        let CachedAvatar { user_id, avatar } = move one
+        s.directory.set_avatar(user_id, avatar)
+    }
+    for user_id in asked { s.directory.mark_avatar_failed(user_id) }
+    cx.emit(.Directory)
+    cx.notify()
+}
+
+/// Takes over what the engine knows of everyone asked for. Gives the people whose status changed.
+fn AppState.sync_presence(mut s: AppState) -> Vec<str> needs { Ui } {
+    let .Some(engine) = s.engine else { return [] }
+    let changed: Vec<str> = []
+    for user_id in s.directory.requested_presence_ids() {
+        let .Some(known) = Engines.presence(engine, user_id) else { continue }
+        let activity_changed = s.directory.set_activity(user_id, known.activity)
+        let previous = s.directory.presence_of(user_id)
+        let kind = shown_presence(known.availability, known.activity)
+        let presence_changed = s.directory.set_presence(user_id, kind)
+        if presence_changed { s.note_followed_change(user_id, previous, kind) }
+        if presence_changed || activity_changed { changed.push(user_id.clone()) }
+    }
+    changed
+}
+
+pub fn AppState.presence_pushed(s: AppState) -> bool { s.live is .Live }
+
+pub fn AppState.needs_presence_request(s: AppState, user_id: str) -> bool needs { std.sys.Clock } {
+    !s.directory.presence_pending(user_id) && s.directory.needs_presence(user_id, instant_now(), s.presence_pushed())
+}
+
+pub fn AppState.request_presence(mut s: AppState, user_ids: Vec<str>, mut cx: Cx) needs { Ui } {
+    let now = instant_now()
+    let wanted = s.directory.stale_presence(user_ids, now, s.presence_pushed())
+    if wanted.is_empty() { return }
+    if s.engine.is_none() && s.personal is .Some(page) {
+        s.directory.mark_presence_pending(wanted)
+        s.directory.mark_presence_requested(wanted, now)
+        cx.call(page, .RefreshPresence { user_ids: wanted.clone() }, .Presence { user_ids: wanted })
+        return
+    }
+    let .Some(engine) = s.engine else {
+        // Nothing can answer: only clear what an earlier session left loading. Marking these
+        // pending again would notify on every frame that asks for them.
+        if s.directory.settle_presence(wanted) {
+            cx.emit(.Directory)
+            cx.notify()
+        }
+        return
+    }
+    s.directory.mark_presence_pending(wanted)
+    s.directory.mark_presence_requested(wanted, now)
+    cx.call(engine, .WatchPresence { user_ids: wanted.clone() }, .Nothing)
+    cx.call(engine, .RefreshPresence { user_ids: wanted.clone() }, .Presence { user_ids: wanted })
+}
+
+fn AppState.finish_presence(mut s: AppState, user_ids: Vec<str>, answer: Answer, mut cx: Cx) needs { Ui } {
+    // Without this line a failed read just leaves the old status standing, nobody sees it.
+    if answer.failure() is .Some(reason) { teams.base.diagnostics.record("presence: read of ${user_ids.len()} people failed: $reason") }
+    if s.engine.is_none() {
+        s.finish_personal_presence_request(user_ids, if answer is .PersonalPresences { presences } { presences.clone() } else { [] }, mut cx)
+        return
+    }
+    let changed = s.sync_presence()
+    s.announce_followed_changes(mut cx)
+    s.directory.save_presence(s.store, changed)
+    let loading_cleared = s.directory.settle_presence(user_ids)
+    if loading_cleared || !changed.is_empty() {
+        cx.emit(.Directory)
+        cx.notify()
+    }
+}

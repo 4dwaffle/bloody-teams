@@ -1,0 +1,533 @@
+/// Sending, editing, deleting, replying.
+namespace teams.chat_pane
+
+/// Reads the messages that wait to be sent. The demo and a read-only start send nothing.
+fn State.reload_pending(mut s: State, app: teams.state.AppState) needs { teams.state.Ui } {
+    s.pending = []
+    if app.mode.demo || app.mode.read_only { return }
+    let .Some(c) = s.current else { return }
+    let id = c.selection.conversation_id()
+    let me = my_user_id(app)
+    let waiting: Vec<Pending> = []
+    for record in app.store.outbox_for_conversation(id) ?? [] {
+        if !shown_in_view(c.mode, record) { continue }
+        let .Some(outgoing) = teams.state.outgoing_of(record) else { continue }
+        let delivery: teams.state.Delivery = match record.state { .Sending => .Sending, .Failed => .Failed { reason: record.last_error.clone() ?? "" } }
+        let row = teams.state.pending_row(record.id, id, me, record.created_at, outgoing, delivery, app.emoticons)
+        row.reply_root = record.thread_root_id.clone()
+        waiting.push(Pending { row, outgoing: outgoing.clone() })
+    }
+    s.pending = move waiting
+}
+
+fn shown_in_view(mode: teams.conversation.ViewMode, record: teams.store.OutboxRecord) -> bool {
+    match mode {
+        .Flat => record.target is .Flat
+        .ThreadList => !(record.target is .Flat)
+        .Thread { root } => record.thread_root_id == .Some(root.clone())
+    }
+}
+
+fn State.scheduled_rows(s: State, app: teams.state.AppState, me: Option<str>) -> Vec<teams.state.MessageRow> needs { teams.state.Ui } {
+    let .Some(c) = s.current else { return [] }
+    let id = c.selection.conversation_id()
+    let at = teams.state.ScheduledView { conversation_id: id.clone(), my_user_id: me.clone(), now: teams.state.now_utc(), change_failed: if s.scheduled_failure is .Some(f) { .Some(f.0.clone()) } else { .None } }
+    match c.mode {
+        .ThreadList => teams.state.scheduled_feed_rows(app.scheduled, at, app.emoticons)
+        .Thread { root } => teams.state.scheduled_rows(app.scheduled, "${id};messageid=${root}", at, app.emoticons)
+        .Flat => teams.state.scheduled_rows(app.scheduled, id, at, app.emoticons)
+    }
+}
+
+fn State.own_record(s: State, app: teams.state.AppState, message_id: str) -> Option<teams.store.MessageRecord> needs { teams.state.Ui } {
+    let id = s.conversation_id()?
+    let record = app.message_record(id, message_id)?
+    if !record.deleted && record.sender_id == my_user_id(app) && record.sender_id.is_some() { .Some(record.clone()) } else { .None }
+}
+
+fn State.submit_main(mut s: State, mut app: teams.state.AppState, outgoing: teams.state.Outgoing, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    if s.draft.is_some() { return s.send_new_chat(mut app, outgoing, turn, mut cx, mut fx) }
+    if s.in_feed() { s.close_new_post() }
+    if outgoing.edit is .Some(edit) {
+        if edit.scheduled.is_some() { s.send_scheduled_edit(mut app, outgoing, turn, mut cx, mut fx) } else { s.send_edit(mut app, outgoing, turn, mut cx, mut fx) }
+        return
+    }
+    s.leave_detached(mut app, turn, mut cx, mut fx)
+    s.send(mut app, new_id(), outgoing, .None, turn, mut cx, mut fx)
+}
+
+fn State.submit_reply(mut s: State, mut app: teams.state.AppState, outgoing: teams.state.Outgoing, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    let .Some(root) = s.reply_root.clone() else { return }
+    s.close_reply_editor(app, turn)
+    s.send(mut app, new_id(), outgoing, .Some(root.clone()), turn, mut cx, mut fx)
+}
+
+/// The call that sends a message with the account that is signed in.
+fn sending_call(app: teams.state.AppState, to: teams.state.SendTarget, outgoing: teams.state.Outgoing, row: str) -> teams.state.EngineCall {
+    let html = outgoing.html(app.emoticons)
+    if app.engine.is_none() && app.personal.is_some() { .PersonalSend { to: to.clone(), outgoing: outgoing.clone(), html, row: row.clone() } } else { teams.state.delivery_call(to, outgoing, html) }
+}
+
+/// The id of a row of the outbox. The random numbers of the system do not fail; without them the time tells rows apart.
+fn new_id() -> str needs { std.sys.Random, std.sys.Clock } { teams.state.new_outbox_id() catch { _ => "outbox-${teams.state.now_utc().ns}" } }
+
+/// Where a message goes from what is on screen, and the post it answers there.
+fn State.outbox_route(s: State, reply_root: Option<str>) -> (teams.store.OutboxTarget, Option<str>) {
+    if reply_root is .Some(root) { return (.Thread, .Some(root.clone())) }
+    if s.open_thread_root() is .Some(root) { return (.Thread, .Some(root.clone())) }
+    (if s.in_feed() { .Post } else { .Flat }, .None)
+}
+
+/// Sends a message as row `id` of the outbox. Without a connection the text returns to its box, and the line under the
+/// header says why.
+fn State.send(mut s: State, mut app: teams.state.AppState, id: str, outgoing: teams.state.Outgoing, reply_root: Option<str>, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    let .Some(conversation_id) = s.conversation_id() else { return }
+    if app.mode.read_only || app.mode.demo { return s.restore_unsent(mut app, "conversation.notice.read_only_nothing_sent", outgoing, reply_root, turn, mut cx, mut fx) }
+    let (target, root) = s.outbox_route(reply_root)
+    let to = teams.state.SendTarget { conversation_id: conversation_id.clone(), target, thread_root_id: root.clone() }
+    let request = app.request(sending_call(app, to, outgoing, id), mut cx)
+    if request.is_none() {
+        s.discard_row(mut app, id, mut cx)
+        return s.restore_unsent(mut app, "conversation.notice.not_connected_nothing_sent", outgoing, reply_root, turn, mut cx, mut fx)
+    }
+    let at = teams.state.now_utc()
+    s.push_pending(app, id, conversation_id, at, outgoing, root)
+    app.begin_outbox_compose(id)
+    let _ = try app.store.put_outbox(teams.state.outbox_record(id, conversation_id, target, root, outgoing, at))
+    s.expect(request, .Sent { id: id.clone(), conversation_id: conversation_id.clone(), by: sender(app) })
+    s.notice = ""
+    s.rebuild(mut app, turn, mut cx, mut fx)
+    if !s.in_feed() { s.scroll_chat(mut app, .Bottom, turn, mut cx, mut fx) }
+    else if root.is_none() { s.scroll_chat(mut app, if s.chat.newest_first { .Top } else { .Bottom }, turn, mut cx, mut fx) }
+}
+
+fn State.push_pending(mut s: State, app: teams.state.AppState, id: str, conversation_id: str, at: std.time.Timestamp, outgoing: teams.state.Outgoing, root: Option<str>) needs { teams.state.Ui } {
+    let row = teams.state.pending_row(id, conversation_id, my_user_id(app), at, outgoing, .Sending, app.emoticons)
+    row.reply_root = root.clone()
+    s.pending.push(Pending { row, outgoing: outgoing.clone() })
+}
+
+fn State.scroll_chat(mut s: State, mut app: teams.state.AppState, to: teams.conversation.MessageScroll, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    if s.chat.scroll(to) is .Some(ask) && ask is .LoadOlder { s.request_older(mut app, turn, mut cx, mut fx) }
+}
+
+fn State.discard_row(s: State, mut app: teams.state.AppState, id: str, mut cx: teams.state.Cx) needs { teams.state.Ui } {
+    let conversation = app.store.outbox_conversation(id) ?? .None
+    let _ = try app.store.delete_outbox(id)
+    if conversation is .Some(known) { app.outbox_changed(known, mut cx) } else { app.refresh_local_previews(mut cx) }
+}
+
+fn State.delete_pending(mut s: State, mut app: teams.state.AppState, key: str, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    s.pending.retain({ p => p.row.key != key })
+    s.discard_row(mut app, key, mut cx)
+    s.rebuild(mut app, turn, mut cx, mut fx)
+}
+
+fn State.retry(mut s: State, mut app: teams.state.AppState, key: str, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    let .Some(ix) = s.pending.find_index({ p => p.row.key == key }) else { return }
+    let one = s.pending[ix].clone()
+    let _ = s.pending.try_remove(ix)
+    if s.draft.is_some() { return s.send_new_chat(mut app, one.outgoing, turn, mut cx, mut fx) }
+    s.send(mut app, key, one.outgoing, one.row.reply_root, turn, mut cx, mut fx)
+}
+
+/// How many messages keep the pictures they were sent with, until those of the server are here.
+const SENT_PREVIEWS_KEPT: u64 = 16
+
+/// The server has the message, or not. The row in the store goes or fails even when another conversation is open.
+fn State.finish_send(mut s: State, mut app: teams.state.AppState, id: str, conversation_id: str, by: Option<teams.state.EngineId>, move answer: teams.state.Answer, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    if answer is .PostedWithoutBanner { s.notice = teams.base.ui_locale.tr("conversation.notice.posted_without_banner") }
+    let mine: Option<Pending> = .None
+    for p in s.pending { if p.row.key == id { mine = .Some(p.clone()) } }
+    if answer is .Delivered { conversation_id: now_in, message_id } && mine is .Some(p) {
+        if !p.row.local_images.is_empty() {
+            s.sent_previews.push((message_id.clone(), p.row.local_images.clone()))
+            if s.sent_previews.len() > SENT_PREVIEWS_KEPT { let _ = s.sent_previews.try_remove(0) }
+        }
+        // The message did not wait for its preview.
+        if p.outgoing.link_preview is .Some(preview) && app.engine is .Some(engine) { cx.call(engine, .AttachLinkPreview { conversation_id: now_in.clone(), message_id: message_id.clone(), preview: preview.clone() }, .Nothing) }
+        if p.outgoing.banner is .Some(banner) && banner.background is .LocalImage(path) { teams.state.discard_banner_image(app.account, path) }
+    }
+    // A session that was taken away leaves the row as it is: the next one sends it.
+    let queued = answer.is_failure() && app.engine.is_none() && sender(app) != by
+    let left = trouble(answer)
+    let conversation = app.store.outbox_conversation(id) ?? .None
+    if left is .Some(reason) {
+        if !queued {
+            teams.base.diagnostics.record("chat: message not sent: ${reason}")
+            let _ = try app.store.mark_outbox_failed(id, reason)
+            if s.fail_pending(id, reason) { s.notice = teams.base.ui_locale.tr_with("conversation.notice.not_sent", [("error", reason.clone())]) }
+        }
+    } else {
+        let _ = try app.store.delete_outbox(id)
+        s.pending.retain({ p => p.row.key != id })
+    }
+    app.outbox_changed(conversation ?? conversation_id, mut cx)
+    app.end_outbox_compose(id, queued, mut cx)
+    s.rebuild(mut app, turn, mut cx, mut fx)
+    // The answers of the others come with the next page.
+    if left.is_none() && app.engine.is_none() && app.personal.is_some() { s.expect(app.request(.FetchNewer { conversation_id: conversation_id.clone() }, mut cx), .Refreshed { conversation_id: conversation_id.clone() }) }
+}
+
+/// Marks what waits here as failed. False when it waits in another conversation.
+fn State.fail_pending(mut s: State, id: str, reason: str) -> bool {
+    let .Some(ix) = s.pending.find_index({ p => p.row.key == id }) else { return false }
+    s.pending[ix].row.delivery = .Failed { reason: reason.clone() }
+    true
+}
+
+fn State.restore_unsent(mut s: State, mut app: teams.state.AppState, why: str, outgoing: teams.state.Outgoing, reply_root: Option<str>, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    s.notice = teams.base.ui_locale.tr(why)
+    if reply_root is .Some(root) && s.in_feed() {
+        s.open_reply_editor(mut app, root, outgoing.reply, turn, mut cx, mut fx)
+        s.reply.restore(outgoing)
+    } else {
+        s.show_main_box()
+        s.composer.restore(outgoing)
+        s.composer.set_post_subject(outgoing.subject ?? "")
+    }
+    let _ = s.finish_boxes(mut app, turn, mut cx, mut fx)
+    s.furnish(app)
+}
+
+// ---- replying ----
+
+fn State.reply_target(s: State, app: teams.state.AppState, message_id: str) -> Option<(teams.store.MessageRecord, teams.state.ReplyPreview)> needs { teams.state.Ui } {
+    let id = s.conversation_id()?
+    let record = app.message_record(id, message_id)?
+    if record.deleted { return .None }
+    let preview = teams.state.ReplyPreview { message_id: record.message_id.clone(), author: record.sender_name.clone() ?? teams.base.ui_locale.tr("common.unknown"), excerpt: teams.state.reply_excerpt(record, app.emoticons) }
+    .Some((record.clone(), preview))
+}
+
+fn State.begin_reply(mut s: State, mut app: teams.state.AppState, message_id: str, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    let .Some((record, preview)) = s.reply_target(app, message_id) else { return }
+    if s.in_feed() {
+        s.open_reply_editor(mut app, record.reply_to_id ?? record.message_id, .Some(preview.clone()), turn, mut cx, mut fx)
+        return
+    }
+    if s.composer.editing.is_some() {
+        let facts = composer_app(app, turn, s.facts.clone(), s.chat.skin_tone)
+        s.composer.cancel_edit(facts)
+    }
+    s.composer.set_reply(.Some(preview.clone()))
+    s.focus_box(mut app, turn, mut cx, mut fx)
+}
+
+/// Answers the last message of someone else.
+pub fn State.reply_to_latest_from_others(mut s: State, mut app: teams.state.AppState, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    let key = ""
+    for m in teams.conversation.messages_of(s.chat.rows) { if !m.own { key = m.key.clone() } }
+    if !key.is_empty() { s.begin_reply(mut app, key, turn, mut cx, mut fx) }
+}
+
+/// Puts `text` into the message box, as if it had been typed.
+pub fn State.set_composer_text(mut s: State, mut app: teams.state.AppState, text: str, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    s.show_main_box()
+    s.composer.set_text(text)
+    s.focus_box(mut app, turn, mut cx, mut fx)
+}
+
+/// Whether a right click on `clicked` drops the quote instead of quoting it: only when that very message is quoted and
+/// no edit is in progress.
+fn right_click_drops_quote(quoted: Option<str>, editing: bool, clicked: str) -> bool { !editing && quoted is .Some(id) && id == clicked }
+
+fn quoted_in(box: teams.composer.State) -> Option<str> { if box.reply is .Some(r) { .Some(r.message_id.clone()) } else { .None } }
+
+/// A right click answers a message: on the one that is quoted already it drops the quote and keeps the text. During an
+/// edit it always ends the edit and quotes.
+fn State.toggle_reply(mut s: State, mut app: teams.state.AppState, message_id: str, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    if s.in_feed() {
+        if s.reply_root.is_some() && right_click_drops_quote(quoted_in(s.reply), s.reply.editing.is_some(), message_id) { return s.reply.set_reply(.None) }
+    } else if right_click_drops_quote(quoted_in(s.composer), s.composer.editing.is_some(), message_id) { return s.composer.set_reply(.None) }
+    s.begin_reply(mut app, message_id, turn, mut cx, mut fx)
+}
+
+// ---- editing ----
+
+fn State.begin_edit(mut s: State, mut app: teams.state.AppState, message_id: str, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    if s.composer.is_editing_message(message_id) {
+        s.show_main_box()
+        s.focus_box(mut app, turn, mut cx, mut fx)
+        return
+    }
+    let .Some(record) = s.own_record(app, message_id) else { return }
+    let in_chat = s.chat_id().is_some()
+    let post = !in_chat && s.in_feed() && record.reply_to_id.is_none()
+    let edit = teams.state.EditPreview { message_id: record.message_id.clone(), excerpt: teams.state.reply_excerpt(record, app.emoticons), scheduled: .None, post }
+    let spans = teams.core.message_spans(record)
+    // A post has no quote of its own to change.
+    if !in_chat && record.reply_to_id.is_none() { spans = spans.filter({ span => !(span is .Quote { .. }) }) }
+    let (draft, mentions) = if in_chat { teams.state.message_draft_with_mentions(record) } else { teams.core.Draft.from_spans_with_mentions(spans, teams.core.mentions(record)) }
+    // A chat edit keeps its people and bots, an Everyone mention stays text. A channel offers no bots, so there a
+    // bot mention stays text.
+    let kept = mentions.filter({ m => if in_chat { m.target is .User { .. } | .Bot { .. } } else { !(m.target is .Bot { .. }) } })
+    s.show_main_box()
+    {
+        let facts = composer_app(app, turn, s.facts.clone(), s.chat.skin_tone)
+        s.composer.begin_edit(teams.state.Outgoing { draft: draft.clone(), subject: if post { record.subject.clone() } else { .None }, mentions: kept, edit: .Some(edit) }, facts)
+    }
+    let _ = s.finish_boxes(mut app, turn, mut cx, mut fx)
+}
+
+fn State.edit_last_own(mut s: State, mut app: teams.state.AppState, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    let last: Option<(str, std.time.Timestamp)> = .None
+    for m in teams.conversation.messages_of(s.chat.rows) {
+        if !m.own || !m.is_actionable() { continue }
+        if last is .Some(known) && known.1 > m.created_at { continue }
+        last = .Some((m.key.clone(), m.created_at))
+    }
+    if last is .Some(m) { s.begin_edit(mut app, m.0, turn, mut cx, mut fx) }
+}
+
+fn edited_subject(stored: Option<str>, edited: Option<str>) -> Option<str> {
+    let .Some(text) = edited else { return stored.clone() }
+    let subject: str = "${text.trim()}"
+    if subject.is_empty() { .None } else { .Some(subject) }
+}
+
+priv fn editing_call(app: teams.state.AppState, conversation_id: str, message_id: str, original: Option<teams.store.MessageRecord>, outgoing: teams.state.Outgoing, html: str, subject: Option<str>) -> teams.state.EngineCall {
+    if app.engine.is_none() && app.personal.is_some() {
+        let body = html.clone()
+        let quoted: Option<str> = .None
+        if original is .Some(record) {
+            let kept = personal_edit_html(teams.core.edit_preserved(record), html)
+            body = kept.0.clone()
+            quoted = kept.1.clone()
+        }
+        return .PersonalEdit { conversation_id: conversation_id.clone(), message_id: message_id.clone(), html: body, quoted }
+    }
+    .EditPostHtml { conversation_id: conversation_id.clone(), message_id: message_id.clone(), html: html.clone(), mentions: outgoing.mentions.clone(), subject: subject.clone() }
+}
+
+fn State.store_edit(s: State, mut app: teams.state.AppState, record: teams.store.MessageRecord) needs { teams.store.Native } {
+    let _ = try app.store.upsert_messages([record.clone()])
+    if record.subject.is_none() { let _ = try app.store.clear_message_subject(record.conversation_id, record.message_id) }
+}
+
+fn State.send_edit(mut s: State, mut app: teams.state.AppState, outgoing: teams.state.Outgoing, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    let .Some(edit) = outgoing.edit.clone() else { return }
+    let .Some(id) = s.conversation_id() else { return }
+    let subject: Option<str> = if edit.post { .Some(outgoing.subject.clone() ?? "") } else { .None }
+    let html = outgoing.html(app.emoticons)
+    let request: Option<teams.state.RequestId> = .None
+    if !app.mode.demo {
+        if !app.mode.read_only { request = app.request(editing_call(app, id, edit.message_id, s.own_record(app, edit.message_id), outgoing, html, subject), mut cx) }
+        if request.is_none() { return s.restore_unsent(mut app, "conversation.notice.read_only_edit", outgoing, .None, turn, mut cx, mut fx) }
+    }
+    let original = s.own_record(app, edit.message_id)
+    if original is .Some(known) {
+        let record = known.clone()
+        record.body_html = teams.core.edit_preserved(record).wrap_body_html(html)
+        record.edited_at = .Some(teams.state.now_utc())
+        record.subject = edited_subject(record.subject, subject)
+        s.store_edit(mut app, record)
+    }
+    if request.is_some() {
+        if !s.saving_edits.contains(edit.message_id) { s.saving_edits.push(edit.message_id.clone()) }
+        s.expect(request, .Edited { conversation_id: id, message_id: edit.message_id.clone(), original, outgoing: outgoing.clone() })
+    }
+    s.rebuild(mut app, turn, mut cx, mut fx)
+}
+
+fn State.finish_edit(mut s: State, mut app: teams.state.AppState, conversation_id: str, message_id: str, original: Option<teams.store.MessageRecord>, outgoing: teams.state.Outgoing, move answer: teams.state.Answer, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    let failed = answer.is_failure()
+    if failed && original is .Some(record) { s.store_edit(mut app, record) }
+    s.saving_edits.retain({ key => key != message_id })
+    s.rebuild(mut app, turn, mut cx, mut fx)
+    if !failed { return }
+    let restores = s.conversation_id() == .Some(conversation_id.clone()) && s.composer.editing.is_none()
+    s.notice = teams.base.ui_locale.tr(if restores { "conversation.notice.edit_failed_restored" } else { "conversation.notice.edit_failed" })
+    if restores {
+        s.show_main_box()
+        {
+            let facts = composer_app(app, turn, s.facts.clone(), s.chat.skin_tone)
+            s.composer.begin_edit(outgoing, facts)
+        }
+        let _ = s.finish_boxes(mut app, turn, mut cx, mut fx)
+    }
+    s.furnish(app)
+}
+
+// ---- deleting ----
+
+fn State.delete(mut s: State, mut app: teams.state.AppState, message_id: str, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    let .Some(record) = s.own_record(app, message_id) else { return }
+    if app.mode.demo {
+        app.restorable_deletes.remember(record.conversation_id, record.message_id)
+        return s.store_deleted(mut app, record, true, turn, mut cx, mut fx)
+    }
+    if app.restorable_deletes.begin(record.conversation_id, message_id) {
+        let request: Option<teams.state.RequestId> = if app.mode.read_only { .None } else { app.request(.SoftDelete { conversation_id: record.conversation_id.clone(), message_id: message_id.clone() }, mut cx) }
+        if request.is_some() { return s.expect(request, .Deleted { conversation_id: record.conversation_id.clone(), message_id: message_id.clone() }) }
+        app.restorable_deletes.finish(record.conversation_id, message_id, false)
+        app.raise_notice(teams.base.ui_locale.tr(if app.mode.context is .Personal { "notice.personal_delete_unavailable" } else { "conversation.notice.read_only_not_deleted" }), .None, mut cx)
+    }
+}
+
+fn State.finish_delete(mut s: State, mut app: teams.state.AppState, conversation_id: str, message_id: str, move answer: teams.state.Answer, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    app.restorable_deletes.finish(conversation_id, message_id, !answer.is_failure())
+    if answer.failure() is .Some(reason) { app.raise_notice(failed_with("conversation.notice.delete_failed", reason), .None, mut cx) }
+    // "Undo" shows on the deleted message.
+    s.rebuild(mut app, turn, mut cx, mut fx)
+}
+
+fn State.undo_delete(mut s: State, mut app: teams.state.AppState, message_id: str, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    let .Some(id) = s.conversation_id() else { return }
+    let .Some(record) = stored_record(app, id, message_id) else { return }
+    if (app.mode.read_only && !app.mode.demo) || !record.deleted || record.sender_id.is_none() || record.sender_id != my_user_id(app) { return }
+    if !app.restorable_deletes.forget(record.conversation_id, record.message_id) { return }
+    s.store_deleted(mut app, record, false, turn, mut cx, mut fx)
+    if !app.mode.demo { s.expect(app.request(.UndoSoftDelete { conversation_id: id, message_id: message_id.clone() }, mut cx), .Undeleted { record: record.clone() }) }
+}
+
+fn State.finish_undo_delete(mut s: State, mut app: teams.state.AppState, record: teams.store.MessageRecord, move answer: teams.state.Answer, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    if !answer.is_failure() { return }
+    app.restorable_deletes.remember(record.conversation_id, record.message_id)
+    s.store_deleted(mut app, record, true, turn, mut cx, mut fx)
+    app.raise_notice(teams.state.restore_failed_notice(), .None, mut cx)
+}
+
+priv fn State.store_deleted(mut s: State, mut app: teams.state.AppState, record: teams.store.MessageRecord, deleted: bool, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    let _ = try app.store.upsert_messages([teams.store.MessageRecord { deleted, ..record.clone() }])
+    s.rebuild(mut app, turn, mut cx, mut fx)
+}
+
+// ---- the feed of a channel ----
+
+fn State.mark_new_post_open(mut s: State) {
+    s.new_post_open = true
+    s.composer.set_post_layout(true)
+}
+
+fn State.close_new_post(mut s: State) {
+    s.composer.set_post_layout(false)
+    s.new_post_open = false
+}
+
+fn State.show_main_box(mut s: State) {
+    s.composer_wants = true
+    if s.in_feed() { s.mark_new_post_open() }
+}
+
+fn State.open_new_post(mut s: State, mut app: teams.state.AppState, announcement: bool, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    s.mark_new_post_open()
+    s.composer_wants = true
+    if announcement { s.composer.toggle_announcement() } else { s.composer.focus_text() }
+    let _ = s.finish_boxes(mut app, turn, mut cx, mut fx)
+}
+
+fn State.cancel_new_post(mut s: State, mut app: teams.state.AppState, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    if s.composer.editing.is_some() {
+        let facts = composer_app(app, turn, s.facts.clone(), s.chat.skin_tone)
+        s.composer.cancel_edit(facts)
+    }
+    s.close_new_post()
+    let _ = s.finish_boxes(mut app, turn, mut cx, mut fx)
+}
+
+fn State.open_reply_editor(mut s: State, mut app: teams.state.AppState, root: str, quote: Option<teams.state.ReplyPreview>, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    let changed = s.reply_root != .Some(root.clone())
+    if changed { s.keep_reply_draft(app, turn) }
+    s.reply_root = .Some(root.clone())
+    if s.conversation_id() is .Some(id) {
+        let facts = composer_app(app, turn, s.facts.clone(), s.chat.skin_tone)
+        s.reply.set_conversation(id, facts)
+    }
+    s.reply.set_placeholder(teams.base.ui_locale.tr("composer.reply_in_thread"))
+    let kept: Option<teams.state.Outgoing> = .None
+    if changed {
+        if s.reply_drafts.find_index({ d => d.0 == root }) is .Some(ix) {
+            kept = .Some(s.reply_drafts[ix].1.clone())
+            s.reply_drafts.retain({ d => d.0 != root })
+        }
+        if kept is .Some(outgoing) { s.reply.restore(outgoing) } else { s.reply.set_text("") }
+    }
+    if quote.is_some() || kept.is_none() { s.reply.set_reply(quote) }
+    s.reply.focus_text()
+    let _ = s.finish_boxes(mut app, turn, mut cx, mut fx)
+    s.furnish(app)
+}
+
+/// Remembers what is in the reply box for when its post is answered again.
+priv fn State.keep_reply_draft(mut s: State, app: teams.state.AppState, turn: Turn) needs { teams.state.Ui } {
+    let .Some(root) = s.reply_root.clone() else { return }
+    s.reply_drafts.retain({ d => d.0 != root })
+    let unsent = s.reply.unsent(composer_app(app, turn, s.facts.clone(), s.chat.skin_tone))
+    if unsent is .Some(outgoing) { s.reply_drafts.push((root.clone(), outgoing.clone())) }
+}
+
+fn State.close_reply_editor(mut s: State, app: teams.state.AppState, turn: Turn) needs { teams.state.Ui } {
+    s.keep_reply_draft(app, turn)
+    s.reply_root = .None
+    s.reply_at = .None
+    s.furnish(app)
+}
+
+fn State.open_thread(mut s: State, mut app: teams.state.AppState, root: str, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    s.stop_typing(mut app, mut cx)
+    s.close_new_post()
+    if s.reply_root.is_some() { s.close_reply_editor(app, turn) }
+    s.enter_mode(app, .Thread { root: root.clone() })
+    s.reload_pending(app)
+    s.reset(mut app, turn, mut cx, mut fx)
+    s.refresh_thread(mut app, root, mut cx)
+    s.focus_box(mut app, turn, mut cx, mut fx)
+}
+
+/// Opens a thread of the last run again. The channel stays on its posts when the thread is gone.
+pub fn State.restore_thread(mut s: State, mut app: teams.state.AppState, channel_id: str, root: str, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    if s.in_feed() && s.conversation_id() == .Some(channel_id.clone()) && app.message_record(channel_id, root).is_some() { s.open_thread(mut app, root, turn, mut cx, mut fx) }
+}
+
+pub fn State.back_to_threads(mut s: State, mut app: teams.state.AppState, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    s.stop_typing(mut app, mut cx)
+    let restored = s.feed_stash.is_some()
+    s.enter_mode(app, .ThreadList)
+    s.reload_pending(app)
+    if restored { s.rebuild(mut app, turn, mut cx, mut fx) } else { s.reset(mut app, turn, mut cx, mut fx) }
+}
+
+/// Goes to the posts or to one thread of the open channel. The posts wait where they were. The rows come with the
+/// next `rebuild` or `reset`.
+fn State.enter_mode(mut s: State, app: teams.state.AppState, mode: teams.conversation.ViewMode) {
+    let .Some(c) = s.current else { return }
+    let feed = mode is .ThreadList
+    if c.mode is .ThreadList && !feed { s.feed_stash = .Some(s.chat.take_rows()) }
+    s.change { mut now =>
+        now.mode = mode.clone()
+        now.pending_reply_jump = .None
+    }
+    s.chat.pane = .Posts
+    s.chat.head.mode = mode.clone()
+    s.chat.newest_first = feed && app.channel_post_order is .NewestFirst
+    if !feed { return }
+    let stash = std.mem.replace(mut s.feed_stash, .None)
+    if move stash is .Some(posts) { s.chat.put_rows(move posts) }
+}
+
+/// Escape, when no popup had a use for it: closes the box of a reply, then that of a new post, then the thread. False
+/// when there was nothing to close.
+pub fn State.escape(mut s: State, mut app: teams.state.AppState, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) -> bool needs { PaneUi } {
+    if s.chat.shared.close_new_folder() { return true }
+    if s.reply_root.is_some() {
+        s.close_reply_editor(app, turn)
+        return true
+    }
+    if s.new_post_open && s.in_feed() {
+        s.cancel_new_post(mut app, turn, mut cx, mut fx)
+        return true
+    }
+    if s.open_thread_root().is_some() && s.pinned_thread.is_none() {
+        s.back_to_threads(mut app, turn, mut cx, mut fx)
+        return true
+    }
+    false
+}
+
+/// The body of an edited message as the service of a personal account takes it, with the quoted messages for
+/// `properties.qtdMsgs`.
+fn personal_edit_html(preserved: teams.core.EditPreserved, text_html: str) -> (str, Option<str>) {
+    let (html, quoted) = teams.core.chatsvc_kept_html(preserved.kept, preserved.quote_html, { id => "8:live:$id" })
+    ("$html$text_html${preserved.images_html}", quoted)
+}

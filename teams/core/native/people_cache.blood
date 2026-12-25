@@ -1,0 +1,288 @@
+/// What one organization's lookups learned about people: profiles, rosters, tenants.
+namespace teams.core.native
+
+const META_ROSTERS: str = "native_rosters"
+const META_PROFILES: str = "native_profiles"
+
+/// The members of a chat and the version of the roster they are from.
+@derive(Eq, Show) pub struct Roster { pub version: str, pub members: Vec<NativeMember> }
+
+/// The per-organization cache, a part of `SyncState`. It is read from and written to the database of
+/// that organization only.
+@derive(Eq, Show) pub struct PeopleCache {
+    /// Profiles looked up so far; `None` when the directory does not know the id, such as a bot.
+    profiles: std.BTreeMap<str, Option<teams.chatsvc.UserProfile>> = std.BTreeMap.new()
+    /// People of other organizations by user id, with their organization's name.
+    external: std.BTreeMap<str, Option<str>> = std.BTreeMap.new()
+    tenants: std.BTreeMap<str, str> = std.BTreeMap.new()
+    /// Thread members by chat, keyed by the roster version and any latest membership activity.
+    rosters: std.BTreeMap<str, Roster> = std.BTreeMap.new()
+    /// Profiles that came from the store and were not fetched since.
+    stale: std.BTreeSet<str> = std.BTreeSet.new()
+    /// Failed lookups to try again.
+    retries: std.BTreeSet<str> = std.BTreeSet.new()
+    /// Whether a sync ended: the next lookup refetches `stale` and `retries`.
+    refresh_due: bool = false
+    /// Whether `rosters` or `profiles` changed since the last save.
+    dirty: bool = false
+    /// The store is read once; later syncs keep the cache in memory.
+    loaded: bool = false
+}
+
+/// What a lookup refetches after a sync. A lookup that fails gives it back with `give_back`.
+@derive(Eq, Show) pub struct Refetch {
+    /// Saved profiles as they were when taken; one the lookup no longer finds becomes unknown.
+    saved: std.BTreeMap<str, Option<teams.chatsvc.UserProfile>> = std.BTreeMap.new()
+    /// Failed lookups; finding nobody keeps a profile that is known by now.
+    retries: Vec<str> = []
+}
+
+/// The roster version, and for a membership event its identity: such an event can arrive without a
+/// new version, so the next listing refreshes once, even after a restart.
+pub fn roster_key(conversation: std.json.Value) -> str {
+    let version = teams.core.json_field(teams.core.json_field(conversation, "threadProperties"), "rosterVersion")
+    let last = teams.core.json_field(conversation, "lastMessage")
+    let kind = teams.core.text_field(last, "messagetype") ?? (teams.core.text_field(last, "messageType") ?? "")
+    for membership in ["AddMember", "MemberJoined", "DeleteMember", "MemberLeft"] {
+        if kind == "ThreadActivity/$membership" { return teams.core.json_list([version.clone(), teams.core.json_str(kind), teams.core.json_field(last, "id")]).encode() }
+    }
+    version.encode()
+}
+
+/// The roster known for this version.
+pub fn PeopleCache.roster(cache: PeopleCache, chat_id: str, version: str) -> Option<Vec<NativeMember>> from {} {
+    let known = cache.rosters.get_cloned(chat_id)?
+    if known.version == version { .Some(known.members.clone()) } else { .None }
+}
+
+pub fn PeopleCache.keep_roster(mut cache: PeopleCache, chat_id: str, version: str, members: Vec<NativeMember>) {
+    cache.rosters.insert(chat_id.clone(), Roster { version: version.clone(), members: members.clone() })
+    cache.dirty = true
+}
+
+/// The last known roster when the thread cannot be read. It is kept, but asked for again even if a
+/// text message replaces the membership event before the next sync.
+pub fn PeopleCache.fallback_roster(mut cache: PeopleCache, chat_id: str, version: str) -> Vec<NativeMember> from {} {
+    let .Some(known) = cache.rosters.get_cloned(chat_id) else { return [] }
+    // The key of a roster that was read is never empty.
+    if !known.version.is_empty() && known.version != version {
+        cache.rosters.insert(chat_id.clone(), Roster { version: "", members: known.members.clone() })
+        cache.dirty = true
+    }
+    known.members.clone()
+}
+
+/// Who is on the chat's roster as last read from the chat service; empty for a 1:1.
+pub fn PeopleCache.roster_user_ids(cache: PeopleCache, chat_id: str) -> Vec<str> from {} {
+    let .Some(known) = cache.rosters.get_cloned(chat_id) else { return [] }
+    known.members.map { member => member.user_id.clone() }
+}
+
+/// Whether every one of them was looked up, found or not.
+pub fn PeopleCache.knows(cache: PeopleCache, members: Vec<NativeMember>) -> bool {
+    for member in members {
+        if !cache.profiles.contains(member.user_id) { return false }
+    }
+    true
+}
+
+/// Those of `user_ids` that were not looked up yet, each once.
+pub fn PeopleCache.unknown(cache: PeopleCache, user_ids: Vec<str>) -> Vec<str> from {} { cache.profiles_to_learn(user_ids, Refetch {}) }
+
+/// Ids the lookup did not find become unknown; only an unchanged saved one loses its profile.
+pub fn PeopleCache.mark_unfound(mut cache: PeopleCache, unfound: Vec<str>, saved: std.BTreeMap<str, Option<teams.chatsvc.UserProfile>>) {
+    for user_id in unfound {
+        let known = cache.profiles.get_cloned(user_id)
+        let was = saved.get_cloned(user_id)
+        if known.is_none() || was.is_some() && known == was { cache.profiles.insert(user_id.clone(), .None) }
+    }
+}
+
+/// Ids to look up: the new ones of `user_ids`, and those to refetch.
+pub fn PeopleCache.profiles_to_learn(cache: PeopleCache, user_ids: Vec<str>, refetch: Refetch) -> Vec<str> from {} {
+    let unknown: std.BTreeSet<str> = std.BTreeSet.new()
+    for user_id in user_ids {
+        if !cache.profiles.contains(user_id) { let _ = unknown.insert(user_id.clone()) }
+    }
+    for user_id in refetch.saved.keys_cloned() { let _ = unknown.insert(user_id.clone()) }
+    for user_id in refetch.retries { let _ = unknown.insert(user_id.clone()) }
+    unknown.to_vec_cloned()
+}
+
+/// Asks the next profile lookup to refetch saved profiles and try the failed ones again.
+pub fn PeopleCache.refresh_saved_profiles(mut cache: PeopleCache) { cache.refresh_due = true }
+
+pub fn PeopleCache.take_stale_profiles(mut cache: PeopleCache) -> Refetch from {} {
+    let refetch = Refetch {}
+    if !cache.refresh_due { return refetch }
+    cache.refresh_due = false
+    for user_id in cache.stale.to_vec_cloned() { refetch.saved.insert(user_id.clone(), cache.profiles.get_cloned(user_id) ?? .None) }
+    refetch.retries = cache.retries.to_vec_cloned()
+    cache.stale.clear()
+    cache.retries.clear()
+    refetch
+}
+
+/// After a failed request.
+pub fn PeopleCache.give_back(mut cache: PeopleCache, refetch: Refetch) {
+    for user_id in refetch.saved.keys_cloned() { let _ = cache.stale.insert(user_id.clone()) }
+    for user_id in refetch.retries { let _ = cache.retries.insert(user_id.clone()) }
+}
+
+/// Takes in what a lookup of `asked` found: `inside` in the own directory, `outside` in others, which
+/// is `None` when that second lookup failed.
+pub fn PeopleCache.learn(mut cache: PeopleCache, asked: Vec<str>, inside: Vec<teams.chatsvc.UserProfile>, outside: Option<Vec<teams.chatsvc.UserProfile>>, refetch: Refetch) {
+    let found = inside.clone()
+    if outside is .Some(federated) {
+        for profile in federated {
+            cache.external.insert(profile.user_id.clone(), profile.tenant_name.clone())
+            found.push(profile.clone())
+        }
+        cache.mark_unfound(asked, refetch.saved)
+    } else {
+        // Treat them as unknown for now (hides bots, stops re-asking every lookup), ask again after the next sync.
+        for user_id in asked {
+            if inside.any({ profile => profile.user_id == user_id }) { continue }
+            if !cache.profiles.contains(user_id) { cache.profiles.insert(user_id.clone(), .None) }
+            let _ = cache.retries.insert(user_id.clone())
+            if refetch.saved.contains(user_id) { let _ = cache.stale.insert(user_id.clone()) }
+        }
+    }
+    for profile in found { cache.profiles.insert(profile.user_id.clone(), .Some(profile.clone())) }
+    cache.dirty = true
+}
+
+/// `drop_unknown` leaves out ids the directory does not know, which in a 1:1 is a bot.
+pub fn PeopleCache.named(cache: PeopleCache, members: Vec<NativeMember>, drop_unknown: bool) -> Vec<std.json.Value> from {} {
+    let named: Vec<std.json.Value> = []
+    for member in members {
+        let known = cache.profiles.get_cloned(member.user_id)
+        if drop_unknown && known is .Some(.None) { continue }
+        let shown = member.clone()
+        let email: Option<str> = .None
+        if known is .Some(.Some(profile)) {
+            if shown.name.is_none() { shown.name = profile.display_name.clone() }
+            email = profile.email.clone()
+        }
+        named.push(graph_member(shown, email))
+    }
+    named
+}
+
+/// Directory people for profiles found outside the own organization, remembered as external.
+pub fn PeopleCache.remember_external(mut cache: PeopleCache, profiles: Vec<teams.chatsvc.UserProfile>) -> Vec<teams.graph.User> from {} {
+    let users: Vec<teams.graph.User> = []
+    for profile in profiles {
+        cache.external.insert(profile.user_id.clone(), profile.tenant_name.clone())
+        cache.profiles.insert(profile.user_id.clone(), .Some(profile.clone()))
+        cache.dirty = true
+        users.push(teams.graph.User {
+            id: profile.user_id.clone(),
+            display_name: profile.display_name.clone(),
+            mail: profile.email.clone(),
+            user_principal_name: profile.user_principal_name.clone(),
+            job_title: profile.job_title.clone(),
+            department: profile.department.clone(),
+        })
+    }
+    users
+}
+
+pub fn PeopleCache.remember_tenants(mut cache: PeopleCache, thread: std.json.Value) {
+    for member in teams.core.list_field(thread, "members") {
+        if teams.core.cut_prefix(teams.core.text_field(member, "id") ?? "", teams.core.ORGID_PREFIX) is .Some(user_id) {
+            if teams.core.filled_field(member, "tenantId") is .Some(tenant) { cache.tenants.insert(user_id.clone(), tenant.clone()) }
+        }
+    }
+}
+
+/// People of other organizations, with their organization's name when known. A chat member whose
+/// tenant is not `home_tenant` counts too.
+pub fn PeopleCache.external_people(cache: PeopleCache, home_tenant: Option<str>) -> Vec<(str, Option<str>)> from {} {
+    let people = cache.external.clone()
+    if home_tenant is .Some(home) {
+        for member in cache.tenants.entries_cloned() {
+            if member.1 != home && !people.contains(member.0) { people.insert(member.0.clone(), .None) }
+        }
+    }
+    people.entries_cloned()
+}
+
+/// What the directory lookups learned about a user, for callers outside the chat path.
+pub fn PeopleCache.known_profile(cache: PeopleCache, user_id: str) -> Option<teams.chatsvc.UserProfile> from {} { cache.profiles.get_cloned(user_id) ?? .None }
+
+/// The saved rosters: `{"<chat>": ["<version>", [<member>]]}`.
+pub fn PeopleCache.rosters_json(cache: PeopleCache) -> str {
+    let entries: Vec<(str, std.json.Value)> = []
+    for entry in cache.rosters.entries_cloned() {
+        let members = teams.core.json(std.json.encode(entry.1.members))
+        entries.push((entry.0.clone(), teams.core.json_list([teams.core.json_str(entry.1.version), members])))
+    }
+    teams.core.object_of(entries).encode()
+}
+
+/// The saved profiles: `{"<user>": <profile or null>}`.
+pub fn PeopleCache.profiles_json(cache: PeopleCache) -> str {
+    let entries: Vec<(str, std.json.Value)> = []
+    for entry in cache.profiles.entries_cloned() {
+        entries.push((entry.0.clone(), if entry.1 is .Some(profile) { teams.core.json(std.json.encode(profile)) } else { std.json.Value.Null }))
+    }
+    teams.core.object_of(entries).encode()
+}
+
+/// The first call takes in what the store has.
+pub fn PeopleCache.load(mut cache: PeopleCache, rosters: str, profiles: str) {
+    if cache.loaded { return () }
+    cache.loaded = true
+    cache.read(rosters, profiles)
+}
+
+/// Fills the cache with what the store has and this run has not learned yet; unreadable data is ignored.
+fn PeopleCache.read(mut cache: PeopleCache, rosters: str, profiles: str) {
+    for entry in saved_rosters(rosters) ?? [] {
+        if !cache.rosters.contains(entry.0) { cache.rosters.insert(entry.0.clone(), entry.1.clone()) }
+    }
+    for entry in saved_profiles(profiles) ?? [] {
+        if cache.profiles.contains(entry.0) { continue }
+        cache.profiles.insert(entry.0.clone(), entry.1.clone())
+        let _ = cache.stale.insert(entry.0.clone())
+    }
+}
+
+priv fn saved_rosters(text: str) -> Option<Vec<(str, Roster)>> from {} {
+    let .Object { keys, values } = teams.core.parse_json(text)? else { return .None }
+    let rosters: Vec<(str, Roster)> = []
+    for i in 0..keys.len() {
+        let pair = teams.core.items_of(values[i])
+        if pair.len() != 2 { return .None }
+        let members: Option<Vec<NativeMember>> = try { .Some(std.json.decode(pair[1].encode())?) } catch { std.json.Bad { .. } => .None }
+        rosters.push((keys[i].clone(), Roster { version: pair[0].as_str()?, members: members? }))
+    }
+    .Some(rosters)
+}
+
+priv fn saved_profiles(text: str) -> Option<Vec<(str, Option<teams.chatsvc.UserProfile>)>> from {} {
+    let .Object { keys, values } = teams.core.parse_json(text)? else { return .None }
+    let profiles: Vec<(str, Option<teams.chatsvc.UserProfile>)> = []
+    for i in 0..keys.len() {
+        if values[i].is_null() {
+            profiles.push((keys[i].clone(), .None))
+            continue
+        }
+        let profile: Option<teams.chatsvc.UserProfile> = try { .Some(std.json.decode(values[i].encode())?) } catch { std.json.Bad { .. } => .None }
+        profiles.push((keys[i].clone(), .Some(profile?)))
+    }
+    .Some(profiles)
+}
+
+pub fn PeopleCache.is_loaded(cache: PeopleCache) -> bool { cache.loaded }
+
+/// The rosters and profiles to save if they changed since the last time, else `None`.
+pub fn PeopleCache.take_changes(mut cache: PeopleCache) -> Option<(str, str)> {
+    if !cache.dirty || !cache.loaded { return .None }
+    cache.dirty = false
+    .Some((cache.rosters_json(), cache.profiles_json()))
+}
+
+/// After a failed save: the next one writes again.
+pub fn PeopleCache.changes_not_saved(mut cache: PeopleCache) { cache.dirty = true }

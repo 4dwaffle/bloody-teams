@@ -1,0 +1,237 @@
+/// The diagnostics log, a ring of three files beside the caches.
+namespace teams.base.diagnostics
+
+pub const DIAGNOSTICS_FILE: str = "diagnostics.log"
+pub const DIAGNOSTICS_SETTING_KEY: str = "diagnostics_enabled"
+pub const ENV_DEBUG_LOG: str = "BLOODY_TEAMS_DEBUG_LOG"
+pub const DEBUG_LOG_FLAG: str = "--debug-log"
+
+const MAX_BYTES: u64 = 1048576
+const RING_SLOTS: u64 = 2
+const MERGE_CAP_BYTES: u64 = 1048576
+const SLOW_UI_HANDLER: std.time.Duration = std.time.Duration { ns: 30_000_000 }
+
+const OWN_PACKAGE_PREFIXES: [str; 11] = [
+    "app", "app_base", "state", "calling", "chatsvc", "session", "webview", "mcp", "agents", "teams", "browser",
+]
+
+const WEBRTC_KEPT_MARKERS: [str; 7] = [
+    "MFH264", "AdmProxy", "MacOutputFormatWatcher", "audio_device", "core_audio", "WebRtcVoiceEngine", "webrtc_voice_engine",
+]
+const WEBRTC_SKIPPED: [str; 3] = ["audio_device_buffer", "requesting data", "will write"]
+
+/// Sets where the log is; only the first call counts.
+pub fn install(path: str) needs { teams.base.Native } {
+    let _ = teams.base.Native.text_set(teams.base.TEXT_DIAGNOSTICS_PATH, path, true)
+}
+
+pub fn is_enabled() -> bool needs { teams.base.Native } { teams.base.Native.number_get(teams.base.NUMBER_DIAGNOSTICS_ENABLED) != 0 }
+
+pub fn set_enabled(on: bool) needs { teams.base.Native } {
+    teams.base.Native.number_set(teams.base.NUMBER_DIAGNOSTICS_ENABLED, if on { 1i64 } else { 0i64 })
+}
+
+pub fn enable_from_override() -> bool needs { teams.base.Native, std.sys.Env } {
+    let value = std.sys.Env.var(ENV_DEBUG_LOG) ?? ""
+    let on = teams.base.process_arguments().contains(DEBUG_LOG_FLAG)
+        || value == "1" || value == "true" || value == "TRUE" || value == "yes" || value == "YES"
+    if on { set_enabled(true) }
+    on
+}
+
+pub fn load_enabled_from_store(stored: Option<str>) -> bool needs { teams.base.Native } {
+    let on = (stored ?? "") == "1"
+    set_enabled(on || is_enabled())
+    is_enabled()
+}
+
+pub fn directory() -> Option<str> needs { teams.base.Native } {
+    match path() {
+        .Some(log) => teams.base.path_parent(log),
+        .None => .None,
+    }
+}
+
+pub fn path() -> Option<str> needs { teams.base.Native } { teams.base.native_text(teams.base.TEXT_DIAGNOSTICS_PATH) }
+
+pub fn record_if_slow(label: str, elapsed: std.time.Duration) needs { teams.base.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if elapsed.ns >= SLOW_UI_HANDLER.ns { record("slow ui handler: $label took ${elapsed.ns / 1_000_000} ms") }
+}
+
+pub fn record(message: str) needs { teams.base.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    let .Some(log) = path() else { return }
+    try { append_rotated(log, MAX_BYTES, RING_SLOTS, "${line_prefix()} $message\n")? } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("diagnostics write failed")
+    }
+}
+
+/// `max_bytes` within 1 and `most`.
+fn cap(max_bytes: u64, most: u64) -> u64 {
+    if max_bytes == 0 { 1 } else if max_bytes > most { most } else { max_bytes }
+}
+
+/// Chronological merge of rotated slots then current (capped), for support packages.
+pub fn read_merged(max_bytes: u64) -> str needs { teams.base.Native, std.sys.Fs } {
+    match path() {
+        .Some(log) => read_ring_merged(log, RING_SLOTS, cap(max_bytes, MERGE_CAP_BYTES)),
+        .None => "",
+    }
+}
+
+pub fn clear_logs() needs { teams.base.Native, std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(root) = directory() else { return }
+    let crash = teams.base.crash_log.CRASH_LOG_FILE.clone()
+    for name in teams.base.owned([DIAGNOSTICS_FILE, "diagnostics.log.1", "diagnostics.log.2", crash, "crash.log.1"]) {
+        std.sys.Fs.remove(teams.base.join_path(root, name)) ?? ()
+    }
+    let dumps = teams.base.join_path(root, teams.base.support.CALL_DUMPS_DIR)
+    if !teams.base.is_dir(dumps) { return }
+    for entry in std.sys.Fs.list(dumps)? { std.sys.Fs.remove_tree(teams.base.join_path(dumps, entry.name)) ?? () }
+}
+
+fn append_rotated(path: str, max_bytes: u64, ring_slots: u64, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if file_size(path) >= max_bytes { rotate_ring(path, ring_slots)? }
+    if teams.base.path_parent(path) is .Some(folder) { std.sys.Fs.make_dir_all(folder)? }
+    if line.is_empty() { return }
+    let file = std.sys.Fs.open(path, .Append)?
+    let failed: Option<std.sys.IoError> = match (try std.sys.Fs.write_all(file, line)) {
+        .Ok { .. } => .None,
+        .Err { error } => .Some(error),
+    }
+    std.sys.Fs.close(move file)?
+    if failed is .Some(error) { fail error }
+}
+
+fn file_size(path: str) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
+}
+
+fn rotate_ring(path: str, ring_slots: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let slot = ring_slots - 1
+    while slot >= 1 {
+        if teams.base.exists(ring_path(path, slot)) {
+            std.sys.Fs.remove(ring_path(path, slot + 1)) ?? ()
+            std.sys.Fs.rename(ring_path(path, slot), ring_path(path, slot + 1))?
+        }
+        slot -= 1
+    }
+    std.sys.Fs.remove(ring_path(path, 1)) ?? ()
+    if teams.base.exists(path) { std.sys.Fs.rename(path, ring_path(path, 1))? }
+}
+
+fn ring_path(path: str, slot: u64) -> str { "$path.$slot" }
+
+/// A file that is no UTF-8 is left out.
+fn read_ring_merged(path: str, slots: u64, max_bytes: u64) -> str needs { std.sys.Fs } {
+    let merged = ""
+    let slot = slots
+    while slot >= 1 {
+        merged.push(std.sys.Fs.read_text(ring_path(path, slot)) ?? "")
+        slot -= 1
+    }
+    merged.push(std.sys.Fs.read_text(path) ?? "")
+    if merged.len() <= max_bytes { return merged }
+    let start = merged.len() - max_bytes
+    // Not in the middle of a character.
+    while start < merged.len() && (merged.byte(start) & 0xc0) == 0x80 { start += 1 }
+    merged[start..merged.len()].clone()
+}
+
+fn line_prefix() -> str needs { teams.base.Native, std.sys.Clock } {
+    let now = std.time.format_rfc3339(std.time.Timestamp { ns: std.sys.Clock.wall().ns / 1_000_000_000 * 1_000_000_000 })
+    "$now ${teams.base.version.build_version()}"
+}
+
+@derive(Copy, Eq, Ord, Show)
+pub enum Level { Error, Warn, Info, Debug, Trace }
+
+fn Level.word(l: Level) -> str {
+    match l {
+        .Error => "error",
+        .Warn => "warn",
+        .Info => "info",
+        .Debug => "debug",
+        .Trace => "trace",
+    }
+}
+
+fn is_enabled_for(target: str, level: Level) -> bool needs { teams.base.Native } {
+    if target == "libwebrtc" { return true }
+    if !is_enabled() { return false }
+    if is_own_module(target) { level <= .Info } else { level <= .Warn }
+}
+
+/// A line of a module or of WebRTC.
+pub fn log(level: Level, target: str, text: str) needs { teams.base.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if !is_enabled_for(target, level) { return }
+    if target == "libwebrtc" {
+        if keeps_webrtc_line(level, text) { record("webrtc: $text") }
+        return
+    }
+    record("${level.word()} ${root_of(target)}: $text")
+}
+
+/// The part of a target such as `teams.base.format` in front of the first separator, `.` or `:`.
+fn root_of(target: str) -> str {
+    for i in 0..target.len() {
+        if target.byte(i) == ':' || target.byte(i) == '.' { return target[0..i].clone() }
+    }
+    target.clone()
+}
+
+fn is_own_module(target: str) -> bool {
+    let root = root_of(target)
+    for prefix in OWN_PACKAGE_PREFIXES {
+        if root == prefix || root.starts_with("${prefix}_") { return true }
+    }
+    false
+}
+
+fn contains_any(text: str, markers: [str]) -> bool {
+    for marker in markers {
+        if text.contains(marker) { return true }
+    }
+    false
+}
+
+fn keeps_webrtc_line(level: Level, text: str) -> bool {
+    if level <= .Warn && contains_any(text, ["peer_connection", "PeerConnection", "ICE", "ice_"]) { return true }
+    contains_any(text, WEBRTC_KEPT_MARKERS) && !contains_any(text, WEBRTC_SKIPPED) && !is_endpoint_dump(text) && !is_adm_enumeration_dump(text)
+}
+
+/// What follows the first `mark` in `text`.
+fn after(text: str, mark: str) -> Option<str> {
+    let at = text.find(mark) ?? return .None
+    .Some(text[at + mark.len()..text.len()].clone())
+}
+
+/// Device-name lines from each `list_devices` poll. Linux prints the function
+/// name; MSVC prefixes it with `virtual webrtc::AudioDeviceModuleImpl::`.
+/// Numeric `output:` / `input:` lines are return values (`Recording`, `Playing`)
+/// and stay. `Initialized:` is the per-poll flag, not that return value.
+fn is_adm_enumeration_dump(text: str) -> bool {
+    let .Some(rest) = after(text, "audio_device_impl.cc:") else { return false }
+    let .Some(message) = after(rest, "): ") else { return false }
+    let head = adm_function_name(message)
+    let dumps: [str; 9] = [
+        "PlayoutDeviceName", "RecordingDeviceName", "PlayoutDevices", "RecordingDevices", "output: name", "output: guid", "input: name",
+        "input: guid", "Initialized",
+    ]
+    for prefix in dumps {
+        if head.starts_with(prefix) { return true }
+    }
+    false
+}
+
+/// Drops an optional MSVC `__FUNCTION__` prefix so Linux and Windows share one check.
+fn adm_function_name(message: str) -> str { without_prefix(without_prefix(message, "virtual "), "webrtc::AudioDeviceModuleImpl::") }
+
+fn without_prefix(text: str, prefix: str) -> str { if text.starts_with(prefix) { text[prefix.len()..text.len()].clone() } else { text.clone() } }
+
+fn is_endpoint_dump(text: str) -> bool {
+    let .Some(rest) = after(text, "audio_device_core_win.cc:") else { return false }
+    let end = rest.find(")") ?? return false
+    let line = std.text.parse_u64(rest[0..end]) ?? return false
+    line >= 4040 && line < 4170
+}

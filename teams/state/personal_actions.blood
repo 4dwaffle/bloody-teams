@@ -1,0 +1,111 @@
+/// What `AppState` does with the connection of a personal account.
+namespace teams.state
+
+/// An id is asked for under up to three addresses, and one request takes so many.
+const PERSONAL_PRESENCE_BATCH: u64 = 216
+
+/// The engine, or the connection of a personal account for a request that it can do too.
+fn AppState.engine_for(s: AppState, call: EngineCall) -> Option<EngineId> { if s.engine.is_some() { s.engine } else if personal_supports(call) { s.personal } else { .None } }
+
+fn AppState.take_personal_session(mut s: AppState, engine: EngineId, mut cx: Cx) needs { Ui } {
+    s.personal = .Some(engine)
+    // One request per batch: a failed one must not discard what the others found.
+    let waiting = s.directory.waiting_presence_ids()
+    let at: u64 = 0
+    while at < waiting.len() {
+        let end = std.num.min(at + PERSONAL_PRESENCE_BATCH, waiting.len())
+        s.request_presence(waiting.slice(at, end), mut cx)
+        at = end
+    }
+    // Teams Free has no catalog of the organization. Release any pending shortcode and the picker's loading indicator.
+    if std.mem.replace(mut s.custom_emoji_deferred, false) { cx.emit(.CustomEmoji) }
+    s.resend_pending_receipts(engine, mut cx)
+    // A pass that skipped a withdrawn session starts again for its successor.
+    if s.outbox.resending { s.outbox.resend_again = true } else { s.resend_outbox(mut cx) }
+    cx.emit(.Directory)
+}
+
+/// A sign-in is needed: the tab no longer matches the expected account. The sync loop withdraws the session itself.
+fn AppState.drop_personal_session(mut s: AppState) { s.personal = .None }
+
+/// Personal Teams Free has no Graph engine, so Trouter presence writes straight to the
+/// directory with the same value mapping the work path uses.
+fn AppState.apply_personal_presence(mut s: AppState, engine: EngineId, updates: Vec<teams.chatsvc.PresenceUpdate>, mut cx: Cx) needs { Ui } {
+    if s.personal != .Some(engine) { return }
+    let changed: Vec<str> = []
+    for update in updates {
+        let activity: Option<teams.core.Activity> = if update.activity is .Some(name) { teams.core.Activity.from_service(name) } else { .None }
+        let kind = shown_presence(teams.core.Availability.from_service(update.availability), activity)
+        let activity_changed = s.directory.set_activity(update.user_id, activity)
+        let presence_changed = s.directory.set_presence(update.user_id, kind)
+        if activity_changed || presence_changed { changed.push(update.user_id.clone()) }
+    }
+    if changed.is_empty() { return }
+    s.directory.save_presence(s.store, changed)
+    cx.emit(.Directory)
+    cx.notify()
+}
+
+/// `presences` is empty when the request failed.
+fn AppState.finish_personal_presence_request(mut s: AppState, user_ids: Vec<str>, presences: Vec<teams.chatsvc.UserPresence>, mut cx: Cx) needs { Ui } {
+    let detail_changed = false
+    if s.personal is .Some(engine) {
+        let updates: Vec<teams.chatsvc.PresenceUpdate> = []
+        for presence in presences {
+            let hide_badge = presence.availability == "Offline" && presence.device_type.is_none()
+            if s.directory.set_presence_detail(presence.user_id, presence.is_off_work(), presence.last_active_at) { detail_changed = true }
+            if s.directory.set_hide_offline_badge(presence.user_id, hide_badge) { detail_changed = true }
+            updates.push(teams.chatsvc.PresenceUpdate { user_id: presence.user_id.clone(), availability: presence.availability.clone(), activity: presence.activity.clone() })
+        }
+        s.apply_personal_presence(engine, updates, mut cx)
+    }
+    if s.directory.settle_presence(user_ids) || detail_changed {
+        cx.emit(.Directory)
+        cx.notify()
+    }
+}
+
+/// Personal Teams Free lists no read state, so the local mark is all the badge has; the
+/// consumer `consumptionhorizon` receipt follows and stays pending until it lands.
+fn AppState.read_personal_chat(mut s: AppState, conversation_id: str, mut cx: Cx) needs { teams.store.Native, std.sys.Clock } {
+    let now = now_utc()
+    let chat: Option<teams.store.ChatRecord> = s.store.chat(conversation_id) ?? .None
+    let was_unread = writes_read_horizon(chat)
+    // Read up to what the receipt says, not now: a message the receipt misses stays unread.
+    let read_at = if chat is .Some(known) && known.last_message_at is .Some(at) { at } else { now }
+    let _ = try s.store.mark_chat_read(conversation_id, read_at)
+    // A chat that already looked read has no new receipt, but a receipt that failed on
+    // an earlier open is still pending. Keep the server value untouched otherwise.
+    if was_unread { s.pending_receipts.insert(conversation_id.clone(), teams.chatsvc.read_up_to(read_at, now)) }
+    // Without a session the horizon is still recorded: the successor retries what is pending.
+    if s.personal is .Some(engine) && s.pending_receipts.get_cloned(conversation_id) is .Some(horizon) { send_receipt(engine, conversation_id, horizon, mut cx) }
+}
+
+fn send_receipt(engine: EngineId, conversation_id: str, horizon: str, mut cx: Cx) {
+    cx.call(engine, .PersonalReadHorizon { conversation_id: conversation_id.clone(), horizon: horizon.clone() }, .PersonalReceipt { conversation_id: conversation_id.clone(), horizon: horizon.clone() })
+}
+
+fn AppState.resend_pending_receipts(s: AppState, engine: EngineId, mut cx: Cx) { if !s.mode.read_only { for (conversation_id, horizon) in s.pending_receipts.entries_cloned() { send_receipt(engine, conversation_id, horizon, mut cx) } } }
+
+/// The badge already cleared locally; a receipt that failed stays pending and is
+/// retried on the next open or when the personal session reconnects.
+fn AppState.finish_receipt(mut s: AppState, conversation_id: str, horizon: str, answer: Answer) needs { teams.base.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio, teams.base.Locale } {
+    if answer.failure() is .Some(reason) { teams.base.diagnostics.record("personal read horizon: $reason") } else { s.forget_pending_receipt(conversation_id, horizon) }
+}
+
+/// Only the receipt that was sent: a newer one is still on its way.
+fn AppState.forget_pending_receipt(mut s: AppState, conversation_id: str, horizon: str) { if s.pending_receipts.get_cloned(conversation_id) == .Some(horizon.clone()) { let _ = s.pending_receipts.remove(conversation_id) } }
+
+/// The personal cache belongs to the Microsoft account that queued its sends. A later handoff
+/// can sign a different account into the same local slot; those rows stay until that account
+/// is back.
+fn AppState.personal_queue_belongs_to_session(s: AppState) -> bool needs { teams.store.Native, std.sys.Fs } {
+    let expected: Option<str> = .None
+    if AccountContext.path(s.account) is .Some(path) { expected = AccountContext.load(path).personal_account.clone() }
+    personal_cache_belongs_to_session(
+        CacheOwner { account: stored_meta(s.store, PERSONAL_CACHE_ACCOUNT), user: stored_meta(s.store, PERSONAL_CACHE_USER) },
+        stored_meta(s.store, PERSONAL_META_USER_ID),
+        expected,
+        CacheOwner { account: stored_meta(s.store, PERSONAL_CACHE_ACCOUNT_LIVE), user: stored_meta(s.store, PERSONAL_CACHE_USER_LIVE) },
+    )
+}

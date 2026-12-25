@@ -1,0 +1,147 @@
+/// Changes to single events: reply, delete, details.
+///
+/// The calendar shows a change at once and sends it afterwards. The app calls the function of
+/// `CalendarWeek`, starts the job in a task, and puts the event back when the job fails.
+namespace teams.calendar_state
+
+priv const AGENDA_KEYS: [str; 4] = ["body", "bodyContent", "bodyContentType", "bodyPreview"]
+
+pub fn CalendarWeek.event(w: CalendarWeek, event_key: str) -> Option<teams.chatsvc.CalendarEvent> { w.events.find({ event => event.object_id == event_key }) }
+
+priv fn set_response_in(mut events: Vec<teams.chatsvc.CalendarEvent>, selected: teams.chatsvc.CalendarEvent, response: teams.chatsvc.ResponseType) {
+    for i in 0..events.len() { if teams.state.same_source_event(events[i], selected) { events[i].response = response } }
+}
+
+/// Save the week afterwards with `save`, and tell the agenda.
+pub fn CalendarWeek.set_event_response(mut w: CalendarWeek, selected: teams.chatsvc.CalendarEvent, response: teams.chatsvc.ResponseType) {
+    set_response_in(mut w.events, selected, response)
+    set_response_in(mut w.source_events, selected, response)
+    set_response_in(mut w.restored_events, selected, response)
+}
+
+pub fn CalendarWeek.remove_event(mut w: CalendarWeek, selected: teams.chatsvc.CalendarEvent) {
+    w.events.retain({ event => !teams.state.same_source_event(event, selected) })
+    w.source_events.retain({ event => !teams.state.same_source_event(event, selected) })
+    w.restored_events.retain({ event => !teams.state.same_source_event(event, selected) })
+}
+
+/// Puts back an event that could not be deleted.
+pub fn CalendarWeek.restore_event(mut w: CalendarWeek, event: teams.chatsvc.CalendarEvent) {
+    if w.events.any({ existing => teams.state.same_source_event(existing, event) }) { return }
+    w.events.push(event.clone())
+    if !w.source_events.any({ existing => teams.state.same_source_event(existing, event) }) && !w.restored_events.any({ existing => teams.state.same_source_event(existing, event) }) {
+        w.source_events.push(event.clone())
+    }
+    sort_by_time(mut w.events)
+}
+
+priv fn apply_details_in(mut events: Vec<teams.chatsvc.CalendarEvent>, event_key: str, details: std.json.Value) {
+    for i in 0..events.len() { if events[i].object_id == event_key { teams.chatsvc.apply_event_details(mut events[i], details) } }
+}
+
+pub fn CalendarWeek.apply_event_details(mut w: CalendarWeek, event_key: str, details: std.json.Value) {
+    apply_details_in(mut w.events, event_key, details)
+    apply_details_in(mut w.source_events, event_key, details)
+    apply_details_in(mut w.restored_events, event_key, details)
+}
+
+/// What a reply or a deletion needs in its task.
+pub bundle ChangeIo = {
+    teams.net.Http, teams.chatsvc.CardTransport, teams.chatsvc.SessionApi, teams.chatsvc.DavTransport, teams.state.calendar_sync.Keyring, teams.store.Native, teams.base.Locale,
+    std.sys.Clock, std.Log,
+}
+
+/// The account of an event that is not from Outlook.
+priv fn event_account(event: teams.chatsvc.CalendarEvent, provider: str) -> str fails { teams.state.calendar_sync.CalendarError } {
+    event.account_id.clone() ?? fail teams.state.calendar_sync.CalendarError { message: "$provider account missing" }
+}
+
+/// Sends a reply to the calendar the event is from. `send_response` also tells the organizer.
+pub fn send_reply(
+    r: ChangeRequest, event: teams.chatsvc.CalendarEvent, reply: teams.chatsvc.Reply, send_response: bool, comment: str,
+) needs { ChangeIo } fails { teams.state.calendar_sync.CalendarError } {
+    match event.source {
+        .Outlook => {
+            let result = try teams.chatsvc.Calendar.new().respond(event.object_id, event.ical_uid, reply, send_response, comment)
+            if result is .Err(error) { fail failure_of(error.to_string()) }
+        }
+        .Google => {
+            let account = event_account(event, "Google")?
+            let accounts = teams.store.load_calendar_accounts(r.store)
+            let oauth = google_client_for(r.teams_account, r.store, r.google_client)
+            let result = try teams.state.calendar_sync.respond_google_event(oauth, mut accounts, account, event.calendar_id ?? "primary", event.object_id, reply, send_response)
+            // The token may be a fresh one.
+            teams.store.save_calendar_accounts(r.store, accounts) ?? ()
+            if result is .Err(error) { fail failure_of(teams.state.calendar_sync.localize_error(error.message)) }
+        }
+        .CalDav => {
+            let account = event_account(event, "CalDAV")?
+            let _ = teams.state.calendar_sync.respond_caldav_event(teams.store.load_calendar_accounts(r.store), account, event.object_id, reply)?
+        }
+        .Ics => fail failure_of(tr("calls.meeting.err_ics_rsvp"))
+        .OutlookOther => fail failure_of(tr("calls.meeting.err_other_outlook_rsvp"))
+    }
+}
+
+/// Deletes an event in the calendar it is from. `send_updates` tells the other people.
+pub fn send_delete(r: ChangeRequest, event: teams.chatsvc.CalendarEvent, send_updates: bool) needs { ChangeIo } fails { teams.state.calendar_sync.CalendarError } {
+    match event.source {
+        .Outlook => {
+            let result = try teams.chatsvc.Calendar.new().delete_event(event.object_id, event.ical_uid)
+            if result is .Err(error) { fail failure_of(error.to_string()) }
+        }
+        .Google => {
+            let account = event_account(event, "Google")?
+            let accounts = teams.store.load_calendar_accounts(r.store)
+            let oauth = google_client_for(r.teams_account, r.store, r.google_client)
+            let result = try teams.state.calendar_sync.delete_google_event(oauth, mut accounts, account, event.calendar_id ?? "primary", event.object_id, send_updates)
+            teams.store.save_calendar_accounts(r.store, accounts) ?? ()
+            if result is .Err(error) { fail failure_of(teams.state.calendar_sync.localize_error(error.message)) }
+        }
+        .CalDav => {
+            let account = event_account(event, "CalDAV")?
+            teams.state.calendar_sync.delete_caldav_event(teams.store.load_calendar_accounts(r.store), account, event.object_id, event.series, event.start)?
+        }
+        .Ics => fail failure_of(tr("calls.meeting.err_ics_delete"))
+        .OutlookOther => fail failure_of(tr("calls.meeting.err_other_outlook_delete"))
+    }
+}
+
+/// Where a change goes. `google_client` is the answer of `environment_google_client`.
+pub struct ChangeRequest { pub store: teams.store.Store, pub teams_account: teams.store.account.Account, pub google_client: Option<teams.chatsvc.GoogleOAuth> }
+
+priv fn text_length(details: std.json.Value) -> u64 {
+    if details.get_view("bodyPreview") is .Some(preview) { if preview.as_str() is .Some(text) { return text.len() } }
+    if details.get_view("body") is .Some(body) { if body.get_view("content") is .Some(content) { if content.as_str() is .Some(text) { return text.len() } } }
+    if details.get_view("bodyContent") is .Some(content) { if content.as_str() is .Some(text) { return text.len() } }
+    0u64
+}
+
+/// The full details of an Outlook event, to apply in this order to the grid and the agenda.
+/// A series occurrence often comes with an empty body; then the second one is the text of its series.
+/// Empty for other calendars, and when nothing could be read.
+pub fn load_event_details(event: teams.chatsvc.CalendarEvent) -> Vec<std.json.Value> needs { teams.chatsvc.CardTransport, teams.chatsvc.SessionApi, std.Log } {
+    if event.source != .Outlook { return [] }
+    let calendar = teams.chatsvc.Calendar.new()
+    let details = match (try calendar.event_details(event.object_id, event.ical_uid)) {
+        .Ok(found) => found.clone()
+        .Err(error) => {
+            std.Log.info("calendar peek: details failed for ${event.object_id}: ${error.to_string()}")
+            return []
+        }
+    }
+    std.Log.info("calendar peek: details ok for ${event.object_id}, preview_chars=${text_length(details)}")
+    let shown = event.clone()
+    teams.chatsvc.apply_event_details(mut shown, details)
+    if shown.body_html is .Some(_) { return [details] }
+    let .Some(master_id) = shown.series_master_id else { return [details] }
+    let .Ok(master) = try calendar.event_details(master_id, .None) else { return [details] }
+    [details, master_agenda(master)]
+}
+
+/// Only the texts: the times and the people of the series are not those of the occurrence.
+priv fn master_agenda(master: std.json.Value) -> std.json.Value {
+    let fields: Vec<str> = []
+    for key in AGENDA_KEYS { if master.get_view(key) is .Some(value) { fields.push("${std.json.encode<str>(key)}:${value.to_owned().encode()}") } }
+    std.json.Value.parse("{${std.text.join(fields, ",")}}") ?? std.json.Value.Null
+}

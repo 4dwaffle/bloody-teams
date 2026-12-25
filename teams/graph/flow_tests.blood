@@ -1,0 +1,377 @@
+/// The methods of `Graph` against a scripted server. The session sends its requests itself, and a tab
+/// that is always signed in gives it a token.
+namespace teams.graph
+
+struct Call { method: str, url: str, range: str, headers: Vec<teams.net.Header>, body: str }
+
+struct Reply { method: str, part: str, status: u32, body: str }
+
+struct ServerData { replies: Vec<Reply> = [], calls: Vec<Call> = [] }
+
+shareable service Server { fn with(body: |mut ServerData| -> ()) -> () }
+
+layer Server.Live(move start: ServerData): Server {
+    let data: std.sync.Shared<std.sync.Mutex<ServerData>> = std.sync.Shared.new_mutex(move start)
+    fn with(body: |mut ServerData| -> ()) -> () { std.sync.Shared.with_mutex(data, body) }
+}
+
+/// Answers with the first reply left whose method fits and whose text is in the address or the range.
+layer Scripted: teams.net.Http needs { Server } {
+    fn send(req: teams.net.Request) -> teams.net.Response fails { teams.net.Error } {
+        let method = "${req.method}"
+        let range = teams.net.header(req.headers, "Content-Range") ?? teams.net.header(req.headers, "Range") ?? ""
+        let found: Option<Reply> = .None
+        Server.with { mut s =>
+            s.calls.push(Call { method: method.clone(), url: req.url.clone(), range: range.clone(), headers: req.headers.clone(), body: std.text.from_utf8_lossy(req.body) })
+            for i in 0..s.replies.len() {
+                if found.is_none() && method.contains(s.replies[i].method) && (req.url.contains(s.replies[i].part) || range.contains(s.replies[i].part)) {
+                    found = s.replies.try_remove(i)
+                    break
+                }
+            }
+        }
+        let .Some(reply) = found else { fail .Other { message: "no reply for $method ${req.url}" } }
+        // 0 stands for a connection that breaks.
+        if reply.status == 0 { fail .Closed }
+        teams.net.Response {
+            status: reply.status, headers: [teams.net.Header { name: "Content-Type", value: "application/json" }], body: std.slice.to_vec<u8>(reply.body), url: req.url.clone(),
+        }
+    }
+}
+
+layer SignedInTab: teams.session.Transport needs { teams.session.State, std.sys.Clock } {
+    fn check() -> () {}
+    fn open(_app: teams.session.App, with_events: bool) -> Option<teams.session.OpenedTab> {
+        let channel = teams.session.TabChannel.new(with_events)
+        .Some(teams.session.OpenedTab { control: channel.control, events: channel.events })
+    }
+    fn wake(_app: teams.session.App) -> () {}
+    fn diagnose(_apps: Vec<teams.session.App>) -> teams.session.Diagnosis { teams.session.Diagnosis {} }
+    fn pump(tab: u64, _seen: u64, _wait_ms: u64) -> bool {
+        let busy = false
+        let commands = teams.session.TabCommands { tab }
+        while commands.try_recv() is .Some(command) {
+            busy = true
+            if !command.begin_dispatch() { continue }
+            let expires = std.sys.Clock.wall().ns / 1_000_000_000 + 3600
+            let token = "e30.${std.enc.base64_str("{\"exp\":$expires}", .UrlNoPad)}.sig"
+            command.clone().respond(.Ok(object([("result", object([("value", text(token))]))])))
+        }
+        busy
+    }
+}
+
+bundle World = { teams.session.State.Live, SignedInTab, Scripted, std.tasks.PoolTasks, std.sys.Clock.Test, std.Log.Null }
+
+fn reply(method: str, part: str, status: u32, body: str) -> Reply { Reply { method: method.clone(), part: part.clone(), status, body: body.clone() } }
+
+fn server(replies: Vec<Reply>) -> ServerData { ServerData { replies: replies.clone() } }
+
+fn calls() -> Vec<Call> needs { Server } {
+    let seen: Vec<Call> = []
+    Server.with { mut s => seen = s.calls.clone() }
+    seen
+}
+
+fn connect() -> teams.session.Session needs { teams.session.Io } fails { teams.session.Error } {
+    teams.session.Session.connect_with(teams.session.SessionConfig { native_http: true })?
+}
+
+fn message_of<T>(move result: Result<T, Error>) -> str {
+    match move result {
+        .Ok { .. } => "",
+        .Err { error } => "$error",
+    }
+}
+
+test "a request carries the token and reads the answer" {
+    provide { Server.Live(server([reply("Get", "/v1.0/me?", 200, r#"{"id":"u1","displayName":"Ada"}"#)])), World } {
+        let graph = Graph.new(connect()?)
+        assert graph.me()? == User { id: "u1", display_name: .Some("Ada") }
+        let sent_call = calls()[0].clone()
+        assert sent_call.url == urls.me()
+        assert (teams.net.header(sent_call.headers, "Authorization") ?? "").starts_with("Bearer e30.")
+    }
+}
+
+test "all pages are read and none outside graph" {
+    let first = r#"{"value":[{"id":"1","displayName":"A"}],"@odata.nextLink":"https://graph.microsoft.com/v1.0/teams/t/tags?page=2"}"#
+    let second = r#"{"value":[{"id":"2","displayName":"B"}]}"#
+    let foreign = r#"{"value":[],"@odata.nextLink":"https://example.com/v1.0/x"}"#
+    provide { Server.Live(server([reply("Get", "page=2", 200, second), reply("Get", "/teams/t/tags", 200, first), reply("Get", "/teams/f/tags", 200, foreign)])), World } {
+        let graph = Graph.new(connect()?)
+        let names = graph.team_tags("t")?.map { tag => tag.display_name.clone() }
+        assert names == ["A", "B"]
+        assert message_of(try graph.team_tags("f")) == "refusing to follow a next link outside Graph"
+        assert calls().len() == 3
+        assert !std.slice.any(calls(), { call => call.url.contains("example.com") })
+    }
+}
+
+test "teams are asked in batches and one failure keeps the others" {
+    let replies: Vec<Reply> = [reply("Get", "/teams/t3/", 403, r#"{"error":{"message":"no access"}}"#)]
+    let ids: Vec<str> = []
+    for i in 0..23 {
+        ids.push("t$i")
+        if i != 3 { replies.push(reply("Get", "/teams/t$i/", 200, "{\"value\":[{\"id\":\"c$i\",\"displayName\":\"General\"}]}")) }
+    }
+    provide { Server.Live(server(replies)), World } {
+        let listings = Graph.new(connect()?).channels_for_teams(ids)?
+        assert listings.len() == 23
+        for i in 0..23 {
+            assert match listings[i].clone() {
+                .Ok { value } => i != 3 && value[0].id == "c$i",
+                .Err { error } => i == 3 && "$error".contains("HTTP 403: no access"),
+            }
+        }
+    }
+}
+
+test "a search the organization refuses is repeated without the alias" {
+    let replies = [reply("Get", "mailNickname", 400, "{}"), reply("Get", "/v1.0/users?", 200, r#"{"value":[{"id":"u1"}]}"#)].to_vec()
+    replies.push(reply("Get", "filter=mail", 200, r#"{"value":[{"id":"u2"}]}"#))
+    provide { Server.Live(server(replies)), World } {
+        let graph = Graph.new(connect()?)
+        assert graph.search_people(" Ada \"L\" ")?[0].id == "u1"
+        let seen = calls()
+        assert seen.len() == 2
+        assert teams.net.header(seen[1].headers, "ConsistencyLevel") == .Some("eventual")
+        assert seen[1].url.contains("search=%22displayName%3AAda%20L%22%20OR%20%22mail%3AAda%20L%22&")
+        assert graph.search_people("o'neil@example.test")?[0].id == "u2"
+        assert calls()[2].url.contains("filter=mail%20eq%20%27o%27%27neil%40example.test%27%20or%20userPrincipalName%20eq%20")
+    }
+}
+
+test "a delta asks for what changed since a time" {
+    let url = urls.channel_delta("t", "c", .Some(std.time.parse_rfc3339("2026-10-06T08:15:00.1239Z")?))
+    assert url.ends_with("/messages/delta?$$filter=lastModifiedDateTime%20gt%202026-10-06T08%3A15%3A00.123Z")
+    assert urls.channel_delta("t", "c", .None).ends_with("/messages/delta")
+}
+
+test "messages are written as teams does" {
+    let done = r#"{"id":"m1"}"#
+    let replies = [reply("Post", "/channels/c/messages", 201, done), reply("Patch", "/messages/m", 204, ""), reply("Post", "/setReaction", 204, ""), reply("Post", "/softDelete", 204, "")]
+    provide { Server.Live(server(std.slice.to_vec(replies))), World } {
+        let graph = Graph.new(connect()?)
+        assert graph.send_channel_message("t", "c", "<p>x</p>", .Some("Plan"), [], MessageExtras {})?.id == "m1"
+        let chat = MessageTarget.chat("c", "m")
+        graph.edit_message(chat, "<p>y</p>", [], MessageExtras {}, .Some(""))?
+        graph.set_reaction(chat, "like")?
+        graph.soft_delete_message("u", chat)?
+        let seen = calls()
+        assert seen[0].body == r#"{"body":{"contentType":"html","content":"<p>x</p>"},"subject":"Plan"}"#
+        assert seen[1].body == r#"{"body":{"contentType":"html","content":"<p>y</p>"},"subject":null}"#
+        assert seen[2].body == r#"{"reactionType":"like"}"#
+        assert seen[3].url.ends_with("/users/u/chats/c/messages/m/softDelete") && seen[3].body.is_empty()
+    }
+}
+
+test "photos fall back to the original" {
+    let replies = [
+        reply("Get", "/users/a/photos/", 200, "AAA"), reply("Get", "/users/b/photos/", 404, "{}"), reply("Get", "/users/c/photos/", 404, "{}"),
+        reply("Get", "/users/b/photo/", 200, "BBB"), reply("Get", "/users/c/photo/", 404, "{}"),
+    ]
+    provide { Server.Live(server(std.slice.to_vec(replies))), World } {
+        let photos = Graph.new(connect()?).user_photos(["a", "b", "c"])?
+        let bytes: Vec<str> = []
+        for photo in photos {
+            bytes.push(match photo {
+                .Ok { value } => match value { .Some(known) => std.text.from_utf8_lossy(known.bytes), .None => "none" },
+                .Err { .. } => "error",
+            })
+        }
+        assert bytes == ["AAA", "BBB", "none"]
+    }
+}
+
+test "a profile without a manager is complete" {
+    let replies = [
+        reply("Get", "/manager", 404, "{}"), reply("Get", "/directReports", 200, r#"{"value":[{"id":"r"}]}"#), reply("Get", "/users/u?", 200, r#"{"id":"u"}"#),
+    ]
+    provide { Server.Live(server(std.slice.to_vec(replies))), World } {
+        let details = Graph.new(connect()?).user_profile("u")?
+        assert details.user.id == "u" && details.manager.is_none() && details.direct_reports.len() == 1
+    }
+}
+
+test "rooms come from the list that answers" {
+    let replies = [reply("Get", "/places/", 403, "{}"), reply("Get", "/findRooms", 200, r#"{"value":[{"name":"Room 1","address":"r@example.com"}]}"#)]
+    provide { Server.Live(server(std.slice.to_vec(replies))), World } {
+        assert Graph.new(connect()?).meeting_rooms()? == [MeetingRoom { name: "Room 1", address: "r@example.com" }]
+    }
+}
+
+test "a mailbox without hours is an error" {
+    provide { Server.Live(server([reply("Get", "/mailboxSettings", 200, "{}")])), World } {
+        assert message_of(try Graph.new(connect()?).working_hours()).starts_with("HTTP 200: {}")
+    }
+}
+
+test "quick access leaves out a site that cannot be read" {
+    let recent = r#"{"value":[{"id":"1","webUrl":"https://t/sites/a","parentReference":{"siteId":"a"}},{"id":"2","webUrl":"https://t/sites/b","parentReference":{"siteId":"b"}}]}"#
+    let replies = [reply("Get", "/recent", 200, recent), reply("Get", "/sites/a", 403, "{}"), reply("Get", "/sites/b", 200, r#"{"displayName":"Beta"}"#)]
+    provide { Server.Live(server(std.slice.to_vec(replies))), World } {
+        assert Graph.new(connect()?).quick_access_sites()? == [QuickSite { id: "b", name: "Beta" }]
+    }
+}
+
+// ---- Uploads ----
+
+const UPLOADED: str = r#"{"id":"i","name":"a 1.txt","webUrl":"https://x/a","eTag":"\"{G},1\"","parentReference":{"driveId":"d"}}"#
+
+/// The replies up to the open upload: the first name is taken.
+fn opened() -> Vec<Reply> {
+    [
+        reply("Get", "/a.txt", 200, "{}"), reply("Get", "/a%201.txt", 404, "{}"),
+        reply("Post", "/a%201.txt:/createUploadSession", 200, r#"{"uploadUrl":"https://up.example/1"}"#),
+    ]
+}
+
+fn payload() -> Vec<u8> { Vec.filled(2 * UPLOAD_CHUNK_BYTES + 5, 'x') }
+
+fn upload(graph: Graph, mut seen: Vec<u8>) -> Result<UploadedFile, Error> needs { teams.session.Io } {
+    try graph.upload_file(.Folder { folder: DriveFolder { drive_id: "d", item_id: "f" } }, "a.txt", payload(), { percent => seen.push(percent) })
+}
+
+fn ranges() -> Vec<str> needs { Server } {
+    let out: Vec<str> = []
+    for call in calls() {
+        if call.method.contains("Put") { out.push(call.range.clone()) }
+    }
+    out
+}
+
+test "an upload takes a free name and goes in parts without the token" {
+    let replies = opened()
+    replies.push(reply("Put", "bytes 0-1310719/", 202, "{}"))
+    replies.push(reply("Put", "bytes 1310720-2621439/", 202, "{}"))
+    replies.push(reply("Put", "bytes 2621440-2621444/2621445", 201, UPLOADED))
+    provide { Server.Live(server(replies)), World } {
+        let seen: Vec<u8> = []
+        let file = upload(Graph.new(connect()?), mut seen)?
+        assert file.name == "a.txt" && file.item_id == "i" && file.drive_id == "d" && !file.home_drive
+        assert seen == [0, 49, 99, 100]
+        for call in calls() {
+            if call.url == "https://up.example/1" { assert teams.net.header(call.headers, "Authorization") == .None }
+        }
+        assert !std.slice.any(calls(), { call => call.method.contains("Delete") })
+    }
+}
+
+test "an upload goes on where the server lost it" {
+    let replies = opened()
+    replies.push(reply("Put", "bytes 0-1310719/", 202, "{}"))
+    replies.push(reply("Put", "bytes 1310720-", 500, "{}"))
+    replies.push(reply("Get", "up.example", 200, r#"{"nextExpectedRanges":["2000000-"]}"#))
+    replies.push(reply("Put", "bytes 2000000-2621444/", 200, UPLOADED))
+    provide { Server.Live(server(replies)), World } {
+        let seen: Vec<u8> = []
+        let _ = upload(Graph.new(connect()?), mut seen)?
+        assert ranges() == ["bytes 0-1310719/2621445", "bytes 1310720-2621439/2621445", "bytes 2000000-2621444/2621445"]
+    }
+}
+
+test "an upload that keeps failing is given up" {
+    let replies = opened()
+    for _ in 0..4 { replies.push(reply("Put", "bytes 0-", 500, "{}")) }
+    for _ in 0..3 { replies.push(reply("Get", "up.example", 500, "{}")) }
+    replies.push(reply("Delete", "up.example", 204, ""))
+    provide { Server.Live(server(replies)), World } {
+        let seen: Vec<u8> = []
+        assert message_of(upload(Graph.new(connect()?), mut seen)).contains("HTTP 500")
+        assert ranges().len() == 4
+        let last = calls()[calls().len() - 1].clone()
+        assert last.method.contains("Delete") && last.url == "https://up.example/1"
+        assert teams.net.header(last.headers, "Authorization") == .None
+    }
+}
+
+test "nothing to upload sends nothing" {
+    provide { Server.Live(server([])), World } {
+        let graph = Graph.new(connect()?)
+        assert (try graph.upload_file(.ChatFiles, "a.txt", [], { _ => () })) == .Err { error: Error.EmptyUpload }
+        assert calls().is_empty()
+    }
+}
+
+// ---- Shared files and the home drive ----
+
+const SHARED: str = r#"{"name":"a","size":1,"@microsoft.graph.downloadUrl":"https://dl.example/a"}"#
+
+test "a file of the home drive is asked for again with the home session" {
+    // The guest's session tries a 401 twice, with a new token the second time.
+    let replies = [reply("Get", "/shares/", 401, "{}"), reply("Get", "/shares/", 401, "{}"), reply("Get", "/shares/", 200, SHARED)]
+    provide { Server.Live(server(std.slice.to_vec(replies))), World } {
+        let home = connect()?
+        let graph = Graph.new(home.in_tenant("aaaa-01")).with_home_drive(home)
+        assert graph.resolve_share("https://x/a")?.download_url == "https://dl.example/a"
+    }
+    provide { Server.Live(server([reply("Get", "/shares/", 404, "{}")])), World } {
+        let home = connect()?
+        assert message_of(try Graph.new(home).with_home_drive(home).resolve_share("https://x/a")).contains("HTTP 404")
+        assert calls().len() == 1
+    }
+}
+
+test "a home drive file without a home session is refused" {
+    provide { Server.Live(server([])), World } {
+        let graph = Graph.new(connect()?)
+        assert message_of(try graph.share_item(uploaded(true), [.Email { email: "a@example.com" }])).contains("no home tenant")
+        assert graph.share_item(uploaded(true), [])? == .None
+        assert calls().is_empty()
+    }
+}
+
+test "sharing gives the link or the reason" {
+    let replies = [reply("Post", "/invite", 200, r#"{"link":{"webUrl":"https://x/s"}}"#), reply("Post", "/invite", 403, r#"{"error":{"code":"sharingFailed"}}"#)]
+    provide { Server.Live(server(std.slice.to_vec(replies))), World } {
+        let graph = Graph.new(connect()?)
+        assert graph.share_item(uploaded(false), [.ObjectId { id: "u" }])? == .Some("https://x/s")
+        assert calls()[0].body == r#"{"recipients":[{"objectId":"u"}],"roles":["read"],"requireSignIn":true,"sendInvitation":false}"#
+        assert message_of(try graph.share_item(uploaded(false), [.ObjectId { id: "u" }])).starts_with("sharing denied: HTTP 403")
+    }
+}
+
+test "a range that is ignored is an error" {
+    let replies = [reply("Get", "bytes=5-9", 206, "56789"), reply("Get", "bytes=5-", 200, "0123456789")]
+    provide { Server.Live(server(std.slice.to_vec(replies))), World } {
+        let graph = Graph.new(connect()?)
+        assert std.text.from_utf8_lossy(graph.download_range("https://dl.example/a", 5, .Some(9))?) == "56789"
+        assert message_of(try graph.download_range("https://dl.example/a", 5, .None)) == "download failed: range ignored (HTTP 200)"
+        assert teams.net.header(calls()[0].headers, "Authorization") == .None
+    }
+}
+
+test "folders and cloud files name their drive" {
+    let children = r#"{"value":[{"id":"n","name":"New","folder":{}}]}"#
+    let replies = [
+        reply("Post", "/items/p/children", 201, r#"{"id":"n","name":"New","folder":{}}"#), reply("Get", "/items/p/children", 200, children),
+        reply("Get", "/filesFolder", 200, r#"{"id":"n","name":"New"}"#), reply("Get", "/drives/d/items/i", 200, UPLOADED), reply("Get", "/shares/", 200, UPLOADED),
+    ]
+    provide { Server.Live(server(std.slice.to_vec(replies))), World } {
+        let graph = Graph.new(connect()?)
+        let parent = DriveFolder { drive_id: "d", item_id: "p" }
+        assert graph.create_folder(parent, "New")?.drive_id == "d"
+        assert calls()[0].body == r#"{"name":"New","folder":{},"@microsoft.graph.conflictBehavior":"rename"}"#
+        assert graph.list_children(parent)?[0].drive_id == "d"
+        assert message_of(try graph.channel_files_root("t", "c")).contains("no drive")
+        let file = CloudFile { name: "a", size: 1, web_url: "https://x/a", drive_id: .Some("d"), item_id: .Some("i"), last_opened: .None }
+        assert graph.cloud_file_reference(file)?.item_id == "i"
+        file.drive_id = .None
+        assert graph.cloud_file_reference(file)?.item_id == "i"
+    }
+}
+
+test "pictures come from graph with the token and from elsewhere without" {
+    let hosted = "https://graph.microsoft.com/v1.0/teams/t/channels/c/messages/1/hostedContents/2/$$value"
+    let replies = [reply("Get", "/hostedContents/", 200, "PIC"), reply("Get", "cdn.example", 200, "GIF")]
+    provide { Server.Live(server(std.slice.to_vec(replies))), World } {
+        let graph = Graph.new(connect()?)
+        assert graph.download_hosted_content(hosted)?.bytes.len() == 3
+        assert graph.download_external_image("https://cdn.example/x.gif")?.bytes.len() == 3
+        assert teams.net.header(calls()[0].headers, "Authorization").is_some()
+        assert teams.net.header(calls()[1].headers, "Authorization") == .None
+        assert (try graph.download_hosted_content("https://example.com/v1.0/teams/x")) is .Err { .. }
+        graph.close()
+    }
+}

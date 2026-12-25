@@ -1,0 +1,374 @@
+/// The panels beside and instead of the messages: search, the assistant, the files of a channel and the recap of a
+/// meeting.
+namespace teams.chat_pane
+
+const LIBRARY_KEY: str = "library"
+const COPILOT_NAME: str = "Copilot"
+
+// ---- search ----
+
+fn State.search(mut s: State, mut app: teams.state.AppState, generation: u64, query: str, filters: teams.conversation.FindFilters, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) -> Vec<Request> needs { PaneUi } {
+    let .Some(c) = s.current else { return [] }
+    let hits = teams.conversation.local_hits(app.store, c.selection.conversation_id(), query, my_user_id(app))
+    if s.search_session.is_none() { s.search_session = (try teams.chatsvc.SearchSession.new()).ok() }
+    let request = teams.chatsvc.QueryRequest.new(query, .Messages).with_filters(filters.server_filters(c.selection))
+    let id: Option<teams.state.RequestId> = if s.search_session is .Some(session) { app.request(.ServerQuery { session: session.clone(), request }, mut cx) } else { .None }
+    s.expect(id, .FindHits { generation })
+    s.on_chat(mut app, .Find { msg: .Local { generation, hits, more: id.is_some() } }, turn, mut cx, mut fx)
+}
+
+fn State.finish_search(mut s: State, mut app: teams.state.AppState, generation: u64, move answer: teams.state.Answer, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    let hits: Option<Vec<teams.conversation.FindHit>> = if answer is .QueryResults { results } { .Some(teams.conversation.server_hits(results.messages.items, s.conversation_id() ?? "")) } else { .None }
+    let _ = s.on_chat(mut app, .Find { msg: .Server { generation, hits } }, turn, mut cx, mut fx)
+}
+
+// ---- the assistant ----
+
+fn State.ask_copilot(mut s: State, mut app: teams.state.AppState, turn_id: u64, prompt: str, mut cx: teams.state.Cx) needs { teams.base.Locale } {
+    let .Some(id) = s.chat_id() else { return }
+    let request = app.request(.AskCopilot { chat_id: id.clone(), prompt: prompt.clone() }, mut cx)
+    if request.is_none() { return s.chat.answer_copilot(turn_id, teams.conversation.copilot_unavailable(COPILOT_NAME)) }
+    s.expect(request, .Copilot { conversation_id: id, turn: turn_id })
+}
+
+fn State.finish_copilot(mut s: State, app: teams.state.AppState, conversation_id: str, turn_id: u64, move answer: teams.state.Answer) needs { teams.base.Locale, teams.core.LocalTime } {
+    if s.conversation_id() != .Some(conversation_id.clone()) { return }
+    s.chat.answer_copilot(turn_id, if answer is .Text { text } { teams.conversation.copilot_answer(text, app.emoticons) } else { teams.conversation.copilot_failure(COPILOT_NAME, answer.failure() ?? "") })
+}
+
+// ---- the tabs of a channel ----
+
+/// Opens a tab that has no address of its own.
+fn State.open_tab(mut s: State, mut app: teams.state.AppState, tab: teams.store.ChannelTabRecord, mut cx: teams.state.Cx) needs { teams.state.Ui } {
+    let .Some(id) = s.conversation_id() else { return }
+    for one in s.tab_links { if one.0 == tab.tab_id { return open_link(one.1, mut cx) } }
+    let fallback = teams.ui_kit.widgets.fallback_tab_link(tab, id)
+    let request: Option<teams.state.RequestId> = if app.mode.demo { .None } else { app.request(.ChannelTabWebUrl { channel_id: id, tab_id: tab.tab_id.clone() }, mut cx) }
+    if request.is_none() { return open_link(fallback, mut cx) }
+    s.expect(request, .TabLink { tab_id: tab.tab_id.clone(), fallback })
+}
+
+fn State.finish_tab(mut s: State, tab_id: str, fallback: str, move answer: teams.state.Answer, mut cx: teams.state.Cx) needs { teams.state.Ui } {
+    if answer is .MaybeText { text: .Some(link) } {
+        s.tab_links.push((tab_id.clone(), link.clone()))
+        return open_link(link, mut cx)
+    }
+    open_link(fallback, mut cx)
+}
+
+// ---- files ----
+
+/// How far the files of this conversation are saved, by their address.
+fn State.follow_downloads(mut s: State, app: teams.state.AppState, id: str) {
+    s.chat.shared.downloads.clear()
+    for one in app.downloads.list.entries() {
+        if one.key.conversation_id != id { continue }
+        s.chat.shared.downloads.insert(one.key.open_url.clone(), one.state.clone())
+        for at in 0..s.recap_saves.len() { if s.recap_saves[at].1 == one.key.message_key { s.chat.recap.set_download(s.recap_saves[at].0, one.state.clone()) } }
+    }
+}
+
+fn source_of(source: teams.conversation.DownloadSource) -> teams.state.DownloadSource {
+    match source {
+        .Share => .Share
+        .Library { file } => .Library { file: teams.state.LibraryFile { drive_id: file.drive_id.clone(), item_id: file.item_id.clone(), name: file.name.clone(), size: file.size, cached_url: file.cached_url.clone() } }
+    }
+}
+
+fn State.on_shared(mut s: State, mut app: teams.state.AppState, action: teams.conversation.SharedAction, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) -> Vec<Request> needs { PaneUi } {
+    let .Some(id) = s.conversation_id() else { return [] }
+    match action {
+        .None => ()
+        .Load { generation, folder } => s.load_library(mut app, id, generation, folder, turn, mut cx)
+        .Refresh => s.load_shared_items(app, turn.now_ms)
+        .OpenUrl { url } => open_link(url, mut cx)
+        .OpenFile { key, card, source } => return s.open_file(mut app, key, card, source_of(source), mut cx, mut fx)
+        .SaveFile { key, card, source } => s.activate_file(mut app, key, card, source_of(source), mut cx, mut fx)
+        .Copy { text, notice } => {
+            cx.ask(.CopyText { text: text.clone() })
+            app.raise_notice(notice, .None, mut cx)
+        }
+        .CreateFolder { parent, name } => {
+            if app.mode.demo {
+                let _ = s.demo_library.create_folder(parent.item_id, name, teams.state.now_utc())
+                return s.reload_library(mut app, turn, mut cx, mut fx)
+            }
+            s.expect(app.request(.CreateLibraryFolder { parent: parent.clone(), name: name.clone() }, mut cx), .LibraryChanged { folder: parent.clone(), failure: teams.base.ui_locale.tr("conversation.notice.folder_not_created") })
+        }
+        .Upload { folder } => fx.run(Job.Choose { pick: .Upload { folder: folder.clone() } })
+        .Jump { message_id } => {
+            s.chat.pane = .Posts
+            s.jump_to_post(mut app, message_id, .None, turn, mut cx, mut fx)
+        }
+    }
+    []
+}
+
+priv fn State.load_library(mut s: State, mut app: teams.state.AppState, id: str, generation: u64, folder: Option<teams.graph.DriveFolder>, turn: Turn, mut cx: teams.state.Cx) needs { teams.state.Ui } {
+    if app.mode.demo {
+        let title: str = if s.current is .Some(c) { c.title.clone() } else { "" }
+        let root: Option<teams.graph.DriveEntry> = if folder.is_none() { .Some(s.demo_library.root(id, title, teams.state.now_utc())) } else { .None }
+        let at = if folder is .Some(known) { known.item_id.clone() } else if root is .Some(top) { top.id.clone() } else { "" }
+        return s.chat.shared.loaded(generation, root, s.demo_library.children(at), turn.now_ms, .Local)
+    }
+    let call = if folder is .Some(known) { teams.state.EngineCall.LibraryChildren { folder: known.clone() } } else { teams.state.EngineCall.ChannelLibraryRoot { channel_id: id.clone() } }
+    let request = app.request(move call, mut cx)
+    if request.is_none() { return s.chat.shared.failed(generation, teams.base.ui_locale.tr("conversation.notice.not_connected")) }
+    s.expect(request, if folder.is_some() { .Library { conversation_id: id.clone(), generation, root: .None } } else { .LibraryRoot { conversation_id: id.clone(), generation } })
+}
+
+fn State.finish_library_root(mut s: State, mut app: teams.state.AppState, conversation_id: str, generation: u64, move answer: teams.state.Answer, mut cx: teams.state.Cx) needs { teams.state.Ui } {
+    if s.conversation_id() != .Some(conversation_id.clone()) { return }
+    if answer is .Entries { entries } && entries.len() == 1 {
+        return s.expect(app.request(.LibraryChildren { folder: entries[0].folder() }, mut cx), .Library { conversation_id: conversation_id.clone(), generation, root: .Some(entries[0].clone()) })
+    }
+    s.chat.shared.failed(generation, trouble(answer) ?? "")
+}
+
+fn State.finish_library(mut s: State, conversation_id: str, generation: u64, root: Option<teams.graph.DriveEntry>, move answer: teams.state.Answer, now_ms: i64) needs { teams.state.Ui } {
+    if s.conversation_id() != .Some(conversation_id.clone()) { return }
+    if answer is .Entries { entries } { s.chat.shared.loaded(generation, root, entries.clone(), now_ms, .Local) } else { s.chat.shared.failed(generation, trouble(answer) ?? "") }
+}
+
+priv fn State.reload_library(mut s: State, mut app: teams.state.AppState, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) -> Vec<Request> needs { PaneUi } {
+    let action = s.chat.shared.load()
+    s.on_shared(mut app, action, turn, mut cx, mut fx)
+}
+
+fn State.finish_library_change(mut s: State, mut app: teams.state.AppState, folder: teams.graph.DriveFolder, failure: str, reason: Option<str>, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    if reason is .Some(why) { s.notice = "$failure: $why" }
+    if s.chat.shared.path is .Some(path) && path.current() == folder { let _ = s.reload_library(mut app, turn, mut cx, mut fx) }
+    s.furnish(app)
+}
+
+/// Puts files of this computer into the folder. A worker reads them first.
+fn State.upload_files(mut s: State, folder: teams.graph.DriveFolder, paths: Vec<str>, mut fx: teams.ui_kit.Fx<Msg, Job>) {
+    for path in paths {
+        s.chat.shared.uploads_running = s.chat.shared.uploads_running + 1
+        fx.run(Job.ReadUpload { folder: folder.clone(), path: path.clone() })
+    }
+}
+
+fn State.on_upload_read(mut s: State, mut app: teams.state.AppState, folder: teams.graph.DriveFolder, name: str, move loaded: Result<teams.composer.LoadedFile, str>, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    match move loaded {
+        .Err(reason) => s.upload_done(mut app, folder, name, .Some(reason), turn, mut cx, mut fx)
+        .Ok(file) => {
+            if app.mode.demo {
+                let _ = s.demo_library.add_file(folder.item_id, name, file.bytes.len(), teams.state.now_utc())
+                return s.upload_done(mut app, folder, name, .None, turn, mut cx, mut fx)
+            }
+            let request = app.request(.UploadToLibrary { folder: folder.clone(), file_name: name.clone(), bytes: file.bytes, progress: 0 }, mut cx)
+            if request.is_none() { return s.upload_done(mut app, folder, name, .Some(teams.base.ui_locale.tr("conversation.notice.not_connected")), turn, mut cx, mut fx) }
+            s.expect(request, .LibraryUpload { folder: folder.clone(), name: name.clone() })
+        }
+    }
+}
+
+fn State.upload_done(mut s: State, mut app: teams.state.AppState, folder: teams.graph.DriveFolder, name: str, reason: Option<str>, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    if s.chat.shared.uploads_running > 0 { s.chat.shared.uploads_running = s.chat.shared.uploads_running - 1 }
+    if s.chat.shared.uploads_running == 0 || reason.is_some() { s.finish_library_change(mut app, folder, teams.base.ui_locale.tr_with("conversation.shared.not_uploaded", [("name", name.clone())]), reason, turn, mut cx, mut fx) }
+}
+
+// ---- the recap of a meeting ----
+
+const EXPIRY_OCCURRENCES: u64 = 3
+const EXPIRY_CACHE_PREFIX: str = "recording_expiry/"
+/// Meeting chats whose list of recordings is kept; the one listed longest ago goes first.
+const MAX_LISTED_CHATS: u64 = 32
+const MEETING_KIND: str = "meeting"
+
+/// Values kept per conversation, at most `MAX_LISTED_CHATS`: one more drops the entry stored longest ago.
+struct Listed<V: std.Clone> { entries: Vec<(str, V)> = [] }
+
+fn Listed.get<V: std.Clone>(l: Listed<V>, conversation_id: str) -> Option<V> {
+    for one in l.entries { if one.0 == conversation_id { return .Some(one.1.clone()) } }
+    .None
+}
+
+fn Listed.insert<V: std.Clone>(mut l: Listed<V>, conversation_id: str, value: V) {
+    l.entries.retain({ one => one.0 != conversation_id })
+    if l.entries.len() >= MAX_LISTED_CHATS { let _ = l.entries.try_remove(0) }
+    l.entries.push((conversation_id.clone(), value.clone()))
+}
+
+/// The recordings a chat had, and what its stored messages said about them then. New messages about recordings make the
+/// list old.
+@derive(Eq)
+struct Recordings { count: u64, newest: Option<std.time.Timestamp>, size: u64, occurrences: Vec<teams.chatsvc.Occurrence> }
+
+fn State.in_meeting_chat(s: State, app: teams.state.AppState) -> bool { if s.chat_id() is .Some(id) && app.chat_record(id) is .Some(chat) { std.text.eq_ignore_ascii_case(chat.kind, MEETING_KIND) } else { false } }
+
+/// Looks for the recordings of a meeting chat. To list them walks through the pages of the chat, so it runs once for a
+/// chat until a message about a recording comes.
+fn State.reset_recap(mut s: State, mut app: teams.state.AppState, turn: Turn, mut cx: teams.state.Cx) needs { teams.state.Ui } {
+    s.expiry = std.BTreeMap.new()
+    s.recap_saves = []
+    s.chat.recap = teams.conversation.RecapState.new()
+    s.chat.recap.me = my_user_id(app)
+    if !s.in_meeting_chat(app) { return }
+    let .Some(id) = s.conversation_id() else { return }
+    let now = teams.state.now_utc()
+    if app.mode.demo {
+        let all = teams.demo.recap_occurrences(id, now)
+        for o in all { if teams.demo.recap_details(o, now).expires_at is .Some(at) { s.expiry.insert(o.message_id.clone(), teams.chatsvc.days_until_expiry(at, now)) } }
+        return s.chat.recap.set_occurrences(all, turn.now_ms, .Local)
+    }
+    if app.engine.is_none() { return }
+    for one in cached_expiry(app, id) { s.expiry.insert(one.0.clone(), teams.chatsvc.days_until_expiry(one.1, now)) }
+    let (count, newest, size) = app.store.recording_events(id) ?? (0, .None, 0)
+    let seen = Recordings { count, newest, size, occurrences: [] }
+    if s.listed.get(id) is .Some(known) && known.count == count && known.newest == newest && known.size == size { return s.chat.recap.set_occurrences(known.occurrences.clone(), turn.now_ms, .Local) }
+    s.expect(app.request(.RecapOccurrences { conversation_id: id.clone() }, mut cx), .Occurrences { conversation_id: id, seen })
+}
+
+fn State.finish_occurrences(mut s: State, mut app: teams.state.AppState, conversation_id: str, seen: Recordings, move answer: teams.state.Answer, turn: Turn, mut cx: teams.state.Cx) needs { teams.state.Ui } {
+    let .Occurrences { occurrences } = answer else { return }
+    s.listed.insert(conversation_id, Recordings { occurrences: occurrences.clone(), ..seen.clone() })
+    if s.conversation_id() != .Some(conversation_id.clone()) { return }
+    s.chat.recap.set_occurrences(occurrences.clone(), turn.now_ms, .Local)
+    // The lines of the recordings in the chat say when they expire.
+    for ix in 0..std.num.min<u64>(occurrences.len(), EXPIRY_OCCURRENCES) { s.expect(app.request(.RecapDetails { occurrence: occurrences[ix].clone() }, mut cx), .Expiry { conversation_id: conversation_id.clone(), message_id: occurrences[ix].message_id.clone() }) }
+    s.furnish(app)
+}
+
+/// When recordings expire, from the last time the chat was open.
+priv fn cached_expiry(app: teams.state.AppState, conversation_id: str) -> Vec<(str, std.time.Timestamp)> needs { teams.store.Native } {
+    let .Some(json) = app.store.meta("${EXPIRY_CACHE_PREFIX}${conversation_id}") ?? .None else { return [] }
+    let stored = try std.json.decode<std.json.Value>(json)
+    let out: Vec<(str, std.time.Timestamp)> = []
+    if stored is .Ok(.Object { keys, values }) {
+        for ix in 0..keys.len() { if values[ix] is .Str { value: text } && (try std.time.parse_rfc3339(text)) is .Ok(at) { out.push((keys[ix].clone(), at)) } }
+    }
+    out
+}
+
+fn State.finish_expiry(mut s: State, mut app: teams.state.AppState, conversation_id: str, message_id: str, move answer: teams.state.Answer, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    let .RecordingDetails { details } = answer else { return }
+    let .Some(at) = details.expires_at else { return }
+    let known = cached_expiry(app, conversation_id)
+    known.retain({ one => one.0 != message_id })
+    known.push((message_id.clone(), at))
+    let json = std.json.object()
+    for one in known { json.push(one.0, .Str { value: std.time.format_rfc3339(one.1) }) }
+    let _ = try app.store.set_meta("${EXPIRY_CACHE_PREFIX}${conversation_id}", json.finish().encode())
+    if s.conversation_id() != .Some(conversation_id.clone()) { return }
+    let days = teams.chatsvc.days_until_expiry(at, teams.state.now_utc())
+    if s.expiry.get_cloned(message_id) == .Some(days) { return }
+    s.expiry.insert(message_id.clone(), days)
+    s.rebuild(mut app, turn, mut cx, mut fx)
+}
+
+fn State.on_recap(mut s: State, mut app: teams.state.AppState, action: teams.conversation.RecapAction, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) -> Vec<Request> needs { PaneUi } {
+    let .Some(id) = s.conversation_id() else { return [] }
+    match action {
+        .None => ()
+        .Load { generation, occurrence } => {
+            s.recap_details = .None
+            s.recap_saves = []
+            if app.mode.demo {
+                let now = teams.state.now_utc()
+                let details = teams.demo.recap_details(occurrence, now)
+                s.recap_details = .Some(details.clone())
+                s.chat.recap.loaded(generation, .Ready { value: details }, .Ready { value: teams.demo.recap_transcript() })
+                s.chat.recap.attended(generation, .Ready { value: teams.demo.recap_attendance(now) }, .Local)
+                return []
+            }
+            s.recap_generation = generation
+            s.expect(app.request(.RecapDetails { occurrence: occurrence.clone() }, mut cx), .RecapDetails { conversation_id: id.clone(), generation })
+            s.expect(app.request(.RecapAttendance { conversation_id: id.clone() }, mut cx), .Attendance { conversation_id: id, generation })
+        }
+        .OpenUrl { url } => open_link(url, mut cx)
+        // Always asks where, whatever the setting for files says.
+        .Save { what, name, occurrence } => {
+            let directory = downloads_folder(app)
+            let free = teams.base.downloads.free_name(directory, name)
+            fx.run(Job.AskWhere { directory, name: free, save: .Recap { conversation_id: id, what, name: name.clone(), occurrence: occurrence.clone(), details: s.recap_details.clone() } })
+        }
+        .Delete { occurrence } => {
+            if app.mode.demo { return s.recording_gone(mut app, occurrence.message_id, turn, mut cx, mut fx) }
+            if s.recap_details is .Some(details) { s.expect(app.request(.RecapDeleteRecording { details: details.clone() }, mut cx), .RecordingDeleted { conversation_id: id, message_id: occurrence.message_id.clone() }) }
+        }
+        .OpenItem { ix } => {
+            if ix < s.chat.shared.items.len() && s.chat.shared.items[ix].content is .File { card } {
+                let key = s.chat.shared.items[ix].message_id.clone()
+                let file = card.clone()
+                return s.open_file(mut app, key, file, .Share, mut cx, mut fx)
+            }
+        }
+        .JumpToPost { ix } => {
+            if ix < s.chat.shared.items.len() {
+                let key = s.chat.shared.items[ix].message_id.clone()
+                s.chat.pane = .Posts
+                s.jump_to_post(mut app, key, .None, turn, mut cx, mut fx)
+            }
+        }
+    }
+    []
+}
+
+fn State.finish_recap_details(mut s: State, mut app: teams.state.AppState, conversation_id: str, generation: u64, move answer: teams.state.Answer, mut cx: teams.state.Cx) needs { teams.state.Ui } {
+    if s.conversation_id() != .Some(conversation_id.clone()) || generation != s.recap_generation { return }
+    if answer is .RecordingDetails { details } {
+        s.recap_details = .Some(details.clone())
+        return s.expect(app.request(.RecapTranscript { details: details.clone() }, mut cx), .Transcript { conversation_id: conversation_id.clone(), generation, details: details.clone() })
+    }
+    let reason = trouble(answer) ?? ""
+    s.chat.recap.loaded(generation, .Failed { reason: reason.clone() }, .Failed { reason })
+}
+
+fn State.finish_transcript(mut s: State, conversation_id: str, generation: u64, details: teams.chatsvc.RecordingDetails, move answer: teams.state.Answer) {
+    if s.conversation_id() != .Some(conversation_id.clone()) { return }
+    // A recording without a transcript is fine.
+    let turns: Vec<teams.chatsvc.TranscriptTurn> = if answer is .Transcript { transcript } { transcript.turns.clone() } else { [] }
+    s.chat.recap.loaded(generation, .Ready { value: details.clone() }, .Ready { value: turns })
+}
+
+fn State.finish_attendance(mut s: State, conversation_id: str, generation: u64, move answer: teams.state.Answer) needs { teams.state.Ui } {
+    if s.conversation_id() != .Some(conversation_id.clone()) { return }
+    s.chat.recap.attended(generation, if answer is .Attendance { attendance } { .Ready { value: attendance.clone() } } else { .Failed { reason: trouble(answer) ?? "" } }, .Local)
+}
+
+fn State.recording_gone(mut s: State, mut app: teams.state.AppState, message_id: str, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) -> Vec<Request> needs { PaneUi } {
+    if s.chat.recap.deleted(message_id) {
+        s.chat.pane = .Posts
+        return []
+    }
+    let next = s.chat.recap.select(0)
+    s.on_recap(mut app, next, turn, mut cx, mut fx)
+}
+
+/// Saves the recording or its transcript. The tab may show another meeting by now.
+fn State.save_recap(mut s: State, mut app: teams.state.AppState, conversation_id: str, what: teams.conversation.RecapDownload, name: str, occurrence: teams.chatsvc.Occurrence, details: Option<teams.chatsvc.RecordingDetails>, to: teams.state.DownloadTarget, mut cx: teams.state.Cx) needs { teams.state.Ui } {
+    let shows = s.conversation_id() == .Some(conversation_id.clone()) && s.chat.recap.occurrences.get_cloned(s.chat.recap.selected) is .Some(now) && now.message_id == occurrence.message_id
+    let format: Option<teams.chatsvc.TranscriptFormat> = match what { .Recording => .None, .Vtt => .Some(.Vtt), .Docx => .Some(.Docx) }
+    if format is .Some(wanted) && !app.mode.demo {
+        if shows { s.chat.recap.set_download(what, .Saving { percent: 0 }) }
+        let request: Option<teams.state.RequestId> = if details is .Some(known) { app.request(.RecapTranscriptFile { details: known.clone(), format: wanted }, mut cx) } else { .None }
+        if request.is_none() {
+            if shows { s.chat.recap.set_download(what, .Failed { reason: teams.base.ui_locale.tr("conversation.notice.not_connected") }) }
+            return
+        }
+        return s.expect(request, .TranscriptFile { conversation_id: conversation_id.clone(), generation: s.recap_generation, what, target: to.path.clone(), url: occurrence.recording_url.clone() })
+    }
+    // The list of downloads carries the rest: its progress shows in the tab too.
+    let message_key = "recap-${occurrence.message_id}-${name}"
+    if shows { s.recap_saves.push((what, message_key.clone())) }
+    let card = teams.core.FileCard { name: name.clone(), kind: teams.core.FileKind.from_name(name), content_type: .None, size: .None, open_url: occurrence.recording_url.clone() }
+    let _ = app.start_download(teams.base.downloads.DownloadKey.new(conversation_id, message_key, occurrence.recording_url), card, .Share, to, mut cx)
+}
+
+/// Teams opens a recording of a meeting chat in the Recap tab at its place, and any other in the browser.
+fn State.open_recording(mut s: State, mut app: teams.state.AppState, message_id: str, url: Option<str>, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) -> Vec<Request> needs { PaneUi } {
+    let at = s.chat.recap.occurrences.find_index({ o => o.message_id == message_id })
+    if at is .Some(ix) && s.in_meeting_chat(app) {
+        let out: Vec<Request> = []
+        if s.chat.show_pane(.Recap) is .Some(ask) { out = s.answer(ask, mut app, turn, mut cx, mut fx) }
+        if s.chat.recap.selected != ix {
+            let next = s.chat.recap.select(ix)
+            for r in move s.on_recap(mut app, next, turn, mut cx, mut fx) { out.push(move r) }
+        }
+        return out
+    }
+    if url is .Some(link) { open_link(link, mut cx) }
+    []
+}

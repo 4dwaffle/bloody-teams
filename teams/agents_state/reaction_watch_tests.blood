@@ -1,0 +1,238 @@
+namespace teams.agents_state
+
+priv const ME: str = "user-me"
+priv const CONVERSATION: str = "19:chat@thread.v2"
+
+/// `reactions` are pairs of a type and a user.
+fn plain_message(message_id: str, sender_id: str, reactions: Vec<(str, str)>) -> teams.store.MessageRecord {
+    let rows = reactions.map { row => "{\"reaction_type\":\"${row.0}\",\"user_id\":\"${row.1}\",\"user_name\":null}" }
+    teams.store.MessageRecord {
+        conversation_id: CONVERSATION.clone()
+        message_id: message_id.clone()
+        sender_id: .Some(sender_id.clone())
+        created_at: a_time(0)
+        body_html: "<p>hi</p>"
+        attachments_json: "[]"
+        reactions_json: "[${std.text.join(rows, ",")}]"
+        mentions_json: "[]"
+        links_json: "[]"
+    }
+}
+
+priv fn deleted(message_id: str, sender_id: str) -> teams.store.MessageRecord { teams.store.MessageRecord { deleted: true, ..plain_message(message_id, sender_id, []) } }
+
+bundle Watching = { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, teams.store.Native, teams.mcp.CryptoSys, teams.mcp.Hubs.Live, teams.core.LocalTime.Local }
+
+priv fn enabled_policy() -> teams.mcp.AgentPolicy { teams.mcp.AgentPolicy { enabled: true, chats: .All, write: true } }
+
+priv fn store_of(messages: Vec<teams.store.MessageRecord>) -> teams.store.Store needs { teams.store.Native } fails { teams.store.Error } {
+    let store = teams.store.Store.open_in_memory()?
+    store.upsert_chats([teams.store.ChatRecord { id: CONVERSATION.clone(), kind: "group" }])?
+    store.upsert_messages(messages)?
+    store
+}
+
+priv fn kinds(hub: teams.mcp.AgentHub) -> Vec<teams.mcp.EventKind> needs { teams.mcp.Hubs, std.sys.Clock, std.tasks.Tasks } { hub.wait_events(.Some(0), std.time.millis(20)).events.map { event => event.kind.clone() } }
+
+priv fn propose_change(hub: teams.mcp.AgentHub, message_id: str, action: teams.mcp.MessageAction) -> teams.mcp.ReactionProposal needs { teams.mcp.HubIo } fails { teams.mcp.Refused } {
+    hub.add_reaction_proposal(teams.mcp.NewReactionProposal { conversation_id: CONVERSATION.clone(), message_id: message_id.clone(), action: action.clone() })?
+}
+
+priv fn pending_ids(hub: teams.mcp.AgentHub) -> Vec<str> needs { teams.mcp.Hubs } { hub.pending_reactions(CONVERSATION).map { reaction => reaction.message_id.clone() } }
+
+test "the hash follows the grouped reactions not the raw json" {
+    let one = reactions_key(r#"[{"reaction_type":"like","user_id":"a"}]"#, ME)
+    assert one == reactions_key(r#"[ {"user_id":"a","reaction_type":"like"} ]"#, ME)
+    assert one != reactions_key(r#"[{"reaction_type":"like","user_id":"a"},{"reaction_type":"like","user_id":"b"}]"#, ME)
+    assert one != reactions_key(r#"[{"reaction_type":"like","user_id":"user-me"}]"#, ME)
+}
+
+test "a reaction on an old message emits reaction changed" {
+    provide { Watching } {
+        let store = store_of([plain_message("old", ME, []), plain_message("theirs", "user-ada", [])])?
+        let hub = teams.mcp.AgentHub.new(store, enabled_policy())
+        let watch = ReactionWatch {}
+        watch.publish_changes(hub, store, CONVERSATION, .Some(ME))
+        assert kinds(hub).is_empty()
+        store.upsert_messages([plain_message("old", ME, [("like", "user-ada"), ("heart", ME.clone())]), plain_message("theirs", "user-ada", [("like", ME.clone())])])?
+        watch.publish_changes(hub, store, CONVERSATION, .Some(ME))
+        let events = kinds(hub)
+        assert events.len() == 1
+        assert events[0] is .ReactionChanged { message_id, reactions, .. } && message_id == "old"
+            && reactions == [teams.mcp.ReactionInfo { emoji: "👍", count: 1, mine: false }, teams.mcp.ReactionInfo { emoji: "\u{2764}", count: 1, mine: true }]
+        watch.publish_changes(hub, store, CONVERSATION, .Some(ME))
+        assert kinds(hub).len() == 1
+    }
+}
+
+test "a delete or reaction removal counts as done once it shows" {
+    provide { Watching } {
+        let store = store_of([plain_message("deleted", ME, []), plain_message("unreacted", "user-ada", []), plain_message("edited", ME, [])])?
+        let hub = teams.mcp.AgentHub.new(store, enabled_policy())
+        let _ = propose_change(hub, "deleted", .Delete)?
+        let _ = propose_change(hub, "unreacted", .Unreact("👍"))?
+        let _ = propose_change(hub, "edited", .Edit { text: "new", mentions: [] })?
+        store.upsert_messages([deleted("deleted", ME)])?
+        expire_reaction_proposals(hub, store, CONVERSATION, .Some(ME))
+        assert pending_ids(hub) == ["edited"]
+        assert kinds(hub).count({ kind => kind is .MessageChangeResolved { outcome, .. } && outcome == .Accepted }) == 2
+    }
+}
+
+test "reaction removal waits for the user and matches skin tones" {
+    provide { Watching } {
+        let store = store_of([plain_message("m", "sender", [("👍🏽", ME.clone())])])?
+        let hub = teams.mcp.AgentHub.new(store, enabled_policy())
+        let _ = propose_change(hub, "m", .Unreact("👍"))?
+        expire_reaction_proposals(hub, store, CONVERSATION, .Some(ME))
+        assert pending_ids(hub).len() == 1
+        store.upsert_messages([plain_message("m", "sender", [])])?
+        expire_reaction_proposals(hub, store, CONVERSATION, .None)
+        assert pending_ids(hub).len() == 1
+        expire_reaction_proposals(hub, store, CONVERSATION, .Some(ME))
+        assert pending_ids(hub).is_empty()
+    }
+}
+
+test "reaction proposals go stale when the message is gone or already reacted" {
+    provide { Watching } {
+        let store = store_of([plain_message("open", "user-ada", []), plain_message("done", "user-ada", [("like", ME.clone())]), plain_message("gone", "user-ada", [])])?
+        let hub = teams.mcp.AgentHub.new(store, enabled_policy())
+        for id in ["open", "done", "gone"] { let _ = propose_change(hub, id, .React("👍"))? }
+        store.upsert_messages([deleted("gone", "user-ada")])?
+        expire_reaction_proposals(hub, store, CONVERSATION, .Some(ME))
+        assert pending_ids(hub) == ["open"]
+        assert kinds(hub).count({ kind => kind is .ReactionResolved { outcome, .. } && outcome == .Stale }) == 2
+    }
+}
+
+test "the watch starts lazily only for readable conversations and known users" {
+    provide { Watching } {
+        let store = store_of([plain_message("old", ME, [])])?
+        let hub = teams.mcp.AgentHub.new(store, teams.mcp.AgentPolicy {})
+        let watch = ReactionWatch {}
+        watch.publish_changes(hub, store, CONVERSATION, .Some(ME))
+        assert watch.known().is_empty()
+        hub.set_policy(enabled_policy())
+        watch.publish_changes(hub, store, CONVERSATION, .None)
+        assert watch.known().is_empty()
+        watch.publish_changes(hub, store, CONVERSATION, .Some(ME))
+        assert watch.knows(CONVERSATION)
+        hub.set_policy(teams.mcp.AgentPolicy {})
+        watch.publish_changes(hub, store, CONVERSATION, .Some(ME))
+        assert watch.known().is_empty()
+    }
+}
+
+test "the first reaction after the start seed is reported" {
+    provide { Watching } {
+        let store = store_of([plain_message("old", ME, [])])?
+        let hub = teams.mcp.AgentHub.new(store, enabled_policy())
+        let watch = ReactionWatch {}
+        assert watch.seed(hub, store, .Some(ME))
+        assert watch.knows(CONVERSATION)
+        store.upsert_messages([plain_message("old", ME, [("like", "user-ada")])])?
+        watch.publish_changes(hub, store, CONVERSATION, .Some(ME))
+        assert kinds(hub).len() == 1
+    }
+}
+
+test "switching the policy on reseeds and an unknown user retries" {
+    provide { Watching } {
+        let store = store_of([plain_message("old", ME, [])])?
+        let hub = teams.mcp.AgentHub.new(store, teams.mcp.AgentPolicy {})
+        let watch = ReactionWatch {}
+        watch.reseed_if_needed(hub, store, .Some(ME))
+        assert !watch.knows(CONVERSATION)
+        hub.set_policy(enabled_policy())
+        watch.reseed_if_needed(hub, store, .None)
+        assert !watch.knows(CONVERSATION) && watch.work_due(enabled_policy(), false)
+        watch.reseed_if_needed(hub, store, .Some(ME))
+        assert watch.knows(CONVERSATION) && !watch.work_due(enabled_policy(), false)
+        store.upsert_messages([plain_message("old", ME, [("heart", "user-ada")])])?
+        watch.publish_changes(hub, store, CONVERSATION, .Some(ME))
+        assert kinds(hub).len() == 1
+        hub.set_policy(teams.mcp.AgentPolicy {})
+        watch.reseed_if_needed(hub, store, .Some(ME))
+        assert !watch.knows(CONVERSATION)
+    }
+}
+
+test "narrowing the policy forgets conversations and widening seeds the new ones" {
+    provide { Watching } {
+        let store = store_of([plain_message("old", ME, [])])?
+        let hub = teams.mcp.AgentHub.new(store, enabled_policy())
+        let watch = ReactionWatch {}
+        assert watch.seed(hub, store, .Some(ME))
+        hub.set_policy(teams.mcp.AgentPolicy { enabled: true })
+        assert watch.seed(hub, store, .Some(ME))
+        assert !watch.knows(CONVERSATION)
+        store.upsert_messages([plain_message("old", ME, [("like", "user-ada")])])?
+        hub.set_policy(enabled_policy())
+        assert watch.seed(hub, store, .Some(ME))
+        watch.publish_changes(hub, store, CONVERSATION, .Some(ME))
+        assert kinds(hub).is_empty()
+    }
+}
+
+test "lost events rescan the watched conversations and expire proposals elsewhere" {
+    provide { Watching } {
+        let store = store_of([plain_message("old", ME, []), plain_message("m1", "user-ada", [])])?
+        let hub = teams.mcp.AgentHub.new(store, enabled_policy())
+        let watch = ReactionWatch {}
+        assert watch.seed(hub, store, .Some(ME))
+        store.upsert_messages([plain_message("old", ME, [("like", "user-ada")])])?
+        watch.rescan(hub, store, .Some(ME))
+        assert kinds(hub).len() == 1
+        let _ = propose_change(hub, "m1", .React("👍"))?
+        store.upsert_messages([deleted("m1", "user-ada")])?
+        let fresh = ReactionWatch {}
+        fresh.rescan(hub, store, .Some(ME))
+        assert pending_ids(hub).is_empty()
+    }
+}
+
+priv fn reacted_at(proposal: teams.mcp.ReactionProposal, seconds: i64) -> teams.store.MessageRecord {
+    let at = teams.mcp.timestamp(std.time.Timestamp { ns: proposal.created_at.ns + seconds * 1_000_000_000 })
+    teams.store.MessageRecord { reactions_json: "[{\"reaction_type\":\"like\",\"user_id\":\"$ME\",\"user_name\":null,\"created_at\":\"$at\"}]", ..plain_message("m1", "user-ada", []) }
+}
+
+test "an own reaction from after the proposal resolves it as accepted within the clock skew" {
+    provide { Watching } {
+        let store = store_of([])?
+        let hub = teams.mcp.AgentHub.new(store, enabled_policy())
+        let proposal = propose_change(hub, "m1", .React("👍"))?
+        assert own_reaction_outcome(reacted_at(proposal, -1), proposal, "👍", .Some(ME)) == .Some(teams.mcp.ReactionOutcome.Accepted)
+        assert own_reaction_outcome(reacted_at(proposal, -3600), proposal, "👍", .Some(ME)) == .Some(teams.mcp.ReactionOutcome.Stale)
+        store.upsert_messages([reacted_at(proposal, 5)])?
+        expire_reaction_proposals(hub, store, CONVERSATION, .Some(ME))
+        assert pending_ids(hub).is_empty()
+        assert kinds(hub).any({ kind => kind is .ReactionResolved { outcome, .. } && outcome == .Accepted })
+    }
+}
+
+test "the watch tick has work only for a new policy or a rescan" {
+    let watch = ReactionWatch {}
+    let policy = teams.mcp.AgentPolicy {}
+    assert watch.work_due(policy, false)
+    watch.seeded = .Some(enabled_policy())
+    assert watch.work_due(policy, false)
+    watch.seeded = .Some(policy.clone())
+    assert watch.work_due(policy, true)
+    assert !watch.work_due(policy, false)
+}
+
+test "new messages reach the hub once and late ones are no news" {
+    provide { Watching } {
+        let store = store_of([])?
+        let hub = teams.mcp.AgentHub.new(store, enabled_policy())
+        let bridge = MessageBridge.new(a_time(0))
+        store.upsert_messages([plain_message("new", "user-ada", []), plain_message("late", "user-ada", [])])?
+        bridge.stored_late(CONVERSATION, ["late"])
+        bridge.messages_changed(hub, store, CONVERSATION, .Some(ME))
+        bridge.messages_changed(hub, store, CONVERSATION, .Some(ME))
+        let events = kinds(hub)
+        assert events.len() == 1
+        assert events[0] is .NewMessage { message_id, preview, .. } && message_id == "new" && preview == "hi"
+    }
+}

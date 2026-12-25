@@ -1,0 +1,240 @@
+/// The tabs of the managed browser and what they mean: a Teams app, a sign-in, a page to leave alone.
+namespace teams.browser
+
+/// Outlook tabs earlier versions opened next to Teams; nothing uses them any more.
+priv const RETIRED_HOSTS: [str; 2] = ["outlook.office.com", "outlook.cloud.microsoft"]
+priv const LOGIN_HOSTS: [str; 3] = ["login.microsoftonline.com", "login.microsoftonline.us", "login.live.com"]
+priv const PARK_PATH: str = "/robots.txt"
+
+@derive(Copy, Eq, Show)
+pub enum App { Teams, Personal }
+
+/// Apps the managed browser launches for a work session.
+pub fn APPS() -> Vec<App> { [.Teams] }
+/// Apps the managed browser launches for a personal Teams Free session.
+pub fn PERSONAL_APPS() -> Vec<App> { [.Personal] }
+/// Every known Teams surface, including personal, for tab classification.
+priv const KNOWN_APPS: [App; 2] = [.Teams, .Personal]
+
+fn App.in_session(app: App) -> teams.session.App { match app { .Teams => .Teams, .Personal => .Personal } }
+
+/// With `mcas` through the MCAS proxy, else on the app's own host.
+pub fn App.start_url(app: App, mcas: bool) -> str { app.in_session().start_url(mcas) }
+
+pub fn App.park_url(app: App, mcas: bool) -> str { app.in_session().park_url(mcas) }
+
+priv fn App.has_host(app: App, host: str) -> bool { app.in_session().origins().contains("https://$host") }
+
+pub fn App.name(app: App) -> str { match app { .Teams => "teams", .Personal => "teams-personal" } }
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Headless, Visible }
+
+fn Mode.from_mode_file(content: str) -> Mode { if content.trim() == "headless" { .Headless } else { .Visible } }
+
+fn Mode.file_content(mode: Mode) -> str { match mode { .Headless => "headless", .Visible => "visible" } }
+
+@derive(Copy, Eq, Show)
+pub enum LoginState { Unknown, Required, NotRequired }
+
+@derive(Eq, Show)
+pub struct Tab {
+    pub id: str
+    pub app: Option<App>
+    pub host: Option<str>
+    pub login: bool
+    pub parked: bool
+    /// An `http` or `https` page, not one of the browser's own (`chrome://...`, `about:blank`).
+    pub web: bool
+    /// An `https` page.
+    pub secure: bool
+}
+
+/// The real app host, also when a MCAS session proxy sits in front of it
+/// (teams.cloud.microsoft.mcas.ms is teams.cloud.microsoft).
+priv fn unproxied_host(host: str) -> str {
+    let suffix = teams.session.MCAS_SUFFIX
+    if host.ends_with(suffix) { host[..host.len() - suffix.len()].clone() } else { host.clone() }
+}
+
+/// True when an app tab is served through the MCAS proxy.
+priv fn has_mcas_app_tab(tabs: Vec<Tab>) -> bool {
+    tabs.any { tab => tab.app.is_some() && tab.host is .Some(host) && unproxied_host(host) != host }
+}
+
+struct RawTarget { id: str, kind: str, url: str }
+
+/// The rows of `/json/list`. A missing field is empty, one that is no text is an error.
+priv fn raw_targets(body: [u8]) -> Vec<RawTarget> fails { BrowserError } {
+    let bad = BrowserError.Parse("/json/list: expected a list of targets")
+    let .Some(list) = (try std.json.Value.parse_bytes(body)).ok() else { fail bad }
+    if !list.is_array() { fail bad }
+    let targets: Vec<RawTarget> = []
+    for i in 0..list.len() {
+        let row = list.at(i) ?? std.json.Value.Null
+        if !row.is_object() { fail bad }
+        for key in ["id", "type", "url"] { if row.get_view(key) is .Some(value) && !value.is_str() { fail bad } }
+        targets.push(RawTarget { id: json_text(row, "id"), kind: json_text(row, "type"), url: json_text(row, "url") })
+    }
+    targets
+}
+
+priv fn parse_tabs(body: [u8]) -> Vec<Tab> fails { BrowserError } {
+    raw_targets(body)?.filter({ target => target.kind == "page" }).map({ target => tab_from_url(target.id, target.url) })
+}
+
+/// Login pages of these tenants, e.g. a guest org's sign-in left open when the window went home.
+priv fn tenant_login_tab_ids(body: [u8], tenants: Vec<str>) -> Vec<str> {
+    let targets = (try raw_targets(body)).ok() ?? []
+    let ids: Vec<str> = []
+    for target in targets {
+        if target.kind != "page" { continue }
+        let .Some(url) = parse_url(target.url) else { continue }
+        if url.scheme != "https" || !LOGIN_HOSTS[..].to_vec().contains(url.host) || !url.path.starts_with("/") { continue }
+        let path: str = url.path[1..].clone()
+        let first: str = path.split("/")[0].clone()
+        if tenants.any({ tenant => std.text.eq_ignore_ascii_case(tenant, first) }) { ids.push(target.id.clone()) }
+    }
+    ids
+}
+
+priv fn parse_url(url: str) -> Option<std.url.Url> { (try std.url.parse(url)).ok() }
+
+priv fn https_host(url: str) -> Option<str> {
+    let parsed = parse_url(url)?
+    if parsed.scheme == "https" && !parsed.host.is_empty() { .Some(parsed.host.clone()) } else { .None }
+}
+
+priv fn tab_from_url(id: str, url: str) -> Tab {
+    let parsed = parse_url(url)
+    let secure = https_host(url)
+    let host: Option<str> = .None
+    let path = ""
+    let web = false
+    if parsed is .Some(page) {
+        if !page.host.is_empty() { host = .Some(page.host.clone()) }
+        path = page.path.clone()
+        web = page.scheme == "http" || page.scheme == "https"
+    }
+    let app: Option<App> = .None
+    let login = teams.session.is_login_url(url)
+    if secure is .Some(found) {
+        for known in KNOWN_APPS { if app is .None && known.has_host(unproxied_host(found)) { app = .Some(known) } }
+        login = login || LOGIN_HOSTS[..].to_vec().contains(found)
+    }
+    Tab { id: id.clone(), app, host, login, parked: app.is_some() && path == PARK_PATH, web, secure: secure.is_some() }
+}
+
+/// The browser opened its own page instead of the start URLs: Brave Origin shows
+/// `chrome://brave-origin-startup/` and ignores the URLs on its command line. `about:blank`
+/// does not count, it can be a start tab that has not navigated yet.
+priv fn start_urls_ignored(tabs: Vec<Tab>) -> bool { !tabs.is_empty() && tabs.all({ tab => !tab.web && tab.host.is_some() }) }
+
+/// The browser shows something other than undecided tabs: a web page or one of its own pages.
+/// `about:blank` and an empty list are still undecided, the start tab may not have navigated yet.
+priv fn start_tabs_settled(tabs: Vec<Tab>) -> bool { tabs.any({ tab => tab.web || tab.host.is_some() }) }
+
+/// Microsoft's own domains: an organisation's identity provider is never on one of them.
+priv const MICROSOFT_DOMAINS: [str; 9] = [
+    "microsoft.com",
+    "microsoftonline.com",
+    "live.com",
+    "office.com",
+    "office365.com",
+    "microsoft365.com",
+    "cloud.microsoft",
+    "sharepoint.com",
+    "mcas.ms",
+]
+
+priv fn on_microsoft_domain(host: str) -> bool {
+    for domain in MICROSOFT_DOMAINS { if host == domain || host.ends_with(".$domain") { return true } }
+    false
+}
+
+/// True for an https page of a Teams app.
+priv fn is_app_url(url: str) -> bool {
+    let .Some(host) = https_host(url) else { return false }
+    for app in KNOWN_APPS { if app.has_host(unproxied_host(host)) { return true } }
+    false
+}
+
+/// Other https pages that may be the organisation's identity provider, while none of `apps`
+/// has a tab. They count only when their tab started on Teams.
+priv fn provider_candidates(tabs: Vec<Tab>, apps: Vec<App>) -> Vec<Tab> {
+    if tabs.any({ tab => tab.app is .Some(app) && apps.contains(app) }) { return [] }
+    tabs.filter { tab =>
+        tab.secure && !tab.login && tab.app.is_none()
+            && tab.host is .Some(host)
+            && !RETIRED_HOSTS[..].to_vec().contains(unproxied_host(host))
+            && !on_microsoft_domain(host)
+    }
+}
+
+/// True when a `Page.getNavigationHistory` result starts on Teams and has moved on since.
+priv fn started_on_teams(history: std.json.Value) -> bool {
+    let current = member(history, "currentIndex").as_u64() ?? 0
+    let first = member(history, "entries").at(0) ?? std.json.Value.Null
+    current > 0 && is_app_url(json_text(first, "url"))
+}
+
+/// The page a pending sign-in shows: a Microsoft sign-in page, or one of the
+/// `provider_candidates` whose tab is in `from_teams`.
+priv fn sign_in_page(tabs: Vec<Tab>, apps: Vec<App>, from_teams: Set<str>) -> Option<Tab> {
+    for tab in tabs { if tab.login { return .Some(tab.clone()) } }
+    for tab in provider_candidates(tabs, apps) { if from_teams.contains(tab.id) { return .Some(tab.clone()) } }
+    .None
+}
+
+priv fn sign_in_pending(tabs: Vec<Tab>, apps: Vec<App>, from_teams: Set<str>) -> bool { sign_in_page(tabs, apps, from_teams).is_some() }
+
+priv fn login_state(tabs: Vec<Tab>, apps: Vec<App>, from_teams: Set<str>) -> LoginState {
+    if sign_in_pending(tabs, apps, from_teams) { .Required } else { .NotRequired }
+}
+
+priv fn app_tab(tabs: Vec<Tab>, app: App) -> Option<Tab> {
+    for tab in tabs { if tab.app == .Some(app) { return .Some(tab.clone()) } }
+    .None
+}
+
+priv fn app_tab_ids(tabs: Vec<Tab>, app: App) -> Vec<str> { tabs.filter({ tab => tab.app == .Some(app) }).map({ tab => tab.id.clone() }) }
+
+/// The Teams Free tab when the window has no usable work Teams tab: the sign-in ended on a
+/// personal Microsoft account. A parked Teams tab sleeps at robots.txt, so it is not
+/// a signed-in work session.
+fn personal_only_tab(tabs: Vec<Tab>) -> Option<Tab> {
+    if tabs.any({ tab => tab.app == .Some(App.Teams) && !tab.parked }) { return .None }
+    for tab in tabs { if tab.app == .Some(App.Personal) && !tab.parked { return .Some(tab.clone()) } }
+    .None
+}
+
+priv fn attached_target_ids(result: std.json.Value) -> Set<str> {
+    let ids: Set<str> = Set.new<str>()
+    let infos = member(result, "targetInfos")
+    if !infos.is_array() { return ids }
+    for i in 0..infos.len() {
+        let info = infos.at(i) ?? std.json.Value.Null
+        if member(info, "attached").as_bool() == .Some(true) && member(info, "targetId").as_str() is .Some(id) { let _ = ids.insert(id.clone()) }
+    }
+    ids
+}
+
+priv fn closable_tab_ids(tabs: Vec<Tab>, apps: Vec<App>, attached: Set<str>) -> Vec<str> {
+    let ids: Vec<str> = []
+    for tab in tabs {
+        if !attached.contains(tab.id) && tab.host is .Some(host) && RETIRED_HOSTS[..].to_vec().contains(host) { ids.push(tab.id.clone()) }
+    }
+    for app in apps {
+        let candidates = tabs.filter { tab => tab.app == .Some(app) }
+        // Attached tabs first, then loaded ones; the first of them stays.
+        candidates.sort_by { a, b => keep_order(a, attached).cmp(keep_order(b, attached)) }
+        for i in 1..std.num.max(candidates.len(), 1) {
+            if !attached.contains(candidates[i].id) && candidates[i].id != candidates[0].id { ids.push(candidates[i].id.clone()) }
+        }
+    }
+    ids
+}
+
+priv fn keep_order(tab: Tab, attached: Set<str>) -> u64 {
+    (if attached.contains(tab.id) { 0 } else { 2 }) + (if tab.parked { 1 } else { 0 })
+}

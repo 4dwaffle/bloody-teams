@@ -1,0 +1,160 @@
+/// The order of a start on a clock that only waiting moves. Blood's own virtual clock does not run in a package that needs `ui`
+/// (anomalyco/blood#5751).
+namespace teams.state.start_order_tests
+
+/// Something that happens at `at_ms` while a loop waits.
+enum Deed {
+    Listed { id: teams.state.BackendId, settled: bool }
+    Stops { id: teams.state.BackendId }
+    Retries { id: teams.state.BackendId }
+}
+
+struct Plan { at_ms: i64, deed: Deed }
+
+struct Planned { all: Vec<Plan> }
+
+/// What is planned, in the order of time.
+shareable service Plans {
+    fn add(plan: Plan) -> ()
+    /// The first one not later than `ns`, taken out.
+    fn next(ns: i64) -> Option<Plan>
+}
+
+fn forget(move cell: std.sync.Shared<std.sync.Mutex<Planned>>) { std.sync.Shared.release_mutex(move cell) }
+
+layer Plans.Live(): Plans {
+    let cell: std.sync.Shared<std.sync.Mutex<Planned>> = std.sync.Shared.new_mutex(Planned { all: [] })
+    defer forget(move cell)
+
+    fn add(plan: Plan) -> () { std.sync.Shared.with_mutex(cell) { mut planned => planned.all.push(plan.clone()) } }
+    fn next(ns: i64) -> Option<Plan> {
+        std.sync.Shared.with_mutex(cell) { mut planned =>
+            if planned.all.is_empty() || planned.all[0].at_ms * 1_000_000 > ns { return .None }
+            let first = planned.all[0].clone()
+            let _ = planned.all.try_remove(0)
+            .Some(move first)
+        }
+    }
+}
+
+/// A wait does what is planned meanwhile at its time, or lasts as long as asked. It ends at the first deed, as a change ends a real one.
+layer PlannedBackends: teams.state.Backends needs { teams.state.Backends, Plans, std.sys.Clock } {
+    fn open(home: Option<teams.state.BackendId>, active: bool) -> teams.state.BackendId { teams.state.Backends.open(home, active) }
+    fn with(id: teams.state.BackendId, body: |mut teams.state.BackendState| -> ()) -> () { teams.state.Backends.with(id, body) }
+    fn look(id: teams.state.BackendId, body: |mut teams.state.BackendState| -> ()) -> () { teams.state.Backends.look(id, body) }
+    fn close(id: teams.state.BackendId) -> () { teams.state.Backends.close(id) }
+    fn all() -> Vec<teams.state.BackendId> { teams.state.Backends.all() }
+    fn engine(id: teams.state.EngineId) -> Option<teams.core.SyncEngine> { teams.state.Backends.engine(id) }
+    fn generation() -> u64 { teams.state.Backends.generation() }
+    fn wait(seen: u64, timeout: std.time.Duration) -> () {
+        if teams.state.Backends.generation() != seen { return }
+        let now = std.sys.Clock.now().to_i64()
+        let .Some(plan) = Plans.next(now + timeout.ns) else { std.sys.Clock.sleep(timeout); return }
+        std.sys.Clock.sleep(std.time.nanos((plan.at_ms * 1_000_000 - now).to_u64()))
+        match plan.deed {
+            .Listed { id, settled } => teams.state.Backends.with(id) { mut s => s.marks.listed = true; s.marks.settled = settled }
+            .Stops { id } => teams.state.stop_backend(id)
+            .Retries { id } => teams.state.Backends.with(id) { mut s => s.live_retry = true }
+        }
+    }
+}
+
+bundle Virtual = { std.sys.Clock.Test, std.tasks.PoolTasks, teams.state.Backends.Live, Plans.Live, PlannedBackends }
+
+/// When `p` begins, in milliseconds of the clock; -1 when it never does.
+fn begins(id: teams.state.BackendId, p: teams.state.StartPart) -> i64 needs { teams.state.Backends, std.sys.Clock, std.tasks.Tasks } {
+    if !id.wait_turn(p, { _s => false }) { return -1 }
+    std.sys.Clock.now().to_i64() / 1_000_000
+}
+
+fn listed(id: teams.state.BackendId, at_ms: i64, settled: bool) needs { Plans } { Plans.add(Plan { at_ms, deed: .Listed { id, settled } }) }
+
+/// When `p` begins in a start whose list is there after a second.
+fn begins_after_list(p: teams.state.StartPart) -> i64 needs { teams.state.Backends, Plans, std.sys.Clock, std.tasks.Tasks } {
+    let home = teams.state.Backends.open(.None, true)
+    listed(home, 1000, false)
+    begins(home, p)
+}
+
+test "live updates, calls and the agenda follow the list one after the other" {
+    provide { Virtual } { assert begins_after_list(.Live) == 1000 }
+    provide { Virtual } { assert begins_after_list(.Calls) == 1300 }
+    provide { Virtual } { assert begins_after_list(.Agenda) == 1600 }
+}
+
+test "without a list calls work after four seconds and reminders after five" {
+    provide { Virtual } {
+        // One after the other, so each counts from the end of the one before.
+        let home = teams.state.Backends.open(.None, true)
+        assert begins(home, .Live) == 3000
+        assert begins(home, .Calls) == 7000
+        assert begins(home, .Agenda) == 12000
+    }
+}
+
+fn watch_begins(ix: u64) -> i64 needs { teams.state.Backends, Plans, std.sys.Clock, std.tasks.Tasks } {
+    let home = teams.state.Backends.open(.None, true)
+    listed(home, 500, false)
+    listed(home, 2000, true)
+    begins(home, .Watch { ix })
+}
+
+test "the watches of other organizations wait for the whole list and come one by one" {
+    provide { Virtual } { assert watch_begins(0) == 3000 }
+    provide { Virtual } { assert watch_begins(2) == 5000 }
+}
+
+test "the list of the organization on screen goes first" {
+    provide { Virtual } {
+        let home = teams.state.Backends.open(.None, true)
+        teams.state.expect_guest(home)
+        std.sys.Clock.sleep(std.time.millis(100))
+        let guest = teams.state.open_guest(home, teams.base.orgs.Org { id: "a", name: "A", guest: true })
+        teams.state.show_backend(guest)
+        assert begins(guest, .OtherList) == 100
+        listed(guest, 2000, true)
+        assert begins(home, .OtherList) == 2000
+        // Back at home nothing of the guest holds the list up, however long that one takes.
+        teams.state.Backends.with(guest) { mut s => s.marks.settled = false }
+        teams.state.show_backend(home)
+        assert begins(home, .OtherList) == 2000
+        assert begins(guest, .OtherList) == 10000
+    }
+}
+
+test "after a wake the parts wait for the list again, and the wake counts once" {
+    provide { Virtual } {
+        let home = teams.state.Backends.open(.None, true)
+        std.sys.Clock.sleep(std.time.seconds(100))
+        teams.state.Backends.with(home) { mut s => s.marks.listed = true; s.marks.settled = true }
+        listed(home, 100_700, true)
+        assert home.wait_turn_after_wake(.Agenda)
+        assert std.sys.Clock.now() == 101_300_000_000
+        // Another loop sees the same wake later: the list it asks for is there already.
+        assert home.wait_turn_after_wake(.OtherList)
+        teams.state.Backends.look(home) { mut s => assert s.marks.settled }
+    }
+}
+
+test "a stop and a wish of the user end the wait" {
+    provide { Virtual } {
+        let home = teams.state.Backends.open(.None, true)
+        teams.state.poll_backend_calendar(home)
+        assert home.wait_turn(.Agenda, { s => s.poll_calendar })
+        assert std.sys.Clock.now() == 0
+        Plans.add(Plan { at_ms: 10, deed: .Stops { id: home } })
+        assert begins(home, .Calls) == -1 && std.sys.Clock.now() == 10_000_000
+    }
+}
+
+test "a message that waits for its text keeps no worker of the others" {
+    provide { teams.state.Backends.Live } {
+        let home = teams.state.Backends.open(.None, true)
+        teams.state.Backends.with(home) { mut s =>
+            s.add_work(.Arrival { conversation_id: "a", message_id: "1", received_at: std.time.Timestamp { ns: 0 } })
+            s.add_work(.Activity)
+            assert s.take_from(.Short) == .Some(.Activity) && s.take_from(.Short) == .None
+            assert s.take_from(.Arrivals) is .Some(.Arrival { .. }) && s.take_from(.Long) == .None
+        }
+    }
+}

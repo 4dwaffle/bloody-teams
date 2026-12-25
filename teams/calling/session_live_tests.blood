@@ -1,0 +1,173 @@
+namespace teams.calling
+
+// Runs `SessionWire.Live` with the real `teams.session` against a tab that answers inside this program.
+
+shareable service DemoPage {
+    fn scripts() -> Vec<str>
+    fn note(script: str) -> ()
+}
+
+layer DemoPage.Live(): DemoPage {
+    let seen: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn scripts() -> Vec<str> { seen.with { mut held => held.clone() } }
+    fn note(script: str) -> () { seen.with { mut held => held.push(script.clone()) } }
+}
+
+/// A Teams tab whose page gives `answer` to every script, or nothing while `answer` is empty.
+layer teams.session.Transport.DemoTab(answer: str): teams.session.Transport needs { DemoPage, teams.session.State } {
+    fn check() -> () fails { teams.session.Error } {}
+    fn open(app: teams.session.App, with_events: bool) -> Option<teams.session.OpenedTab> fails { teams.session.Error } {
+        let channel = teams.session.TabChannel.new(with_events)
+        .Some(teams.session.OpenedTab { control: channel.control, events: channel.events })
+    }
+    fn wake(app: teams.session.App) -> () fails { teams.session.Error } {}
+    fn diagnose(apps: Vec<teams.session.App>) -> teams.session.Diagnosis fails { teams.session.Error } { teams.session.Diagnosis {} }
+    fn pump(tab: u64, seen: u64, wait_ms: u64) -> bool {
+        let commands = teams.session.TabCommands { tab }
+        let busy = false
+        while commands.try_recv() is .Some(command) {
+            busy = true
+            if !command.begin_dispatch() { continue }
+            if command.method != "Runtime.evaluate" {
+                command.clone().respond(.Ok(jo([])))
+                continue
+            }
+            DemoPage.note(json_text(command.params, "expression"))
+            if !answer.is_empty() { command.clone().respond(.Ok(jo([("result", jo([("value", jp(answer))]))]))) }
+        }
+        busy
+    }
+}
+
+layer teams.net.Http.Offline: teams.net.Http {
+    fn send(req: teams.net.Request) -> teams.net.Response fails { teams.net.Error } { fail .Connect }
+}
+
+fn demo_request(body: str) -> SessionRequest { SessionRequest { method: .Post, url: "https://teams.microsoft.com/do/leave", headers: [teams.net.Header { name: "x-demo", value: "1" }], body: .Some(jp(body)) } }
+
+test "a request goes through the page and brings its status and body" {
+    provide { DemoPage.Live(), teams.session.State.Live, teams.session.Transport.DemoTab(r#"{"results":[{"status":409,"body":{"reason":"busy"},"retryAfter":null}]}"#), teams.net.Http.Offline, std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.Log.Null, Timeline.Live(0) } {
+        let session = teams.session.Session.connect()?
+        provide { SessionWire.Live(session, session) } {
+            let response = SessionWire.batch(.Main, demo_request(r#"{"demo":true}"#), ic3_scope(), .None)?
+            assert response.status == 409
+            assert json_text(response.body, "reason") == "busy"
+            let scripts = DemoPage.scripts()
+            assert scripts.len() == 1
+            for part in ["https://teams.microsoft.com/do/leave", "x-demo", "Teams.AccessAsUser.All", IC3] { assert scripts[0].contains(part) }
+            assert Timeline.entries().is_empty()
+        }
+    }
+}
+
+test "a setup request trace writes to the call report under its label" {
+    provide { DemoPage.Live(), teams.session.State.Live, teams.session.Transport.DemoTab(r#"{"results":[{"status":201,"body":{},"retryAfter":null}]}"#), teams.net.Http.Offline, std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.Log.Null, Timeline.Live(0) } {
+        let session = teams.session.Session.connect()?
+        provide { SessionWire.Live(session, session) } {
+            SessionWire.batch(.Main, demo_request("{}"), ic3_scope(), .Some("POST epconv"))?
+            let entries = Timeline.entries()
+            assert !entries.is_empty()
+            assert entries.all({ entry => entry.label == "POST epconv" })
+            assert entries.any({ entry => entry.detail.contains("HTTP 201") })
+        }
+    }
+}
+
+fn until_page_asked() needs { DemoPage, std.sys.Clock } { while DemoPage.scripts().is_empty() { std.sys.Clock.sleep(std.time.millis(5)) } }
+
+test "a request that is given up ends soon and leaves its trace" {
+    provide { DemoPage.Live(), teams.session.State.Live, teams.session.Transport.DemoTab(""), teams.net.Http.Offline, std.tasks.PoolTasks, std.sys.Clock.Live, std.Log.Null } {
+        let started = clock_now()
+        provide { Timeline.Live(started.ns) } {
+            let session = teams.session.Session.connect()?
+            provide { SessionWire.Live(session, session) } {
+                race {
+                    { let _ = try SessionWire.batch(.Main, demo_request("{}"), ic3_scope(), .Some("POST epconv")) },
+                    until_page_asked(),
+                }
+                assert elapsed(started, clock_now()) < std.time.seconds(10)
+                assert Timeline.entries().any({ entry => entry.label == "POST epconv" })
+            }
+        }
+    }
+}
+
+test "a token script runs in the page with its arguments" {
+    provide { DemoPage.Live(), teams.session.State.Live, teams.session.Transport.DemoTab(r#"{"status":200}"#), teams.net.Http.Offline, std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.Log.Null, Timeline.Live(0) } {
+        let session = teams.session.Session.connect()?
+        provide { SessionWire.Live(session, session) } {
+            let answer = SessionWire.run_with_token(SessionScope { resource: SPACES, scope: "authorization.readwrite" }, "return {status: args.want};", jo([("want", ju(200))]))?
+            assert json_u64(answer, "status") == .Some(200)
+            assert DemoPage.scripts()[0].contains("return {status: args.want};")
+        }
+    }
+}
+
+test "a request without the token placeholder exactly once is never sent" {
+    provide { DemoPage.Live(), teams.session.State.Live, teams.session.Transport.DemoTab(r#"{"results":[{"status":200,"body":{},"retryAfter":null}]}"#), teams.net.Http.Offline, std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.Log.Null, Timeline.Live(0) } {
+        let session = teams.session.Session.connect()?
+        provide { SessionWire.Live(session, session) } {
+            let request = demo_request(r#"{"a":"@@t@@","b":"@@t@@"}"#)
+            request.body_token = .Some(BodyToken { resource: "r", scope: "s", placeholder: "@@t@@" })
+            assert SessionWire.batch(.Main, request, ic3_scope(), .None)?.status == 0
+            // Neither is one to a host outside Microsoft.
+            let foreign = demo_request("{}")
+            foreign.url = "https://attacker.example/"
+            assert SessionWire.batch(.Main, foreign, ic3_scope(), .None)?.status == 0
+            assert DemoPage.scripts().is_empty()
+        }
+    }
+}
+
+test "only a broken write is told apart" {
+    assert wire_error(.WriteInterrupted { reason: "websocket closed" }) is .WriteInterrupted { .. }
+    assert wire_error(.Cdp { reason: "cancelled" }) is .Session { .. }
+    assert wire_error(.NoAppTab).text() == "no open Teams or Outlook tab in the browser"
+    // The app asks for a sign-in after a refused session, so the error stays whole.
+    let refused: teams.session.Error = .NoFreshToken { scope: "teams", detail: " (token refresh failed in teams: invalid_grant)" }
+    assert wire_error(refused) == .Session(refused.clone()) && chat_wire_error(.Session { error: refused.clone() }) == .Session(refused.clone())
+    assert chat_wire_error(.VersionConflict) is .Other { .. }
+}
+
+test "late lines take their place in the report" {
+    provide { std.sys.Clock.Test, Timeline.Live(0) } {
+        std.sys.Clock.Test.advance(std.time.millis(50))
+        Timeline.record("a", "at 50")
+        std.sys.Clock.Test.advance(std.time.millis(50))
+        Timeline.record("b", "at 100")
+        Timeline.record_at(70_000_000, "c", "at 70")
+        assert ["${entry.elapsed_ms} ${entry.label}" for entry in Timeline.entries()] == ["50 a", "70 c", "100 b"]
+    }
+}
+
+test "a chat for the call is created through the signed-in tab" {
+    provide { DemoPage.Live(), teams.session.State.Live, teams.session.Transport.DemoTab(r#"{"results":[{"status":201,"body":{"id":"19:demo@unq.gbl.spaces"},"retryAfter":null}]}"#), teams.net.Http.Offline, std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.Log.Null, std.sys.Random.Fixed } {
+        let session = teams.session.Session.connect()?
+        provide { teams.chatsvc.SessionApi.Of(session.clone(), session.with_independent_page_queue()), teams.chatsvc.SessionCache.Memory } {
+            provide { teams.chatsvc.SessionMessageTransport(teams.chatsvc.messages_scope()) } {
+                provide { ChatDirectory.Live } {
+                    assert ChatDirectory.create_one_to_one("emea", ["8:orgid:me", ECHO_BOT_MRI])? == "19:demo@unq.gbl.spaces"
+                    let scripts = DemoPage.scripts()
+                    assert scripts.any({ script => script.contains("/v1/threads") && script.contains("uniquerosterthread") })
+                }
+            }
+        }
+    }
+}
+
+test "the socket starts over a session and its tab and stops again" {
+    provide { DemoPage.Live(), teams.session.State.Live, teams.session.Transport.DemoTab(r#"{"token":"demo","status":200,"results":[{"status":200,"body":{},"retryAfter":null}]}"#), teams.net.Http.Offline, std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.Log.Null, std.sys.Random.Fixed, teams.net.Ws.Absent() } {
+        let session = teams.session.Session.connect()?
+        provide { teams.chatsvc.SessionApi.Of(session.clone(), session.with_independent_page_queue()), teams.chatsvc.RealtimeTab.Of(session), teams.chatsvc.SessionCache.Memory, teams.chatsvc.RealtimeHub.Memory } {
+            // The client in the page, because the other one asks Microsoft for a token.
+            let config = teams.chatsvc.RealtimeConfig { native: false, ..calling_realtime_config(true, calling_instance_names()) }
+            let realtime = start_calling_socket(config)?
+            assert DemoPage.scripts().any({ script => script.contains("__callingTrouter") })
+            teams.chatsvc.RealtimeHub.push_event(realtime.client, .Endpoint(endpoint_at("a")))
+            assert await_endpoint(realtime)? == endpoint_at("a")
+            teams.chatsvc.RealtimeHub.stop(realtime.client)
+            realtime.run()
+            assert teams.chatsvc.RealtimeHub.finished(realtime.client)
+        }
+    }
+}

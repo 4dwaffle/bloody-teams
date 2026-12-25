@@ -1,0 +1,401 @@
+namespace teams.calling
+
+// The commands for the microphone, the camera, the share and the hold: the first half.
+
+pub fn stop_mixer_camera(mut s: CallLoop) needs { CallIo } {
+    MediaEngine.stop_camera()
+    tell(.Camera(false))
+    send_media_description(mut s, MediaDescription.camera_line(MediaEngine.local_video().camera_mid ?? CAMERA_MID, false), 0)
+}
+
+pub fn stop_mixer_share(mut s: CallLoop) needs { CallIo } {
+    MediaEngine.stop_share()
+    if s.local_hold { park_share_audio(mut s) } else { resync_audio(mut s) }
+    clear_share()
+    tell_mixer_share(mut s)
+}
+
+pub fn set_meeting_media_hold(mut s: CallLoop, hold: bool) needs { CallIo } {
+    if !hold && !s.audio_disabled && !refresh_devices(mut s, .None) {
+        Timeline.record("resume failed", "speaker unavailable after device refresh")
+        s.meeting_hold.resume_failed()
+        tell(.Notice(RESUME_FAILED_NOTICE))
+        tell(.Hold(HoldState.from_flags(true, false)))
+        return
+    }
+    // The user's mute (including a server mute) survives Resume.
+    s.local_hold = hold
+    meeting_audio(s, hold)
+    if hold {
+        s.share_pending = .None
+        s.portal_pending = .None
+        let video = MediaEngine.local_video()
+        s.meeting_hold.park_camera(video.camera_on, mut s.start_camera_pending)
+        if video.sharing || video.portal_awaiting_start { stop_mixer_share(mut s) }
+        if video.camera_on { stop_mixer_camera(mut s) } else { drop_camera_preview() }
+    } else if s.meeting_hold.resume_camera {
+        s.meeting_hold.resume_camera = false
+        s.control.put_off(.SetCamera(true))
+    }
+    s.video.set_meeting_held(hold)
+    reselect_video(mut s)
+    tell(.Hold(HoldState.from_flags(hold, false)))
+}
+
+pub fn sync_meeting_hold(mut s: CallLoop, signaling: Signaling) -> DriveStep needs { CallIo } {
+    let requested = s.meeting_hold.requested
+    if s.meeting_hold.take_offer() is .Some(hold) { return offer_hold(mut s, signaling, hold) }
+    // A rejected or superseded hold only silenced local tracks.
+    if requested == .Some(false) && s.local_hold && !s.control.switch_hold_waits() { set_meeting_media_hold(mut s, false) }
+    .Stay
+}
+
+pub fn offer_hold(mut s: CallLoop, signaling: Signaling, hold: bool) -> DriveStep needs { CallIo } {
+    let video = MediaEngine.local_video()
+    let wanted = Wanted { hold, camera: !hold && video.camera_on, share: video.share_live }
+    let change: Change = if hold { Change.hold() } else { .Resume }
+    let offered = try offer_same_peer(mut s, signaling, wanted, change, OfferTerms { interruptible: s.is_meeting })
+    let .Err(error) = offered else { return .Stay }
+    if error == .Cancelled {
+        // EndMeeting is first in the queue for the normal end-for-all handler.
+        if s.control.end_meeting_next() { return .Stay }
+        return hangup(mut s, signaling)
+    }
+    Timeline.record("hold failed", error.text())
+    tell(.Notice(if hold { HOLD_FAILED_NOTICE } else { RESUME_FAILED_NOTICE }))
+    .Stay
+}
+
+pub fn offer_share_stop(mut s: CallLoop, signaling: Signaling) needs { CallIo } {
+    let wanted = Wanted { hold: s.signaling_hold(), camera: MediaEngine.local_video().camera_on }
+    let offered = try offer_same_peer(mut s, signaling, wanted, .Share(false), OfferTerms {})
+    if offered is .Err(error) { Timeline.record("share offer failed", error.text()) }
+}
+
+pub fn on_hold_command(mut s: CallLoop, signaling: Signaling, hold: bool) -> DriveStep needs { CallIo } {
+    if s.is_meeting {
+        s.meeting_hold.request(hold)
+        // Silence first. Resume waits for the corresponding mixer answer.
+        if hold { set_meeting_media_hold(mut s, true) }
+        return .Stay
+    }
+    if !s.remote_set || s.local_hold == hold || s.change_running() || s.next.is_some() { return .Next }
+    if hold {
+        // Before the request below, which can take a while. `settle_microphone` undoes it
+        // for a hold that fails.
+        silence_for_hold(s, true)
+        if MediaEngine.local_video().camera_on {
+            MediaEngine.stop_camera()
+            tell(.Camera(false))
+        }
+    }
+    offer_hold(mut s, signaling, hold)
+}
+
+pub fn on_mute(mut s: CallLoop, mute: MuteCommand) needs { CallIo } {
+    let unmutes = !mute.target(s.muted)
+    if s.is_meeting && s.local_hold && unmutes {
+        tell(.Notice(ON_HOLD_NOTICE))
+        return
+    }
+    if unmutes && s.own_server_muted() { s.server_mute_cleared = true }
+    if s.consent_pending && unmutes {
+        tell(.Notice(CONSENT_FIRST_NOTICE))
+        return
+    }
+    apply_mute(mut s, mute)
+    silence_for_hold(s, s.local_hold || s.hold_asked())
+}
+
+pub fn CallLoop.own_server_muted(s: CallLoop) -> bool { s.roster.members.any({ member => member.mri == s.own_mri && member.server_muted }) }
+
+pub fn on_disable_audio(mut s: CallLoop) needs { CallIo } {
+    apply_mute(mut s, .Mute)
+    s.audio_disabled = true
+    for track in s.audio_receivers() { MediaEngine.set_track_enabled(track, false) }
+    s.mic.cancel()
+    let muted = s.muted || s.local_hold
+    sync_software_audio(mut s, muted, .None, false)
+    if s.audio.uses_devices { MediaEngine.disable_audio_devices() }
+    tell(.ListenOnly(true))
+}
+
+priv fn tell_selected(s: CallLoop) needs { CallPipe } { tell(.Selected { input: s.input.clone(), output: s.output.clone() }) }
+
+pub fn refresh_device_lists(mut s: CallLoop) needs { MediaEngine, CallPipe } {
+    s.device_lists = MediaEngine.devices()
+    tell(.Devices(s.device_lists.clone()))
+}
+
+pub fn on_select_input(mut s: CallLoop, choice: DeviceChoice) needs { CallIo } {
+    if s.audio.uses_devices {
+        if unknown_device(s.device_lists.inputs, choice) { refresh_device_lists(mut s) }
+        record_missing_input(s.device_lists.inputs, s.input, choice)
+        if input_switch(s.device_lists.inputs, s.input, choice) is .Some(target) {
+            let system_default = MediaEngine.system_default(.Capture)
+            let applied = match input_index(s.device_lists.inputs, target, system_default) {
+                .Some(index) => MediaEngine.select_device(.Capture, index),
+                .None => false,
+            }
+            Timeline.record("input device", "${choice_text(choice)} applied=$applied")
+            note_input_switch(mut s, applied)
+            s.applied_input = applied_device(s.device_lists.inputs, target, system_default)
+            record_audio_devices(s.device_lists, s.applied_input, s.applied_output)
+        }
+    }
+    s.input = choice.clone()
+    s.mic.reopen(s.input, clock_now())
+    tell_selected(s)
+    if s.software.is_some() {
+        let wanted = software_wanted(s)
+        let muted = s.muted || s.local_hold
+        sync_software_audio(mut s, muted, wanted, true)
+    }
+}
+
+pub fn on_select_output(mut s: CallLoop, choice: DeviceChoice) needs { CallIo } {
+    if s.audio.uses_devices {
+        let system_default = MediaEngine.system_default(.Render)
+        let applied = match resolve_index(s.device_lists.outputs, choice, system_default) {
+            .Some(index) => MediaEngine.select_device(.Render, index),
+            .None => false,
+        }
+        Timeline.record("output device", "${choice_text(choice)} applied=$applied")
+        s.applied_output = if applied { applied_device(s.device_lists.outputs, choice, system_default) } else { .None }
+        record_audio_devices(s.device_lists, s.applied_input, s.applied_output)
+    }
+    s.output = choice.clone()
+    tell_selected(s)
+}
+
+pub fn on_mic_settings(mut s: CallLoop, settings: MicSettings) needs { CallIo } {
+    s.mic_settings = settings
+    MediaEngine.set_mic_settings(settings)
+    // The call below would open the microphone now. A listen-only call never opens it,
+    // and for a pending one `settle_microphone` does it later with these settings.
+    if s.audio_disabled || (s.mic.pending() && s.software.is_none()) { return }
+    resync_audio(mut s)
+}
+
+pub fn on_set_camera(mut s: CallLoop, signaling: Signaling, on: bool) needs { CallIo } {
+    if on && s.is_meeting && s.local_hold {
+        tell(.Notice(ON_HOLD_NOTICE))
+        return
+    }
+    if !on && MediaEngine.local_video().camera_previewing {
+        s.start_camera_pending = false
+        MediaEngine.stop_camera()
+        tell(.Camera(false))
+        return
+    }
+    if on && s.consent_pending {
+        s.start_camera_pending = false
+        drop_camera_preview()
+        tell(.Notice(CONSENT_FIRST_NOTICE))
+        return
+    }
+    let direct = s.layout == .OneToOne && s.negotiator.path != .Mixer
+    let waits = camera_waits(on, s.remote_set, s.next.is_some())
+    let capture_ready = waits && preview_waiting_camera(s.camera_choice)
+    s.start_camera_pending = camera_pending_after(on, waits, capture_ready)
+    if waiting_camera_button(waits, capture_ready) is .Some(shown) { tell(.Camera(shown)) }
+    else if !s.remote_set { tell(.Camera(false)) }
+    else if on && !video_possible(s.remote_set, s.layout, s.negotiator.path) { upgrade_for_camera(mut s, signaling) }
+    else if s.local_hold {
+        drop_camera_preview()
+        tell(.Notice(ON_HOLD_NOTICE))
+    } else if direct && s.change_running() {
+        if on { drop_camera_preview() }
+        tell(.Notice(CHANGE_RUNNING_NOTICE))
+    } else if on { start_call_camera(mut s, signaling, direct) }
+    else if direct {
+        MediaEngine.stop_camera()
+        offer_camera(mut s, signaling, false)
+    } else { stop_mixer_camera(mut s) }
+}
+
+/// The upgrade queues the camera like a call still connecting: preview and
+/// button on, so the user can still turn it off before it sends.
+priv fn upgrade_for_camera(mut s: CallLoop, signaling: Signaling) needs { CallIo } {
+    if s.next.is_none() && s.negotiator.begin_conference_upgrade() { upgrade_call(mut s, signaling) }
+    if s.next.is_some() {
+        let capture_ready = preview_waiting_camera(s.camera_choice)
+        s.start_camera_pending = camera_pending_after(true, true, capture_ready)
+        if waiting_camera_button(true, capture_ready) is .Some(shown) { tell(.Camera(shown)) }
+    }
+    tell(.Notice(NOT_CONNECTED_FOR_VIDEO))
+}
+
+priv fn start_call_camera(mut s: CallLoop, signaling: Signaling, direct: bool) needs { CallIo } {
+    let direct_mid: Option<str> = if direct { s.direct_video_mid.clone() } else { .None }
+    let started = try start_camera_line(s.current.peer, direct_mid, s.camera_choice)
+    if started is .Err(error) {
+        drop_camera_preview()
+        tell(.Notice(notice_with_detail(CAMERA_START_NOTICE, error.text())))
+        return
+    }
+    if direct { offer_camera(mut s, signaling, true) }
+    else {
+        tell(.Camera(true))
+        send_media_description(mut s, MediaDescription.camera_line(MediaEngine.local_video().camera_mid ?? CAMERA_MID, true), 0)
+    }
+}
+
+priv fn offer_camera(mut s: CallLoop, signaling: Signaling, on: bool) needs { CallIo } {
+    let wanted = Wanted { camera: on, share: MediaEngine.local_video().share_live }
+    let offered = try offer_same_peer(mut s, signaling, wanted, .Camera(on), OfferTerms {})
+    if offered is .Err(error) {
+        Timeline.record("camera offer failed", error.text())
+        undo_change(.Camera(on))
+    }
+}
+
+pub fn on_video_quality(mut s: CallLoop, quality: VideoQuality) needs { CallIo } {
+    s.video_quality = quality
+    MediaEngine.set_video_quality(quality)
+    let refreshed = try MediaEngine.refresh_camera(s.camera_choice)
+    if refreshed is .Err(error) { tell(.Notice(notice_with_detail(CAMERA_RESTART_NOTICE, error.text()))) }
+    if s.video.set_video_quality(quality) { reselect_video(mut s) }
+}
+
+/// Gives a direct call a line for the share. False after telling the user that there is none.
+priv fn share_line_ready(s: CallLoop) -> bool needs { CallIo } {
+    if MediaEngine.local_video().has_share_line { return true }
+    let attached = try attach_share_line(s.current.peer, s.layout_plan, s.direct_video_mid)
+    let .Err(error) = attached else { return true }
+    tell(.Notice(notice_with_detail(SHARING_START_NOTICE, error.text())))
+    false
+}
+
+pub fn on_portal_share(mut s: CallLoop, signaling: Signaling, kind: ShareKind) needs { CallIo } {
+    let direct = s.layout == .OneToOne && s.negotiator.path == .Direct
+    let video = MediaEngine.local_video()
+    if !s.remote_set {
+        tell(.Notice(NOT_CONNECTED_FOR_VIDEO))
+        return
+    }
+    if s.local_hold {
+        tell(.Notice(ON_HOLD_NOTICE))
+        return
+    }
+    if portal_share_busy(s.share_pending.is_some(), video.pick_waiting_for_line) {
+        tell(.Notice(SHARE_QUEUED_NOTICE))
+        return
+    }
+    if !video.sharing && s.next.is_some() {
+        s.portal_pending = .Some(kind)
+        tell(.Notice(SHARE_QUEUED_NOTICE))
+        return
+    }
+    if direct && !video.sharing && s.change_running() {
+        tell(.Notice(CHANGE_RUNNING_NOTICE))
+        return
+    }
+    if direct && !video.sharing && !share_line_ready(s) { return }
+    if portal_share_needs_upgrade(direct, video.sharing, video_possible(s.remote_set, s.layout, s.negotiator.path), video.share_sending) {
+        if s.next.is_none() && s.negotiator.begin_conference_upgrade() { upgrade_call(mut s, signaling) }
+        if s.next.is_some() {
+            s.portal_pending = .Some(kind)
+            tell(.Notice(SHARE_QUEUED_NOTICE))
+        } else { tell(.Notice(NOT_CONNECTED_FOR_VIDEO)) }
+        return
+    }
+    let opened = try MediaEngine.open_portal(kind)
+    if opened is .Err(error) { tell(.Notice(notice_with_detail(SHARING_START_NOTICE, error.text()))) }
+}
+
+/// Starts the capture on its line. False after telling the user why not.
+priv fn begin_share(source: ShareSource) -> bool needs { CallIo } {
+    let started = try MediaEngine.start_share(source)
+    if started is .Err(error) {
+        tell(.Notice(notice_with_detail(SHARING_START_NOTICE, error.text())))
+        return false
+    }
+    tell(.LocalShare(.Some(source.clone())))
+    true
+}
+
+pub fn on_start_share(mut s: CallLoop, signaling: Signaling, source: ShareSource) needs { CallIo } {
+    start_call_share(mut s, signaling, source)
+    // A pick that neither started nor waits in the queue has no
+    // Stop button: stop its capture so share works again.
+    if s.share_pending.is_none() && MediaEngine.local_video().pick_waiting_for_line {
+        MediaEngine.stop_share()
+        resync_audio(mut s)
+    }
+}
+
+priv fn start_call_share(mut s: CallLoop, signaling: Signaling, source: ShareSource) needs { CallIo } {
+    let direct = s.layout == .OneToOne && s.negotiator.path == .Direct
+    let video = MediaEngine.local_video()
+    if !s.remote_set { tell(.Notice(NOT_CONNECTED_FOR_VIDEO)) }
+    else if s.local_hold {
+        // A pick that never reached the line must not keep
+        // capturing through the hold.
+        if drop_unstarted_portal() {
+            s.share_pending = .None
+            resync_audio(mut s)
+        }
+        tell(.Notice(ON_HOLD_NOTICE))
+    } else if s.next.is_some() {
+        s.share_pending = .Some(source.clone())
+        tell(.Notice(SHARE_QUEUED_NOTICE))
+    } else if direct && video.share_sending { let _ = begin_share(source) }
+    else if direct && s.change_running() {
+        if video.portal_awaiting_start {
+            // The picked capture is already bound: keep the
+            // pick and start it once the change settles.
+            s.share_pending = .Some(source.clone())
+            tell(.Notice(SHARE_QUEUED_NOTICE))
+        } else { tell(.Notice(CHANGE_RUNNING_NOTICE)) }
+    } else if direct {
+        if share_line_ready(s) && begin_share(source) {
+            resync_audio(mut s)
+            let wanted = Wanted { camera: video.camera_on, share: true }
+            let offered = try offer_same_peer(mut s, signaling, wanted, .Share(true), OfferTerms {})
+            if offered is .Err(error) {
+                Timeline.record("share offer failed", error.text())
+                undo_change(.Share(true))
+            } else { settle_share_line() }
+        }
+    } else if !video_possible(s.remote_set, s.layout, s.negotiator.path) || !video.share_sending {
+        if s.negotiator.begin_conference_upgrade() { upgrade_call(mut s, signaling) }
+        if s.next.is_some() {
+            s.share_pending = .Some(source.clone())
+            tell(.Notice(SHARE_QUEUED_NOTICE))
+        } else { tell(.Notice(NOT_CONNECTED_FOR_VIDEO)) }
+    } else if begin_share(source) {
+        tell_mixer_share(mut s)
+        resync_audio(mut s)
+    }
+}
+
+pub fn on_stop_share(mut s: CallLoop, signaling: Signaling) needs { CallIo } {
+    let direct = s.layout == .OneToOne && s.negotiator.path == .Direct
+    s.share_pending = .None
+    s.portal_pending = .None
+    if drop_unstarted_portal() {
+        resync_audio(mut s)
+        return
+    }
+    if !MediaEngine.local_video().sharing { return }
+    if !direct { stop_mixer_share(mut s) }
+    else if s.change_running() { tell(.Notice(CHANGE_RUNNING_NOTICE)) }
+    else {
+        MediaEngine.stop_share()
+        clear_share()
+        resync_audio(mut s)
+        offer_share_stop(mut s, signaling)
+    }
+}
+
+pub fn on_incoming_video(mut s: CallLoop, enabled: bool) needs { CallIo } {
+    s.video.set_incoming_enabled(enabled)
+    if s.direct_video_mid.clone() is .Some(mid) && s.peer_mri.clone() is .Some(mri) {
+        let key: VideoKey = .Person(mri.clone())
+        MediaEngine.forget_picture(key)
+        s.video.route(mid, if enabled { .Some(key) } else { .None })
+    }
+    reselect_video(mut s)
+    tell(.IncomingVideo(enabled))
+}

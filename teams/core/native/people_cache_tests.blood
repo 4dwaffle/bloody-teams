@@ -1,0 +1,199 @@
+/// The tests of [[PeopleCache]]. Each organization has a cache of its own.
+namespace teams.core.native
+
+fn pc_key(kind: str, id: u64, version: u64) -> str { roster_key(teams.core.json("{\"threadProperties\":{\"rosterVersion\":$version},\"lastMessage\":{\"messageType\":\"$kind\",\"id\":$id}}")) }
+
+fn pc_profile(user_id: str, name: Option<str>) -> teams.chatsvc.UserProfile {
+    teams.chatsvc.UserProfile { user_id: user_id.clone(), display_name: name.clone(), email: .None, user_principal_name: .None, job_title: .None, department: .None, tenant_name: .None }
+}
+
+fn pc_saved(entries: Vec<(str, Option<teams.chatsvc.UserProfile>)>) -> std.BTreeMap<str, Option<teams.chatsvc.UserProfile>> {
+    let saved: std.BTreeMap<str, Option<teams.chatsvc.UserProfile>> = std.BTreeMap.new()
+    for entry in entries { saved.insert(entry.0.clone(), entry.1.clone()) }
+    saved
+}
+
+test "only membership events break a matching roster version" {
+    let ordinary = pc_key("Text", 1, 7)
+    assert ordinary == "7"
+    assert pc_key("RichText/Html", 2, 7) == ordinary
+    assert pc_key("ThreadActivity/TopicUpdate", 3, 7) == ordinary
+    for kind in ["ThreadActivity/AddMember", "ThreadActivity/MemberJoined", "ThreadActivity/DeleteMember", "ThreadActivity/MemberLeft"] {
+        assert pc_key(kind, 1, 7) != ordinary
+        assert pc_key(kind, 1, 7) != pc_key(kind, 2, 7)
+        assert pc_key(kind, 1, 7) != pc_key(kind, 1, 8)
+    }
+}
+
+shareable service ThreadReads { fn count() -> u64 }
+
+priv linear struct ReadCount { reads: u64 }
+
+priv fn drop_reads(move cell: std.sync.Shared<std.sync.Mutex<ReadCount>>) { std.sync.Shared.release_mutex_with(move cell) { move last => let ReadCount { .. } = move last } }
+
+/// Seven members at first, then five; the second read fails.
+layer ShrinkingThread(): teams.chatsvc.MessageTransport, ThreadReads {
+    let cell: std.sync.Shared<std.sync.Mutex<ReadCount>> = std.sync.Shared.new_mutex(ReadCount { reads: 0 })
+    defer drop_reads(move cell)
+
+    fn send(request: teams.session.Request) -> teams.session.ApiResponse {
+        let attempt = std.sync.Shared.with_mutex(cell) { mut c =>
+            c.reads += 1
+            c.reads
+        }
+        let members = [teams.core.object_of([("id", teams.core.json_str("8:orgid:member-$i"))]) for i in 0u64..(if attempt == 1 { 7u64 } else { 5 })]
+        teams.session.ApiResponse { status: if attempt == 2 { 503 } else { 200 }, body: teams.core.object_of([("members", teams.core.json_list(members))]), retry_after: .None }
+    }
+    fn count() -> u64 { std.sync.Shared.with_mutex(cell, { mut c => c.reads }) }
+}
+
+fn pc_read(engine: u64, id: u64, kind: str) -> u64 needs { teams.chatsvc.MessageTransport, teams.core.EngineState } {
+    chat_roster(engine, "19:roster-removal@thread.v2", roster_key(teams.core.json("{\"lastMessage\":{\"id\":\"$id\",\"messagetype\":\"$kind\"}}"))).len()
+}
+
+test "a removal refreshes an unversioned roster and retries after failure" { provide { teams.core.EngineState.Live, ShrinkingThread } {
+    let engine = teams.core.EngineState.open(teams.core.ChatPaging {})
+    assert pc_read(engine, 11, "Text") == 7
+    assert pc_read(engine, 12, "ThreadActivity/DeleteMember") == 7
+    assert pc_read(engine, 13, "Text") == 5
+    assert pc_read(engine, 13, "Text") == 5
+    assert ThreadReads.count() == 3
+    assert pc_read(engine, 14, "ThreadActivity/MemberJoined") == 5
+    assert pc_read(engine, 14, "ThreadActivity/MemberJoined") == 5
+    assert ThreadReads.count() == 4
+} }
+
+test "a chat member of another tenant is external" {
+    let cache = PeopleCache {}
+    cache.remember_tenants(teams.core.json(r#"{"members":[{"id":"8:orgid:tenant-test-home","tenantId":"home"},{"id":"8:orgid:tenant-test-guest","tenantId":"other"}]}"#))
+    let people = cache.external_people(.Some("home"))
+    assert people.any({ person => person.0 == "tenant-test-guest" })
+    assert !people.any({ person => person.0 == "tenant-test-home" })
+}
+
+test "an outsider met in a guest org stays internal to the home org" {
+    let (home, guest) = (PeopleCache {}, PeopleCache {})
+    let colleague = pc_profile("scope-test-colleague", .None)
+    colleague.tenant_name = .Some("Home Corp")
+    let _ = guest.remember_external([colleague])
+    assert guest.external_people(.Some("guest-org")).any({ person => person.0 == "scope-test-colleague" })
+    assert !home.external_people(.Some("home")).any({ person => person.0 == "scope-test-colleague" })
+    // The home org classifies a person the guest org's search found.
+    assert home.profiles_to_learn(["scope-test-colleague"], Refetch {}) == ["scope-test-colleague"]
+    assert guest.profiles_to_learn(["scope-test-colleague"], Refetch {}).is_empty()
+}
+
+test "a profile another org classified is looked up again for this org" {
+    let (home, guest) = (PeopleCache {}, PeopleCache {})
+    let ids: Vec<str> = ["scope-test-shared", "scope-test-saved"]
+    // Both databases have the saved one; only the home org met the other.
+    home.load("", r#"{"scope-test-saved":null}"#)
+    guest.load("", r#"{"scope-test-saved":null}"#)
+    home.learn(["scope-test-shared"], [], .Some([]), Refetch {})
+    // Only the one the home org classified; a saved profile waits for the refresh.
+    assert guest.profiles_to_learn(ids, Refetch {}) == ["scope-test-shared"]
+    assert home.profiles_to_learn(ids, Refetch {}).is_empty()
+}
+
+test "a lookup that finds nobody keeps the profile another org found" {
+    let profile: Option<teams.chatsvc.UserProfile> = .Some(pc_profile("ann", .Some("Ann")))
+    let newer: Option<teams.chatsvc.UserProfile> = .Some(pc_profile("ann", .Some("Ann B")))
+    let cache = PeopleCache { profiles: pc_saved([("ann", profile.clone()), ("gone", profile.clone()), ("renamed", newer)]) }
+    cache.mark_unfound(["ann", "gone", "renamed", "new"], pc_saved([("gone", profile.clone()), ("renamed", profile)]))
+    assert cache.known_profile("ann").is_some()
+    assert cache.known_profile("gone").is_none()
+    // A profile written during the lookup is newer than the saved one.
+    assert cache.known_profile("renamed").is_some()
+    assert cache.profiles.get_cloned("new") == .Some(.None)
+}
+
+test "one org cannot take another orgs failed lookup retry" {
+    let (a, b) = (PeopleCache {}, PeopleCache {})
+    a.learn(["retry-test-guest"], [], .None, Refetch {})
+    b.refresh_saved_profiles()
+    assert !b.take_stale_profiles().retries.contains("retry-test-guest")
+    // The retry waits for its own org's sync.
+    assert a.take_stale_profiles().retries.is_empty()
+    a.refresh_saved_profiles()
+    let for_a = a.take_stale_profiles()
+    assert for_a.retries == ["retry-test-guest"]
+    // Finding nobody must not wipe a retry's profile.
+    assert !for_a.saved.contains("retry-test-guest")
+}
+
+/// Saved profiles stay with the organization that has them.
+test "a failed request shares saved profiles again and keeps its retries" {
+    let (a, b) = (PeopleCache {}, PeopleCache {})
+    a.give_back(Refetch { saved: pc_saved([("give-back-test-saved", .None)]), retries: ["give-back-test-retry"] })
+    b.refresh_saved_profiles()
+    assert b.take_stale_profiles() == Refetch {}
+    a.refresh_saved_profiles()
+    let for_a = a.take_stale_profiles()
+    assert for_a.saved.contains("give-back-test-saved")
+    assert for_a.retries == ["give-back-test-retry"]
+}
+
+test "a failed outsider lookup shares saved ids again and retries them all" {
+    let cache = PeopleCache {}
+    let (saved, own) = ("outsider-fail-test-saved", "outsider-fail-test-own")
+    cache.learn([saved.clone(), own.clone()], [], .None, Refetch { saved: pc_saved([(saved.clone(), .None)]) })
+    cache.refresh_saved_profiles()
+    let again = cache.take_stale_profiles()
+    assert again.saved.contains(saved) && !again.saved.contains(own)
+    assert again.retries == [own.clone(), saved.clone()]
+}
+
+/// A cancelled lookup ends like a failed one: its request gives an error.
+test "a lookup dropped before it finishes gives its refetch back" { provide { teams.core.World } {
+    let engine = teams.core.EngineState.open(teams.core.ChatPaging {})
+    let (saved, retry) = ("dropped-lookup-test-saved", "dropped-lookup-test-retry")
+    teams.core.change_listing(engine) { mut l => l.names_fail = true }
+    teams.core.EngineState.with(engine) { mut s =>
+        s.people.give_back(Refetch { saved: pc_saved([(saved.clone(), .None)]), retries: [retry.clone()] })
+        s.people.refresh_saved_profiles()
+    }
+    provide { teams.core.ListingDirectory(engine) } { learn_profiles(engine, []) }
+    let back = Refetch {}
+    teams.core.EngineState.with(engine) { mut s =>
+        s.people.refresh_saved_profiles()
+        back = s.people.take_stale_profiles()
+        s.people.give_back(back)
+        s.people.refresh_saved_profiles()
+    }
+    assert back.saved.contains(saved)
+    assert back.retries == [retry.clone()]
+    // One that ends takes them for good.
+    teams.core.change_listing(engine) { mut l => l.names_fail = false }
+    provide { teams.core.ListingDirectory(engine) } { learn_profiles(engine, []) }
+    teams.core.EngineState.with(engine) { mut s =>
+        s.people.refresh_saved_profiles()
+        back = s.people.take_stale_profiles()
+    }
+    assert !back.saved.contains(saved) && back.retries.is_empty()
+} }
+
+test "saved rosters and profiles come back and garbage is ignored" {
+    let chat = "19:cache-test@thread.v2"
+    let first = PeopleCache { profiles: pc_saved([("cache-test-bot", .None)]), loaded: true }
+    first.keep_roster(chat, "7", [NativeMember { user_id: "cache-test-user", owner: true, name: .Some("Ada") }])
+    let (rosters, profiles) = first.take_changes().get()?
+    assert first.take_changes().is_none()
+
+    let cache = PeopleCache {}
+    cache.load(rosters, profiles)
+    cache.refresh_saved_profiles()
+    assert cache.take_stale_profiles().saved.contains("cache-test-bot")
+    assert cache.take_stale_profiles().saved.is_empty()
+    assert cache.roster(chat, "7").get()?[0].user_id == "cache-test-user"
+    assert cache.profiles.get_cloned("cache-test-bot") == .Some(.None)
+    assert cache.roster_user_ids(chat) == ["cache-test-user"]
+    assert cache.roster_user_ids("19:never-listed@thread.v2").is_empty()
+
+    // What this run learned is newer than what the store has.
+    cache.keep_roster(chat, "8", [])
+    cache.read(rosters, profiles)
+    assert cache.roster(chat, "8").is_some()
+    let garbled = PeopleCache {}
+    garbled.load("not json", "[]")
+    assert garbled.is_loaded() && garbled.roster_user_ids(chat).is_empty()
+}

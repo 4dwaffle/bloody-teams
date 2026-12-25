@@ -35,6 +35,8 @@ pub struct View<Msg> {
     drag_request: Option<ui.engine.DragRequest> = .None
     input_request: Option<ui.engine.InputRequest> = .None
     input_reply: u8 = 0u8
+    /// The event the last handler got, until it replies.
+    answering: Option<ui.engine.InputRequest> = .None
     is_probe: bool = false
     request_consumed: bool = false
     reply: Option<Msg> = .None
@@ -170,6 +172,7 @@ pub fn View.begin<Msg>(mut v: ui.View<Msg>) {
     v.request = .None
     v.drag_request = .None
     v.input_request = .None
+    v.answering = .None
     v.input_reply = 0u8
     v.is_probe = false
     v.probe_prune = .Off
@@ -1121,11 +1124,12 @@ priv fn clone_input_kind(k: ui.InputKind) -> ui.InputKind {
     match k {
         .Text { text } => .Text { text: text.clone() }
         .Composing { text, caret } => .Composing { text: text.clone(), caret }
+        .Files { phase, paths } => .Files { phase, paths: paths.clone() }
         _ => k
     }
 }
 
-priv fn clone_input_event(ev: ui.InputEvent) -> ui.InputEvent {
+fn clone_input_event(ev: ui.InputEvent) -> ui.InputEvent {
     ui.InputEvent {
         kind: clone_input_kind(ev.kind)
         x: ev.x
@@ -1133,12 +1137,14 @@ priv fn clone_input_event(ev: ui.InputEvent) -> ui.InputEvent {
         rect: ev.rect
         mods: ev.mods
         time_ns: ev.time_ns
+        places: ev.places.clone()
+        held: ev.held
     }
 }
 
-priv fn clone_input_request(req: Option<ui.engine.InputRequest>) -> Option<ui.engine.InputRequest> {
+fn clone_input_request(req: Option<ui.engine.InputRequest>) -> Option<ui.engine.InputRequest> {
     match req {
-        .Some(r) => .Some(ui.engine.InputRequest { key: r.key, event: clone_input_event(r.event) })
+        .Some(r) => .Some(ui.engine.InputRequest { key: r.key, event: clone_input_event(r.event), trail: r.trail.clone(), passed_on: r.passed_on })
         .None => .None
     }
 }
@@ -1483,6 +1489,18 @@ pub fn View.label<Msg>(mut v: ui.View<Msg>, text: str) {
     v.label_styled(text, ui.StyleId.none())
 }
 
+/// The present time of the frame being declared, for something that `draw` works out from how long ago it happened.
+@budget(max_heap_allocs: 0)
+pub fn View.time_ns<Msg>(v: ui.View<Msg>) -> u64 { v.now_ns }
+
+/// `View.text_box` as high as its text, but at least `min_h` points, with a single line in the middle of them. Bloody Teams
+/// asks for the line height of its texts this way; one that wraps still gets all its lines.
+pub fn View.text_line<Msg>(mut v: ui.View<Msg>, key: str, text: str, w: ui.Sizing, min_h: f32, style: ui.StyleId) {
+    v.text_box(key, text, w, ui.Sizing.Hug, style)
+    let n = v.decl.min_h.len()
+    if n > 0 { v.decl.min_h[n - 1] = ui.nonneg_f32(min_h) }
+}
+
 /// Auto-keyed text styled by `style` (reading `font` from the interned `ui.Style`).
 pub fn View.label_styled<Msg>(mut v: ui.View<Msg>, text: str, style: ui.StyleId) {
     let id = next_auto_id(mut v)
@@ -1713,6 +1731,12 @@ pub enum InputKind {
     Text { text: str }
     /// Active IME composition text while this node holds keyboard focus; empty `text` clears composition, and `caret` is the byte offset.
     Composing { text: str, caret: u64 }
+    /// Files dragged in from another program over this node. Return `.Take` or `.Send`, also for
+    /// `.Leave`, or the drag passes to nobody.
+    Files { phase: ui.FilesPhase, paths: Vec<str> }
+    /// The frame now on screen has other places than the one before: a `placed` node inside this node has
+    /// another size or position, or this node has. For a node whose style is `reports`; `places` has them all.
+    Layout
     /// This node gained keyboard focus.
     Focus
     /// This node lost keyboard focus.
@@ -1730,6 +1754,19 @@ pub struct InputEvent {
     pub rect: ui.Rect
     pub mods: ui.Mods
     pub time_ns: u64
+    /// Every node on screen whose style is `placed`, in drawing order.
+    pub places: Vec<ui.Placed> = []
+    /// A button went down on this node, or in it, and is still held.
+    pub held: bool = false
+}
+
+/// A node and its unclipped rect in the window, as last presented.
+@derive(Copy, Eq)
+pub struct Placed {
+    pub id: ui.Id
+    pub rect: ui.Rect
+    /// The part of the window its containers leave visible.
+    pub clip: ui.Rect
 }
 
 /// Attaches a raw input handler to the node just closed in the current `View.scope`, containers
@@ -1749,6 +1786,9 @@ pub struct InputEvent {
 /// commits arrive as `InputKind.Text`. If called more than once on the same node, the first handler
 /// wins.
 /// End matches on `e.kind` with `_ => .Pass` so future variants stay source-compatible.
+/// A pointer, wheel, key or files event that is passed goes on to the next container with a handler
+/// (bloody-teams patch); `x`, `y` and `rect` are then that container's.
+///
 /// During scratch input probes, container `body` closures outside this target's ancestor path
 /// (or after the request is answered) are skipped, and the target container's own `body` is
 /// skipped too since `on_input` attaches after closing. If that pruned pass misses a handler
@@ -1760,16 +1800,7 @@ pub struct InputEvent {
 @inline
 pub fn View.on_input<Msg>(mut v: ui.View<Msg>, send: |move ui.InputEvent| -> ui.Reply<Msg>) {
     if ui.engine.mark_input_last(mut v) {
-        if ui.engine.take_input_event(mut v) is .Some(ev) {
-            match send(move ev) {
-                .Send(msg) => {
-                    v.reply = .Some(move msg)
-                    v.input_reply = ui.engine.INPUT_REPLY_SEND
-                }
-                .Take => { v.input_reply = ui.engine.INPUT_REPLY_TAKE }
-                .Pass => { v.input_reply = ui.engine.INPUT_REPLY_PASS }
-            }
-        }
+        if ui.engine.take_input_event(mut v) is .Some(ev) { v.answer(send(move ev)) }
     }
 }
 
@@ -1845,6 +1876,9 @@ pub const INPUT_REPLY_PASS: u8 = 3u8
 pub struct InputRequest {
     key: u64
     event: ui.InputEvent
+    /// The containers of the node `key`, whose handlers get the event when a handler inside passes it on.
+    trail: Vec<ui.Placed> = []
+    passed_on: bool = false
 }
 
 @derive(Copy)
@@ -1985,6 +2019,19 @@ pub fn mark_input_last<Msg>(mut v: ui.View<Msg>) -> bool {
     true
 }
 
+priv fn trail_rect(trail: Vec<ui.Placed>, id: ui.Id) -> Option<ui.Rect> {
+    for p in trail { if p.id == id { return .Some(p.rect) } }
+    .None
+}
+
+/// Whether an event a handler passes goes on to its container. What is about the node itself does not.
+fn goes_up(k: ui.InputKind) -> bool {
+    match k {
+        .Focus | .Blur | .Leave | .Layout { .. } => false
+        _ => true
+    }
+}
+
 /// Internal hook called by `@inline` container helpers during a probe draw (`v.is_probe`).
 /// Returns `false` to skip the just-opened container's `body` when the probe is pruned and the
 /// request is already satisfied or the container is not on the target's ancestor trail.
@@ -2011,7 +2058,6 @@ pub fn probe_enter<Msg>(v: ui.View<Msg>) -> bool {
 
 /// Consumes `v.input_request` if it targets the last closed node in `v`; sets
 /// `v.request_consumed = true` on a matching key so enclosing probes skip memo mutation.
-@budget(max_heap_allocs: 0)
 pub fn take_input_event<Msg>(mut v: ui.View<Msg>) -> Option<ui.InputEvent> {
     if v.last_closed == ui.NO_NODE { return .None }
     let ix = v.last_closed.to_u64()
@@ -2019,9 +2065,13 @@ pub fn take_input_event<Msg>(mut v: ui.View<Msg>) -> Option<ui.InputEvent> {
     let want = v.decl.id[ix].bits
     let req = std.mem.replace(mut v.input_request, .None)
     match move req {
-        .Some(r) => if r.key == want {
+        .Some(r) => if !r.passed_on && r.key == want {
             v.request_consumed = true
+            v.answering = if r.trail.is_empty() { .None } else { .Some(ui.engine.InputRequest { key: r.key, event: ui.clone_input_event(r.event), trail: r.trail.clone(), passed_on: true }) }
             .Some(move r.event)
+        } else if r.passed_on && trail_rect(r.trail, v.decl.id[ix]) is .Some(rect) {
+            v.answering = .Some(ui.engine.InputRequest { key: r.key, event: ui.clone_input_event(r.event), trail: [p for p in r.trail if p.id != v.decl.id[ix]], passed_on: true })
+            .Some(ui.InputEvent { x: r.event.x + r.event.rect.x - rect.x, y: r.event.y + r.event.rect.y - rect.y, rect, ..move r.event })
         } else {
             v.input_request = .Some(move r)
             .None

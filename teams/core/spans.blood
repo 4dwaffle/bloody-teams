@@ -1,0 +1,758 @@
+/// Message HTML as formatted pieces of text.
+namespace teams.core
+
+@derive(Copy, Eq, Show) pub enum FontSize { Small, Large, Hidden, Pixels(u16) }
+
+@derive(Copy, Eq, Show) pub enum Align { Left, Center, Right }
+
+@derive(Eq, Show) pub enum Span {
+    Text(str)
+    Bold(Vec<Span>)
+    Italic(Vec<Span>)
+    Code(str)
+    CodeBlock { language: Option<str>, code: str }
+    Link { url: str, children: Vec<Span> }
+    Mention { name: str, id: Option<str> }
+    Strike(Vec<Span>)
+    Superscript(Vec<Span>)
+    Subscript(Vec<Span>)
+    Sized(FontSize, Vec<Span>)
+    Underline(Vec<Span>)
+    Colored { color: Option<u32>, background: Option<u32>, children: Vec<Span> }
+    Heading { level: u8, children: Vec<Span> }
+    LineBreak
+    Rule
+    List { ordered: bool, start: u32, items: Vec<Vec<Span>> }
+    /// `aligns` is per column, read from the first row; empty when every column is left-aligned.
+    Table { header_rows: u64, aligns: Vec<Align>, rows: Vec<Vec<Vec<Span>>> }
+    Image { hosted_content_url: str }
+    /// `glyph` is a standard Teams emoji's glyph, for text-only places such as previews. The chat
+    /// still draws its picture.
+    CustomEmoji { name: str, url: str, glyph: Option<str> }
+    Quote { message_id: Option<str>, children: Vec<Span> }
+    BlockQuote(Vec<Span>)
+    Indent { level: u8, children: Vec<Span> }
+}
+
+pub const BLOCK_ELEMENTS: [str; 17] = [
+    "p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "ul", "ol", "hr", "blockquote", "pre", "codeblock", "table",
+    "figure",
+]
+pub const SKIPPED_ELEMENTS: [str; 4] = ["script", "style", "attachment", "head"]
+priv const LANGUAGE_PREFIX: str = "language-"
+priv const EMOJI_ITEMTYPE: str = "schema.skype.com/Emoji"
+priv const REPLY_ITEMTYPE: str = "schema.skype.com/Reply"
+pub const CODE_BLOCK_ITEMTYPE: str = "http://schema.skype.com/CodeBlockEditor"
+priv const MAX_HEADING_LEVEL: u8 = 3
+priv const MARK_BACKGROUND: u32 = 0xffff00
+priv const MAX_CONSECUTIVE_BREAKS: u64 = 2
+priv const INDENTED_ELEMENTS: [str; 8] = ["p", "div", "h1", "h2", "h3", "h4", "h5", "h6"]
+priv const INDENT_STEP_PIXELS: f64 = 40.0
+priv const MAX_INDENT_LEVEL: f64 = 8.0
+
+/// The user's clock settings: parsing a message writes some times in local form.
+pub shareable service LocalTime {
+    /// How the time of a quoted message is shown, `millis` since 1970, UTC. The app formats it in
+    /// the user's regional format.
+    fn quote_time(millis: i64) -> str
+    /// Seconds local time is ahead of UTC at that moment.
+    fn offset(at: std.time.Timestamp) -> i64
+}
+
+/// `%d/%m/%Y %H:%M` in local time, for programs that set no format of their own.
+pub layer LocalTime.Local: LocalTime needs { std.sys.Clock } {
+    fn quote_time(millis: i64) -> str {
+        let at = std.time.Timestamp { ns: millis * 1_000_000 }
+        std.time.format_civil(std.time.at_offset(at, local_offset(at)), "%d/%m/%Y %H:%M")
+    }
+    fn offset(at: std.time.Timestamp) -> i64 { local_offset(at) }
+}
+
+/// UTC when the system does not tell its zone.
+priv fn local_offset(at: std.time.Timestamp) -> i64 needs { std.sys.Clock } { std.sys.Clock.zone_offset(at) ?? 0 }
+
+pub fn html_to_spans(html: str) -> Vec<Span> needs { LocalTime } {
+    let fragment = teams.core.html.parse_fragment(html)
+    tidy(convert_children(fragment, teams.core.html.ROOT, 0), true)
+}
+
+pub fn pasted_html_to_spans(html: str) -> Vec<Span> needs { LocalTime } {
+    let fragment = teams.core.html.parse_fragment(html)
+    normalize_word_lists(mut fragment)
+    space_paragraphs(mut fragment)
+    unmark(mut fragment)
+    tidy(convert_children(fragment, teams.core.html.ROOT, 0), false)
+}
+
+/// Teams pastes a `<mark>` as plain text: only its own styles count, like a span's.
+priv fn unmark(mut fragment: teams.core.html.Html) {
+    for id in fragment.elements(teams.core.html.ROOT) {
+        if fragment.name(id) == "mark" { fragment.nodes[id].name = "span" }
+    }
+}
+
+/// A bottom margin from this size reads as an empty line: Word's 8pt spacing does.
+priv const PARAGRAPH_SPACING_PIXELS: f64 = 8.0
+
+priv fn space_paragraphs(mut fragment: teams.core.html.Html) {
+    let spaced = fragment.elements(teams.core.html.ROOT)
+    spaced.retain { id => spaced_paragraph(fragment, id) }
+    for id in spaced {
+        let gap = fragment.new_element("br", [])
+        fragment.insert_after(id, gap)
+    }
+}
+
+priv fn spaced_paragraph(h: teams.core.html.Html, id: u64) -> bool {
+    if h.name(id) != "p" || is_blank_element(h, id) { return false }
+    let margin = if h.attr(id, "style") is .Some(style) { bottom_margin(style) } else { Option<f64>.None }
+    if (margin ?? 0.0) < PARAGRAPH_SPACING_PIXELS { return false }
+    let next = h.nodes[id].next
+    while next != teams.core.html.NIL {
+        if h.is_text(next) && !is_blank_str(h.nodes[next].text) { return true }
+        if h.is_element(next) && !one_of(h.name(next), SKIPPED_ELEMENTS) {
+            let name = h.name(next)
+            if name == "br" { return false }
+            if name == "p" || name == "div" { return !is_blank_element(h, next) }
+            return true
+        }
+        next = h.nodes[next].next
+    }
+    false
+}
+
+priv fn is_blank_element(h: teams.core.html.Html, id: u64) -> bool {
+    is_blank_str(h.text_of(id)) && !h.elements(id).any({ child => h.name(child) == "img" })
+}
+
+priv fn bottom_margin(style: str) -> Option<f64> {
+    let bottom: Option<f64> = .None
+    for declaration in style.split(";") {
+        let .Some(pair) = cut(declaration, ":") else { continue }
+        let name = lowered(trimmed(pair.0))
+        let values = css_value(pair.1)
+        let sizes = std.text.split_whitespace(values)
+        let count = sizes.len()
+        let set: u64 = if name == "margin" && (count == 1 || count == 2) {
+            0
+        } else if name == "margin" && count >= 3 {
+            2
+        } else if (name == "margin-bottom" || name == "margin-block-end") && count == 1 {
+            0
+        } else if name == "margin-block" && (count == 1 || count == 2) {
+            count - 1
+        } else {
+            continue
+        }
+        bottom = css_pixels(sizes[set])
+    }
+    bottom
+}
+
+priv fn css_pixels(text: str) -> Option<f64> {
+    let length = lowered(text)
+    if length == "0" { return .Some(0.0) }
+    let units: [(str, f64); 4] = [("px", 1.0), ("pt", 96.0 / 72.0), ("rem", 16.0), ("em", 16.0)]
+    for unit in units {
+        if cut_suffix(length, unit.0) is .Some(number) {
+            if parse_float(trimmed(number)) is .Some(value) { return .Some(value * unit.1) }
+        }
+    }
+    .None
+}
+
+/// How deep elements nest before the rest becomes plain text. Conversion and everything that
+/// walks the spans afterwards recurse per level, so a message or file of a few thousand nested
+/// tags would overflow a thread's stack and abort the app. Real messages nest a few levels.
+/// It caps elements, not spans: one styled element can wrap its text in up to six spans
+/// (`apply_styles`), so a span tree can still be a few hundred levels deep.
+pub const MAX_NESTING: u64 = 64
+
+/// `depth` counts the elements around the children, up to `MAX_NESTING`.
+priv fn convert_children(h: teams.core.html.Html, id: u64, depth: u64) -> Vec<Span> needs { LocalTime } {
+    let spans: Vec<Span> = []
+    let break_pending = false
+    // A block right after a `<br>` starts on the line the `<br>` opened, as in a browser.
+    let after_br = false
+    for child in h.children(id) {
+        if h.is_text(child) {
+            let blank = is_blank_str(h.nodes[child].text)
+            after_br = after_br && blank
+            if break_pending && blank { continue }
+            if break_pending && !spans.is_empty() { spans.push(.LineBreak) }
+            break_pending = false
+            push_text(mut spans, h.nodes[child].text)
+        } else if h.is_element(child) {
+            // The empty paragraph Teams puts before a code block only links it to its editor.
+            if h.has_attr(child, "itemtype", CODE_BLOCK_ITEMTYPE) && is_blank_str(h.text_of(child)) { continue }
+            let is_block = one_of(h.name(child), BLOCK_ELEMENTS)
+            if (is_block && !after_br || break_pending) && !spans.is_empty() { spans.push(.LineBreak) }
+            convert_element(h, child, mut spans, depth)
+            break_pending = is_block
+            after_br = h.name(child) == "br"
+        }
+    }
+    spans
+}
+
+priv fn convert_element(h: teams.core.html.Html, id: u64, mut spans: Vec<Span>, depth: u64) needs { LocalTime } {
+    if one_of(h.name(id), SKIPPED_ELEMENTS) { return }
+    if depth >= MAX_NESTING {
+        push_text(mut spans, h.text_of(id))
+        return
+    }
+    if block_indent(h, id) is .Some(level) {
+        let children: Vec<Span> = []
+        convert_unindented(h, id, mut children, depth + 1)
+        spans.push(.Indent { level, children })
+    } else {
+        convert_unindented(h, id, mut spans, depth + 1)
+    }
+}
+
+priv fn block_indent(h: teams.core.html.Html, id: u64) -> Option<u8> {
+    if !one_of(h.name(id), INDENTED_ELEMENTS) { return .None }
+    let style = h.attr(id, "style")?
+    let margin = style_value(style, "margin-left")?
+    let pixels = parse_float(trimmed(cut_suffix(trimmed(margin), "px")?))?
+    let level = (pixels / INDENT_STEP_PIXELS).round()
+    if level >= 1.0 { .Some(std.num.min(level, MAX_INDENT_LEVEL).to_u8()) } else { .None }
+}
+
+priv fn convert_unindented(h: teams.core.html.Html, id: u64, mut spans: Vec<Span>, depth: u64) needs { LocalTime } {
+    let name = h.name(id).to_owned()
+    if name == "b" || name == "strong" {
+        let children = convert_children(h, id, depth)
+        let weight = own_style(h, id, "font-weight") ?? ""
+        if same_ignoring_case(weight, "normal") || weight == "400" { spans.append_move(children) } else { spans.push(.Bold(children)) }
+    } else if name.len() == 2 && name.byte(0) == 'h' && name.byte(1) >= '1' && name.byte(1) <= '6' {
+        let level = std.num.min(name.byte(1) - '0', MAX_HEADING_LEVEL)
+        spans.push(.Heading { level, children: convert_children(h, id, depth) })
+    } else if name == "i" || name == "em" {
+        spans.push(.Italic(convert_children(h, id, depth)))
+    } else if name == "s" || name == "strike" || name == "del" {
+        spans.push(.Strike(convert_children(h, id, depth)))
+    } else if name == "sup" {
+        spans.push(.Superscript(convert_children(h, id, depth)))
+    } else if name == "sub" {
+        spans.push(.Subscript(convert_children(h, id, depth)))
+    } else if name == "u" || name == "ins" {
+        spans.push(.Underline(convert_children(h, id, depth)))
+    } else if name == "span" && h.has_attr(id, "itemprop", "time") {
+        push_quote_time(h, id, mut spans, depth)
+    } else if name == "span" || name == "font" || name == "mark" || name == "p" {
+        spans.append_move(styled_children(h, id, depth))
+    } else if name == "ul" || name == "ol" {
+        spans.push(list_span(h, id, depth))
+    } else if name == "table" {
+        spans.push(table_span(h, id, depth))
+    } else if name == "code" {
+        spans.push(.Code(h.text_of(id)))
+    } else if name == "pre" || name == "codeblock" {
+        spans.push(code_block_span(h, id))
+    } else if name == "a" {
+        let children = styled_children(h, id, depth)
+        let url = owned_attr(h, id, "href") ?? ""
+        if url.is_empty() { spans.append_move(children) } else { spans.push(.Link { url, children }) }
+    } else if name == "at" {
+        spans.push(.Mention { name: trimmed(h.text_of(id)), id: owned_attr(h, id, "id") })
+    } else if name == "br" {
+        spans.push(.LineBreak)
+    } else if name == "hr" {
+        spans.push(.Rule)
+    } else if name == "li" {
+        spans.push(.List { ordered: false, start: 1, items: [convert_children(h, id, depth)] })
+    } else if name == "blockquote" {
+        let children = convert_children(h, id, depth)
+        let itemtype = owned_attr(h, id, "itemtype") ?? ""
+        if itemtype.contains(REPLY_ITEMTYPE) {
+            spans.push(.Quote { message_id: owned_attr(h, id, "itemid"), children })
+        } else {
+            spans.push(.BlockQuote(children))
+        }
+    } else if name == "emoji" {
+        let alt = owned_attr(h, id, "alt") ?? ""
+        let glyph = if alt.is_empty() { h.text_of(id) } else { alt }
+        push_text(mut spans, without_repeated_skin_tone(glyph))
+    } else if name == "customemoji" {
+        push_custom_emoji(h, id, mut spans)
+    } else if name == "img" {
+        push_image(h, id, mut spans)
+    } else if name == "input" && h.has_attr(id, "type", "checkbox") {
+        push_text(mut spans, if h.attr(id, "checked").is_some() { "\u{2611} " } else { "\u{2610} " })
+    } else if name == "video" {
+        // A Teams video clip draws as its thumbnail; other videos keep only their fallback content.
+        let thumbnail = video_thumbnail_url(owned_attr(h, id, "src") ?? "")
+        if thumbnail is .Some(url) {
+            spans.push(.Image { hosted_content_url: url.clone() })
+        } else {
+            spans.append_move(convert_children(h, id, depth))
+        }
+    } else {
+        let children = convert_children(h, id, depth)
+        if one_of(name, BLOCK_ELEMENTS) && ends_in_break(children) { children.truncate(children.len() - 1) }
+        spans.append_move(children)
+    }
+}
+
+pub fn owned_attr(h: teams.core.html.Html, id: u64, name: str) -> Option<str> from {} {
+    if h.attr(id, name) is .Some(value) { .Some(value.to_owned()) } else { .None }
+}
+
+/// The value of `property` in the element's own `style`.
+priv fn own_style(h: teams.core.html.Html, id: u64, property: str) -> Option<str> from {} {
+    style_value(owned_attr(h, id, "style")?, property)
+}
+
+priv fn ends_in_break(spans: Vec<Span>) -> bool { !spans.is_empty() && spans[spans.len() - 1] is .LineBreak }
+
+priv fn list_span(h: teams.core.html.Html, id: u64, depth: u64) -> Span needs { LocalTime } {
+    let items: Vec<Vec<Span>> = []
+    for child in h.child_elements(id) {
+        let name = h.name(child)
+        if name == "li" {
+            items.push(convert_children(h, child, depth))
+        } else if name == "ul" || name == "ol" {
+            // A list directly inside a list recurses here, not through `convert_element`, so it
+            // takes a nesting level itself; past the cap it keeps only its text.
+            let nested: Vec<Span> = []
+            if depth < MAX_NESTING {
+                nested.push(list_span(h, child, depth + 1))
+            } else {
+                push_text(mut nested, h.text_of(child))
+            }
+            if items.len() > 0 {
+                let last = items.len() - 1
+                items[last].append_move(nested)
+            } else if !nested.is_empty() {
+                // A capped list without text adds no empty bullet.
+                items.push(nested)
+            }
+        }
+    }
+    let start = parse_u32_text(trimmed(owned_attr(h, id, "start") ?? "")) ?? 1
+    .List { ordered: h.name(id) == "ol", start, items }
+}
+
+priv fn table_span(h: teams.core.html.Html, id: u64, depth: u64) -> Span needs { LocalTime } {
+    let own_rows = h.elements(id)
+    own_rows.retain { row => h.name(row) == "tr" && belongs_to(h, row, id) }
+    let rows: Vec<Vec<Vec<Span>>> = []
+    let header_rows: u64 = 0
+    let in_head = true
+    for row in own_rows {
+        let cells = cells_of(h, row)
+        if cells.is_empty() { continue }
+        in_head = in_head && is_header_row(h, row, cells)
+        if in_head { header_rows += 1 }
+        let converted: Vec<Vec<Span>> = []
+        for cell in cells { converted.push(convert_children(h, cell, depth)) }
+        rows.push(converted)
+    }
+    let aligns: Vec<Align> = []
+    if own_rows.len() > 0 {
+        for cell in cells_of(h, own_rows[0]) { aligns.push(cell_align(h, cell)) }
+    }
+    if aligns.all({ align => align == .Left }) { aligns.clear() }
+    .Table { header_rows, aligns, rows }
+}
+
+priv fn cell_align(h: teams.core.html.Html, id: u64) -> Align {
+    let named = own_style(h, id, "text-align") ?? (owned_attr(h, id, "align") ?? "")
+    let name = lowered(trimmed(named))
+    if name == "center" { .Center } else if name == "right" { .Right } else { .Left }
+}
+
+priv fn is_header_row(h: teams.core.html.Html, row: u64, cells: Vec<u64>) -> bool {
+    h.name(h.parent(row)) == "thead" || cells.all({ cell => h.name(cell) == "th" })
+}
+
+priv fn belongs_to(h: teams.core.html.Html, row: u64, table: u64) -> bool {
+    // The next table above is a few steps away, however deep the tables stand in each other.
+    let at = h.parent(row)
+    while at != teams.core.html.NIL {
+        if h.is_element(at) && h.name(at) == "table" { return at == table }
+        at = h.parent(at)
+    }
+    false
+}
+
+priv fn cells_of(h: teams.core.html.Html, row: u64) -> Vec<u64> {
+    let cells = h.child_elements(row)
+    cells.retain { cell => h.name(cell) == "td" || h.name(cell) == "th" }
+    cells
+}
+
+priv fn styled_children(h: teams.core.html.Html, id: u64, depth: u64) -> Vec<Span> needs { LocalTime } {
+    let children = convert_children(h, id, depth)
+    let name = h.name(id)
+    if name == "p" && ends_in_break(children) { children.truncate(children.len() - 1) }
+    if children.is_empty() || (name == "p" || name == "a") && h.attr(id, "style").is_none() { return children }
+    if name != "p" { return apply_styles(h, id, children) }
+    let first: u64 = 0
+    while first < children.len() && children[first] is .LineBreak { first += 1 }
+    if first == children.len() { return children }
+    let end = children.len()
+    while children[end - 1] is .LineBreak { end -= 1 }
+    if first == 0 && end == children.len() { return apply_styles(h, id, children) }
+    // The breaks around a paragraph's text take no style.
+    let count = children.len()
+    let content: Vec<Span> = []
+    let around: Vec<Span> = []
+    let at: u64 = 0
+    for child in move children {
+        if at >= first && at < end { content.push(child) }
+        at += 1
+    }
+    for _ in 0..first { around.push(.LineBreak) }
+    around.append_move(apply_styles(h, id, content))
+    for _ in end..count { around.push(.LineBreak) }
+    around
+}
+
+priv fn apply_styles(h: teams.core.html.Html, id: u64, move spans: Vec<Span>) -> Vec<Span> {
+    let style = owned_attr(h, id, "style") ?? ""
+    let children = spans
+    let decorations = teams.core.html.split_ascii_whitespace(style_value(style, "text-decoration") ?? "")
+    if decorations.any({ word => same_ignoring_case(word, "line-through") }) { children = [.Strike(children)] }
+    if decorations.any({ word => same_ignoring_case(word, "underline") }) { children = [.Underline(children)] }
+    if same_ignoring_case(style_value(style, "font-style") ?? "", "italic") { children = [.Italic(children)] }
+    if is_bold_weight(style_value(style, "font-weight") ?? "") { children = [.Bold(children)] }
+    let name = h.name(id)
+    if name == "p" || name == "a" { return children }
+    let color = parse_color(style_value(style, "color") ?? (owned_attr(h, id, "color") ?? ""))
+    let background = parse_color(style_value(style, "background-color") ?? (style_value(style, "background") ?? ""))
+    if background.is_none() && name == "mark" { background = .Some(MARK_BACKGROUND) }
+    if color.is_some() || background.is_some() { children = [.Colored { color, background, children }] }
+    if parse_font_size(style_value(style, "font-size") ?? "") is .Some(size) { children = [.Sized(size, children)] }
+    children
+}
+
+/// Bold as CKEditor reads `font-weight`: `bold` or 600 and up.
+priv fn is_bold_weight(value: str) -> bool {
+    let weight = parse_whole(value) ?? 0
+    same_ignoring_case(value, "bold") || weight >= 600 && weight <= 65535
+}
+
+priv fn parse_font_size(text: str) -> Option<FontSize> {
+    let value = lowered(trimmed(text))
+    if value == "xx-small" { return .Some(.Small) }
+    if value == "x-large" { return .Some(.Large) }
+    if value == "x-small" { return .Some(.Pixels(10)) }
+    if value == "small" || value == "smaller" { return .Some(.Pixels(13)) }
+    if value == "large" || value == "larger" { return .Some(.Pixels(18)) }
+    if value == "xx-large" { return .Some(.Pixels(32)) }
+    if value == "0" { return .Some(.Hidden) }
+    let pixels = parse_float(trimmed(cut_suffix(value, "px")?))?
+    if pixels <= 0.0 { .Some(.Hidden) } else { .Some(.Pixels(pixels.round().to_u16())) }
+}
+
+priv fn css_value(value: str) -> str from {} {
+    if cut_last(value, "!") is .Some(parts) && same_ignoring_case(trimmed(parts.1), "important") { return trimmed(parts.0) }
+    trimmed(value)
+}
+
+pub fn style_value(style: str, property: str) -> Option<str> from {} {
+    for declaration in style.split(";") {
+        if cut(declaration, ":") is .Some(pair) && same_ignoring_case(trimmed(pair.0), property) { return .Some(css_value(pair.1)) }
+    }
+    .None
+}
+
+pub fn parse_color(text: str) -> Option<u32> {
+    let value = lowered(trimmed(text))
+    if cut_prefix(value, "#") is .Some(hex) {
+        if hex.len() == 3 {
+            let expanded = ""
+            for c in hex.chars() {
+                expanded.push_scalar(c)
+                expanded.push_scalar(c)
+            }
+            return hex_u32(expanded)
+        }
+        return if hex.len() == 6 { hex_u32(hex) } else { .None }
+    }
+    let inside = cut_prefix(value, "rgba(")
+    if inside.is_none() { inside = cut_prefix(value, "rgb(") }
+    if inside is .Some(rest) && rest.ends_with(")") {
+        let arguments = (cut_suffix(rest, ")") ?? "").split(",")
+        if arguments.len() > 3 {
+            // Fully transparent is no colour, as in a browser.
+            let alpha = trimmed(arguments[3])
+            if parse_float(trimmed(cut_suffix(alpha, "%") ?? alpha.clone())) == .Some(0.0) { return .None }
+        }
+        if arguments.len() < 3 { return .None }
+        let color: u32 = 0
+        for i in 0..3 {
+            let level = parse_float(trimmed(arguments[i]))?
+            color = color << 8 | std.num.clamp(level, 0.0, 255.0).to_u32()
+        }
+        return .Some(color)
+    }
+    for named in NAMED_COLORS {
+        if named.0 == value { return .Some(named.1) }
+    }
+    .None
+}
+
+priv fn hex_u32(digits: str) -> Option<u32> { .Some(parse_hex(digits)?.to_u32()) }
+
+priv const NAMED_COLORS: [(str, u32); 18] = [
+    ("black", 0x000000), ("white", 0xffffff), ("red", 0xff0000), ("green", 0x008000), ("lime", 0x00ff00),
+    ("blue", 0x0000ff), ("yellow", 0xffff00), ("orange", 0xffa500), ("purple", 0x800080), ("fuchsia", 0xff00ff),
+    ("aqua", 0x00ffff), ("teal", 0x008080), ("gray", 0x808080), ("grey", 0x808080),
+    // The rest of Word's highlight names.
+    ("silver", 0xc0c0c0), ("navy", 0x000080), ("maroon", 0x800000), ("olive", 0x808000),
+]
+
+priv fn code_block_span(h: teams.core.html.Html, id: u64) -> Span {
+    let language: Option<str> = .None
+    for element in h.elements(id) {
+        language = language_of(h, element)
+        if language.is_some() { break }
+    }
+    if language == .Some(PLAIN_LANGUAGE) { language = .None }
+    let code = ""
+    for node in h.descendants(id) {
+        if h.is_text(node) {
+            code.push(h.nodes[node].text)
+        } else if h.is_element(node) && h.name(node) == "br" {
+            code.push("\n")
+        }
+    }
+    .CodeBlock { language, code: trimmed_end_of(code, "\n") }
+}
+
+priv fn language_of(h: teams.core.html.Html, id: u64) -> Option<str> from {} {
+    for class in h.classes(id) {
+        // Teams marks a language it guessed with this second class.
+        if cut_prefix(class, LANGUAGE_PREFIX) is .Some(language) && !language.is_empty() && language != "was-auto-selected" {
+            return .Some(language.clone())
+        }
+    }
+    .None
+}
+
+// Graph can still supply the base64 AMS object id when the hosted link
+// is opaque. Do not turn an arbitrary Graph id into a Teams reaction key.
+priv fn graph_emoji_image(id: str, name: str) -> Option<str> from {} {
+    let object = base64_text(id)?
+    let place = cut(cut_prefix(object, "0-")?, "-d")?
+    let kind = cut(place.1, "-")?
+    if place.0.is_empty() || parse_u32_text(kind.0).is_none() || kind.1.is_empty() { return .None }
+    .Some(teams.chatsvc.custom_emoji("$name;$object")?.image_url())
+}
+
+priv fn push_custom_emoji(h: teams.core.html.Html, id: u64, mut spans: Vec<Span>) {
+    let own_id = owned_attr(h, id, "id")
+    let key = owned_attr(h, id, "itemid")
+    if key.is_none() { key = own_id.clone() }
+    // A Teams itemid already has the sendable name and object id, even if
+    // the image was proxied or the alt text changed.
+    if teams.chatsvc.custom_emoji(key ?? "") is .Some(emoji) {
+        spans.push(.CustomEmoji { name: emoji.name.clone(), url: emoji.image_url(), glyph: .None })
+        return
+    }
+    let name = owned_attr(h, id, "alt") ?? ""
+    let source = owned_attr(h, id, "source")
+    if source.is_none() { source = owned_attr(h, id, "src") }
+    let url = source ?? ""
+    let opaque = url.is_empty() || url.starts_with("https://graph.microsoft.com/") && teams.chatsvc.hosted_content_image_url(url).is_none()
+    if h.name(id) == "customemoji" && opaque {
+        if graph_emoji_image(own_id ?? "", name) is .Some(image) { url = image.clone() }
+    }
+    if !url.is_empty() {
+        spans.push(.CustomEmoji { name, url, glyph: standard_glyph(key ?? "") })
+    } else if !name.is_empty() {
+        push_text(mut spans, ":$name:")
+    }
+}
+
+priv fn push_image(h: teams.core.html.Html, id: u64, mut spans: Vec<Span>) {
+    let itemtype = owned_attr(h, id, "itemtype") ?? ""
+    if itemtype == CUSTOM_ITEMTYPE {
+        push_custom_emoji(h, id, mut spans)
+        return
+    }
+    if itemtype.contains(EMOJI_ITEMTYPE) {
+        push_text(mut spans, without_repeated_skin_tone(owned_attr(h, id, "alt") ?? ""))
+        return
+    }
+    let source = owned_attr(h, id, "src") ?? ""
+    if !source.is_empty() { spans.push(.Image { hosted_content_url: source }) }
+}
+
+/// The service sends the reply time as an empty span that only carries the quoted message id.
+priv fn push_quote_time(h: teams.core.html.Html, id: u64, mut spans: Vec<Span>, depth: u64) needs { LocalTime } {
+    if !is_blank_str(h.text_of(id)) {
+        spans.append_move(styled_children(h, id, depth))
+        return
+    }
+    if quote_time(owned_attr(h, id, "itemid") ?? "") is .Some(time) { push_text(mut spans, " $time") }
+}
+
+/// Milliseconds since 1970 that a chat service message id stands for.
+pub fn quote_millis(message_id: str) -> Option<i64> {
+    let millis = parse_signed(message_id)?
+    // What a nanosecond clock can hold: the years 1677 to 2262.
+    if millis > 9_223_372_036_854 || millis < -9_223_372_036_854 { .None } else { .Some(millis) }
+}
+
+pub fn quote_time(message_id: str) -> Option<str> from {} needs { LocalTime } { .Some(LocalTime.quote_time(quote_millis(message_id)?)) }
+
+pub fn push_text(mut spans: Vec<Span>, text: str) {
+    if text.is_empty() { return }
+    if spans.len() > 0 && spans[spans.len() - 1] is .Text(_) {
+        let last = spans.len() - 1
+        let joined = if std.mem.replace(mut spans[last], Span.LineBreak) is .Text(existing) { existing.clone() } else { "" }
+        joined.push(text)
+        spans[last] = .Text(joined)
+        return
+    }
+    spans.push(.Text(text.clone()))
+}
+
+/// `limit` keeps at most `MAX_CONSECUTIVE_BREAKS` line breaks in a row.
+pub fn tidy(move spans: Vec<Span>, limit: bool) -> Vec<Span> { tidy_children(spans, true, limit) }
+
+priv fn tidy_all(move items: Vec<Vec<Span>>, limit: bool) -> Vec<Vec<Span>> {
+    let tidied: Vec<Vec<Span>> = Vec.with_capacity(items.len())
+    for item in move items { tidied.push(tidy(item, limit)) }
+    tidied
+}
+
+priv fn tidy_children(move spans: Vec<Span>, block: bool, limit: bool) -> Vec<Span> {
+    let tidied: Vec<Span> = Vec.with_capacity(spans.len())
+    for span in move spans {
+        let done: Span = match move span {
+            .Bold(children) => .Bold(tidy_children(children, false, limit)),
+            .Italic(children) => .Italic(tidy_children(children, false, limit)),
+            .Strike(children) => .Strike(tidy_children(children, false, limit)),
+            .Superscript(children) => .Superscript(tidy_children(children, false, limit)),
+            .Subscript(children) => .Subscript(tidy_children(children, false, limit)),
+            .Sized(size, children) => .Sized(size, tidy_children(children, false, limit)),
+            .Underline(children) => .Underline(tidy_children(children, false, limit)),
+            .Colored { color, background, children } => .Colored { color, background, children: tidy_children(children, false, limit) },
+            .Link { url, children } => .Link { url, children: tidy_children(children, false, limit) },
+            .Heading { level, children } => .Heading { level, children: tidy(children, limit) },
+            .Quote { message_id, children } => .Quote { message_id, children: tidy(children, limit) },
+            .BlockQuote(children) => .BlockQuote(tidy(children, limit)),
+            .Indent { level, children } => .Indent { level, children: tidy(children, limit) },
+            .List { ordered, start, items } => .List { ordered, start, items: tidy_all(items, limit) },
+            .Table { header_rows, aligns, rows } => {
+                let cells: Vec<Vec<Vec<Span>>> = Vec.with_capacity(rows.len())
+                for row in move rows { cells.push(tidy_all(row, limit)) }
+                .Table { header_rows, aligns, rows: cells }
+            }
+            other => other,
+        }
+        tidied.push(done)
+    }
+    let collapsed = collapse_whitespace(tidied, block)
+    if block {
+        collapsed = trim_inline_edge(collapsed, true)
+        collapsed = trim_inline_edge(collapsed, false)
+    }
+    trim_breaks(if limit { limit_breaks(collapsed) } else { collapsed })
+}
+
+priv fn trim_inline_edge(move spans: Vec<Span>, leading: bool) -> Vec<Span> {
+    if spans.is_empty() { return spans }
+    let edge = if leading { 0 } else { spans.len() - 1 }
+    let trimmed_edge: Span = match std.mem.replace(mut spans[edge], Span.LineBreak) {
+        .Text(text) => {
+            let kept = if leading { trimmed_start(text) } else { trimmed_end(text) }
+            if kept.is_empty() {
+                let _ = spans.try_remove(edge)
+                return spans
+            }
+            Span.Text(kept)
+        }
+        .Bold(children) => .Bold(trim_inline_edge(children, leading)),
+        .Italic(children) => .Italic(trim_inline_edge(children, leading)),
+        .Strike(children) => .Strike(trim_inline_edge(children, leading)),
+        .Superscript(children) => .Superscript(trim_inline_edge(children, leading)),
+        .Subscript(children) => .Subscript(trim_inline_edge(children, leading)),
+        .Sized(size, children) => .Sized(size, trim_inline_edge(children, leading)),
+        .Underline(children) => .Underline(trim_inline_edge(children, leading)),
+        .Colored { color, background, children } => .Colored { color, background, children: trim_inline_edge(children, leading) },
+        .Link { url, children } => .Link { url, children: trim_inline_edge(children, leading) },
+        other => other,
+    }
+    spans[edge] = trimmed_edge
+    spans
+}
+
+/// A span that starts and ends a line of its own.
+priv fn breaks_line(span: Span) -> bool {
+    span is .LineBreak | .Rule | .List { .. } | .Table { .. } | .Heading { .. } | .Quote { .. } | .BlockQuote(_) | .Indent { .. }
+}
+
+priv fn collapse_whitespace(move spans: Vec<Span>, block: bool) -> Vec<Span> {
+    let count = spans.len()
+    let breaks = spans.map { span => span is .LineBreak }
+    let collapsed: Vec<Span> = Vec.with_capacity(count)
+    let index: u64 = 0
+    for span in move spans {
+        let next = index + 1
+        index = next
+        let .Text(text) = span.clone() else {
+            collapsed.push(span)
+            continue
+        }
+        let squeezed = squeeze_spaces(text)
+        let at_edge = if collapsed.is_empty() { block } else { breaks_line(collapsed[collapsed.len() - 1]) }
+        if at_edge { squeezed = trimmed_start(squeezed) }
+        if block && next == count || next < count && breaks[next] { squeezed = trimmed_end(squeezed) }
+        if !squeezed.is_empty() { collapsed.push(.Text(squeezed)) }
+    }
+    collapsed
+}
+
+/// Runs of whitespace as one space; no-break spaces stay.
+priv fn squeeze_spaces(text: str) -> str from {} {
+    let squeezed = std.text.with_capacity(text.len())
+    let previous_space = false
+    for c in text.chars() {
+        let is_space = is_white(c) && c != 0xa0 && c != 0x202f
+        if !is_space {
+            squeezed.push_scalar(c)
+        } else if !previous_space {
+            squeezed.push(" ")
+        }
+        previous_space = is_space
+    }
+    squeezed
+}
+
+priv fn limit_breaks(move spans: Vec<Span>) -> Vec<Span> {
+    let kept: Vec<Span> = Vec.with_capacity(spans.len())
+    let run: u64 = 0
+    for span in move spans {
+        run = if span is .LineBreak { run + 1 } else { 0 }
+        if run <= MAX_CONSECUTIVE_BREAKS { kept.push(span) }
+    }
+    kept
+}
+
+priv fn trim_breaks(move spans: Vec<Span>) -> Vec<Span> {
+    while ends_in_break(spans) { spans.truncate(spans.len() - 1) }
+    let leading: u64 = 0
+    while leading < spans.len() && spans[leading] is .LineBreak { leading += 1 }
+    if leading > 0 { spans.drop_front(leading) }
+    spans
+}
+
+/// The glyph of a standard Teams emoji, by id: its first name, or a person with skin tones such as
+/// `yes` (👍). `None` when the glyph only stands in for it (`stingray` is listed as 🙂) or is a
+/// Teams code like `(oreo)`.
+fn standard_glyph(id: str) -> Option<str> from {} {
+    let glyph = teams.chatsvc.reaction_glyph_for_key(id)?
+    if glyph.skip_bytes(0, { b => b < 128 }) == glyph.len() { return .None }
+    if teams.chatsvc.reaction_key(glyph) == .Some(id.clone()) || teams.chatsvc.is_diverse_emoji(id) { .Some(glyph) } else { .None }
+}
+
+test "standard glyphs" {
+    assert standard_glyph("yes") == .Some("👍") && standard_glyph("yes-tone2") == .Some("👍🏼")
+    assert standard_glyph("stingray").is_none() && standard_glyph("oreo").is_none() && standard_glyph("").is_none()
+}

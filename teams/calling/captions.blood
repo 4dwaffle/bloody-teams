@@ -1,0 +1,188 @@
+namespace teams.calling
+
+pub const CAPTIONS_DATA_ID: u8 = 3
+pub const RECORDING_BOT_MRI: str = "28:bdd75849-e0a6-4cce-8fc1-d7c0d4da43e5"
+pub const RECORDER_RESOURCE: str = "4580fd1d-e5a3-4f56-9ad1-aab0e3bf8f76"
+pub const RECORDER_SCOPE: str = "access_recorder_service"
+pub const INITIATOR_TOKEN_PLACEHOLDER: str = "@@recorder-token@@"
+
+@derive(Eq, Hash, Show)
+pub struct CaptionEntry { pub id: str, pub user_id: str, pub display_name: str, pub text: str, pub is_final: bool }
+
+@derive(Eq, Show)
+pub enum CaptionState { Off, Starting, On, Failed { message: str } }
+
+pub fn parse_caption_message(payload: [u8]) -> Vec<CaptionEntry> {
+    let message = try { std.json.Value.parse_bytes(payload)? } catch { std.json.Bad { .. } => return [] }
+    let entries: Vec<CaptionEntry> = []
+    for key in ["recognitionResults", "textTracks"] {
+        for item in json_items(message, key) {
+            let .Some(entry) = caption_entry(item) else { continue }
+            // A speaker ID is only a fallback. Repeated words without an utterance
+            // ID could be separate captions.
+            if entry.id == entry.user_id || !entries.contains(entry) { entries.push(entry.clone()) }
+        }
+    }
+    entries
+}
+
+priv fn caption_entry(item: std.json.Value) -> Option<CaptionEntry> {
+    let spoken = json_owned(item, "text")
+    let text = (if spoken.is_some() { spoken } else { json_owned(item, "rawText") })?.trim()
+    if text.is_empty() { return .None }
+    let user_id = json_text(item, "userId")
+    let id = json_owned(item, "utteranceId")
+    if id.is_none() { id = json_owned(item, "id") }
+    .Some(CaptionEntry {
+        id: id ?? user_id.clone(),
+        user_id,
+        display_name: json_text(item, "displayName"),
+        text,
+        is_final: json_bool(item, "isFinal") ?? false,
+    })
+}
+
+pub fn recorder_features() -> std.json.Value {
+    jo([
+        ("enablePPTSharing", jb(true)),
+        ("intermediateLiveCaptions", jb(false)),
+        ("actionItemsEnabled", jb(false)),
+        ("enableEmailAndMeetingLanguageModel", jb(true)),
+        ("ceoSummit", jb(false)),
+        ("useUnmixedAudio", jb(true)),
+        ("enableTranscriptMeetingChaptering", jb(false)),
+    ])
+}
+
+pub fn add_bot_body(move from: std.json.Value, thread_id: str, call_id: str, organizer_name: str, callbacks: CallbackLinks, threadless: bool) -> std.json.Value needs { std.sys.Random } {
+    let group_chat = if threadless { jnull() } else { jo([("threadId", js(thread_id)), ("messageId", jnull())]) }
+    let bot = jo([("id", js(RECORDING_BOT_MRI)), ("participantId", js(new_uuid()))])
+    jo([
+        ("disableUnmute", jb(false)),
+        ("participants", jo([("from", from), ("to", ja([bot]))])),
+        ("participantInvitationData", jo([("botData", jo([
+            ("meetingTitle", js("")),
+            ("clientInfo", js("Teams-R4")),
+            ("callId", js(call_id)),
+            ("threadId", js(thread_id)),
+            ("recorderFeatures", recorder_features()),
+            ("mode", js("RecordingAndTranscription")),
+            ("iCalUid", jnull()),
+            ("consumerType", js("Teams")),
+            ("spokenLanguage", js("")),
+            ("initiatorUserToken", js(INITIATOR_TOKEN_PLACEHOLDER)),
+            ("exchangeId", jnull()),
+            ("meetingOrganizer", js(organizer_name)),
+        ]))])),
+        ("replacementDetails", jnull()),
+        ("groupContext", jnull()),
+        ("groupChat", group_chat),
+        ("links", conversation_link_map(callbacks, ["addParticipantSuccess", "addParticipantFailure"])),
+    ])
+}
+
+@derive(Copy, Eq, Show)
+pub enum BotAction { Start, Stop }
+
+priv fn caption_request(action: str, own_mri: str, participant_leg_id: str, timestamp: str) -> std.json.Value {
+    jo([
+        ("timestamp", js(timestamp)),
+        ("participantMri", js(own_mri)),
+        ("participantLegId", js(participant_leg_id)),
+        ("action", js(action)),
+        ("mode", js("transcription")),
+        ("processingModes", ja([js("closedCaptions")])),
+    ])
+}
+
+/// The skype token is added inside the page, so the body travels without it.
+pub fn caption_command_body(action: BotAction, own_mri: str, participant_leg_id: str, timestamp: str) -> std.json.Value {
+    caption_request(if action == .Start { "start" } else { "stop" }, own_mri, participant_leg_id, timestamp)
+}
+
+pub const SPOKEN_LANGUAGES: [(str, str); 12] = [
+    ("en-US", "English (US)"),
+    ("en-GB", "English (UK)"),
+    ("de-DE", "German"),
+    ("fr-FR", "French"),
+    ("es-ES", "Spanish"),
+    ("it-IT", "Italian"),
+    ("nl-NL", "Dutch"),
+    ("pt-BR", "Portuguese (Brazil)"),
+    ("ja-JP", "Japanese"),
+    ("zh-CN", "Chinese (Simplified)"),
+    ("sv-SE", "Swedish"),
+    ("pl-PL", "Polish"),
+]
+
+pub fn language_body(own_mri: str, participant_leg_id: str, timestamp: str, language_tag: str) -> std.json.Value {
+    let body = caption_request("setLanguage", own_mri, participant_leg_id, timestamp)
+    json_set(mut body, "actionParameters", jo([("spokenLanguage", js(lower(language_tag))), ("type", js("setLanguage"))]))
+    body
+}
+
+pub fn endpoint_metadata(captions: bool) -> std.json.Value {
+    jo([("holographicCapabilities", ji(3)), ("transcriptionPrefs", jo([("closedCaptions", jb(captions))]))])
+}
+
+@derive(Copy, Eq, Show)
+pub enum CaptionStep { AddBot, Start, Stop, ReportOn, Wait }
+
+@derive(Copy, Eq, Show)
+pub struct CaptionFlow {
+    priv wanted: bool = false
+    priv bot_requested: bool = false
+    priv started: bool = false
+    priv reported: bool = false
+}
+
+pub fn CaptionFlow.want(mut flow: CaptionFlow, wanted: bool) {
+    flow.wanted = wanted
+    if !wanted { flow.reported = false }
+}
+
+pub fn CaptionFlow.stop(mut flow: CaptionFlow) {
+    flow.wanted = false
+    flow.started = true
+    flow.reported = false
+}
+
+pub fn CaptionFlow.is_wanted(flow: CaptionFlow) -> bool { flow.wanted }
+
+pub fn CaptionFlow.on(flow: CaptionFlow) -> bool { flow.reported }
+
+pub fn CaptionFlow.text_arrived(mut flow: CaptionFlow) -> bool {
+    if !flow.wanted || !flow.started || flow.reported { return false }
+    flow.reported = true
+    true
+}
+
+pub fn CaptionFlow.failed(mut flow: CaptionFlow) { flow = CaptionFlow {} }
+
+pub fn CaptionFlow.next(mut flow: CaptionFlow, bot: Option<CaptionBot>) -> CaptionStep {
+    let active = if bot is .Some(own) { own.active } else { false }
+    flow.next_for(bot, active)
+}
+
+/// `active` says whether the bot already does what this flow asked for.
+pub fn CaptionFlow.next_for(mut flow: CaptionFlow, bot: Option<CaptionBot>, active: bool) -> CaptionStep {
+    if !flow.wanted {
+        if !flow.started { return .Wait }
+        flow.started = false
+        return .Stop
+    }
+    let .Some(present) = bot else {
+        if flow.bot_requested { return .Wait }
+        flow.bot_requested = true
+        return .AddBot
+    }
+    if present.command_url.is_some() && !flow.started {
+        flow.started = true
+        return .Start
+    }
+    if flow.started && active && !flow.reported {
+        flow.reported = true
+        return .ReportOn
+    }
+    .Wait
+}

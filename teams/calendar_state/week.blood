@@ -1,0 +1,298 @@
+/// The events the calendar shows, which range it shows, how the user moves through it, and when it loads.
+///
+/// Dates and times come in as arguments: `today` is the local date, `layout` the week layout of
+/// `CalendarSettings.layout`. A function that says `true` asks its caller to load the range.
+namespace teams.calendar_state
+
+/// An event opened from Activity: its card opens once the grid has it.
+@derive(Eq, Show)
+pub struct PeekTarget {
+    pub start: std.time.Timestamp
+    /// Texts of the Activity row that may hold the subject.
+    pub subjects: Vec<str>
+    /// The last grid request when the target was set: events loaded before may be stale.
+    pub after_request: u64
+}
+
+priv const MS: i64 = 1000000i64
+
+/// The one event starting then, or among several the one whose subject the row names.
+/// `complete` is false for cached events: a sole event there may not be the one asked for,
+/// so only a subject match counts until the server answers.
+pub fn PeekTarget.find(t: PeekTarget, events: Vec<teams.chatsvc.CalendarEvent>, complete: |teams.chatsvc.CalendarEvent| -> bool) -> Option<teams.chatsvc.CalendarEvent> {
+    // Activity carries milliseconds; a calendar time may be finer.
+    let starting = [i for i in 0..events.len() if !events[i].cancelled && events[i].start.ns.div_floor(MS) == t.start.ns.div_floor(MS)]
+    if starting.len() == 1u64 && complete(events[starting[0]]) { return .Some(events[starting[0]].clone()) }
+    // Activity collapses the whitespace of its preview, so compare both sides the same way.
+    // Two events with the same subject at the same time are ambiguous: open neither.
+    let subjects = t.subjects.map({ s => subject_key(s) })
+    let named = starting.filter({ i => subjects.contains(subject_key(events[i].subject)) })
+    if named.len() == 1u64 { .Some(events[named[0]].clone()) } else { .None }
+}
+
+/// A subject as Activity shows it: whitespace collapsed to single spaces.
+pub fn subject_key(subject: str) -> str {
+    let out = ""
+    let gap = false
+    for c in subject.chars() {
+        if std.text.is_whitespace(std.text.Char(c)) {
+            gap = true
+        } else {
+            if gap && !out.is_empty() { out.push(" ") }
+            gap = false
+            out.push_scalar(c)
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct CalendarWeek {
+    pub start: Option<teams.call_model.NaiveDate>
+    pub span: teams.call_model.CalendarSpan
+    pub events: Vec<teams.chatsvc.CalendarEvent>
+    /// Unmerged source events retain calendar provenance for partial refreshes.
+    pub source_events: Vec<teams.chatsvc.CalendarEvent>
+    /// Those of `source_events` that stay although their source did not answer.
+    pub restored_events: Vec<teams.chatsvc.CalendarEvent>
+    /// Sources that failed on the last load; cleared by the next range.
+    pub failures: Vec<CalendarLoadFailure>
+    pub loading: bool
+    /// The calendar section is on screen (drives refresh on the poll interval).
+    pub visible: bool
+    pub from_cache: bool
+    pub peek_target: Option<PeekTarget>
+    /// Calendar list groups expanded with Show all (this session only).
+    pub expanded_groups: Vec<str>
+    /// Changes when the hour grid should align to local "now" (open / Today / day-week span).
+    pub scroll_to_now: u64
+    /// Month the mini month shows after the user moved it; `.None` follows the grid.
+    priv mini_month: Option<teams.call_model.NaiveDate>
+    /// A load was asked for before the session existed; run it once it does.
+    priv pending: bool
+    priv request: u64
+    priv range: Option<(std.time.Timestamp, std.time.Timestamp)>
+    /// The span the user had before an event from Activity forced the full week; it comes back
+    /// when the user moves on.
+    priv span_before_peek: Option<teams.call_model.CalendarSpan>
+}
+
+pub fn CalendarWeek.with_span(span: teams.call_model.CalendarSpan) -> CalendarWeek {
+    CalendarWeek {
+        start: .None, span, events: [], source_events: [], restored_events: [], failures: [], loading: false, visible: false, from_cache: false, peek_target: .None, expanded_groups: [],
+        scroll_to_now: 0u64, mini_month: .None, pending: false, request: 0u64, range: .None, span_before_peek: .None,
+    }
+}
+
+pub fn CalendarWeek.calendar_start(r: CalendarWeek, today: teams.call_model.NaiveDate, layout: teams.call_model.WeekLayout) -> teams.call_model.NaiveDate {
+    r.start ?? r.span.start_for(today, layout)
+}
+
+/// The dates the grid draws, in column order.
+pub fn CalendarWeek.calendar_dates(r: CalendarWeek, today: teams.call_model.NaiveDate, layout: teams.call_model.WeekLayout) -> Vec<teams.call_model.NaiveDate> {
+    teams.call_model.visible_dates(r.span, r.calendar_start(today, layout), layout)
+}
+
+pub fn CalendarWeek.shows_today(r: CalendarWeek, today: teams.call_model.NaiveDate, layout: teams.call_model.WeekLayout) -> bool {
+    r.calendar_dates(today, layout).contains(today)
+}
+
+/// The calendar comes on screen. `available` is false in an org without a calendar.
+pub fn CalendarWeek.open(mut r: CalendarWeek, available: bool, today: teams.call_model.NaiveDate, layout: teams.call_model.WeekLayout) -> bool {
+    if !available { return false }
+    r.visible = true
+    r.start = .Some(r.calendar_start(today, layout))
+    r.request_scroll_to_now()
+    true
+}
+
+/// The user left the calendar section; stop refreshing its range.
+pub fn CalendarWeek.close(mut r: CalendarWeek) {
+    r.visible = false
+    // A card asked for from Activity must not pop up later over another tab.
+    r.leave_peek()
+}
+
+/// The user moved on from the event opened from Activity: its card is no longer wanted and
+/// a span forced to show it goes back to the user's own.
+pub fn CalendarWeek.leave_peek(mut r: CalendarWeek) {
+    r.peek_target = .None
+    if r.span_before_peek is .Some(span) { r.span = span }
+    r.span_before_peek = .None
+}
+
+/// After an agenda poll: whether the visible range loads again.
+pub fn CalendarWeek.refresh_visible(mut r: CalendarWeek) -> bool {
+    // After a failed load the card waits for the user's Retry, not for a background
+    // refresh that could open it minutes later.
+    if !r.failures.is_empty() && !r.loading { r.peek_target = .None }
+    r.visible && r.start is .Some(_)
+}
+
+/// True once when a skipped load should run now.
+pub fn CalendarWeek.take_pending(mut r: CalendarWeek) -> bool {
+    let pending = r.pending
+    r.pending = false
+    pending
+}
+
+pub fn CalendarWeek.shift(mut r: CalendarWeek, steps: i32, today: teams.call_model.NaiveDate, layout: teams.call_model.WeekLayout) {
+    r.leave_peek()
+    r.start = .Some(r.span.shifted(r.calendar_start(today, layout), steps, layout))
+    r.request_scroll_to_now()
+}
+
+pub fn CalendarWeek.to_today(mut r: CalendarWeek, available: bool, today: teams.call_model.NaiveDate, layout: teams.call_model.WeekLayout) -> bool {
+    r.leave_peek()
+    r.start = .None
+    r.open(available, today, layout)
+}
+
+/// Week start or work days may have moved: show the range that holds the same date.
+pub fn CalendarWeek.reanchor(mut r: CalendarWeek, layout: teams.call_model.WeekLayout) -> bool {
+    let .Some(anchor) = r.start else { return false }
+    r.start = .Some(r.span.start_for(anchor, layout))
+    r.request_scroll_to_now()
+    true
+}
+
+/// Month the mini month shows: the user's own choice, else the visible range.
+pub fn CalendarWeek.mini_month_shown(r: CalendarWeek, today: teams.call_model.NaiveDate, layout: teams.call_model.WeekLayout) -> teams.call_model.NaiveDate {
+    if r.mini_month is .Some(month) { return month }
+    let dates = r.calendar_dates(today, layout)
+    let middle = if dates.is_empty() { r.calendar_start(today, layout) } else { dates[dates.len() / 2u64] }
+    teams.call_model.first_of_month(middle)
+}
+
+pub fn CalendarWeek.move_mini_month(mut r: CalendarWeek, steps: i32, today: teams.call_model.NaiveDate, layout: teams.call_model.WeekLayout) {
+    let month = r.mini_month_shown(today, layout)
+    let moved = std.time.add_months_checked(month.to_date(), steps.to_i64())
+    r.mini_month = .Some(if moved is .Some(d) { teams.call_model.NaiveDate.from_date(d) } else { month })
+}
+
+pub fn CalendarWeek.toggle_group_expanded(mut r: CalendarWeek, group: str) {
+    if r.expanded_groups.contains(group) {
+        r.expanded_groups.retain({ existing => existing != group })
+    } else {
+        r.expanded_groups.push(group.clone())
+    }
+}
+
+pub fn CalendarWeek.request_scroll_to_now(mut r: CalendarWeek) {
+    // Every navigation lands here: the mini month follows the grid again.
+    r.mini_month = .None
+    if teams.call_model.shows_hour_grid(r.span) { r.scroll_to_now = r.scroll_to_now.wrapping_add(1u64) }
+}
+
+/// Shows the week of an event in the calendar and opens its card once the week has loaded,
+/// as Teams does for a calendar item in Activity. Call before the calendar tab opens.
+/// `date` is the local date of `start`.
+pub fn CalendarWeek.show_event(mut r: CalendarWeek, start: std.time.Timestamp, date: teams.call_model.NaiveDate, move subjects: Vec<str>, layout: teams.call_model.WeekLayout) -> bool {
+    r.leave_peek()
+    // A work week has no weekend: an event on one opens the full week instead.
+    if !teams.call_model.visible_dates(r.span, r.span.start_for(date, layout), layout).contains(date) {
+        r.span_before_peek = .Some(r.span)
+        r.span = .Week
+    }
+    r.start = .Some(r.span.start_for(date, layout))
+    r.peek_target = .Some(PeekTarget { start, subjects, after_request: r.request })
+    r.visible
+}
+
+/// The event whose card opens now, once: the target is gone afterwards. Ask after every change of the events.
+///
+/// Cached events, events of an earlier visit, and the kept events of a source that failed may stand
+/// beside the event asked for without showing it; only the events of a source that answered after
+/// the click are complete. Demo weeks load at once.
+pub fn CalendarWeek.open_peek_target(mut r: CalendarWeek, demo: bool) -> Option<teams.chatsvc.CalendarEvent> {
+    let .Some(target) = r.peek_target else { return .None }
+    let answered_since = demo || (!r.from_cache && !r.loading && r.request > target.after_request)
+    let failures = r.failures.clone()
+    let found = target.find(r.events, { event => answered_since && source_answered(failures, event) })
+    if found is .Some(_) { r.peek_target = .None }
+    found
+}
+
+priv fn source_answered(failures: Vec<CalendarLoadFailure>, event: teams.chatsvc.CalendarEvent) -> bool {
+    !failures.any({ failure => failure.source == event.source })
+}
+
+/// A card the user opens wins over one still waiting from Activity, and so does a new meeting.
+pub fn CalendarWeek.drop_peek_target(mut r: CalendarWeek) { r.peek_target = .None }
+
+/// Span chosen from the view menu.
+pub fn CalendarWeek.set_span(mut r: CalendarWeek, span: teams.call_model.CalendarSpan, today: teams.call_model.NaiveDate, layout: teams.call_model.WeekLayout) {
+    let anchor = if r.shows_today(today, layout) { today } else { r.calendar_start(today, layout) }
+    r.peek_target = .None
+    r.span_before_peek = .None
+    r.span = span
+    r.start = .Some(span.start_for(anchor, layout))
+    r.request_scroll_to_now()
+}
+
+pub fn CalendarWeek.show_date(mut r: CalendarWeek, date: teams.call_model.NaiveDate, layout: teams.call_model.WeekLayout) {
+    r.leave_peek()
+    r.start = .Some(r.span.start_for(date, layout))
+    r.request_scroll_to_now()
+}
+
+/// A day opened from a month cell. It does not become the last used span.
+pub fn CalendarWeek.show_day(mut r: CalendarWeek, date: teams.call_model.NaiveDate, layout: teams.call_model.WeekLayout) {
+    r.span_before_peek = .None
+    r.span = .Day
+    r.show_date(date, layout)
+}
+
+/// The grid moved to a range: its saved events come first. `false` when it shows the range already.
+pub fn CalendarWeek.enter_range(mut r: CalendarWeek, store: teams.store.Store, from: std.time.Timestamp, to: std.time.Timestamp) -> bool needs { teams.store.Native, std.Log } {
+    if r.range is .Some(known) { if known.0 == from && known.1 == to { return false } }
+    r.range = .Some((from, to))
+    let (sources, restored) = cached_source_events(store, from, to)
+    r.events = merge_fresh_and_restored(sources, restored, .Some(home_calendar(teams.store.load_calendar_accounts(store).home)))
+    r.source_events = sources
+    r.restored_events = restored
+    r.failures = []
+    r.from_cache = true
+    true
+}
+
+/// Starts a load and gives its number. Without a session it waits for one.
+pub fn CalendarWeek.begin_load(mut r: CalendarWeek, has_session: bool) -> Option<u64> {
+    if !has_session {
+        r.pending = true
+        return .None
+    }
+    r.request += 1u64
+    r.loading = true
+    .Some(r.request)
+}
+
+/// Takes in what a load brought. `false` when a later load made it stale. Afterwards ask `open_peek_target`,
+/// then call `settle_peek`, and save the week.
+pub fn CalendarWeek.finish_load(mut r: CalendarWeek, request: u64, move load: WeekLoad) -> bool {
+    if r.request != request { return false }
+    r.loading = false
+    r.from_cache = false
+    let previous = r.events.clone()
+    let fresh = load.events
+    retain_peek_details(previous, mut fresh)
+    let previous_sources = r.source_events.clone()
+    for event in r.restored_events { previous_sources.push(event.clone()) }
+    let restored = failed_source_events(previous_sources, fresh, load.failures, load.failed_google)
+    let events = merge_fresh_and_restored(fresh, restored, .Some(home_calendar(load.home)))
+    retain_peek_details(previous, mut events)
+    r.source_events = fresh
+    r.restored_events = restored
+    r.events = events
+    r.failures = load.failures
+    true
+}
+
+/// The new events are in the grid and the card had its chance. The server answered: an event from
+/// Activity that is not there stays closed. After a failure the card waits for Retry.
+pub fn CalendarWeek.settle_peek(mut r: CalendarWeek) { if r.failures.is_empty() { r.peek_target = .None } }
+
+/// Saves the events of the shown range.
+pub fn CalendarWeek.save(r: CalendarWeek, store: teams.store.Store) needs { teams.store.Native, std.sys.Clock, std.Log } {
+    if r.range is .Some(range) { save_cached_events(store, range.0, range.1, r.source_events, r.restored_events) }
+}

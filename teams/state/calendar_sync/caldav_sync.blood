@@ -1,0 +1,126 @@
+/// CalDAV accounts: connecting, their events and changes to single events.
+namespace teams.state.calendar_sync
+
+/// Finds the calendars of a server, keeps the password and adds the account. Gives its id.
+pub fn connect_caldav(
+    mut accounts: teams.store.CalendarAccounts, url: str, username: str, password: str,
+) -> str needs { teams.chatsvc.DavTransport, Keyring, teams.base.Locale, std.sys.Random } fails { CalendarError } {
+    let address = normalize_url(url)?
+    let client = teams.chatsvc.CalDavClient.new(username, password)
+    let discovered = match (try teams.chatsvc.discover_calendars(client, address)) {
+        .Ok(found) => found
+        .Err(error) => fail failure_of(error.to_string())
+    }
+    let calendars = match (try client.list_calendars(discovered.home_set)) {
+        .Ok(found) => found
+        .Err(error) => fail failure_of(error.to_string())
+    }
+    if calendars.is_empty() { fail failure_of(tr("state.calendar.caldav_no_calendars")) }
+    let id = new_id()?
+    store_password(id, password)?
+    accounts.caldav_accounts.push(teams.store.CalDavAccount {
+        id: id.clone(), url: address, username: username.clone(), display_name: username.clone(),
+        calendars: calendars.map({ calendar => teams.store.CalDavCalendarInfo {
+            id: calendar.href.clone(), summary: calendar.summary.clone(), writable: calendar.writable, color: calendar.color.clone(),
+        } }),
+        user_addresses: discovered.user_addresses.clone(), schedule_outbox: discovered.schedule_outbox.clone(),
+    })
+    id
+}
+
+/// The password goes first: an account that is gone must not leave one behind.
+pub fn disconnect_caldav(mut accounts: teams.store.CalendarAccounts, account_id: str) needs { Keyring } fails { CalendarError } {
+    delete_password(account_id)?
+    accounts.disconnect_caldav(account_id)
+}
+
+/// Events plus per-calendar failure messages. One bad calendar does not drop the rest.
+pub fn fetch_caldav_events(
+    accounts: teams.store.CalendarAccounts, start: std.time.Timestamp, end: std.time.Timestamp,
+) -> SourceEvents needs { teams.chatsvc.DavTransport, Keyring, teams.base.Locale, std.sys.Clock, std.Log } {
+    let found = SourceEvents {}
+    for account in accounts.caldav_accounts {
+        let password = match (try load_password(account.id)) {
+            .Ok(secret) => secret.clone()
+            .Err(error) => {
+                found.failures.push(teams.base.ui_locale.tr_with("state.calendar.caldav_password_missing", [("user", account.username.clone()), ("error", error.message.clone())]))
+                continue
+            }
+        }
+        let client = teams.chatsvc.CalDavClient.new(account.username, password)
+        for calendar in account.calendars {
+            if !calendar.selected { continue }
+            match (try client.fetch_events(calendar.id, account.id, .Some(calendar.summary.clone()), start, end)) {
+                .Ok(events) => for item in events { found.events.push(item.event.clone()) }
+                .Err(error) => found.failures.push("CalDAV ${calendar.summary}: ${error.to_string()}")
+            }
+        }
+    }
+    found
+}
+
+/// The account and a client with its password.
+priv fn caldav_client(accounts: teams.store.CalendarAccounts, account_id: str) -> (teams.store.CalDavAccount, teams.chatsvc.CalDavClient) needs {
+    Keyring, teams.base.Locale,
+} fails { CalendarError } {
+    let .Some(index) = accounts.caldav_account_index(account_id) else { fail failure_of(tr("state.calendar.caldav_account_missing")) }
+    let account = accounts.caldav_accounts[index].clone()
+    let client = teams.chatsvc.CalDavClient.new(account.username, load_password(account_id)?)
+    (account, client)
+}
+
+pub fn insert_caldav_event(
+    accounts: teams.store.CalendarAccounts, account_id: str, calendar_id: str, draft: teams.chatsvc.CalDavEventDraft,
+) needs { teams.chatsvc.DavTransport, Keyring, teams.base.Locale, std.sys.Clock } fails { CalendarError } {
+    let (_, client) = caldav_client(accounts, account_id)?
+    if (try client.put_event(calendar_id, draft, time_now())) is .Err(error) { fail failure_of(error.to_string()) }
+}
+
+/// Answers an invitation. Says whether the server tells the organizer.
+pub fn respond_caldav_event(
+    accounts: teams.store.CalendarAccounts, account_id: str, href: str, reply: teams.chatsvc.Reply,
+) -> bool needs { teams.chatsvc.DavTransport, Keyring, teams.base.Locale } fails { CalendarError } {
+    let (account, client) = caldav_client(accounts, account_id)?
+    let mailto = account.user_addresses.find({ address => address.contains("@") }) ?? ""
+    if mailto.is_empty() && account.username.contains("@") { mailto = "mailto:${account.username}" }
+    if mailto.is_empty() { fail failure_of(tr("state.calendar.caldav_address_missing")) }
+    let result = try client.update_partstat(teams.chatsvc.href_from_object_id(href), .None, mailto, teams.chatsvc.partstat_for_reply(reply))
+    if result is .Err(error) { fail failure_of(error.to_string()) }
+    account.schedule_outbox is .Some(_)
+}
+
+/// Deletes an event, or takes one occurrence out of a series.
+pub fn delete_caldav_event(
+    accounts: teams.store.CalendarAccounts, account_id: str, object_id: str, series: bool, occurrence_start: std.time.Timestamp,
+) needs { teams.chatsvc.DavTransport, Keyring, teams.base.Locale } fails { CalendarError } {
+    let (_, client) = caldav_client(accounts, account_id)?
+    let href = teams.chatsvc.href_from_object_id(object_id)
+    let result = if series { try client.exclude_occurrence(href, occurrence_start, .None) } else { try client.delete(href, .None) }
+    if result is .Err(error) { fail failure_of(error.to_string()) }
+}
+
+/// A meeting as a CalDAV event. `attendees` is empty when the server sends no invitations.
+pub fn draft_from_meeting(
+    subject: str, start: std.time.Timestamp, end: std.time.Timestamp, join_url: Option<str>, attendees: Vec<str>, repeat: teams.chatsvc.Repeat,
+) -> teams.chatsvc.CalDavEventDraft needs { std.sys.Random } fails { CalendarError } {
+    let uid = match (try teams.chatsvc.new_event_uid()) {
+        .Ok(id) => id.clone()
+        .Err(error) => fail failure_of(error.to_string())
+    }
+    teams.chatsvc.CalDavEventDraft {
+        uid, summary: subject.clone(), start, end, all_day: false, description: .None, location: .None, join_url: join_url.clone(), attendees: attendees.clone(),
+        repeat, sequence: 0u32, transparent: false,
+    }
+}
+
+priv fn normalize_url(url: str) -> str needs { teams.base.Locale } fails { CalendarError } {
+    let trimmed = url.trim()
+    if trimmed.is_empty() { fail failure_of(tr("state.calendar.caldav_url_empty")) }
+    let address = if trimmed.contains("://") { trimmed } else { "https://$trimmed" }
+    let parsed = match (try std.url.parse(address)) {
+        .Ok(found) => found
+        .Err(_) => fail CalendarError { message: "the server address is not a web address" }
+    }
+    if !parsed.userinfo.is_empty() { fail failure_of(tr("state.calendar.url_credentials")) }
+    parsed.href()
+}

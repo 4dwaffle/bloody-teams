@@ -1,0 +1,376 @@
+/// Agents that are chat APIs: OpenAI-compatible servers and Anthropic.
+namespace teams.agents
+
+priv const TURN_TIMEOUT_MS: u64 = 120_000
+priv const PROBE_TIMEOUT_MS: u64 = 15_000
+priv const ANTHROPIC_VERSION: str = "2023-06-01"
+priv const ANTHROPIC_URL: str = "https://api.anthropic.com/v1/messages"
+priv const MAX_TOKENS: u64 = 4096
+priv const USER_AGENT: str = "bloody-teams/0.11.0"
+priv const OPENCODE_SESSION_HEADER: str = "x-opencode-session"
+priv const MODEL_LIST_LIMIT: u64 = 400
+
+@derive(Eq)
+pub struct ToolSpec { pub name: str, pub description: str, pub parameters: std.json.Value }
+
+@derive(Eq, Show)
+pub struct ToolCall { pub id: str, pub name: str, pub arguments: str }
+
+@derive(Copy, Eq, Show)
+pub enum ChatRole { User, Assistant, Tool }
+
+@derive(Eq, Show)
+pub struct ChatMessage {
+    pub role: ChatRole
+    pub text: str
+    pub tool_calls: Vec<ToolCall> = []
+    pub tool_call_id: str = ""
+}
+
+pub fn ChatMessage.user(text: str) -> ChatMessage { ChatMessage { role: .User, text: text.clone() } }
+
+pub fn ChatMessage.assistant(text: str, move tool_calls: Vec<ToolCall>) -> ChatMessage {
+    ChatMessage { role: .Assistant, text: text.clone(), tool_calls }
+}
+
+pub fn ChatMessage.tool(id: str, text: str) -> ChatMessage {
+    ChatMessage { role: .Tool, text: text.clone(), tool_call_id: id.clone() }
+}
+
+@derive(Eq, Show)
+pub enum ChatReply {
+    Text { text: str }
+    Tools { text: str, calls: Vec<ToolCall> }
+}
+
+/// A new random id for a run or session.
+pub fn new_session_id() -> str needs { std.sys.Random } fails { std.os.Errno } { std.Uuid.v4()?.text() }
+
+pub fn complete_text(profile: AgentProfile, system: str, user: str) -> Result<str, str> needs { teams.net.Http, std.sys.Random } {
+    match next_turn(profile, system, [ChatMessage.user(user)], [], .None) {
+        .Ok(.Text(text)) => .Ok(text.clone()),
+        .Ok(.Tools { text, .. }) => .Ok(text.clone()),
+        .Err(message) => .Err(message.clone()),
+    }
+}
+
+pub fn next_turn(
+    profile: AgentProfile,
+    system: str,
+    messages: Vec<ChatMessage>,
+    tools: Vec<ToolSpec>,
+    session_id: Option<str>,
+) -> Result<ChatReply, str> needs { teams.net.Http, std.sys.Random } {
+    let is_anthropic = profile.backend is .Anthropic { .. }
+    let request = build_post_request(profile, system, messages, tools, session_id)?
+    let value = read_json(request)?
+    if is_anthropic { parse_anthropic(value) } else { parse_openai(value) }
+}
+
+pub fn list_models(profile: AgentProfile) -> Result<Vec<str>, str> needs { teams.net.Http } {
+    let value = read_json(models_request(profile)?)?
+    let names = model_names(value)
+    names.sort_by { a, b => std.text.ascii_lower_str(a).cmp(std.text.ascii_lower_str(b)) }
+    names.dedup()
+    names.truncate(MODEL_LIST_LIMIT)
+    if names.is_empty() { return .Err("the endpoint listed no models") }
+    .Ok(names)
+}
+
+priv fn models_request(profile: AgentProfile) -> Result<teams.net.Request, str> {
+    let (url, headers) = match profile.backend {
+        .OpenAi { base_url, api_key, .. } => (models_url(base_url), openai_headers(api_key)),
+        .Anthropic { api_key, .. } => {
+            if api_key.trim().is_empty() { return .Err("the Anthropic key is empty") }
+            ("https://api.anthropic.com/v1/models", anthropic_headers(api_key))
+        }
+        .Command => return .Err("this agent is a command"),
+    }
+    .Ok(teams.net.Request { method: .Get, url, headers, body: [], timeout_ms: PROBE_TIMEOUT_MS })
+}
+
+priv fn json_list(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+priv fn openai_message(message: ChatMessage) -> str {
+    let text = std.json.encode(message.text)
+    match message.role {
+        .User => "{\"role\":\"user\",\"content\":$text}",
+        .Tool => "{\"role\":\"tool\",\"tool_call_id\":${std.json.encode(message.tool_call_id)},\"content\":$text}",
+        .Assistant => {
+            if message.tool_calls.is_empty() { return "{\"role\":\"assistant\",\"content\":$text}" }
+            let calls = message.tool_calls.map { call =>
+                "{\"id\":${std.json.encode(call.id)},\"type\":\"function\",\"function\":{\"name\":${std.json.encode(call.name)},\"arguments\":${std.json.encode(call.arguments)}}}"
+            }
+            "{\"role\":\"assistant\",\"content\":$text,\"tool_calls\":${json_list(calls)}}"
+        }
+    }
+}
+
+priv fn openai_body(model: str, system: str, messages: Vec<ChatMessage>, tools: Vec<ToolSpec>) -> str {
+    let chat: Vec<str> = []
+    if !system.is_empty() { chat.push("{\"role\":\"system\",\"content\":${std.json.encode(system)}}") }
+    for message in messages { chat.push(openai_message(message)) }
+    let body = "{\"messages\":${json_list(chat)},\"stream\":false"
+    if !tools.is_empty() {
+        let specs = tools.map { tool =>
+            "{\"type\":\"function\",\"function\":{\"name\":${std.json.encode(tool.name)},\"description\":${std.json.encode(tool.description)},\"parameters\":${std.json.encode(tool.parameters)}}}"
+        }
+        body.push(",\"tools\":${json_list(specs)}")
+    }
+    body.push(",\"model\":${std.json.encode(model)}}")
+    body
+}
+
+priv fn anthropic_message(message: ChatMessage) -> str {
+    let text = std.json.encode(message.text)
+    match message.role {
+        .User => "{\"role\":\"user\",\"content\":$text}",
+        .Tool => "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":${std.json.encode(message.tool_call_id)},\"content\":$text}]}",
+        .Assistant => {
+            let content: Vec<str> = []
+            if !message.text.is_empty() { content.push("{\"type\":\"text\",\"text\":$text}") }
+            for call in message.tool_calls {
+                // The model may have written arguments that are no JSON.
+                let input = if (try std.json.Value.parse(call.arguments)).is_ok() { call.arguments.clone() } else { "{}" }
+                content.push("{\"type\":\"tool_use\",\"id\":${std.json.encode(call.id)},\"name\":${std.json.encode(call.name)},\"input\":$input}")
+            }
+            "{\"role\":\"assistant\",\"content\":${json_list(content)}}"
+        }
+    }
+}
+
+priv fn anthropic_body(model: str, system: str, messages: Vec<ChatMessage>, tools: Vec<ToolSpec>) -> str {
+    let chat = messages.map { message => anthropic_message(message) }
+    let body = "{\"model\":${std.json.encode(model)},\"max_tokens\":$MAX_TOKENS,\"messages\":${json_list(chat)}"
+    if !system.is_empty() { body.push(",\"system\":${std.json.encode(system)}") }
+    if !tools.is_empty() {
+        let specs = tools.map { tool =>
+            "{\"name\":${std.json.encode(tool.name)},\"description\":${std.json.encode(tool.description)},\"input_schema\":${std.json.encode(tool.parameters)}}"
+        }
+        body.push(",\"tools\":${json_list(specs)}")
+    }
+    body.push("}")
+    body
+}
+
+/// `base_url` without white space around it and slashes at its end.
+priv fn trimmed_base(base_url: str) -> str {
+    let base = base_url.trim()
+    while base.ends_with("/") { base = base[..base.len() - 1].clone() }
+    base
+}
+
+priv fn without_suffix(text: str, suffix: str) -> str {
+    if text.ends_with(suffix) { text[..text.len() - suffix.len()].clone() } else { text.clone() }
+}
+
+priv fn chat_url(base_url: str) -> str {
+    let base = trimmed_base(base_url)
+    if base.ends_with("/chat/completions") { return base }
+    // Ollama answers the OpenAI route only under /v1. The model list also
+    // accepts the bare port, so a base without /v1 still has to land there.
+    if base.contains(":11434") { return "${without_suffix(base, "/v1")}/v1/chat/completions" }
+    "$base/chat/completions"
+}
+
+priv fn models_url(base_url: str) -> str {
+    let base = trimmed_base(base_url)
+    if !base.contains(":11434") { return "$base/models" }
+    while base.ends_with("/v1") { base = without_suffix(base, "/v1") }
+    "$base/api/tags"
+}
+
+priv fn is_opencode_host(url: str) -> bool {
+    let .Some(parsed) = (try std.url.parse(url)).ok() else { return false }
+    if parsed.scheme != "https" && parsed.scheme != "http" { return false }
+    let host = std.text.ascii_lower_str(parsed.host)
+    while host.ends_with(".") { host = without_suffix(host, ".") }
+    host == "opencode.ai" || host.ends_with(".opencode.ai")
+}
+
+priv fn header_of(name: str, value: str) -> teams.net.Header { teams.net.Header { name: name.clone(), value: value.clone() } }
+
+priv fn openai_headers(key: str) -> Vec<teams.net.Header> {
+    let headers: Vec<teams.net.Header> = [header_of("user-agent", USER_AGENT)]
+    if !key.trim().is_empty() { headers.push(header_of("authorization", "Bearer $key")) }
+    headers
+}
+
+priv fn anthropic_headers(key: str) -> Vec<teams.net.Header> {
+    [header_of("user-agent", USER_AGENT), header_of("x-api-key", key), header_of("anthropic-version", ANTHROPIC_VERSION)]
+}
+
+priv fn build_post_request(
+    profile: AgentProfile,
+    system: str,
+    messages: Vec<ChatMessage>,
+    tools: Vec<ToolSpec>,
+    session_id: Option<str>,
+) -> Result<teams.net.Request, str> needs { std.sys.Random } {
+    let url = ANTHROPIC_URL
+    let headers: Vec<teams.net.Header> = []
+    let body = ""
+    match profile.backend {
+        .Command => return .Err("this agent is a command, not a chat API"),
+        .Anthropic { model, api_key } => {
+            if api_key.trim().is_empty() { return .Err("the Anthropic key is empty") }
+            if model.trim().is_empty() { return .Err("choose a model first") }
+            headers = anthropic_headers(api_key)
+            body = anthropic_body(model, system, messages, tools)
+        }
+        .OpenAi { base_url, model, api_key } => {
+            if model.trim().is_empty() { return .Err("choose a model first") }
+            url = chat_url(base_url)
+            headers = openai_headers(api_key)
+            body = openai_body(model, system, messages, tools)
+            if is_opencode_host(url) {
+                let session = (session_id.clone() ?? "").trim()
+                if session.is_empty() {
+                    let .Some(fresh) = (try new_session_id()).ok() else { return .Err("the system gave no random id") }
+                    session = fresh
+                }
+                headers.push(header_of(OPENCODE_SESSION_HEADER, session))
+            }
+        }
+    }
+    headers.push(header_of("content-type", "application/json"))
+    .Ok(teams.net.Request { method: .Post, url, headers, body: std.bytes.of_str(body), timeout_ms: TURN_TIMEOUT_MS })
+}
+
+priv fn net_error_text(error: teams.net.Error) -> str {
+    match error {
+        .BadUrl => "the address is not valid",
+        .Dns => "the server's name was not found",
+        .Connect => "cannot connect to the server",
+        .Tls => "no secure connection to the server",
+        .Timeout => "the server took too long",
+        .Closed => "the server closed the connection",
+        .Cancelled => "the request was cancelled",
+        .Other(message) => message.clone(),
+    }
+}
+
+/// `HTTP 404 Not Found`, with only the number for a status without a known name.
+priv fn status_text(status: u32) -> str {
+    let reason = match status {
+        400 => " Bad Request",
+        401 => " Unauthorized",
+        402 => " Payment Required",
+        403 => " Forbidden",
+        404 => " Not Found",
+        405 => " Method Not Allowed",
+        408 => " Request Timeout",
+        409 => " Conflict",
+        413 => " Payload Too Large",
+        415 => " Unsupported Media Type",
+        422 => " Unprocessable Entity",
+        429 => " Too Many Requests",
+        500 => " Internal Server Error",
+        501 => " Not Implemented",
+        502 => " Bad Gateway",
+        503 => " Service Unavailable",
+        504 => " Gateway Timeout",
+        200 => " OK",
+        _ => "",
+    }
+    "HTTP $status$reason"
+}
+
+priv fn read_json(request: teams.net.Request) -> Result<std.json.Value, str> needs { teams.net.Http } {
+    let response = match (try teams.net.Http.send(request)) {
+        .Ok(answer) => answer.clone(),
+        .Err(error) => return .Err(net_error_text(error)),
+    }
+    let .Some(value) = (try std.json.Value.parse_bytes(response.body)).ok() else {
+        let body = std.text.from_utf8_lossy(response.body).trim()
+        if body.is_empty() { return .Err("${status_text(response.status)} with an empty body") }
+        return .Err("${status_text(response.status)}: ${first_chars(body, 180)}")
+    }
+    if response.status < 200 || response.status > 299 {
+        return .Err(api_error(value) ?? status_text(response.status))
+    }
+    .Ok(value)
+}
+
+priv fn first_chars(text: str, count: u64) -> str {
+    let at: u64 = 0
+    for _ in 0..count {
+        if at >= text.len() { break }
+        at += std.text.scalar_len(text.byte(at))
+    }
+    text[..at].clone()
+}
+
+priv fn api_error(value: std.json.Value) -> Option<str> {
+    if json_str(value, ["error", "message"]) is .Some(message) { return .Some(message.to_owned()) }
+    let error = value.get_view("error")?
+    error.as_str()
+}
+
+/// The answer from what the model wrote and called: nothing of both is an error.
+priv fn reply_of(text: str, move calls: Vec<ToolCall>) -> Result<ChatReply, str> {
+    let text = text.trim()
+    if !calls.is_empty() { return .Ok(.Tools { text, calls }) }
+    if text.is_empty() { return .Err("the model returned an empty answer") }
+    .Ok(.Text(text))
+}
+
+priv fn parse_openai(value: std.json.Value) -> Result<ChatReply, str> {
+    if api_error(value) is .Some(message) { return .Err(message.clone()) }
+    let calls: Vec<ToolCall> = []
+    let .Some(choices) = value.get_view("choices") else { return reply_of("", move calls) }
+    let .Some(choice) = choices.at_view(0) else { return reply_of("", move calls) }
+    let .Some(message) = choice.get_view("message") else { return reply_of("", move calls) }
+    let rows = message.get_view("tool_calls")
+    for i in 0..json_items(rows) {
+        let .Some(list) = rows else { break }
+        let .Some(call) = list.at_view(i) else { break }
+        let .Some(name) = json_str(call, ["function", "name"]) else { continue }
+        let id: view str = json_str(call, ["id"]) ?? name
+        let arguments: view str = json_str(call, ["function", "arguments"]) ?? "{}"
+        calls.push(ToolCall { id: id.to_owned(), name: name.to_owned(), arguments: arguments.to_owned() })
+    }
+    reply_of(json_text(message, "content"), move calls)
+}
+
+priv fn parse_anthropic(value: std.json.Value) -> Result<ChatReply, str> {
+    if api_error(value) is .Some(message) { return .Err(message.clone()) }
+    let text = ""
+    let calls: Vec<ToolCall> = []
+    let blocks = value.get_view("content")
+    for i in 0..json_items(blocks) {
+        let .Some(list) = blocks else { break }
+        let .Some(block) = list.at_view(i) else { break }
+        let kind = json_text(block, "type")
+        if kind == "text" {
+            if !text.is_empty() { text.push("\n") }
+            text.push(json_text(block, "text"))
+        } else if kind == "tool_use" {
+            let name = json_text(block, "name")
+            if name.is_empty() { continue }
+            let written: view str = json_str(block, ["id"]) ?? name
+            let id = written.to_owned()
+            let arguments = "null"
+            if block.get_view("input") is .Some(input) { arguments = input.encode() }
+            calls.push(ToolCall { id, name, arguments })
+        }
+    }
+    reply_of(text, move calls)
+}
+
+/// Ollama lists `models` by name, the others list `data` by id.
+priv fn model_names(value: std.json.Value) -> Vec<str> {
+    let names: Vec<str> = []
+    let rows = value.get_view("models")
+    if !(rows is .Some(found) && found.is_array()) { rows = value.get_view("data") }
+    for i in 0..json_items(rows) {
+        let .Some(list) = rows else { break }
+        let .Some(model) = list.at_view(i) else { break }
+        if json_str(model, ["name"]) is .Some(name) {
+            names.push(name.to_owned())
+        } else if json_str(model, ["id"]) is .Some(id) {
+            names.push(id.to_owned())
+        }
+    }
+    names
+}

@@ -1,0 +1,468 @@
+/// The toast before a meeting, which meetings run now, and the reminders of the Outlook mailbox.
+namespace teams.state
+
+const SECOND_NS: i64 = 1_000_000_000
+pub const LEAD_MINUTES: i64 = 5
+pub const GRACE_MINUTES: i64 = 5
+const CHECK_EVERY_SECONDS: i64 = 1
+/// Outside every reminder window; also catches calendar edits that did not call `recheck`.
+const IDLE_CHECK_SECONDS: i64 = 60
+const LIVE_POLL_SECONDS: i64 = 30
+const DISCOVERY_BATCH: u64 = 6
+/// Recover starts missed during a realtime gap, even after an idle read.
+const REDISCOVER_AFTER_SECONDS: i64 = 180
+
+fn plus(at: std.time.Timestamp, seconds: i64) -> std.time.Timestamp { std.time.Timestamp { ns: at.ns + seconds * SECOND_NS } }
+
+fn earlier_of(a: std.time.Timestamp, b: std.time.Timestamp) -> std.time.Timestamp { std.time.Timestamp { ns: std.num.min(a.ns, b.ns) } }
+
+fn in_banner_window(event: teams.chatsvc.CalendarEvent, now: std.time.Timestamp) -> bool {
+    is_eligible(event) && now.ns >= plus(event.start, -900).ns && now.ns <= plus(event.end, 300).ns
+}
+
+fn event_key(event: teams.chatsvc.CalendarEvent) -> str { "${event.object_id}@${std.i64.div_floor(event.start.ns, SECOND_NS)}" }
+
+fn is_eligible(event: teams.chatsvc.CalendarEvent) -> bool { event.online && !event.cancelled && !event.all_day && event.join_url.is_some() && event.response != .Declined }
+
+fn started_until(event: teams.chatsvc.CalendarEvent) -> std.time.Timestamp { earlier_of(event.end, plus(event.start, GRACE_MINUTES * 60)) }
+
+pub fn phase_at(event: teams.chatsvc.CalendarEvent, now: std.time.Timestamp, live: bool) -> Option<ReminderPhase> {
+    if !is_eligible(event) { return .None }
+    let opens = plus(event.start, -LEAD_MINUTES * 60)
+    let until = started_until(event)
+    if live && now.ns >= opens.ns && now.ns < until.ns { return .Some(.Live) }
+    if now.ns >= opens.ns && now.ns < event.start.ns { return .Some(.Soon) }
+    if now.ns >= event.start.ns && now.ns < until.ns { .Some(.Started) } else { .None }
+}
+
+/// From the Outlook watch (a minute before the toast opens) to the end of the Started phase.
+fn reminder_window(event: teams.chatsvc.CalendarEvent) -> TimeSpan {
+    TimeSpan { start: plus(event.start, -(LEAD_MINUTES + WATCH_BEFORE_LEAD_MINUTES) * 60), end: std.time.Timestamp { ns: std.num.max(started_until(event).ns, event.start.ns) } }
+}
+
+/// Every second while a meeting is inside its reminder window, like before; otherwise
+/// when the next window opens, at most [[IDLE_CHECK_SECONDS]] away.
+pub fn next_check_after(events: [teams.chatsvc.CalendarEvent], now: std.time.Timestamp) -> std.time.Timestamp {
+    let next = plus(now, IDLE_CHECK_SECONDS)
+    for event in events {
+        if !is_eligible(event) { continue }
+        let window = reminder_window(event)
+        if now.ns >= window.start.ns && now.ns < window.end.ns { return plus(now, CHECK_EVERY_SECONDS) }
+        if window.start.ns > now.ns { next = earlier_of(next, window.start) }
+    }
+    next
+}
+
+fn is_live_event(event: teams.chatsvc.CalendarEvent, live_threads: Vec<str>) -> bool { if event.thread_id is .Some(thread) { live_threads.contains(thread) } else { false } }
+
+@derive(Copy, Eq, Show) pub struct ReminderUpdate { pub changed: bool, pub chime: bool }
+
+pub fn reminder_subtitle(toast: MeetingToast, now: std.time.Timestamp, zone: teams.base.format.Zone) -> str needs { teams.base.Locale, std.sys.Clock } {
+    let clock = teams.base.format.clock_label(zone.at(toast.start).time)
+    match toast.phase {
+        .Started => tr_with("calls.model.reminder_started", [("clock", clock)]),
+        .Live => tr_with("calls.model.reminder_live", [("clock", clock)]),
+        .Soon => {
+            let minutes = (std.num.max((toast.start.ns - now.ns) / SECOND_NS, 0) + 59) / 60
+            if minutes == 0 { tr_with("calls.model.reminder_now", [("clock", clock)]) } else { tr_with("calls.model.reminder_soon", [("clock", clock), ("minutes", "$minutes")]) }
+        }
+    }
+}
+
+struct FiredPhase { key: str, phase: ReminderPhase }
+
+pub struct MeetingToasts {
+    entries: Vec<MeetingToast> = []
+    fired: Vec<FiredPhase> = []
+    snoozed: Vec<str> = []
+    dismissed: Vec<FiredPhase> = []
+    chimed: Vec<str> = []
+    next_id: u64 = 0
+    next_check: Option<std.time.Timestamp> = .None
+    last_live_poll: Option<std.time.Timestamp> = .None
+    /// When a channel is asked again.
+    discovery_due: std.SecureMap<str, std.time.Timestamp>
+    /// The reminders of the mailbox.
+    pub outlook: OutlookReminders = OutlookReminders {}
+}
+
+pub fn MeetingToasts.new() -> MeetingToasts needs { std.sys.Random } fails { std.sys.IoError } { MeetingToasts { discovery_due: std.SecureMap.new()? } }
+
+pub fn MeetingToasts.entries(t: MeetingToasts) -> Vec<MeetingToast> { t.entries.clone() }
+
+pub fn MeetingToasts.get(t: MeetingToasts, id: u64) -> Option<MeetingToast> { if t.entries.find({ toast => toast.id == id }) is .Some(toast) { .Some(toast.clone()) } else { .None } }
+
+pub fn MeetingToasts.latest(t: MeetingToasts) -> Option<MeetingToast> { if t.entries.is_empty() { .None } else { .Some(t.entries[t.entries.len() - 1].clone()) } }
+
+pub fn MeetingToasts.is_empty(t: MeetingToasts) -> bool { t.entries.is_empty() }
+
+fn MeetingToasts.take(mut t: MeetingToasts, id: u64) -> Option<MeetingToast> {
+    let .Some(index) = t.entries.find_index({ toast => toast.id == id }) else { return .None }
+    t.entries.try_remove(index)
+}
+
+fn MeetingToasts.remember_dismissed(mut t: MeetingToasts, key: str, phase: ReminderPhase) {
+    t.dismissed.retain({ entry => entry.key != key })
+    t.dismissed.push(FiredPhase { key: key.clone(), phase })
+}
+
+/// Closing a reminder keeps the meeting quiet until someone joins it, then the live toast still comes, like Teams.
+pub fn MeetingToasts.dismiss(mut t: MeetingToasts, id: u64) -> Option<MeetingToast> {
+    let .Some(toast) = t.take(id) else { return .None }
+    t.remember_dismissed(toast.event_key, toast.phase)
+    .Some(toast)
+}
+
+pub fn MeetingToasts.dismiss_for_good(mut t: MeetingToasts, id: u64) -> Option<MeetingToast> {
+    let .Some(toast) = t.dismiss(id) else { return .None }
+    t.remember_dismissed(toast.event_key, .Live)
+    .Some(toast)
+}
+
+fn MeetingToasts.blocked(t: MeetingToasts, key: str, phase: ReminderPhase) -> bool {
+    if t.dismissed.find({ entry => entry.key == key }) is .Some(entry) { entry.phase == .Live || phase != .Live } else { false }
+}
+
+pub fn MeetingToasts.snooze(mut t: MeetingToasts, id: u64) -> Option<MeetingToast> {
+    let .Some(toast) = t.take(id) else { return .None }
+    if !t.snoozed.contains(toast.event_key) { t.snoozed.push(toast.event_key.clone()) }
+    .Some(toast)
+}
+
+pub fn MeetingToasts.clear(mut t: MeetingToasts) -> bool {
+    let had_any = !t.entries.is_empty()
+    t.entries = []
+    had_any
+}
+
+pub fn MeetingToasts.is_due_for_check(t: MeetingToasts, now: std.time.Timestamp) -> bool { if t.next_check is .Some(next) { now.ns >= next.ns } else { true } }
+
+/// When the next check is due; `None` means now.
+pub fn MeetingToasts.next_check(t: MeetingToasts) -> Option<std.time.Timestamp> { t.next_check }
+
+/// The calendar changed: check on the next tick instead of at the planned time.
+pub fn MeetingToasts.recheck(mut t: MeetingToasts) { t.next_check = .None }
+
+fn MeetingToasts.live_poll_due(t: MeetingToasts, now: std.time.Timestamp) -> bool { if t.last_live_poll is .Some(last) { now.ns >= plus(last, LIVE_POLL_SECONDS).ns } else { true } }
+
+pub fn MeetingToasts.live_candidates(mut t: MeetingToasts, events: [teams.chatsvc.CalendarEvent], now: std.time.Timestamp, channels: Vec<str>) -> Vec<str> {
+    if !t.live_poll_due(now) { return [] }
+    let candidates: Vec<str> = []
+    for event in events { if in_banner_window(event, now) && event.thread_id is .Some(thread) { candidates.push(thread.clone()) } }
+    for channel in channels { candidates.push(channel.clone()) }
+    t.last_live_poll = .Some(now)
+    candidates
+}
+
+fn MeetingToasts.may_stay(t: MeetingToasts, toast: MeetingToast, events: [teams.chatsvc.CalendarEvent], live_threads: Vec<str>, now: std.time.Timestamp) -> bool {
+    for event in events {
+        if event_key(event) != toast.event_key { continue }
+        let phase = phase_at(event, now, is_live_event(event, live_threads))
+        if phase.is_some() && (phase == .Some(.Live) || t.outlook.allows(event, now)) { return true }
+    }
+    false
+}
+
+pub fn MeetingToasts.update(mut t: MeetingToasts, events: [teams.chatsvc.CalendarEvent], live_threads: Vec<str>, now: std.time.Timestamp, show: bool) -> ReminderUpdate needs { teams.base.Locale } {
+    t.next_check = .Some(next_check_after(events, now))
+    let before = t.entries.clone()
+    t.entries = [toast.clone() for toast in before if t.may_stay(toast, events, live_threads, now)]
+    let keys = [event_key(event) for event in events]
+    t.fired.retain({ entry => keys.contains(entry.key) })
+    t.snoozed.retain({ key => keys.contains(key) })
+    t.dismissed.retain({ entry => keys.contains(entry.key) })
+    t.chimed.retain({ key => keys.contains(key) })
+    let chime = false
+    for event in events {
+        let .Some(phase) = phase_at(event, now, is_live_event(event, live_threads)) else { continue }
+        if t.update_event(event, phase, now, show) { chime = true }
+    }
+    ReminderUpdate { changed: t.entries != before, chime }
+}
+
+/// Says whether the sound is due.
+fn MeetingToasts.update_event(mut t: MeetingToasts, event: teams.chatsvc.CalendarEvent, phase: ReminderPhase, now: std.time.Timestamp, show: bool) -> bool needs { teams.base.Locale } {
+    let key = event_key(event)
+    if t.blocked(key, phase) { return false }
+    if phase != .Live && !t.outlook.allows(event, now) {
+        t.fired.retain({ entry => entry.key != key })
+        return false
+    }
+    let chime_due = phase != .Soon && !t.chimed.contains(key)
+    if t.entries.find_index({ toast => toast.event_key == key }) is .Some(at) {
+        t.entries[at].phase = phase
+        if chime_due { t.chimed.push(key) }
+        return chime_due && show
+    }
+    if t.snoozed.contains(key) {
+        if phase == .Soon { return false }
+        t.snoozed.retain({ known => known != key })
+    } else if t.fired.any({ entry => entry.key == key && entry.phase == phase }) { return false }
+    if !t.fired.any({ entry => entry.key == key && entry.phase == phase }) { t.fired.push(FiredPhase { key: key.clone(), phase }) }
+    if !show {
+        if !t.chimed.contains(key) { t.chimed.push(key) }
+        return false
+    }
+    let .Some(join_url) = event.join_url else { return false }
+    if chime_due { t.chimed.push(key.clone()) }
+    t.next_id += 1
+    t.entries.push(MeetingToast {
+        id: t.next_id, event_key: key, event_id: event.object_id.clone(), phase, subject: if event.subject.is_empty() { tr("calendar.peek.no_title") } else { event.subject.clone() },
+        start: event.start, join_url: join_url.clone(),
+    })
+    chime_due
+}
+
+/// The events of the agenda, then what only the calendar page knows.
+fn reminder_source_events(calendar_events: Vec<teams.chatsvc.CalendarEvent>, grid: GridEvents) -> Vec<teams.chatsvc.CalendarEvent> {
+    let events = calendar_events.clone()
+    if grid.from_cache { return events }
+    for event in grid.events {
+        // Group and shared calendars hold other people's meetings: no toast for those.
+        if event.source == .OutlookOther || events.any({ known => known.object_id == event.object_id }) { continue }
+        events.push(event.clone())
+    }
+    events
+}
+
+pub fn AppState.next_live_check(s: AppState) -> Option<std.time.Timestamp> {
+    let .Some(last) = s.meeting_toasts.last_live_poll else { return .None }
+    let next = plus(last, LIVE_POLL_SECONDS)
+    for meeting in s.live_meetings.values() { if meeting.expiration is .Some(seconds) { next = earlier_of(next, std.time.Timestamp { ns: std.i64.saturating_mul(seconds, SECOND_NS) }) } }
+    .Some(next)
+}
+
+struct PendingChannel { id: str, due_ns: i64 }
+
+fn AppState.live_channels_at(mut s: AppState, now: std.time.Timestamp) -> Vec<str> {
+    let folder_channels: Vec<str> = []
+    for folder in s.directory.folders { if folder.kind is .Favorites | .UserCreated { for id in folder.conversation_ids { folder_channels.push(id.clone()) } } }
+    let channels: Vec<str> = []
+    let eligible: Vec<str> = []
+    let pending: Vec<PendingChannel> = []
+    for team in s.sidebar.teams {
+        for channel in team.channels {
+            let id = channel.id.clone()
+            if s.live_meetings.contains(id) || s.directory.pinned_channels.contains(id) {
+                channels.push(id)
+                continue
+            }
+            if !folder_channels.contains(id) && !(if team.hidden { channel_hoisted(team, id) } else { channel_shown(team, id) }) { continue }
+            if eligible.contains(id) { continue }
+            eligible.push(id.clone())
+            let due_ns = if s.meeting_toasts.discovery_due.get_cloned(id) is .Some(due) { due.ns } else { std.i64.MIN }
+            if due_ns <= now.ns { pending.push(PendingChannel { id, due_ns }) }
+        }
+    }
+    s.meeting_toasts.discovery_due.retain({ id, _ => eligible.contains(id) })
+    // Unseen channels first, then oldest deadline. Repeated failures at
+    // the top of the sidebar must not consume every batch.
+    pending.sort_by_key({ channel => channel.due_ns })
+    pending.truncate(DISCOVERY_BATCH)
+    for channel in pending {
+        s.meeting_toasts.discovery_due.insert(channel.id.clone(), plus(now, REDISCOVER_AFTER_SECONDS))
+        channels.push(channel.id.clone())
+    }
+    channels
+}
+
+fn AppState.retry_live_discovery(mut s: AppState, thread: str) needs { std.sys.Clock } {
+    let .Some(deadline) = s.meeting_toasts.discovery_due.get_cloned(thread) else { return }
+    let poll = if s.meeting_toasts.last_live_poll is .Some(last) { last } else { now_utc() }
+    s.meeting_toasts.discovery_due.insert(thread.clone(), earlier_of(deadline, plus(poll, LIVE_POLL_SECONDS)))
+}
+
+pub fn AppState.tick_live_meetings(mut s: AppState, now: std.time.Timestamp, mut cx: Cx) {
+    let before = s.live_meetings.len()
+    let seconds = std.i64.div_floor(now.ns, SECOND_NS)
+    s.live_meetings.retain({ _, meeting => meeting.is_running(seconds) })
+    if before != s.live_meetings.len() {
+        cx.emit(.LiveMeeting)
+        cx.notify()
+    }
+    if !s.meeting_toasts.live_poll_due(now) { return }
+    let channels: Vec<str> = if s.shown && !s.mode.read_only && !s.mode.demo && s.calls_ready { s.live_channels_at(now) } else { [] }
+    let events = reminder_source_events(s.calendar_events, s.grid_events)
+    for thread in s.meeting_toasts.live_candidates(events.view_of(), now, channels) { s.fetch_live_meeting(thread, mut cx) }
+}
+
+/// The meeting of the banner. `meeting` is none for a call whose details are gone.
+pub struct MeetingBanner { pub meeting: Option<teams.calling.LiveMeeting>, pub title: str }
+
+fn same_post(a: Option<str>, b: Option<str>) -> bool { (if a is .Some(id) { id.clone() } else { "0" }) == (if b is .Some(id) { id.clone() } else { "0" }) }
+
+/// An active call can be restored even when its discovery details expire.
+pub fn AppState.meeting_banner(s: AppState) -> Option<MeetingBanner> needs { teams.base.Locale, std.sys.Clock } {
+    if !s.shown || s.call_elsewhere || s.mode.read_only || s.prejoin.is_some() { return .None }
+    if s.call is .Some(call) {
+        if call.model.kind != .Meeting || !call.model.is_live() || call.model.lobby { return .None }
+        let .Some(target) = call.meeting_target else { return .None }
+        let meeting = s.running_meeting(target.thread_id)
+        if meeting is .Some(running) && !same_post(target.message_id, running.message_id) { meeting = .None }
+        let title = call.model.title.clone()
+        if meeting is .Some(running) && running.subject is .Some(subject) { title = subject.clone() }
+        return .Some(MeetingBanner { meeting, title })
+    }
+    if s.live_meetings.is_empty() { return .None }
+    if s.running_channel_meeting() is .Some(banner) { return .Some(banner) }
+    s.running_event_meeting()
+}
+
+/// Meet now in a channel doesn't require a calendar invitation.
+fn AppState.running_channel_meeting(s: AppState) -> Option<MeetingBanner> needs { std.sys.Clock } {
+    let selected = if s.selection is .Some(selection) { selection.conversation_id() } else { "" }
+    let best: Option<MeetingBanner> = .None
+    let best_rank = (false, std.i64.MIN)
+    for team in s.sidebar.teams {
+        for channel in team.channels {
+            let .Some(meeting) = s.running_meeting(channel.id) else { continue }
+            let rank = (meeting.thread_id == selected, meeting.started_at ?? std.i64.MIN)
+            // The last one of the highest rank, as `max_by_key` gives.
+            let lower = (best_rank.0 && !rank.0) || (best_rank.0 == rank.0 && rank.1 < best_rank.1)
+            if best.is_some() && lower { continue }
+            best_rank = rank
+            let title = if meeting.subject is .Some(subject) { subject.clone() } else { channel.name.clone() }
+            best = .Some(MeetingBanner { meeting: .Some(meeting), title })
+        }
+    }
+    best
+}
+
+fn AppState.running_event_meeting(s: AppState) -> Option<MeetingBanner> needs { teams.base.Locale, std.sys.Clock } {
+    let now = now_utc()
+    let best: Option<MeetingBanner> = .None
+    let best_start = std.i64.MIN
+    for event in reminder_source_events(s.calendar_events, s.grid_events) {
+        if !in_banner_window(event, now) || event.start.ns < best_start { continue }
+        let .Some(thread) = event.thread_id else { continue }
+        let .Some(meeting) = s.running_meeting(thread) else { continue }
+        let .Some(url) = event.join_url else { continue }
+        // Concurrent channel meetings share a thread, but not a post.
+        let anchor: Option<str> = .None
+        if teams.core.parse_meeting_link(url) is .Some(.Thread(target)) {
+            if target.thread_id != meeting.thread_id { continue }
+            anchor = target.message_id.clone()
+        }
+        if !same_post(anchor, meeting.message_id) { continue }
+        best_start = event.start.ns
+        best = .Some(MeetingBanner { meeting: .Some(meeting), title: if event.subject.trim().is_empty() { tr("calendar.peek.no_title") } else { event.subject.clone() } })
+    }
+    best
+}
+
+pub fn AppState.tick_meeting_reminders(mut s: AppState, show: bool, mut cx: Cx) needs { Ui } {
+    let now = now_utc()
+    s.poll_outlook_reminders(now, mut cx)
+    let in_call = s.call.is_some()
+    let events = reminder_source_events(s.calendar_events, s.grid_events)
+    let live_threads: Vec<str> = []
+    for event in events { if event.thread_id is .Some(thread) && s.running_meeting(thread).is_some() { live_threads.push(thread.clone()) } }
+    let update = s.meeting_toasts.update(events.view_of(), live_threads, now, show && !in_call && !s.mode.read_only)
+    if (in_call && s.meeting_toasts.clear()) || update.changed {
+        cx.emit(.MeetingReminder)
+        cx.notify()
+    }
+    if update.chime { cx.emit(.MeetingChime) }
+}
+
+fn AppState.set_prejoin_title(mut s: AppState, title: str) {
+    if std.mem.replace(mut s.prejoin, .None) is .Some(pending) {
+        pending.join.title = title.clone()
+        s.prejoin = .Some(pending)
+    }
+}
+
+pub fn AppState.join_meeting_toast(mut s: AppState, id: u64, mut cx: Cx) needs { Ui } {
+    let .Some(toast) = s.meeting_toasts.dismiss_for_good(id) else { return }
+    cx.emit(.MeetingReminder)
+    s.join_meeting_link(toast.join_url, mut cx)
+    s.set_prejoin_title(toast.subject)
+}
+
+pub fn AppState.join_latest_meeting_toast(mut s: AppState, mut cx: Cx) needs { Ui } { if s.meeting_toasts.latest() is .Some(toast) { s.join_meeting_toast(toast.id, mut cx) } }
+
+pub fn AppState.snooze_meeting_toast(mut s: AppState, id: u64, mut cx: Cx) {
+    let .Some(toast) = s.meeting_toasts.snooze(id) else { return }
+    if s.outlook_reminder_event(toast.event_id) { s.write_outlook_reminder(toast.event_id, .Snooze { until: toast.start }, mut cx) }
+    cx.emit(.MeetingReminder)
+    cx.notify()
+}
+
+pub fn AppState.dismiss_meeting_toast(mut s: AppState, id: u64, mut cx: Cx) {
+    let .Some(toast) = s.meeting_toasts.dismiss(id) else { return }
+    if s.outlook_reminder_event(toast.event_id) { s.write_outlook_reminder(toast.event_id, .Dismiss, mut cx) }
+    cx.emit(.MeetingReminder)
+    cx.notify()
+}
+
+fn AppState.outlook_reminder_event(s: AppState, event_id: str) -> bool {
+    if s.calendar_events.find({ event => event.object_id == event_id }) is .Some(event) { return event.source == .Outlook }
+    if s.grid_events.events.find({ event => event.object_id == event_id }) is .Some(event) { event.source == .Outlook } else { false }
+}
+
+// The reminders of Outlook.
+
+const OUTLOOK_POLL_SECONDS: i64 = 60
+const WATCH_BEFORE_LEAD_MINUTES: i64 = 1
+const RANGE_HOURS: i64 = 1
+
+@derive(Eq, Show) struct KnownReminders { span: TimeSpan, reminders: Vec<teams.chatsvc.Reminder> }
+
+@derive(Eq, Show) pub struct OutlookReminders { known: Option<KnownReminders> = .None, last_poll: Option<std.time.Timestamp> = .None, polling: bool = false }
+
+@derive(Copy, Eq, Show) pub enum ReminderWrite { Snooze { until: std.time.Timestamp }, Dismiss }
+
+fn watched(event: teams.chatsvc.CalendarEvent, now: std.time.Timestamp) -> bool {
+    if event.source != .Outlook { return false }
+    is_eligible(event) && now.ns >= reminder_window(event).start.ns && now.ns < started_until(event).ns
+}
+
+pub fn OutlookReminders.poll_range(mut o: OutlookReminders, events: Vec<teams.chatsvc.CalendarEvent>, now: std.time.Timestamp) -> Option<TimeSpan> {
+    let due = if o.last_poll is .Some(last) { now.ns >= plus(last, OUTLOOK_POLL_SECONDS).ns } else { true }
+    if o.polling || !due || !events.any({ event => watched(event, now) }) { return .None }
+    o.polling = true
+    o.last_poll = .Some(now)
+    .Some(TimeSpan { start: plus(now, -RANGE_HOURS * 3600), end: plus(now, RANGE_HOURS * 3600) })
+}
+
+/// `fetched` is none when the mailbox could not be read.
+pub fn OutlookReminders.apply(mut o: OutlookReminders, span: TimeSpan, fetched: Option<Vec<teams.chatsvc.Reminder>>) {
+    o.polling = false
+    o.known = if fetched is .Some(reminders) { .Some(KnownReminders { span, reminders: reminders.clone() }) } else { .None }
+}
+
+pub fn OutlookReminders.allows(o: OutlookReminders, event: teams.chatsvc.CalendarEvent, now: std.time.Timestamp) -> bool {
+    // Non-Outlook sources use the local Soon/Started phase only —
+    // Outlook ReminderView must not suppress them when the id is absent.
+    if event.source != .Outlook { return true }
+    let .Some(known) = o.known else { return true }
+    if event.start.ns < known.span.start.ns || event.start.ns >= known.span.end.ns { return true }
+    let allowed = false
+    // The last one of an event counts.
+    for reminder in known.reminders { if reminder.event_id == event.object_id { allowed = now.ns >= reminder.fire_time.ns } }
+    allowed
+}
+
+pub fn OutlookReminders.note(mut o: OutlookReminders, event_id: str, write: ReminderWrite) {
+    let .Some(known) = std.mem.replace(mut o.known, .None) else { return }
+    known.reminders.retain({ reminder => reminder.event_id != event_id })
+    if write is .Snooze { until } { known.reminders.push(teams.chatsvc.Reminder { event_id: event_id.clone(), fire_time: until }) }
+    o.known = .Some(known)
+}
+
+fn AppState.poll_outlook_reminders(mut s: AppState, now: std.time.Timestamp, mut cx: Cx) {
+    if s.mode.demo || !s.calls_ready { return }
+    let .Some(span) = s.meeting_toasts.outlook.poll_range(s.calendar_events, now) else { return }
+    s.ask_calls(.ReminderView { span }, .OutlookReminders { span }, mut cx)
+}
+
+fn AppState.finish_outlook_reminders(mut s: AppState, span: TimeSpan, answer: Answer) needs { Ui } {
+    if answer.failure() is .Some(error) { teams.base.diagnostics.record("calendar: Outlook reminders not read: $error") }
+    s.meeting_toasts.outlook.apply(span, if answer is .Reminders { reminders } { .Some(reminders.clone()) } else { .None })
+}
+
+fn AppState.write_outlook_reminder(mut s: AppState, event_id: str, write: ReminderWrite, mut cx: Cx) {
+    if s.mode.demo || s.mode.read_only || !s.calls_ready { return }
+    s.meeting_toasts.outlook.note(event_id, write)
+    s.ask_calls(.WriteReminder { event_id: event_id.clone(), write }, .WroteReminder { write }, mut cx)
+}

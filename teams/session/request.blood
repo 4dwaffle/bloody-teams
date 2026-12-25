@@ -1,0 +1,218 @@
+namespace teams.session
+
+@derive(Copy, Eq, Show)
+pub enum Method { Get, Post, Put, Patch, Delete }
+
+pub fn Method.as_str(method: Method) -> str {
+    match method { .Get => "GET", .Post => "POST", .Put => "PUT", .Patch => "PATCH", .Delete => "DELETE" }
+}
+
+@derive(Eq)
+pub struct BodyToken { pub resource: str, pub scope: str, pub placeholder: str }
+
+/// A SignalR JSON-protocol exchange over a WebSocket opened in the page with the token in the query.
+/// The answer body is the list of received messages, up to the first whose type is in `done_types`.
+@derive(Eq)
+pub struct SignalrExchange { pub handshake: str, pub invocations: Vec<str>, pub done_types: Vec<u8>, pub timeout_ms: u64 }
+
+@derive(Eq)
+pub struct AugloopStage { pub send: Vec<str>, pub await_message_id: Option<str> }
+
+/// An AugLoop conversation over a WebSocket opened in the page. Each stage is sent once the previous stage's
+/// awaited answer arrives; `placeholder` in a message becomes the token. The answer body is every received message,
+/// up to the first one containing `done_marker`.
+@derive(Eq)
+pub struct AugloopExchange {
+    pub stages: Vec<AugloopStage>
+    pub placeholder: str
+    pub done_marker: str
+    pub timeout_ms: u64
+    pub keepalive_ms: u64
+}
+
+@derive(Eq)
+pub struct Request {
+    pub method: Method = .Get
+    pub url: str
+    pub headers: Vec<(str, str)> = []
+    pub body: Option<std.json.Value> = .None
+    pub binary: bool = false
+    pub anonymous: bool = false
+    pub body_base64: Option<str> = .None
+    pub body_tokens: Vec<BodyToken> = []
+    pub signalr: Option<SignalrExchange> = .None
+    pub augloop: Option<AugloopExchange> = .None
+}
+
+pub fn Request.new_augloop(url: str, exchange: AugloopExchange) -> Request { Request { url: url.clone(), augloop: .Some(exchange.clone()) } }
+
+pub fn Request.new_signalr(url: str, exchange: SignalrExchange) -> Request { Request { url: url.clone(), signalr: .Some(exchange.clone()) } }
+
+/// A successful answer carries `{"base64": .., "contentType": ..}` as its body.
+pub fn Request.binary_get(url: str) -> Request { Request { url: url.clone(), binary: true } }
+
+pub fn Request.get(url: str) -> Request { Request { url: url.clone() } }
+
+pub fn Request.delete(url: str) -> Request { Request { url: url.clone(), method: .Delete } }
+
+pub fn Request.with_body(method: Method, url: str, body: std.json.Value) -> Request { Request { method, url: url.clone(), body: .Some(body.clone()) } }
+
+/// Replaces `placeholder` in the body with a token for `resource` inside the page, so the token never leaves it.
+/// The placeholder must occur exactly once in the body: see `Request.token_placeholders_unambiguous`.
+pub fn Request.with_body_token(move request: Request, resource: str, scope: str, placeholder: str) -> Request {
+    request.body_tokens.push(BodyToken { resource: resource.clone(), scope: scope.clone(), placeholder: placeholder.clone() })
+    request
+}
+
+/// Sent without an Authorization header, for pre-authenticated URLs such as upload sessions.
+pub fn Request.anonymous_bytes(method: Method, url: str, headers: Vec<(str, str)>, body_base64: str) -> Request {
+    Request { method, url: url.clone(), headers: headers.clone(), anonymous: true, body_base64: .Some(body_base64.clone()) }
+}
+
+/// Sent without an Authorization header; a successful answer carries `{"base64": .., "contentType": ..}`.
+pub fn Request.anonymous_binary_get(url: str, headers: Vec<(str, str)>) -> Request {
+    Request { url: url.clone(), headers: headers.clone(), anonymous: true, binary: true }
+}
+
+/// True when each token placeholder occurs exactly once in what the page sends. The page
+/// replaces every occurrence, so a second one can only have come with data from elsewhere,
+/// such as a bot's card or a draft, and filling it in would hand the token to its author.
+/// A placeholder that is empty, missing from the body, or shared by two body tokens is
+/// refused as well. Requests without a placeholder are always fine.
+pub fn Request.token_placeholders_unambiguous(request: Request) -> bool {
+    let body = if request.body is .Some(sent) && !request.body_tokens.is_empty() { sent.encode() } else { "" }
+    let seen: Vec<str> = []
+    for extra in request.body_tokens {
+        if seen.contains(extra.placeholder) || occurrences(body, extra.placeholder) != .Some(1) { return false }
+        seen.push(extra.placeholder.clone())
+    }
+    if request.augloop is .Some(exchange) {
+        let total: u64 = 0
+        for stage in exchange.stages {
+            for message in stage.send {
+                let .Some(count) = occurrences(message, exchange.placeholder) else { return false }
+                total += count
+            }
+        }
+        if total != 1 { return false }
+    }
+    true
+}
+
+/// How often `placeholder` occurs in `text`, counted like the page's `split`; `.None` for an empty one.
+priv fn occurrences(text: str, placeholder: str) -> Option<u64> {
+    if placeholder.is_empty() { return .None }
+    let count: u64 = 0
+    let from: u64 = 0
+    loop {
+        let found = try { text.find_from(placeholder, from)? } catch { NotFound => break .Some(count) }
+        count += 1
+        from = found + placeholder.len()
+    }
+}
+
+@derive(Eq)
+pub struct ApiResponse { pub status: u32, pub body: std.json.Value, pub retry_after: Option<str> = .None }
+
+pub fn ApiResponse.is_success(response: ApiResponse) -> bool { response.status >= 200 && response.status < 300 }
+
+/// An answer that never came from a server: status 0 and the reason as its body.
+fn ApiResponse.unsent(reason: str) -> ApiResponse { ApiResponse { status: 0, body: text(reason) } }
+
+priv fn number(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+
+priv fn texts(items: Vec<str>) -> std.json.Value { list([text(item) for item in items]) }
+
+/// The request as `FETCH_SCRIPT` reads it.
+fn Request.wire(request: Request) -> std.json.Value {
+    let headers: Vec<(str, std.json.Value)> = []
+    let typed = false
+    for (name, value) in request.headers {
+        if std.text.eq_ignore_ascii_case(name, "content-type") { typed = true }
+        // The last value of a name wins, at the place of the first.
+        let again = false
+        for i in 0..headers.len() { if headers[i].0 == name { headers[i] = (name.clone(), text(value)); again = true } }
+        if !again { headers.push((name.clone(), text(value))) }
+    }
+    if request.body is .Some(_) && !typed { headers.push(("Content-Type", text("application/json"))) }
+    let tokens = [object([("resource", text(extra.resource)), ("scope", text(extra.scope)), ("placeholder", text(extra.placeholder))]) for extra in request.body_tokens]
+    object([
+        ("method", text(request.method.as_str())),
+        ("url", text(request.url)),
+        ("headers", object(headers)),
+        ("body", if request.body is .Some(body) { text(body.encode()) } else { .Null }),
+        ("bodyBase64", text_or_null(request.body_base64)),
+        ("binary", .Bool { value: request.binary }),
+        ("anonymous", .Bool { value: request.anonymous }),
+        ("bodyTokens", list(tokens)),
+        ("signalr", if request.signalr is .Some(exchange) {
+            object([
+                ("handshake", text(exchange.handshake)), ("invocations", texts(exchange.invocations)),
+                ("doneTypes", list([number(kind.to_u64()) for kind in exchange.done_types])), ("timeoutMs", number(exchange.timeout_ms)),
+            ])
+        } else { .Null }),
+        ("augloop", if request.augloop is .Some(exchange) {
+            object([
+                ("stages", list([object([("send", texts(stage.send)), ("awaitMessageId", text_or_null(stage.await_message_id))]) for stage in exchange.stages])),
+                ("placeholder", text(exchange.placeholder)), ("doneMarker", text(exchange.done_marker)),
+                ("timeoutMs", number(exchange.timeout_ms)), ("keepaliveMs", number(exchange.keepalive_ms)),
+            ])
+        } else { .Null }),
+    ])
+}
+
+/// What `FETCH_SCRIPT` answers.
+struct Outcome { results: Option<Vec<ApiResponse>>, refresh_error: Option<str>, page: Option<PageState> }
+
+/// What the page held when it had no token, to tell an unreadable cache apart from a missing sign-in.
+struct PageState { visibility: str, plain: u64, sealed: u64, opened: u64 }
+
+impl Show for PageState {
+    fn show(x: Self, mut out: str) {
+        out.push("page ${x.visibility}, ${x.plain} plain / ${x.sealed} sealed cache entries (${x.opened} opened)")
+    }
+}
+
+/// Fails with what is wrong about the answer.
+priv struct Unexpected { what: str }
+
+/// Text or nothing: `null` and a missing member are the same, any other type is wrong.
+priv fn optional_text(value: std.json.Value, key: str) -> Option<str> fails { Unexpected } {
+    let member = at(value, key)
+    if !member.is_null() && !member.is_str() { fail Unexpected { what: "$key is no text" } }
+    member.as_str()
+}
+
+priv fn whole(value: std.json.Value, key: str) -> u64 fails { Unexpected } {
+    let .Some(n) = at(value, key).as_u64() else { fail Unexpected { what: "$key is no whole number" } }
+    n
+}
+
+fn Outcome.read(value: std.json.Value) -> Outcome fails { Unexpected } {
+    if !value.is_object() { fail Unexpected { what: "not an object" } }
+    let answers = at(value, "results")
+    let results: Option<Vec<ApiResponse>> = .None
+    if answers.is_array() {
+        let read: Vec<ApiResponse> = []
+        for item in items_of(answers) {
+            let status = whole(item, "status")?
+            if status > 65535 { fail Unexpected { what: "status is out of range" } }
+            read.push(ApiResponse { status: status.to_u32(), body: at(item, "body"), retry_after: optional_text(item, "retryAfter")? })
+        }
+        results = .Some(read)
+    } else if !answers.is_null() {
+        fail Unexpected { what: "results is no list" }
+    }
+    let page = at(value, "page")
+    Outcome {
+        results,
+        refresh_error: optional_text(value, "refreshError")?,
+        page: if page.is_null() { .None } else {
+            let .Some(visibility) = optional_text(page, "visibility")? else { fail Unexpected { what: "visibility is missing" } }
+            .Some(PageState {
+                visibility, plain: whole(page, "plain")?, sealed: whole(page, "sealed")?,
+                opened: if page.get_view("opened") is .None { 0 } else { whole(page, "opened")? },
+            })
+        },
+    }
+}

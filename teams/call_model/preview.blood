@@ -1,0 +1,290 @@
+/// The camera preview of the settings and the join screen.
+///
+/// `CameraPreview` is the state of the view. The camera, its effects and the newest picture live in the
+/// service `PreviewCamera`: a job runs `PreviewCamera.run` until another capture replaces it, the view asks
+/// `take_frames` and `tick` while it is open.
+namespace teams.call_model
+
+priv const PREVIEW_MAX_WIDTH: u32 = 640u32
+priv const FPS_WINDOW: std.time.Duration = std.time.Duration { ns: 900000000i64 }
+
+/// What the preview shows behind the user.
+@derive(Eq) pub enum PreviewBackground {
+    Off
+    /// The camera stays covered until the chosen background is ready.
+    Pending
+    Blur
+    Picture { picture: teams.media.background.BackgroundPicture }
+}
+
+/// What happened in the camera since the last look. `frames` counts from the start of the capture.
+@derive(Eq)
+pub struct PreviewNews {
+    pub frames: u64 = 0u64
+    pub picture: Option<teams.calling.VideoPicture> = .None
+    /// The device that runs, once it is known.
+    pub binding: Option<teams.media.camera.CameraBinding> = .None
+}
+
+pub shareable service PreviewCamera {
+    /// Replaces the running capture and gives the number of the new one.
+    fn begin() -> u64
+    fn stop() -> ()
+    fn capturing() -> bool
+    /// Runs the camera until another capture replaces this one, or until it fails: then it gives the reason.
+    fn run(capture: u64, choice: teams.media.camera.CameraSelection, quality: teams.calling.VideoQuality) -> Option<str>
+    fn news() -> PreviewNews
+    fn set_background(background: PreviewBackground) -> ()
+    fn set_effects(effects: teams.calling.CameraEffects) -> ()
+    /// Whether anything but the plain camera picture is wanted.
+    fn covered() -> bool
+}
+
+priv struct PreviewState { runs: u64 = 0u64, live: bool = false, news: PreviewNews = PreviewNews {} }
+
+priv fn preview_state() -> std.sync.Shared<std.sync.Mutex<PreviewState>> { std.sync.Shared.new_mutex(PreviewState {}) }
+
+/// A new capture. Pictures of the one before no longer count.
+priv fn begin_capture(mut s: PreviewState, live: bool) {
+    s.live = live
+    s.news = PreviewNews {}
+}
+
+priv fn take_news(mut s: PreviewState) -> PreviewNews {
+    let news = s.news.clone()
+    s.news.picture = .None
+    news
+}
+
+/// What the camera may still tell: only the newest capture is heard.
+priv fn note_binding(mut s: PreviewState, runs: std.sync.Shared<std.sync.Mutex<u64>>, capture: u64, key: Option<str>) {
+    if !teams.media.capture.is_current(runs, capture) { return }
+    if key is .Some(id) { s.news.binding = teams.media.camera.CameraBinding.for_capture(id) }
+}
+
+priv fn note_picture(mut s: PreviewState, runs: std.sync.Shared<std.sync.Mutex<u64>>, capture: u64, move picture: teams.calling.VideoPicture) {
+    if !teams.media.capture.is_current(runs, capture) { return }
+    s.news.frames += 1u64
+    s.news.picture = .Some(picture)
+}
+
+priv fn keep_binding(state: std.sync.Shared<std.sync.Mutex<PreviewState>>, runs: std.sync.Shared<std.sync.Mutex<u64>>, capture: u64, check: teams.media.camera.CameraCheck) {
+    state.with_mutex() { mut s => note_binding(mut s, runs, capture, check.capture_key) }
+}
+
+priv fn keep_frame(state: std.sync.Shared<std.sync.Mutex<PreviewState>>, runs: std.sync.Shared<std.sync.Mutex<u64>>, capture: u64, frame: teams.media.webrtc.I420Buffer, settings: teams.media.blur.BlurSettings) needs { teams.media.background.Native } {
+    if mirrored_picture(frame, settings.effects().mirror) is .Some(picture) { state.with_mutex() { mut s => note_picture(mut s, runs, capture, picture.clone()) } }
+}
+
+priv fn camera_effects(e: teams.calling.CameraEffects) -> teams.media.effects.CameraEffects {
+    teams.media.effects.CameraEffects {
+        mirror: e.mirror, auto_framing: e.auto_framing, adjust_brightness: e.adjust_brightness, soft_focus: e.soft_focus, soft_focus_strength: e.soft_focus_strength,
+    }
+}
+
+priv fn capture_quality(quality: teams.calling.VideoQuality) -> teams.media.video_quality.VideoQuality { match quality { .Auto => .Auto, .P720 => .P720, .P1080 => .P1080 } }
+
+/// Red first, as `teams.calling` has its pictures.
+priv fn call_picture(move picture: teams.media.video_frame.VideoPicture) -> teams.calling.VideoPicture needs { teams.media.background.Native } {
+    teams.calling.VideoPicture { width: picture.width, height: picture.height, rgba: teams.media.background.swap_red_blue(picture.bgra) }
+}
+
+priv fn mirrored_picture(frame: teams.media.webrtc.I420Buffer, mirror: bool) -> Option<teams.calling.VideoPicture> needs { teams.media.background.Native } {
+    let picture = teams.media.video_frame.picture_from_i420(frame, PREVIEW_MAX_WIDTH) ?? return .None
+    if mirror { picture.flip_horizontally() }
+    .Some(call_picture(picture))
+}
+
+priv fn apply_background(settings: teams.media.blur.BlurSettings, background: PreviewBackground) {
+    match background {
+        .Off => {
+            settings.set_picture(.None)
+            settings.set_enabled(false)
+        }
+        .Blur => {
+            settings.set_picture(.None)
+            settings.set_enabled(true)
+        }
+        .Pending => settings.wait_for_background()
+        .Picture(picture) => {
+            settings.set_picture(.Some(picture.clone()))
+            settings.set_enabled(true)
+        }
+    }
+}
+
+priv fn close_preview(move state: std.sync.Shared<std.sync.Mutex<PreviewState>>) { std.sync.Shared.release_mutex(move state) }
+
+priv fn close_runs(move runs: std.sync.Shared<std.sync.Mutex<u64>>) { std.sync.Shared.release_mutex(move runs) }
+
+priv fn close_settings(move settings: std.sync.Shared<std.sync.Mutex<teams.media.blur.SettingsState>>) { std.sync.Shared.release_mutex(move settings) }
+
+/// The real camera. `ladder` holds the models that find the person, best last. Nothing opens a camera before `run`.
+pub layer PreviewCamera.Live(ladder: Vec<teams.media.segmentation.Rung>): PreviewCamera needs { teams.media.camera_capture.Needs } {
+    let runs: std.sync.Shared<std.sync.Mutex<u64>> = teams.media.capture.runs()
+    defer close_runs(move runs)
+    let state: std.sync.Shared<std.sync.Mutex<PreviewState>> = preview_state()
+    defer close_preview(move state)
+    let effects: std.sync.Shared<std.sync.Mutex<teams.media.blur.SettingsState>> = teams.media.blur.settings_state()
+    defer close_settings(move effects)
+
+    fn begin() -> u64 {
+        let capture = teams.media.capture.begin(runs)
+        state.with_mutex() { mut s => begin_capture(mut s, true) }
+        capture
+    }
+    fn stop() -> () {
+        teams.media.capture.stop(runs)
+        state.with_mutex() { mut s => begin_capture(mut s, false) }
+    }
+    fn capturing() -> bool { state.with_mutex() { mut s => s.live } }
+    fn run(capture: u64, choice: teams.media.camera.CameraSelection, quality: teams.calling.VideoQuality) -> Option<str> {
+        let stats = teams.media.camera.CameraCaptureStats.shared()
+        let settings = teams.media.blur.BlurSettings.over(effects)
+        let failed = teams.media.camera_capture.run_camera(choice, capture_quality(quality), settings, stats, ladder, runs, capture,
+            { check => keep_binding(state, runs, capture, check) },
+            { _ => () },
+            { frame => keep_frame(state, runs, capture, frame, settings) },
+        )
+        std.sync.Shared.release_mutex(move stats)
+        failed
+    }
+    fn news() -> PreviewNews { state.with_mutex() { mut s => take_news(mut s) } }
+    fn set_background(background: PreviewBackground) -> () { apply_background(teams.media.blur.BlurSettings.over(effects), background) }
+    fn set_effects(chosen: teams.calling.CameraEffects) -> () { teams.media.blur.BlurSettings.over(effects).set_effects(camera_effects(chosen)) }
+    fn covered() -> bool { teams.media.blur.BlurSettings.over(effects).enabled() }
+}
+
+@derive(Copy, Eq, Show) priv enum BackgroundStatus { WaitingForDownload { missing: bool }, Loading, Applied, Failed { revision: u64 } }
+
+/// A picture to read in a job: `load_preview_background`. Its result goes to `CameraPreview.background_loaded`.
+@derive(Eq, Show) pub struct BackgroundLoad { pub request: u64, pub path: str, priv revision: u64 }
+
+pub struct CameraPreview {
+    priv pictures: CallPictures = CallPictures {}
+    priv request: u64 = 0u64
+    priv pick: BackgroundPick = .None
+    priv status: BackgroundStatus = .Applied
+    priv capture: u64 = 0u64
+    priv binding: Option<teams.media.camera.CameraBinding> = .None
+    priv frames: u64 = 0u64
+    priv failure: Option<str> = .None
+    priv counted: (std.time.Instant, u64)
+    priv fps: Option<f32> = .None
+}
+
+pub fn CameraPreview.new(now: std.time.Instant) -> CameraPreview { CameraPreview { counted: (now, 0u64) } }
+
+/// Starts a capture and gives its number. A job then runs `PreviewCamera.run` with it.
+pub fn CameraPreview.start(mut p: CameraPreview, now: std.time.Instant) -> u64 needs { PreviewCamera } {
+    p.capture = PreviewCamera.begin()
+    p.binding = .None
+    p.frames = 0u64
+    p.failure = .None
+    p.counted = (now, 0u64)
+    p.fps = .None
+    p.capture
+}
+
+/// The job of a capture ended. An older one says nothing about the running one.
+pub fn CameraPreview.ended(mut p: CameraPreview, capture: u64, failure: Option<str>) { if p.capture == capture && failure is .Some(_) { p.failure = failure.clone() } }
+
+/// The camera the preview shows, for the call that takes it over.
+pub fn CameraPreview.camera(p: CameraPreview) -> Option<teams.media.camera.CameraBinding> needs { PreviewCamera } {
+    if !PreviewCamera.capturing() || p.failure is .Some(_) || p.frames == 0u64 { .None } else { p.binding.clone() }
+}
+
+/// The demo has no camera.
+pub fn CameraPreview.publish_demo_frame(mut p: CameraPreview, tick: u32, now: std.time.Instant) needs { teams.media.background.Native } {
+    if mirrored_picture(teams.media.video_pattern.pattern_frame(.Camera, tick), false) is .Some(picture) { p.pictures.apply([(.LocalCamera, picture)], now) }
+}
+
+/// Brings the camera's background in line with the pick. Says whether anything changed. A picture has to be read first:
+/// then `load` gets the work for a job, and the camera stays covered until it is done.
+pub fn CameraPreview.sync_background(mut p: CameraPreview, library: BackgroundLibrary, pick: BackgroundPick, mut load: Option<BackgroundLoad>) -> bool needs { PreviewCamera, std.sys.Fs } {
+    let revision = library.selection_revision
+    let choice = library.choice_for(pick) ?? .Pending
+    let waiting = BackgroundStatus.WaitingForDownload { missing: library.selection_missing() }
+    if p.pick == pick {
+        if p.status is .Applied | .Loading || p.status == .Failed(revision) { return false }
+        if choice == .Pending && p.status == waiting { return false }
+    }
+    p.request += 1u64
+    p.pick = pick.clone()
+    match choice {
+        .None => {
+            PreviewCamera.set_background(.Off)
+            p.status = .Applied
+        }
+        .Blur => {
+            PreviewCamera.set_background(.Blur)
+            p.status = .Applied
+        }
+        .Pending => {
+            PreviewCamera.set_background(.Pending)
+            p.status = waiting
+        }
+        .Image(path) => {
+            PreviewCamera.set_background(.Pending)
+            p.status = .Loading
+            load = .Some(BackgroundLoad { request: p.request, path: path.clone(), revision })
+        }
+    }
+    true
+}
+
+/// Reads the picture of a chosen background. `.None` when it is no picture.
+pub fn load_preview_background(load: BackgroundLoad) -> Option<teams.media.background.BackgroundPicture> needs { teams.media.background.Native, std.sys.Fs } {
+    match (try teams.media.background.BackgroundPicture.load(load.path)) {
+        .Ok(picture) => .Some(picture.clone())
+        .Err(_) => .None
+    }
+}
+
+/// The picture was read, or not. A later choice makes it stale.
+pub fn CameraPreview.background_loaded(mut p: CameraPreview, load: BackgroundLoad, move picture: Option<teams.media.background.BackgroundPicture>) needs { PreviewCamera } {
+    if p.request != load.request { return }
+    if picture is .Some(found) {
+        PreviewCamera.set_background(.Picture(found.clone()))
+        p.status = .Applied
+    } else {
+        p.status = .Failed(load.revision)
+    }
+}
+
+pub fn CameraPreview.background_failed(p: CameraPreview) -> bool { p.status is .Failed(_) | .WaitingForDownload { missing: true } }
+
+/// Takes what the camera gave since the last look.
+pub fn CameraPreview.take_frames(mut p: CameraPreview, now: std.time.Instant) needs { PreviewCamera } {
+    let news = PreviewCamera.news()
+    p.frames = news.frames
+    if news.binding is .Some(_) { p.binding = news.binding.clone() }
+    if news.picture is .Some(picture) { p.pictures.apply([(.LocalCamera, picture.clone())], now) }
+}
+
+pub fn CameraPreview.image(p: CameraPreview, now: std.time.Instant) -> Option<teams.calling.VideoPicture> { p.pictures.live(.LocalCamera, now) }
+
+pub fn CameraPreview.failure(p: CameraPreview) -> Option<str> { p.failure.clone() }
+
+pub fn CameraPreview.fps(p: CameraPreview) -> Option<f32> { p.fps }
+
+/// Counts the frame rate about once a second.
+pub fn CameraPreview.tick(mut p: CameraPreview, now: std.time.Instant) needs { PreviewCamera } {
+    let elapsed = std.time.since(p.counted.0, now)
+    if elapsed < FPS_WINDOW { return }
+    p.fps = if PreviewCamera.capturing() { .Some(frames_per_second(p.frames.saturating_sub(p.counted.1), elapsed)) } else { .None }
+    p.counted = (now, p.frames)
+}
+
+/// Lets the camera go. A live call does this too before it takes the camera.
+pub fn CameraPreview.stop(mut p: CameraPreview) needs { PreviewCamera } {
+    PreviewCamera.stop()
+    p.frames = 0u64
+    p.pictures.clear()
+    p.fps = .None
+}
+
+pub fn frames_per_second(frames: u64, elapsed: std.time.Duration) -> f32 {
+    if elapsed.ns <= 0i64 { return 0.0 }
+    (frames.to_f64() / (elapsed.ns.to_f64() / 1000000000.0)).to_f32()
+}

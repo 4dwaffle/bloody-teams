@@ -1,0 +1,243 @@
+/// Runs an agent CLI and reports what it does while it runs.
+namespace teams.agents
+
+priv const STDERR_TAIL_LINES: u64 = 20
+priv const PROBE_TIMEOUT: std.time.Duration = std.time.Duration { ns: 10_000_000_000 }
+priv const STOP_TIMEOUT: std.time.Duration = std.time.Duration { ns: 15_000_000_000 }
+/// How long a wait for the program lasts before the stop request is looked at again.
+priv const STOP_CHECK_MS: u32 = 50
+
+@derive(Eq, Show)
+pub enum RunUpdate {
+    Event { event: RunEvent }
+    Stderr { line: str }
+    Started { process_id: u32 }
+}
+
+@derive(Eq, Show)
+pub enum RunStatus {
+    Completed { final_text: str }
+    Failed { message: str, stderr_tail: Vec<str> }
+    Stopped
+}
+
+@derive(Eq, Show)
+pub struct RunOutcome { pub status: RunStatus, pub exit_code: Option<i32> }
+
+/// Splits a stream into lines without their `\n` or `\r\n`.
+priv struct LineReader { pending: std.bytes.Bytes }
+
+/// The next whole line; at the end of the stream also a last line without an end.
+priv fn LineReader.next(mut r: LineReader, at_end: bool) -> Option<Vec<u8>> {
+    let length = r.pending.len()
+    let end = std.bytes.find_byte(r.pending, 0, length, '\n')
+    if end == length && (!at_end || length == 0) { return .None }
+    let stop = end
+    if end < length && end > 0 && r.pending.view_of()[end - 1] == '\r' { stop = end - 1 }
+    let line = r.pending.view_of()[..stop].to_vec()
+    r.pending.consume(if end < length { end + 1 } else { length })
+    .Some(line)
+}
+
+/// The app's own work folders, which are made on first use. A folder of the user is never made.
+priv fn is_own_working_dir(cwd: str) -> bool {
+    let path = cwd.replace("\\", "/")
+    if path.ends_with("/.bloody-teams/answer") || path.ends_with("/.bloody-teams/build") { return true }
+    let .Some(parts) = (try std.text.rsplit_once(path, "/")).ok() else { return false }
+    parts.before.ends_with("/.bloody-teams/build")
+}
+
+/// The changes to the child's environment: `~/.local/bin` first on `PATH`, and the run's own.
+priv fn child_environment(invocation: Invocation) -> Vec<EnvVar> needs { std.sys.Env, std.sys.Fs } {
+    let env = invocation.env.clone()
+    let .Some(home) = home_dir() else { return env }
+    let bin = join_path(join_path(home, ".local"), "bin")
+    if !is_dir(bin) { return env }
+    let separator = if std.os.windows() { ";" } else { ":" }
+    let path = std.sys.Env.var("PATH") ?? ""
+    env.retain { entry => !std.text.eq_ignore_ascii_case(entry.name, "PATH") }
+    env.push(EnvVar { name: "PATH", value: if path.is_empty() { bin } else { "$bin$separator$path" } })
+    env
+}
+
+/// The file of a program that is on no search path: Windows keeps its own tools in System32.
+priv fn system_program(program: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if program.contains("/") || program.contains("\\") { return program.clone() }
+    let root = std.sys.Env.var("SystemRoot") ?? ""
+    executable(join_path(root, "System32"), program) ?? program.clone()
+}
+
+priv fn start(invocation: Invocation, piped: u32) -> Child needs { ChildSys, std.sys.Env, std.sys.Fs } fails { SpawnFailure } {
+    let program = resolve_program(invocation.program) ?? system_program(invocation.program)
+    let cwd = invocation.cwd.clone() ?? ""
+    if is_own_working_dir(cwd) { let _ = (try std.sys.Fs.make_dir_all(cwd)).ok() }
+    // Only files start, so the current folder is never searched for a program of this name.
+    if !is_file(program) { fail SpawnFailure { message: "program not found" } }
+    Child.spawn(program, invocation.args, cwd, child_environment(invocation), piped)?
+}
+
+/// Why a program did not start.
+@derive(Eq)
+pub struct StartError { pub message: str }
+
+/// Starts a program with a window of its own that outlives the app, such as a terminal with a session.
+pub fn start_detached(invocation: Invocation) needs { ChildSys, std.sys.Env, std.sys.Fs } fails { StartError } {
+    let program = resolve_program(invocation.program) ?? system_program(invocation.program)
+    if !is_file(program) { fail StartError { message: "program not found" } }
+    try { spawn_detached(program, invocation.args, invocation.cwd.clone() ?? "", invocation.env)? } catch { SpawnFailure { message } => fail StartError { message: message.clone() } }
+}
+
+priv fn taskkill_tree(process_id: u32) -> Invocation {
+    Invocation { program: "taskkill", args: ["/PID", "$process_id", "/T", "/F"] }
+}
+
+priv fn failed(message: str, move stderr_tail: Vec<str>, exit_code: Option<i32>) -> RunOutcome {
+    RunOutcome { status: .Failed { message: message.clone(), stderr_tail }, exit_code }
+}
+
+pub fn run_stop_invocation(invocation: Invocation) needs { ChildSys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    run_stop_invocation_within(invocation, STOP_TIMEOUT)
+}
+
+pub fn run_stop_invocation_within(invocation: Invocation, limit: std.time.Duration) needs { ChildSys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let child = try { start(invocation, 0)? } catch { SpawnFailure { .. } => return }
+    let deadline = std.sys.Clock.now() + limit.ns.to_u64()
+    while child.exit_code() is .None && std.sys.Clock.now() < deadline { child.wait(STOP_CHECK_MS) }
+    Child.close(move child)
+}
+
+/// Runs `plan` to its end, or until `stop` is cancelled, and removes its files afterwards.
+/// A `stop` that is never cancelled lets the run finish.
+pub fn run(plan: RunPlan, format: OutputFormat, events: std.sync.Sink<RunUpdate>, stop: std.tasks.CancelSource) -> RunOutcome needs { ChildSys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let outcome = run_plan(plan, format, events, stop)
+    for path in plan.cleanup { let _ = (try std.sys.Fs.remove(path)).ok() }
+    outcome
+}
+
+/// What a run said about its result so far.
+priv struct RunResult { final_text: Option<str>, failure_message: Option<str> }
+
+priv fn send_events(parsed: Vec<RunEvent>, events: std.sync.Sink<RunUpdate>, mut result: RunResult) {
+    for event in parsed {
+        match event {
+            .Final(text) => result.final_text = .Some(text.clone()),
+            .Failed(message) => result.failure_message = .Some(message.clone()),
+            _ => {}
+        }
+        // Nobody listening is no reason to end the run.
+        let _ = events.try_send(.Event(event.clone()))
+    }
+}
+
+priv fn run_plan(plan: RunPlan, format: OutputFormat, events: std.sync.Sink<RunUpdate>, stop: std.tasks.CancelSource) -> RunOutcome needs { ChildSys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let child = try { start(plan.run, PIPE_STDIN | PIPE_OUTPUT)? } catch {
+        SpawnFailure { message } => return failed("cannot start ${plan.run.program}: $message", [], .None)
+    }
+    defer Child.close(move child)
+    let _ = events.try_send(.Started(child.pid()))
+    child.write_stdin(plan.run.stdin.clone() ?? "")
+
+    let buffer = std.Vec.zeroed_u8(READ_BUFFER)
+    let output = LineReader { pending: std.bytes.Bytes.new() }
+    let errors = LineReader { pending: std.bytes.Bytes.new() }
+    let output_open = true
+    let errors_open = true
+    let tail: Vec<str> = []
+    let parser = OutputParser.new(format)
+    let result = RunResult { final_text: .None, failure_message: .None }
+    while output_open || errors_open || child.exit_code() is .None {
+        // The end of the output is the end of the run; what is left is only waiting for the exit.
+        if output_open && stop.is_cancelled() {
+            if std.os.windows() { run_stop_invocation(taskkill_tree(child.pid())) }
+            child.kill()
+            if plan.stop is .Some(stop_invocation) { run_stop_invocation(stop_invocation) }
+            return RunOutcome { status: .Stopped, exit_code: .None }
+        }
+        if output_open {
+            output_open = !(child.read(STDOUT, mut buffer, mut output.pending) is .End)
+            while output.next(!output_open) is .Some(line) {
+                // A line that is not UTF-8 is skipped.
+                if (try std.text.from_utf8_slice(line)).ok() is .Some(text) { send_events(parser.feed(text), events, mut result) }
+            }
+            if !output_open { send_events(parser.finish(), events, mut result) }
+        }
+        if errors_open {
+            errors_open = !(child.read(STDERR, mut buffer, mut errors.pending) is .End)
+            while errors.next(!errors_open) is .Some(line) {
+                let text = std.text.from_utf8_lossy(line)
+                if tail.len() == STDERR_TAIL_LINES { tail.drop_front(1) }
+                tail.push(text.clone())
+                let _ = events.try_send(.Stderr(text))
+            }
+        }
+        child.wait(STOP_CHECK_MS)
+    }
+
+    let exit_code = child.exit_code()
+    if exit_code == .Some(0) && result.final_text is .Some(final_text) {
+        return RunOutcome { status: .Completed(final_text.clone()), exit_code }
+    }
+    let message = if result.failure_message is .Some(said) {
+        said.clone()
+    } else if !tail.is_empty() {
+        tail[tail.len() - 1].clone()
+    } else {
+        exit_message(exit_code)
+    }
+    failed(message, move tail, exit_code)
+}
+
+priv fn exit_message(exit_code: Option<i32>) -> str {
+    match exit_code {
+        .Some(code) => "exited with code $code",
+        .None => "exited without a result",
+    }
+}
+
+priv fn first_line(bytes: [u8]) -> Option<str> {
+    for line in std.text.from_utf8_lossy(bytes).lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() { return .Some(trimmed) }
+    }
+    .None
+}
+
+/// Everything a program wrote, once it ended.
+priv struct Output { stdout: std.bytes.Bytes, stderr: std.bytes.Bytes, exit_code: Option<i32>, timed_out: bool }
+
+/// Reads both outputs until the program ended, or `limit` passed; no `limit` waits as long as it takes.
+priv fn collect(child: Child, limit: Option<std.time.Duration>) -> Output needs { ChildSys, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let output = Output { stdout: std.bytes.Bytes.new(), stderr: std.bytes.Bytes.new(), exit_code: .None, timed_out: false }
+    let buffer = std.Vec.zeroed_u8(READ_BUFFER)
+    let open = true
+    while open || child.exit_code() is .None {
+        if limit is .Some(most) && std.sys.Clock.now() - started >= most.ns.to_u64() {
+            output.timed_out = true
+            break
+        }
+        let out = child.read(STDOUT, mut buffer, mut output.stdout)
+        let err = child.read(STDERR, mut buffer, mut output.stderr)
+        open = out != .End || err != .End
+        if out != .Data && err != .Data { child.wait(STOP_CHECK_MS) }
+    }
+    output.exit_code = child.exit_code()
+    output
+}
+
+/// The first line a short command prints, such as its version.
+pub fn probe(invocation: Invocation) -> Result<str, str> needs { ChildSys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let child = try { start(invocation, PIPE_OUTPUT)? } catch {
+        SpawnFailure { message } => return .Err("cannot start ${invocation.program}: $message")
+    }
+    let output = collect(child, .Some(PROBE_TIMEOUT))
+    Child.close(move child)
+    if output.timed_out { return .Err("no answer within 10 seconds") }
+    if output.exit_code == .Some(0) {
+        if first_line(output.stdout) is .Some(line) { return .Ok(line.clone()) }
+        return .Ok(first_line(output.stderr) ?? "")
+    }
+    if first_line(output.stderr) is .Some(line) { return .Err(line.clone()) }
+    if first_line(output.stdout) is .Some(line) { return .Err(line.clone()) }
+    .Err(exit_message(output.exit_code))
+}

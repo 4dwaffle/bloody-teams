@@ -1,0 +1,183 @@
+/// Tells the hub what happens in Teams: messages that arrive, reactions to the user's messages, and proposals that no
+/// longer fit.
+namespace teams.agents_state
+
+priv const PREVIEW_CHARACTERS: u64 = 200
+priv const NEW_MESSAGE_BATCH: u64 = 50
+priv const CLOCK_SKEW_NS: i64 = 120_000_000_000
+priv const REACTION_WATCH_WINDOW: u64 = 50
+
+/// Everything the watching may use.
+pub bundle WatchIo = { teams.mcp.HubIo, teams.core.LocalTime }
+
+/// Message id to the state of its reactions.
+priv struct Watched { conversation_id: str, states: Map<str, str> }
+
+/// The reactions to the user's messages as last seen.
+pub struct ReactionWatch {
+    priv watched: Vec<Watched> = []
+    /// The policy the watch was filled for.
+    priv seeded: Option<teams.mcp.AgentPolicy> = .None
+}
+
+priv fn ReactionWatch.place(w: ReactionWatch, conversation_id: str) -> Option<u64> { w.watched.find_index { known => known.conversation_id == conversation_id } }
+
+pub fn ReactionWatch.knows(w: ReactionWatch, conversation_id: str) -> bool { w.place(conversation_id).is_some() }
+
+fn ReactionWatch.known(w: ReactionWatch) -> Vec<str> { w.watched.map { known => known.conversation_id.clone() } }
+
+/// The messages whose reactions changed. The first look at a conversation only records the state.
+fn ReactionWatch.observe(mut w: ReactionWatch, conversation_id: str, current: Map<str, str>) -> Vec<str> {
+    let .Some(at) = w.place(conversation_id) else {
+        w.watched.push(Watched { conversation_id: conversation_id.clone(), states: current.clone() })
+        return []
+    }
+    let changed: Vec<str> = []
+    for id in current.keys() { if w.watched[at].states.lookup(id) is .Some(before) && current.lookup(id) != .Some(before) { changed.push(id.clone()) } }
+    w.watched[at].states = current.clone()
+    changed
+}
+
+fn ReactionWatch.forget(mut w: ReactionWatch, conversation_id: str) { if w.place(conversation_id) is .Some(at) { let _ = w.watched.try_remove(at) } }
+
+priv fn known_conversation_ids(store: teams.store.Store) -> Vec<str> needs { teams.store.Native } {
+    let ids: Vec<str> = []
+    let chats = (try store.recent_chats(std.i64.MAX.to_u64())).ok() ?? []
+    for chat in chats { ids.push(chat.id.clone()) }
+    if (try store.sidebar()).ok() is .Some(sidebar) { for team in sidebar.teams { for channel in team.channels { ids.push(channel.id.clone()) } } }
+    ids
+}
+
+/// Starts to watch every conversation the policy opens. False while the user id is still unknown.
+pub fn ReactionWatch.seed(mut w: ReactionWatch, hub: teams.mcp.AgentHub, store: teams.store.Store, my_user_id: Option<str>) -> bool needs { WatchIo } {
+    let policy = hub.policy()
+    if !policy.enabled {
+        w.watched.clear()
+        return true
+    }
+    let .Some(me) = my_user_id else { return false }
+    let kept: Vec<Watched> = []
+    for known in move std.mem.replace(mut w.watched, []) { if policy.can_read_any_kind(known.conversation_id) { kept.push(known) } }
+    w.watched = kept
+    for conversation_id in known_conversation_ids(store) {
+        if policy.can_read_any_kind(conversation_id) && !w.knows(conversation_id) { w.watched.push(Watched { conversation_id: conversation_id.clone(), states: reaction_state(store, conversation_id, me) }) }
+    }
+    true
+}
+
+/// A changed policy needs a new seed, a lost event a new look; otherwise there is nothing to do.
+pub fn ReactionWatch.work_due(w: ReactionWatch, policy: teams.mcp.AgentPolicy, rescan: bool) -> bool { rescan || w.seeded != .Some(policy.clone()) }
+
+pub fn ReactionWatch.reseed_if_needed(mut w: ReactionWatch, hub: teams.mcp.AgentHub, store: teams.store.Store, my_user_id: Option<str>) needs { WatchIo } {
+    let policy = hub.policy()
+    if !w.work_due(policy, false) { return }
+    if w.seed(hub, store, my_user_id) { w.seeded = .Some(policy) }
+}
+
+/// Looks at every watched conversation again after events were lost.
+pub fn ReactionWatch.rescan(mut w: ReactionWatch, hub: teams.mcp.AgentHub, store: teams.store.Store, my_user_id: Option<str>) needs { WatchIo } {
+    let ids = w.known()
+    for id in hub.conversations_with_pending_reactions() { if !ids.contains(id) { ids.push(id.clone()) } }
+    ids.sort()
+    for conversation_id in ids {
+        w.publish_changes(hub, store, conversation_id, my_user_id)
+        expire_reaction_proposals(hub, store, conversation_id, my_user_id)
+    }
+}
+
+/// The grouped reactions as one text: it changes with what the user sees, not with the raw JSON.
+fn reactions_key(reactions_json: str, my_user_id: str) -> str {
+    let record = teams.store.MessageRecord { reactions_json: reactions_json.clone() }
+    let parts = teams.core.reaction_summaries(record, .Some(my_user_id.clone())).map { summary => "${summary.emoji} ${summary.count} ${summary.mine}" }
+    parts.sort()
+    std.text.join(parts, "\n")
+}
+
+priv fn reaction_state(store: teams.store.Store, conversation_id: str, my_user_id: str) -> Map<str, str> needs { teams.store.Native } {
+    let states: Map<str, str> = Map.new<str, str>()
+    let found = (try store.reaction_state_of_sender(conversation_id, my_user_id, REACTION_WATCH_WINDOW)).ok() ?? []
+    for row in found { states.insert(row.0.clone(), reactions_key(row.1, my_user_id)) }
+    states
+}
+
+pub fn ReactionWatch.publish_changes(mut w: ReactionWatch, hub: teams.mcp.AgentHub, store: teams.store.Store, conversation_id: str, my_user_id: Option<str>) needs { WatchIo } {
+    let policy = hub.policy()
+    if !policy.enabled || !policy.can_read_any_kind(conversation_id) { return w.forget(conversation_id) }
+    let .Some(me) = my_user_id else { return }
+    for message_id in w.observe(conversation_id, reaction_state(store, conversation_id, me)) {
+        if message_of(store, conversation_id, message_id) is .Some(message) { hub.reaction_changed(conversation_id, message_id, message_extras(message, my_user_id).reactions) }
+    }
+}
+
+/// Ends the proposals of a conversation whose message is gone, or that the user did by hand.
+pub fn expire_reaction_proposals(hub: teams.mcp.AgentHub, store: teams.store.Store, conversation_id: str, my_user_id: Option<str>) needs { WatchIo } {
+    for reaction in hub.pending_reactions(conversation_id) {
+        if hub.reaction_is_executing(reaction.id) { continue }
+        let .Some(messages) = (try store.messages_by_id(conversation_id, [reaction.message_id.clone()])).ok() else { continue }
+        if outcome_of(messages.get_cloned_str(reaction.message_id), reaction, my_user_id) is .Some(outcome) { let _ = hub.resolve_reaction(reaction.id, outcome) }
+    }
+}
+
+priv fn outcome_of(found: Option<teams.store.MessageRecord>, reaction: teams.mcp.ReactionProposal, my_user_id: Option<str>) -> Option<teams.mcp.ReactionOutcome> {
+    let .Some(message) = found else { return .Some(.Stale) }
+    if message.deleted { return if reaction.action is .Delete { .Some(.Accepted) } else { .Some(.Stale) } }
+    match reaction.action {
+        .React(emoji) => own_reaction_outcome(message, reaction, emoji, my_user_id),
+        .Unreact(emoji) => if my_user_id.is_some() && own_reactions(message, emoji, my_user_id).is_empty() { .Some(.Accepted) } else { .None },
+        .Edit { .. } | .Delete => .None,
+    }
+}
+
+/// An own reaction with the proposed emoji from after the proposal means the user accepted it.
+fn own_reaction_outcome(message: teams.store.MessageRecord, proposal: teams.mcp.ReactionProposal, emoji: str, my_user_id: Option<str>) -> Option<teams.mcp.ReactionOutcome> {
+    let own = own_reactions(message, emoji, my_user_id)
+    if own.is_empty() { return .None }
+    let after = own.any { reaction => reaction.created_at is .Some(at) && at.ns >= proposal.created_at.ns - CLOCK_SKEW_NS }
+    .Some(if after { .Accepted } else { .Stale })
+}
+
+priv struct Watermark { conversation_id: str, seen_until: std.time.Timestamp, late: Vec<str> }
+
+/// Hands new messages to the hub, each once. Feed it the events of the sync engine.
+pub struct MessageBridge {
+    priv started_at: std.time.Timestamp
+    priv marks: Vec<Watermark> = []
+    pub watch: ReactionWatch = ReactionWatch {}
+}
+
+pub fn MessageBridge.new(now: std.time.Timestamp) -> MessageBridge { MessageBridge { started_at: std.time.Timestamp { ns: now.ns - CLOCK_SKEW_NS } } }
+
+priv fn MessageBridge.mark_of(mut b: MessageBridge, conversation_id: str) -> u64 {
+    if b.marks.find_index({ mark => mark.conversation_id == conversation_id }) is .Some(at) { return at }
+    b.marks.push(Watermark { conversation_id: conversation_id.clone(), seen_until: b.started_at, late: [] })
+    b.marks.len() - 1
+}
+
+/// These messages were stored long after they were sent, so they are no news.
+pub fn MessageBridge.stored_late(mut b: MessageBridge, conversation_id: str, message_ids: Vec<str>) {
+    let at = b.mark_of(conversation_id)
+    for id in message_ids { b.marks[at].late.push(id.clone()) }
+}
+
+pub fn MessageBridge.messages_changed(mut b: MessageBridge, hub: teams.mcp.AgentHub, store: teams.store.Store, conversation_id: str, my_user_id: Option<str>) needs { WatchIo } {
+    let at = b.mark_of(conversation_id)
+    let late = std.mem.replace(mut b.marks[at].late, [])
+    loop {
+        let messages = (try store.messages_after(conversation_id, b.marks[at].seen_until, NEW_MESSAGE_BATCH)).ok() ?? break
+        for message in messages {
+            if message.created_at > b.marks[at].seen_until { b.marks[at].seen_until = message.created_at }
+            if message.deleted || late.contains(message.message_id) { continue }
+            hub.message_arrived(teams.mcp.ArrivedMessage {
+                conversation_id: conversation_id.clone()
+                message_id: message.message_id.clone()
+                sender_is_me: my_user_id.is_some() && message.sender_id == my_user_id
+                created_at: message.created_at
+                sender: message.sender_name.clone()
+                preview: first_characters(teams.store.plain_text(message.body_html), PREVIEW_CHARACTERS)
+            })
+        }
+        if messages.len() < NEW_MESSAGE_BATCH { break }
+    }
+    b.watch.publish_changes(hub, store, conversation_id, my_user_id)
+    expire_reaction_proposals(hub, store, conversation_id, my_user_id)
+}

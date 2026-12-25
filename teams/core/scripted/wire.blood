@@ -1,0 +1,94 @@
+/// The scripted Teams for programs that send requests and open live connections themselves: `https://host/path` comes as
+/// `/https/host/path` on 127.0.0.1, a socket the same way.
+namespace teams.core.scripted
+
+/// The real address of a request to the script, `.None` for one to the browser.
+fn wired_url(request: str) -> Option<str> {
+    let words = request.split("\u{d}\u{a}")[0].split(" ")
+    if words.len() < 2 { return .None }
+    for scheme in ["https", "wss"] { if teams.core.cut_prefix(words[1], "/$scheme/") is .Some(rest) { return .Some("$scheme://$rest") } }
+    .None
+}
+
+/// The headers of a request and its body.
+fn wired_parts(request: str) -> (Vec<teams.net.Header>, str) {
+    let parts = teams.core.cut(request, "\u{d}\u{a}\u{d}\u{a}") ?? (request.clone(), "")
+    let headers: Vec<teams.net.Header> = []
+    let lines = parts.0.split("\u{d}\u{a}")
+    for i in 1..lines.len() { if teams.core.cut(lines[i], ":") is .Some(pair) { headers.push(teams.net.Header { name: pair.0.trim().clone(), value: pair.1.trim().clone() }) } }
+    (headers, parts.1.clone())
+}
+
+/// Answers one request to a service, or plays Trouter on a socket until it ends. Without a network nothing comes back.
+fn serve_wire(mut peer: teams.net.loopback.Peer, request: str, url: str) needs { CloudState, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    if is_cut_off() {
+        CloudState.with { mut c => c.refused += 1 }
+        return
+    }
+    let (headers, body) = wired_parts(request)
+    if url.starts_with("wss://") {
+        peer.upgrade(request)?
+        let id: u64 = 0
+        CloudState.with { mut c =>
+            c.sockets_wired.push([(h.name.clone(), h.value.clone()) for h in headers])
+            id = c.live_socket(url)
+        }
+        defer CloudState.with { mut c => let _ = c.live.remove(id) }
+        return play_live(mut peer, id)?
+    }
+    let answer: (u32, std.json.Value) = (0, .Null)
+    let came = std.sys.Clock.now()
+    let place: (u64, std.time.Duration) = (0, std.time.millis(0))
+    CloudState.with { mut c =>
+        place = c.begin_answer(tenant_of(headers), request.split(" ")[0], url, came)
+        c.direct += 1
+        c.heads.push(CloudHead { way: "direct", headers: [(h.name.clone(), h.value.clone()) for h in headers] })
+        answer = if c.signed_out { c.refused_token(tenant_of(headers), request.split(" ")[0], url, body) } else { c.answered(tenant_of(headers), request.split(" ")[0], url, (teams.core.parse_json(body) ?? .Null)) }
+    }
+    keep_pace(place.0, place.1)
+    let (status, value) = answer.clone()
+    let kind = "Content-Type: application/json\u{d}\u{a}"
+    if teams.core.text_field(value, "retryAfter") is .Some(seconds) { kind.push("Retry-After: $seconds\u{d}\u{a}") }
+    // A file comes as it is; only the page hands it on as Base64.
+    if value.is_object() && teams.core.text_field(value, "base64") is .Some(encoded) {
+        let file = std.enc.base64_decode_vec(encoded, .Standard) ?? []
+        peer.send(std.bytes.of_str("HTTP/1.1 $status Answer\r\nContent-Type: ${teams.core.text_field(value, "contentType") ?? ""}\r\nContent-Length: ${file.len()}\r\nConnection: close\r\n\r\n"))?
+        return peer.send(file)?
+    }
+    let text = value.encode()
+    // As the services do it: compressed when the app asks for it, but nothing short.
+    if text.len() > 1000 && teams.net.header(headers, "accept-encoding") is .Some(ways) && ways.contains("gzip") {
+        let packed = std.compress.gzip.compress(std.bytes.of_str(text))
+        CloudState.with { mut c => c.compressed += 1 }
+        peer.send(std.bytes.of_str("HTTP/1.1 $status Answer\r\n${kind}Content-Encoding: gzip\r\nContent-Length: ${packed.len()}\r\nConnection: close\r\n\r\n"))?
+        return peer.send(packed)?
+    }
+    peer.reply("$status Answer", kind, text)?
+}
+
+/// A request with a token of a sign-in that ended.
+fn Cloud.refused_token(mut c: Cloud, tenant: str, method: str, url: str, body: str) -> (u32, std.json.Value) {
+    c.requests.push("$tenant $method $url")
+    c.bodies.push(teams.core.parse_json(body) ?? .Null)
+    (401, teams.core.json("{}"))
+}
+
+/// Trouter for one client, with the frames of [[CloudSockets]].
+fn play_live(mut peer: teams.net.loopback.Peer, id: u64) needs { CloudState, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    while !is_cut_off() && !teams.net.cancelled() {
+        let next: Option<str> = .None
+        CloudState.with { mut c => next = c.live_frame(id) }
+        if next is .Some(text) {
+            peer.send_frame(.Text { text: text.clone() })?
+            continue
+        }
+        let read: Option<u64> = peer.take_arrived(mut got)
+        if read == .Some(0) { return }
+        while whole_frame(mut got) is .Some(frame) {
+            if frame.0 == 8 { return }
+            if frame.0 == 1 { let _ = take_live_frame(id, frame.1) }
+        }
+        if read.is_none() { std.sys.Clock.sleep(std.time.millis(2)) }
+    }
+}

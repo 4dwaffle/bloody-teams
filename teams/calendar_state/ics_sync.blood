@@ -1,0 +1,152 @@
+/// Read-only ICS subscriptions (holidays, share links).
+namespace teams.calendar_state
+
+priv const ICS_TIMEOUT_MS: u64 = 20000u64
+
+/// Why an address cannot be subscribed to.
+@derive(Eq, Show) pub enum IcsUrlError { Empty, Scheme { scheme: str }, Malformed }
+
+pub fn IcsUrlError.message(e: IcsUrlError) -> str needs { teams.base.Locale } {
+    match e {
+        .Empty => tr("state.calendar.ics_url_empty")
+        .Scheme(scheme) => teams.base.ui_locale.tr_with("state.calendar.ics_scheme", [("scheme", scheme.clone())])
+        // Always in English.
+        .Malformed => "empty host"
+    }
+}
+
+/// Adds a subscription after its address answered once, so a bad one fails at connect time. Gives its id.
+pub fn add_ics_subscription(mut accounts: teams.store.CalendarAccounts, url: str, summary: str) -> str needs {
+    teams.net.Http, teams.base.Locale, std.sys.Random, std.sys.Clock, std.Log,
+} fails { teams.state.calendar_sync.CalendarError } {
+    let address = ics_address(url)?
+    let now = time_now()
+    let _ = fetch_one(address, "tmp", summary, now, std.time.Timestamp { ns: now.ns + NS_PER_DAY })?
+    let id = new_id()?
+    accounts.ics_subscriptions.push(teams.store.IcsSubscription { id: id.clone(), url: address, summary: if summary.trim().is_empty() { "ICS" } else { summary.clone() } })
+    id
+}
+
+/// Events plus per-subscription failure messages.
+pub fn fetch_ics_events(accounts: teams.store.CalendarAccounts, start: std.time.Timestamp, end: std.time.Timestamp) -> teams.state.calendar_sync.SourceEvents needs {
+    teams.net.Http, teams.base.Locale, std.sys.Clock, std.Log,
+} {
+    let found = teams.state.calendar_sync.SourceEvents {}
+    for subscription in accounts.ics_subscriptions {
+        if !subscription.selected { continue }
+        match (try fetch_subscription(subscription, start, end)) {
+            .Ok(events) => for event in events { found.events.push(event.clone()) }
+            .Err(error) => found.failures.push("ICS ${subscription.summary}: ${error.message}")
+        }
+    }
+    found
+}
+
+priv fn fetch_subscription(subscription: teams.store.IcsSubscription, start: std.time.Timestamp, end: std.time.Timestamp) -> Vec<teams.chatsvc.CalendarEvent> needs {
+    teams.net.Http, teams.base.Locale, std.sys.Clock, std.Log,
+} fails { teams.state.calendar_sync.CalendarError } {
+    fetch_one(ics_address(subscription.url)?, subscription.id, subscription.summary, start, end)?
+}
+
+/// The words of the usual statuses.
+priv fn http_status(status: u32) -> str {
+    let words: str = match status {
+        400 => " Bad Request"
+        401 => " Unauthorized"
+        403 => " Forbidden"
+        404 => " Not Found"
+        410 => " Gone"
+        429 => " Too Many Requests"
+        500 => " Internal Server Error"
+        502 => " Bad Gateway"
+        503 => " Service Unavailable"
+        504 => " Gateway Timeout"
+        _ => ""
+    }
+    "HTTP $status$words"
+}
+
+priv fn net_failure(error: teams.net.Error) -> str {
+    match error {
+        .BadUrl => "the address cannot be used"
+        .Dns => "the server name was not found"
+        .Connect => "no connection to the server"
+        .Tls => "the secure connection failed"
+        .Timeout => "the server did not answer in time"
+        .Closed => "the server closed the connection"
+        .Cancelled => "cancelled"
+        .Other { message } => message.clone()
+    }
+}
+
+priv fn fetch_one(url: str, account_id: str, calendar_name: str, start: std.time.Timestamp, end: std.time.Timestamp) -> Vec<teams.chatsvc.CalendarEvent> needs {
+    teams.net.Http, std.sys.Clock, std.Log,
+} fails { teams.state.calendar_sync.CalendarError } {
+    let request = teams.net.Request { method: .Get, url: url.clone(), headers: [], body: [], timeout_ms: ICS_TIMEOUT_MS, compressed: true }
+    let response = match (try teams.net.Http.send(request)) {
+        .Ok(answer) => answer
+        .Err(error) => fail failure_of(net_failure(error))
+    }
+    if response.status < 200u32 || response.status > 299u32 { fail failure_of(http_status(response.status)) }
+    let parsed = teams.chatsvc.parse_calendar(std.text.from_utf8_lossy(response.body))
+    let series_uids: Vec<str> = []
+    for event in parsed {
+        if (event.rrule is .Some(_) || !event.rdates.is_empty() || event.recurrence_id is .Some(_)) && !series_uids.contains(event.uid) { series_uids.push(event.uid.clone()) }
+    }
+    let budget = teams.chatsvc.ExpansionBudget.default()
+    let events: Vec<teams.chatsvc.CalendarEvent> = []
+    for item in teams.chatsvc.expand_events(parsed, start, end, mut budget) {
+        let series = item.recurrence_id is .Some(_) || series_uids.contains(item.uid)
+        events.push(teams.chatsvc.CalendarEvent {
+            object_id: teams.chatsvc.object_id_for("ics:$account_id", item.uid, series, item.start), subject: item.summary.clone(), start: item.start,
+            end: item.end, all_day: item.all_day, cancelled: item.cancelled, online: item.join_url is .Some(_), join_url: item.join_url.clone(),
+            ical_uid: .Some(item.uid.clone()), source: .Ics, account_id: .Some(account_id.clone()), calendar_id: .Some(url.clone()), sources: [.Ics],
+            location: item.location.clone(), body_preview: item.description.clone(), body_html: item.description.clone(), reminders: item.reminders_minutes.clone(),
+            calendar_name: .Some(calendar_name.clone()), series, ..teams.chatsvc.CalendarEvent.default()
+        })
+    }
+    events
+}
+
+/// `normalize_ics_url` with the text of its failure.
+priv fn ics_address(url: str) -> str needs { teams.base.Locale } fails { teams.state.calendar_sync.CalendarError } {
+    match (try normalize_ics_url(url)) {
+        .Ok(address) => address.clone()
+        .Err(error) => fail failure_of(error.message())
+    }
+}
+
+priv fn after_prefix(text: str, prefix: str) -> Option<str> {
+    if text.len() < prefix.len() || !text.is_char_boundary(prefix.len()) { return .None }
+    if !std.text.eq_ignore_ascii_case(text[0..prefix.len()], prefix) { return .None }
+    .Some(text[prefix.len()..text.len()].clone())
+}
+
+/// A pasted address as an `https` or `http` one. `webcal` links are web links with another name.
+pub fn normalize_ics_url(url: str) -> str fails { IcsUrlError } {
+    let trimmed = url.trim()
+    if trimmed.is_empty() { fail .Empty }
+    let address = trimmed.clone()
+    if after_prefix(trimmed, "webcals://") is .Some(rest) {
+        address = "https://$rest"
+    } else if after_prefix(trimmed, "webcal://") is .Some(rest) {
+        address = "https://$rest"
+    } else if !trimmed.contains("://") {
+        address = "https://$trimmed"
+    }
+    let mark = address.find("://") ?? 0u64
+    let scheme = std.text.ascii_lower_str(address[0..mark].clone())
+    if scheme != "https" && scheme != "http" { fail .Scheme { scheme } }
+    let rest: str = address[mark + 3u64..address.len()].clone()
+    let end = std.text.find_byte_from(rest, 0u64, { b => b == '/' || b == '?' || b == '#' }) ?? rest.len()
+    let authority: str = rest[0..end].clone()
+    let path: str = rest[end..rest.len()].clone()
+    let host_at = if authority.contains("@") { (authority.rfind("@") ?? 0u64) + 1u64 } else { 0u64 }
+    let host = std.text.lower(authority[host_at..authority.len()].clone())
+    // The port that belongs to the scheme says nothing.
+    let default_port: str = if scheme == "https" { ":443" } else { ":80" }
+    if host.ends_with(default_port) { host = host[0..host.len() - default_port.len()].clone() }
+    if host.is_empty() || host.starts_with(":") || host.contains(" ") { fail .Malformed }
+    let slash: str = if path.starts_with("/") { "" } else { "/" }
+    "$scheme://${authority[0..host_at].clone()}$host$slash${path.replace(" ", "%20")}"
+}

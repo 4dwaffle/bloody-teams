@@ -1,0 +1,379 @@
+/// Takes names, ids, addresses and secrets out of a call report.
+namespace teams.call_model
+
+pub const SELF_PLACEHOLDER: str = "self"
+pub const ECHO_PLACEHOLDER: str = "echo-bot"
+priv const MIN_NAME_PART: u64 = 3u64
+priv const ID_SEGMENT_MIN: u64 = 8u64
+priv const REMOVED: str = "[removed]"
+
+priv const CREDENTIAL_KEYS: str = "access_token|refresh_token|id_token|auth_token|authtoken|x-skypetoken|skypetoken|token|client_secret|secret|api_key|apikey|authorization|password|passwd|signature|sig"
+// Single-nested JSON/Debug escaping (4k+3 backslashes stay inside as escaped quotes; 4k+1 close).
+// Quoted branches fall back to (?Rm:$) so truncated values redact without swallowing the next line.
+priv const QUOTED_CREDENTIAL_VALUE: str = r#"\\"(?:\\\\\\\\|\\\\\\"|\\\\|\\[^"\\\r\n]|[^"\\\r\n])*(?:\\"|(?Rm:$))|"(?:\\[^\r\n]|[^"\\\r\n])*(?:"|(?Rm:$))|'(?:\\[^\r\n]|[^'\\\r\n])*(?:'|(?Rm:$))"#
+
+priv const URL_PATTERN: str = r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s"'<>)\]]+"#
+priv const JWT_PATTERN: str = r#"\beyJ[\w-]+\.[\w-]+\.[\w-]*"#
+priv const COOKIE_PATTERN: str = r#"(?i)\b(set-cookie|cookie)\s*[:=][^\n]*"#
+priv const BEARER_PATTERN: str = r#"(?i)\b(bearer|basic)\s+[\w\-.~+/=]+"#
+priv const ICE_CREDENTIAL_PATTERN: str = r#"(?i)\b(ice-ufrag|ice-pwd|ufrag|pwd)\b[:=\s]+\S+"#
+priv const FINGERPRINT_PATTERN: str = r#"(?i)\b(?:[0-9a-f]{2}:){15,}[0-9a-f]{2}\b"#
+priv const THREAD_PATTERN: str = r#"\b19:[^\s,;"'<>()]+@[A-Za-z0-9.\-]+"#
+priv const ENCODED_THREAD_PATTERN: str = r#"(?i)\b19%3a\S+?%40[A-Za-z0-9.\-]+"#
+priv const MRI_PATTERN: str = r#"\b(?:8:(?:orgid|live|acs|teamsvisitor|spo|gid):[A-Za-z0-9_.+\-=]+|28:[A-Za-z0-9_.\-]{8,}|4:\+?\d{5,})"#
+priv const EMAIL_PATTERN: str = r#"[A-Za-z0-9._%+'\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+"#
+priv const UUID_PATTERN: str = r#"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"#
+priv const IPV4_PATTERN: str = r#"(?:\d{1,3}\.){3}\d{1,3}"#
+// IPv4-embedded forms precede pure-hextet forms because the search is leftmost-first.
+// H stands for a hextet and V for an IPv4 address.
+priv const IPV6_SHAPE: str = r#"(?i)(?:\b(?:H:){6}V\b|\b(?:H:){5}:V\b|\b(?:H:){4}:(?:H:)?V\b|\b(?:H:){3}:(?:H:){0,2}V\b|\b(?:H:){2}:(?:H:){0,3}V\b|\bH::(?:H:){0,4}V\b|::(?:H:){0,5}V\b|\b(?:H:){7}H\b|(?:\bH:){1,7}:(?:(?:H(?::H){0,6})\b)?|::(?:H:){0,6}H\b)(?:%[0-9a-zA-Z_\-]+(?:\.[0-9a-zA-Z_\-]+)*)?"#
+priv const PHONE_PATTERN: str = r#"\+\d[\d ()\-/]{6,}\d"#
+priv const OPAQUE_PATTERN: str = r#"[A-Za-z0-9+/_\-]{40,}={0,2}"#
+
+/// Quoted-key form stops unquoted values before `}`/`]` to preserve JSON structure.
+priv fn quoted_credential_pattern() -> str {
+    let out: str = r#"(?i)(?:\\"|["'])("#
+    out.push(CREDENTIAL_KEYS)
+    out.push(r#")(?:\\"|["'])\s*[:=]\s*(?:"#)
+    out.push(QUOTED_CREDENTIAL_VALUE)
+    out.push(r#"|[^\s&;,}\]]+)"#)
+    out
+}
+
+/// Plain unquoted `key=value` keeps `}`/`]` inside passwords and other secrets.
+priv fn credential_pattern() -> str {
+    let out: str = r#"(?i)\b("#
+    out.push(CREDENTIAL_KEYS)
+    out.push(r#")\b\s*[:=]\s*(?:(?:"#)
+    out.push(QUOTED_CREDENTIAL_VALUE)
+    out.push(r#")[^\s&;,]*|[^\s&;,]+)"#)
+    out
+}
+
+priv fn ipv6_pattern() -> str { IPV6_SHAPE.replace("H", "[0-9a-f]{1,4}").replace("V", IPV4_PATTERN) }
+
+/// What one step of the scrubber puts in place of a match.
+@derive(Copy, Eq) priv enum Put { Url, Removed, Cookie, KeyRemoved, Fingerprint, Meeting, Person, Identifier, Ip }
+
+struct ScrubStep { pattern: regex.Pike, put: Put }
+
+struct NameMatch {
+    name: str
+    placeholder: str
+    /// A dictionary word only counts as the name in the name's own spelling ("Mark", not "mark").
+    exact_case: bool
+}
+
+/// Knows the people of a call and gives each of them, and each meeting, one placeholder.
+/// A new one compiles its patterns, so keep it for the whole report.
+pub struct Scrubber {
+    people: std.BTreeMap<str, str>
+    names: Vec<NameMatch>
+    meetings: std.BTreeMap<str, str>
+    identifiers: std.BTreeMap<str, str>
+    person_count: u64
+    steps: Vec<ScrubStep>
+    opaque: regex.Pike
+}
+
+priv fn step(pattern: str, put: Put) -> ScrubStep fails { regex.Refused } { ScrubStep { pattern: regex.pike_unicode(pattern)?, put } }
+
+pub fn Scrubber.new() -> Scrubber fails { regex.Refused } {
+    let steps: Vec<ScrubStep> = []
+    steps.push(step(URL_PATTERN, .Url)?)
+    steps.push(step(JWT_PATTERN, .Removed)?)
+    steps.push(step(COOKIE_PATTERN, .Cookie)?)
+    steps.push(step(BEARER_PATTERN, .KeyRemoved)?)
+    steps.push(step(quoted_credential_pattern(), .KeyRemoved)?)
+    steps.push(step(credential_pattern(), .KeyRemoved)?)
+    steps.push(step(ICE_CREDENTIAL_PATTERN, .KeyRemoved)?)
+    steps.push(step(FINGERPRINT_PATTERN, .Fingerprint)?)
+    steps.push(step(THREAD_PATTERN, .Meeting)?)
+    steps.push(step(ENCODED_THREAD_PATTERN, .Meeting)?)
+    steps.push(step(MRI_PATTERN, .Person)?)
+    steps.push(step(EMAIL_PATTERN, .Person)?)
+    steps.push(step(PHONE_PATTERN, .Person)?)
+    steps.push(step(UUID_PATTERN, .Identifier)?)
+    steps.push(step(ipv6_pattern(), .Ip)?)
+    let ipv4: str = r#"\b"#
+    ipv4.push(IPV4_PATTERN)
+    ipv4.push(r#"\b"#)
+    steps.push(step(ipv4, .Ip)?)
+    Scrubber {
+        people: std.BTreeMap.new<str, str>(), names: [], meetings: std.BTreeMap.new<str, str>(),
+        identifiers: std.BTreeMap.new<str, str>(), person_count: 0u64, steps, opaque: regex.pike_unicode(OPAQUE_PATTERN)?,
+    }
+}
+
+pub fn Scrubber.register_self(mut s: Scrubber, mri: str, display_name: str, email: str) {
+    if !mri.trim().is_empty() { s.alias(mri, SELF_PLACEHOLDER) }
+    if !email.trim().is_empty() { s.alias(email, SELF_PLACEHOLDER) }
+    s.add_name(display_name, SELF_PLACEHOLDER)
+}
+
+pub fn Scrubber.register_person(mut s: Scrubber, mri: str, display_name: str) {
+    if mri == ECHO_MRI {
+        s.alias(mri, ECHO_PLACEHOLDER)
+        if !display_name.trim().is_empty() { s.push_name(display_name, ECHO_PLACEHOLDER, false) }
+        return
+    }
+    let placeholder = if mri.is_empty() { s.person(display_name) } else { s.person(mri) }
+    s.add_name(display_name, placeholder)
+}
+
+pub fn Scrubber.person(mut s: Scrubber, key: str) -> str {
+    if s.people.get_cloned(normalize(key)) is .Some(found) { return found }
+    s.person_count += 1u64
+    let placeholder = "person-${s.person_count}"
+    s.alias(key, placeholder)
+    placeholder
+}
+
+fn Scrubber.alias(mut s: Scrubber, key: str, placeholder: str) {
+    let normalized = normalize(key)
+    if normalized.starts_with(ORGID_PREFIX) {
+        s.people.insert(normalized[ORGID_PREFIX.len()..normalized.len()].clone(), placeholder.clone())
+    }
+    s.people.insert(normalized, placeholder.clone())
+}
+
+fn Scrubber.add_name(mut s: Scrubber, name: str, placeholder: str) {
+    let full_name = name.trim()
+    if full_name.is_empty() { return }
+    let parts = name_parts(full_name)
+    if char_count(full_name) > 1u64 { s.push_name(full_name, placeholder, parts.len() == 1u64 && is_common_word(full_name)) }
+    for part in parts { if is_name_part(part) { s.push_name(part, placeholder, is_common_word(part)) } }
+}
+
+fn Scrubber.push_name(mut s: Scrubber, name: str, placeholder: str, exact_case: bool) {
+    if s.names.any({ known => std.text.eq_ignore_ascii_case(known.name, name) }) { return }
+    s.names.push(NameMatch { name: name.clone(), placeholder: placeholder.clone(), exact_case })
+}
+
+pub fn Scrubber.scrub(mut s: Scrubber, text: str) -> str {
+    let out = text.clone()
+    for i in 0..s.steps.len() { out = s.run_step(i, out) }
+    out = s.replace_names(out)
+    replace_opaque(s.opaque, out)
+}
+
+priv fn replace_opaque(pattern: regex.Pike, text: str) -> str {
+    let work = pattern.work()
+    let out = ""
+    let at = 0u64
+    let found = regex.find_all_first_bytes(pattern, mut work, text)
+    for i in 0..found.len() {
+        out.push(text[at..found[i].lo])
+        out.push(REMOVED)
+        at = found[i].hi
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+fn Scrubber.run_step(mut s: Scrubber, index: u64, text: str) -> str {
+    let work = s.steps[index].pattern.work()
+    let found = regex.captures_all_bytes(s.steps[index].pattern, mut work, text)
+    let put = s.steps[index].put
+    let out = ""
+    let at = 0u64
+    for i in 0..found.len() {
+        let .Some((from, to)) = found[i].group(0u64) else { continue }
+        out.push(text[at..from])
+        let matched: str = text[from..to].clone()
+        let key: str = if found[i].text(text, 1u64) is .Some(k) { k } else { "" }
+        out.push(match put {
+            .Url => scrub_url(matched)
+            .Removed => REMOVED
+            .Cookie => "$key: [removed]"
+            .KeyRemoved => "$key [removed]"
+            .Fingerprint => "[fingerprint]"
+            .Meeting => s.meeting(matched)
+            .Person => s.person(matched)
+            .Identifier => s.identifier(matched)
+            .Ip => "[ip]"
+        })
+        at = to
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+fn Scrubber.meeting(mut s: Scrubber, key: str) -> str {
+    let normalized = normalize(key)
+    if s.meetings.get_cloned(normalized) is .Some(found) { return found }
+    let placeholder = "meeting-${s.meetings.len() + 1u64}"
+    s.meetings.insert(normalized, placeholder.clone())
+    placeholder
+}
+
+fn Scrubber.identifier(mut s: Scrubber, key: str) -> str {
+    let normalized = normalize(key)
+    if s.people.get_cloned(normalized) is .Some(found) { return found }
+    if s.identifiers.get_cloned(normalized) is .Some(found) { return found }
+    let placeholder = "id-${s.identifiers.len() + 1u64}"
+    s.identifiers.insert(normalized, placeholder.clone())
+    placeholder
+}
+
+@derive(Copy) priv struct Letter { at: u64, char: u32, lower: u32 }
+
+/// The characters of a text with their byte offsets, and one behind the end.
+priv fn letters(text: str) -> Vec<Letter> {
+    let out: Vec<Letter> = std.Vec.with_capacity(text.len() + 1u64)
+    let at = 0u64
+    for c in text.chars() {
+        out.push(Letter { at, char: c, lower: std.text.lower_char(std.text.Char(c)) })
+        at += if c < 0x80u32 { 1u64 } else if c < 0x800u32 { 2u64 } else if c < 0x10000u32 { 3u64 } else { 4u64 }
+    }
+    out.push(Letter { at, char: 0u32, lower: 0u32 })
+    out
+}
+
+/// Letters, digits, combining accents and `_` belong to a word.
+priv fn is_word_char(c: u32) -> bool {
+    c == '_' || (c >= 0x300u32 && c <= 0x36fu32) || std.text.is_alphanumeric(std.text.Char(c))
+}
+
+/// Whether a word begins or ends in front of the character at `i`.
+priv fn word_boundary(text: Vec<Letter>, i: u64) -> bool {
+    let before = i > 0u64 && is_word_char(text[i - 1u64].char)
+    let after = i + 1u64 < text.len() && is_word_char(text[i].char)
+    before != after
+}
+
+priv fn name_ends(text: Vec<Letter>, from: u64, name: Vec<Letter>, exact_case: bool) -> bool {
+    let length = name.len() - 1u64
+    if from + length > text.len() - 1u64 { return false }
+    for i in 0..length {
+        let same = if exact_case { text[from + i].char == name[i].char } else { text[from + i].lower == name[i].lower }
+        if !same { return false }
+    }
+    word_boundary(text, from + length)
+}
+
+/// Whole words only, the longest name first. A name longer than the text is not even looked at,
+/// so a huge one costs nothing.
+fn Scrubber.replace_names(s: Scrubber, text: str) -> str {
+    let chars = letters(text)
+    let names: Vec<(u64, Vec<Letter>)> = []
+    for i in 0..s.names.len() {
+        // A name has at least a quarter as many characters as bytes.
+        if s.names[i].name.len() / 4u64 > chars.len() { continue }
+        let name = letters(s.names[i].name)
+        if name.len() <= chars.len() { names.push((i, name)) }
+    }
+    if names.is_empty() { return text.clone() }
+    names.sort_by({ a, b => if a.1.len() != b.1.len() { b.1.len().cmp(a.1.len()) } else { a.0.cmp(b.0) } })
+    let out = std.text.with_capacity(text.len())
+    let copied = 0u64
+    let at = 0u64
+    while at + 1u64 < chars.len() {
+        let hit: Option<u64> = .None
+        if word_boundary(chars, at) {
+            hit = names.find_index({ n => name_ends(chars, at, n.1, s.names[n.0].exact_case) })
+        }
+        match hit {
+            .Some(n) => {
+                out.push(text[chars[copied].at..chars[at].at])
+                out.push(s.names[names[n].0].placeholder)
+                at += names[n].1.len() - 1u64
+                copied = at
+            }
+            .None => { at += 1u64 }
+        }
+    }
+    out.push(text[chars[copied].at..text.len()])
+    out
+}
+
+priv fn char_count(text: str) -> u64 {
+    let count = 0u64
+    for _ in text.chars() { count += 1u64 }
+    count
+}
+
+/// The runs of letters and digits in a name.
+priv fn name_parts(name: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let part = ""
+    for c in name.chars() {
+        if std.text.is_alphanumeric(std.text.Char(c)) {
+            part.push_scalar(c)
+        } else if !part.is_empty() {
+            parts.push(part.clone())
+            part = ""
+        }
+    }
+    if !part.is_empty() { parts.push(part) }
+    parts
+}
+
+priv fn starts_uppercase(text: str) -> bool {
+    for c in text.chars() {
+        let lowered: u32 = std.text.lower_char(std.text.Char(c))
+        return lowered != c
+    }
+    false
+}
+
+priv fn is_name_part(part: str) -> bool {
+    char_count(part) >= MIN_NAME_PART && !is_digits(part) && (!is_common_word(part) || starts_uppercase(part))
+}
+
+priv fn normalize(key: str) -> str { std.text.lower(key.trim()) }
+
+/// Four groups of one to three digits, and nothing else but text behind a word boundary.
+priv fn holds_ipv4(text: str) -> bool {
+    let parts = text.split(".")
+    if parts.len() < 4u64 { return false }
+    for i in 0..=parts.len() - 4u64 {
+        let good = true
+        for k in 0..4u64 { good = good && !parts[i + k].is_empty() && parts[i + k].len() <= 3u64 && is_digits(parts[i + k]) }
+        if good { return true }
+    }
+    false
+}
+
+/// Whether the text holds a UUID as a word of its own.
+priv fn holds_uuid(text: str) -> bool {
+    let n = text.len()
+    if n < 36u64 { return false }
+    for from in 0..=n - 36u64 {
+        let good = (from == 0u64 || !is_word_byte(text.byte(from - 1u64))) && (from + 36u64 == n || !is_word_byte(text.byte(from + 36u64)))
+        for k in 0..36u64 {
+            if !good { break }
+            let b = text.byte(from + k)
+            good = if k == 8u64 || k == 13u64 || k == 18u64 || k == 23u64 { b == '-' } else { std.text.is_ascii_hexdigit(b) }
+        }
+        if good { return true }
+    }
+    false
+}
+
+priv fn is_word_byte(b: u8) -> bool { b >= 128u8 || b == '_' || std.text.is_ascii_alnum(b) }
+
+/// Keeps the host and the shape of the path; ids, sign-ins and the query go.
+pub fn scrub_url(url: str) -> str {
+    let mark = url.find("://") ?? url.len()
+    let scheme: str = if mark < url.len() { url[0..mark].clone() } else { "" }
+    let rest: str = if mark < url.len() { url[mark + 3u64..url.len()].clone() } else { url.clone() }
+    let end = std.num.min(rest.find("?") ?? rest.len(), rest.find("#") ?? rest.len())
+    let query: str = if end < rest.len() { "?..." } else { "" }
+    let kept: str = rest[0..end].clone()
+    let slash = kept.find("/") ?? kept.len()
+    let authority: str = kept[0..slash].clone()
+    let path: str = kept[slash..kept.len()].clone()
+    let sign_in = authority.rfind("@") ?? authority.len()
+    let host: str = if sign_in < authority.len() { authority[sign_in + 1u64..authority.len()].clone() } else { authority }
+    let host_name: str = host[0..host.find(":") ?? host.len()].clone()
+    let shown = if host.starts_with("[") || holds_ipv4(host_name) { "[ip]" } else { std.text.lower(host) }
+    let segments = [if is_identifier_segment(segment) { "{id}" } else { segment.clone() } for segment in path.split("/")]
+    "$scheme://$shown${std.text.join(segments, "/")}$query"
+}
+
+priv fn is_identifier_segment(segment: str) -> bool {
+    if segment.contains("@") || segment.contains(":") || segment.contains("%") || segment.contains("=") { return true }
+    let has_digit = std.text.find_byte_from(segment, 0u64, { b => std.text.is_ascii_digit(b) }) is .Some(_)
+    (char_count(segment) >= ID_SEGMENT_MIN && has_digit) || holds_uuid(segment)
+}

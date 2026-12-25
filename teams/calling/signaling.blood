@@ -1,0 +1,967 @@
+namespace teams.calling
+
+pub const EPCONV_URL: str = "https://api.flightproxy.teams.microsoft.com/api/v2/epconv"
+pub const ECHO_BOT_MRI: str = "28:cf28171e-fcfd-47e4-a1d6-79460b0b3ca0"
+pub const CHATSVC_REGION: str = "emea"
+const CLIENT_HEADER: str = "SkypeSpaces/1415/26091712213/os=windows; osVer=NT 10.0; deviceType=computer; browser=chrome; browserVer=155.0.0.0/TsCallingVersion=2026.36.01.5/Ovb=97a9cc3f0dd74681da27f28dfcebcf05da30ef6e"
+const PLATFORM_NAME: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36"
+const SDP_CONTENT_TYPE: str = "application/sdp-ngc-1.0"
+const ENDPOINT_CAPABILITIES: u64 = 73463
+const ONE_TO_ONE_THREAD_SUFFIX: str = "@unq.gbl.spaces"
+const DIRECT_REQUIRED_FEATURES: str = "nonByPass"
+const CLIENT_ENDPOINT_CAPABILITIES: u64 = 47150826
+const BACKEND_SUFFIX: str = ".skype.com"
+const FLIGHTPROXY_EP: str = "https://api.flightproxy.teams.microsoft.com/api/v2/ep"
+pub const MEETING_MESSAGE_ID: str = "0"
+const RAISE_HANDS: str = "raiseHands"
+const CANCEL_CODE: i64 = 487
+const DECLINE_CODE: i64 = 603
+const FAILURE_BODY_CHARS: u64 = 240
+
+priv fn conversation_link_names() -> Vec<str> {
+    ["conversationEnd", "conversationUpdate", "localParticipantUpdate", "addParticipantSuccess", "addParticipantFailure", "addModalitySuccess", "addModalityFailure", "confirmUnmute", "receiveMessage", "contentSharingUpdate", "contentSharingEnd"]
+}
+
+priv fn subscribe_link_names() -> Vec<str> {
+    ["conversationEnd", "conversationUpdate", "localParticipantUpdate", "addParticipantSuccess", "addParticipantFailure", "receiveMessage"]
+}
+
+@derive(Eq, Show)
+pub struct Participant {
+    pub mri: str
+    pub display_name: str
+    pub endpoint_id: str
+    pub participant_id: str
+    pub language_id: str
+}
+
+pub fn Participant.wire(from: Participant) -> std.json.Value {
+    jo([
+        ("id", js(from.mri)),
+        ("displayName", js(from.display_name)),
+        ("endpointId", js(from.endpoint_id)),
+        ("participantId", js(from.participant_id)),
+        ("languageId", js(from.language_id)),
+    ])
+}
+
+@derive(Eq, Show)
+pub struct Callee { pub mri: str, pub display_name: str }
+
+@derive(Eq)
+pub struct MeetingTarget {
+    pub thread_id: str
+    /// The chat message the meeting is anchored to; `.None` falls back to `MEETING_MESSAGE_ID`.
+    pub message_id: Option<str>
+    pub tenant_id: str
+    pub organizer_id: str
+    pub meeting_data: Option<std.json.Value>
+}
+
+@derive(Eq)
+pub enum InviteTarget {
+    Echo
+    People { callees: Vec<Callee>, thread_id: str }
+    Meeting { meeting: MeetingTarget }
+}
+
+@derive(Eq, Show)
+pub struct TenantRouting { pub r#region: str, pub partition: str, pub ring: str }
+
+pub fn TenantRouting.default() -> TenantRouting { TenantRouting { r#region: "de", partition: "de01", ring: "general" } }
+
+@derive(Eq)
+pub struct Conversation {
+    pub controller: str
+    pub links: StrMap<str>
+    pub chat_thread: Option<str>
+    pub roster: Option<std.json.Value>
+    /// Meeting details and states already set when the conversation answered, such as a
+    /// recording consent that is required from the start.
+    pub meeting_state: Option<std.json.Value>
+}
+
+pub fn Conversation.link(conversation: Conversation, name: str) -> str fails { Error } {
+    match conversation.links.get_view(name) {
+        .Some(url) => url.clone(),
+        .None => fail .Signaling("conversation has no '$name' link"),
+    }
+}
+
+priv fn trusted_epconv_url(url: str) -> str {
+    let cleaned = trim_end_of(url, '/')
+    if trusted_teams_https_url(cleaned).is_some() && lower(cleaned).contains("/epconv") { cleaned } else { EPCONV_URL }
+}
+
+/// Bearer requests only go to Teams hosts; links come from server answers.
+pub fn ensure_teams_url(url: str) -> () fails { Error } { let _ = trusted_teams_url(url)? }
+
+priv fn trusted_teams_url(url: str) -> std.url.Url fails { Error } {
+    match trusted_teams_https_url(url) {
+        .Some(trusted) => trusted,
+        .None => {
+            let host = match parsed_url(url) {
+                .Some(parsed) => parsed.host.clone(),
+                .None => "",
+            }
+            fail .Signaling("refusing link to host $host")
+        },
+    }
+}
+
+priv fn is_backend_host(host: str) -> bool {
+    if host.len() <= BACKEND_SUFFIX.len() || !host.ends_with(BACKEND_SUFFIX) || host.starts_with(".") || host.contains("..") { return false }
+    for byte in std.bytes.of_str(host) {
+        if !((byte >= 'a' && byte <= 'z') || (byte >= '0' && byte <= '9') || byte == '.' || byte == '-') { return false }
+    }
+    true
+}
+
+/// Push links may name a backend host directly; the browser always reaches those through flightproxy.
+pub fn routed_url(url: str) -> str fails { Error } {
+    let .Some(parsed) = parsed_url(url) else { fail .Signaling("link is not plain https") }
+    if !is_plain_https(parsed) { fail .Signaling("link is not plain https") }
+    if !is_backend_host(parsed.host) { return trusted_teams_url(url)?.text.clone() }
+    let routed = "$FLIGHTPROXY_EP/${parsed.host}${parsed.path}"
+    if parsed.query is .Some(query) { routed.push("?$query") }
+    if parsed.fragment is .Some(fragment) { routed.push("#$fragment") }
+    routed
+}
+
+/// The report line for a successful answer. A traced request already wrote
+/// "attempt N HTTP 201 in … ms" for it, so it gets none.
+priv fn success_line(status: u32, traced: bool) -> Option<str> { if traced { .None } else { .Some("HTTP $status") } }
+
+/// Whether a request may have reached the server although no answer came.
+priv fn delivery_uncertain(status: u32) -> bool {
+    // Native HTTP reports a transport failure as status zero.
+    status == 0 || status == 408 || (status >= 500 && status <= 599)
+}
+
+/// Status plus a short body excerpt for the timeline and `Error.Signaling`.
+pub fn signaling_failure_detail(status: u32, body: str) -> str { "HTTP $status ${first_chars(body, FAILURE_BODY_CHARS)}" }
+
+@derive(Copy, Eq, Show)
+pub enum DescriptionsAnswer {
+    Accepted
+    /// The mixer is still taking the call over and refused the change; it may be sent again.
+    EscalationInProgress
+}
+
+priv fn escalation_in_progress(body: std.json.Value) -> bool { json_i64(body, "operationFailure/code") == .Some(491) }
+
+@derive(Copy, Eq, Show)
+pub enum LeaveReason { Hangup, Cancel }
+
+/// The request side of one call. The sequence numbers are atomic because several jobs of a call send at once.
+pub struct Signaling {
+    priv chain_id: str
+    priv routing: TenantRouting
+    priv endpoint_state_sequence: std.sync.Atomic<u32>
+    priv state_sequence: std.sync.Atomic<u32>
+    priv epconv_url: str
+}
+
+pub struct Invitation {
+    pub from: Participant
+    pub offer_sdp: str
+    pub media_leg_id: str
+    pub callbacks: CallbackLinks
+    pub target: InviteTarget
+    pub modalities: Vec<str>
+    pub direct: bool
+}
+
+pub fn Invitation.is_direct(invitation: Invitation) -> bool { invitation.direct && invitation.target.is_one_to_one() }
+
+pub struct CallAnswer {
+    pub from: Participant
+    pub answer_sdp: str
+    pub media_leg_id: str
+    pub callbacks: CallbackLinks
+    pub modalities: Vec<str>
+}
+
+pub struct AttachRequest {
+    pub from: Participant
+    pub callbacks: CallbackLinks
+    pub controller: Option<str>
+    pub needs_media: bool
+}
+
+@derive(Eq)
+pub struct Attached {
+    pub offer_sdp: Option<str>
+    pub from_mixer: bool
+    pub modalities: Vec<str>
+    pub links: StrMap<str>
+    pub conversation: Option<Conversation>
+}
+
+/// What a signaling request needs: the session, the call report and randomness for ids.
+pub bundle SignalIo = { SessionWire, Timeline, std.sys.Random }
+
+pub fn Signaling.new(routing: TenantRouting) -> Signaling needs { std.sys.Random } { Signaling.with_epconv(routing, EPCONV_URL) }
+
+pub fn Signaling.with_epconv(routing: TenantRouting, epconv_url: str) -> Signaling needs { std.sys.Random } {
+    Signaling {
+        chain_id: new_uuid(),
+        routing: routing.clone(),
+        endpoint_state_sequence: std.sync.Atomic.new(2u32),
+        state_sequence: std.sync.Atomic.new(0u32),
+        epconv_url: trusted_epconv_url(epconv_url),
+    }
+}
+
+priv fn header(name: str, value: str) -> teams.net.Header { teams.net.Header { name: name.clone(), value: value.clone() } }
+
+priv fn signaling_request(signaling: Signaling, method: HttpMethod, url: str, move body: Option<std.json.Value>) -> SessionRequest needs { std.sys.Random } {
+    SessionRequest {
+        method,
+        url: url.clone(),
+        headers: [
+            header("X-Microsoft-Skype-Chain-ID", signaling.chain_id),
+            header("X-Microsoft-Skype-Message-ID", new_uuid()),
+            header("X-Microsoft-Skype-Client", CLIENT_HEADER),
+            header("MS-Teams-Region", signaling.routing.r#region),
+            header("MS-Teams-Partition", signaling.routing.partition),
+            header("MS-Teams-Ring", signaling.routing.ring),
+            header("X-MS-Migration", "True"),
+            header("content-type", "application/json"),
+        ],
+        body,
+    }
+}
+
+pub fn ic3_scope() -> SessionScope { SessionScope { resource: IC3, scope: "Teams.AccessAsUser.All" } }
+
+priv fn spaces_scope() -> SessionScope { SessionScope { resource: SPACES, scope: "authorization.readwrite" } }
+
+priv fn exchange_raw(lane: SessionLane, move request: SessionRequest, trace: Option<str>) -> ApiResponse needs { SessionWire } fails { Error } {
+    request.url = routed_url(request.url)?
+    try { SessionWire.batch(lane, request, ic3_scope(), trace)? } catch { error => fail .Wire(error) }
+}
+
+priv fn check_response(label: str, move response: ApiResponse, traced: bool) -> ApiResponse needs { Timeline } fails { Error } {
+    if response.is_success() {
+        if success_line(response.status, traced) is .Some(line) { Timeline.record(label, line) }
+        return response
+    }
+    let detail = signaling_failure_detail(response.status, response.body.encode())
+    Timeline.record(label, detail)
+    fail .Signaling("$label answered $detail")
+}
+
+/// A lost HTTP response does not cancel the offer. Its tagged answer
+/// or rejection can still arrive through the callback channel.
+pub fn Signaling.post_meeting_offer(signaling: Signaling, url: str, move body: std.json.Value) -> () needs { SignalIo } fails { Error } {
+    let label = "POST mediaRenegotiation (same peer)"
+    let request = signaling_request(signaling, .Post, url, .Some(body))
+    let answer = try exchange_raw(.Main, request, .None)
+    match answer {
+        .Ok(response) => {
+            if delivery_uncertain(response.status) { Timeline.record(label, "delivery uncertain, awaiting callback") }
+            else { let _ = check_response(label, response.clone(), false)? }
+        },
+        .Err(error) => {
+            if error is .Wire(.WriteInterrupted(_)) { Timeline.record(label, "delivery uncertain, awaiting callback") }
+            else { fail error.clone() }
+        },
+    }
+}
+
+priv fn send_signal(signaling: Signaling, label: str, method: HttpMethod, url: str, move body: Option<std.json.Value>) -> ApiResponse needs { SignalIo } fails { Error } {
+    check_response(label, exchange_raw(.Main, signaling_request(signaling, method, url, body), .None)?, false)?
+}
+
+/// A call-setup request whose attempts, waits and connections go to the call report:
+/// the first call after a pause waited about 7 s before Teams answered it.
+priv fn send_traced(signaling: Signaling, label: str, url: str, move body: std.json.Value) -> ApiResponse needs { SignalIo } fails { Error } {
+    check_response(label, exchange_raw(.Main, signaling_request(signaling, .Post, url, .Some(body)), .Some(label.clone()))?, true)?
+}
+
+pub fn Signaling.post_json(signaling: Signaling, label: str, url: str, move body: std.json.Value) -> () needs { SignalIo } fails { Error } {
+    let _ = send_signal(signaling, label, .Post, url, .Some(body))?
+}
+
+pub fn Signaling.post_json_body(signaling: Signaling, label: str, url: str, move body: std.json.Value) -> std.json.Value needs { SignalIo } fails { Error } {
+    let ApiResponse { body: answer, .. } = send_signal(signaling, label, .Post, url, .Some(body))?
+    answer
+}
+
+pub fn Signaling.post_empty(signaling: Signaling, label: str, url: str) -> () needs { SignalIo } fails { Error } {
+    let _ = send_signal(signaling, label, .Post, url, .None)?
+}
+
+pub fn Signaling.create_conversation(signaling: Signaling, invitation: Invitation) -> Conversation needs { SignalIo } fails { Error } {
+    conversation_from(send_traced(signaling, "POST epconv", signaling.epconv_url, epconv_body(invitation))?.body)?
+}
+
+pub fn Signaling.subscribe_meeting(signaling: Signaling, from: Participant, callbacks: CallbackLinks, meeting: MeetingTarget) -> Conversation needs { SignalIo } fails { Error } {
+    conversation_from(send_traced(signaling, "POST epconv subscribe", signaling.epconv_url, subscribe_body(from, callbacks, meeting))?.body)?
+}
+
+/// Opens a roster-only conversation for the meeting ID; the caller leaves it once the target is read.
+pub fn Signaling.resolve_meeting(signaling: Signaling, from: Participant, callbacks: CallbackLinks, meeting_data: std.json.Value) -> (MeetingTarget, Conversation) needs { SignalIo } fails { Error } {
+    let response = send_traced(signaling, "POST epconv resolve", signaling.epconv_url, resolve_body(from, callbacks, meeting_data))?
+    (target_from_answer(response.body, meeting_data)?, conversation_from(response.body)?)
+}
+
+/// A running meeting answers from the conversation that owns it, so its controller and links replace the subscribed ones.
+pub fn Signaling.join_meeting(signaling: Signaling, subscribed: Conversation, invitation: Invitation) -> Conversation needs { SignalIo } fails { Error } {
+    joined_conversation(subscribed, send_traced(signaling, "POST join", subscribed.controller, epconv_body(invitation))?.body)
+}
+
+pub fn Signaling.next_endpoint_sequence(signaling: Signaling) -> u32 { signaling.endpoint_state_sequence.fetch_add(1, .SeqCst) + 1 }
+
+priv fn next_state_sequence(signaling: Signaling) -> u32 { signaling.state_sequence.fetch_add(1, .SeqCst) + 1 }
+
+pub fn Signaling.update_endpoint_state(signaling: Signaling, conversation: Conversation, from: Participant, muted: bool) -> () needs { SignalIo } fails { Error } {
+    let body = jo([
+        ("from", from.wire()),
+        ("endpointState", jo([
+            ("endpointStateSequenceNumber", ju(signaling.next_endpoint_sequence().to_u64())),
+            ("endpointProperties", endpoint_properties()),
+            ("state", jo([("isMuted", jb(muted))])),
+        ])),
+    ])
+    signaling.post_json("POST updateEndpointState", conversation.link("updateEndpointState")?, body)?
+}
+
+priv fn endpoint_properties() -> std.json.Value {
+    jo([("additionalEndpointProperties", jo([("infoShownInReportMode", js("FullInformation"))]))])
+}
+
+pub fn Signaling.raise_hand(signaling: Signaling, conversation: Conversation, from: Participant) -> HandReceipt needs { SignalIo } fails { Error } {
+    let body = raise_hand_body(from.wire(), next_state_sequence(signaling))
+    hand_receipt_from(signaling.post_json_body("POST publishState", conversation.link("publishState")?, body)?)
+}
+
+pub fn Signaling.lower_hands(signaling: Signaling, conversation: Conversation, from: Participant, state_ids: Vec<str>) -> () needs { SignalIo } fails { Error } {
+    let body = remove_states_body(from.wire(), next_state_sequence(signaling), state_ids)
+    signaling.post_json("POST removeState", conversation.link("removeState")?, body)?
+}
+
+pub fn Signaling.lower_all_hands(signaling: Signaling, conversation: Conversation, from: Participant) -> () needs { SignalIo } fails { Error } {
+    let body = remove_all_hands_body(from.wire(), next_state_sequence(signaling))
+    signaling.post_json("POST removeState", conversation.link("removeState")?, body)?
+}
+
+pub fn Signaling.send_reaction(signaling: Signaling, conversation: Conversation, from: Participant, reaction: Reaction) -> () needs { SignalIo } fails { Error } {
+    let body = reaction_message(from.wire(), reaction, new_uuid(), new_uuid())
+    signaling.post_json("POST sendMessage", conversation.link("sendMessage")?, body)?
+}
+
+pub fn Signaling.update_media_descriptions(signaling: Signaling, url: str, descriptions: Vec<MediaDescription>, request_id: u32) -> DescriptionsAnswer needs { SignalIo } fails { Error } {
+    let body = jo([("UpdateMediaDescriptions", jo([("mediaDescriptions", jo([
+        ("descriptions", ja([description.wire() for description in descriptions])),
+        ("requestId", ju(request_id.to_u64())),
+    ]))]))])
+    let response = exchange_raw(.Main, signaling_request(signaling, .Post, url, .Some(body)), .None)?
+    let in_progress = escalation_in_progress(response.body)
+    try {
+        let _ = check_response("POST updateMediaDescriptions", response, false)?
+        .Accepted
+    } catch {
+        error => if in_progress { .EscalationInProgress } else { fail error.clone() },
+    }
+}
+
+pub fn Signaling.add_echo_bot(signaling: Signaling, conversation: Conversation, from: Participant, thread_id: Option<str>, callbacks: CallbackLinks) -> () needs { SignalIo } fails { Error } {
+    signaling.post_json("POST add (echo bot)", conversation.link("addParticipantAndModality")?, echo_bot_add_body(from, thread_id, callbacks))?
+}
+
+pub fn Signaling.update_endpoint_metadata(signaling: Signaling, conversation: Conversation, from: Participant) -> () needs { SignalIo } fails { Error } {
+    put_endpoint_metadata(signaling, conversation, from, jo([("holographicCapabilities", ji(3))]))?
+}
+
+pub fn Signaling.set_caption_preference(signaling: Signaling, conversation: Conversation, from: Participant, captions: bool) -> () needs { SignalIo } fails { Error } {
+    put_endpoint_metadata(signaling, conversation, from, endpoint_metadata(captions))?
+}
+
+priv fn put_endpoint_metadata(signaling: Signaling, conversation: Conversation, from: Participant, move metadata: std.json.Value) -> () needs { SignalIo } fails { Error } {
+    let body = jo([("participants", jo([("from", from.wire())])), ("endpointMetadata", metadata)])
+    let _ = send_signal(signaling, "PUT updateEndpointMetadata", .Put, conversation.link("updateEndpointMetadata")?, .Some(body))?
+}
+
+pub fn Signaling.admit(signaling: Signaling, conversation: Conversation, from: Participant, target: OrganizerTarget, callbacks: CallbackLinks) -> u32 needs { SignalIo } fails { Error } {
+    send_signal(signaling, "POST admit", .Post, conversation.link("admit")?, .Some(admit_body(from.wire(), target, callbacks, new_uuid())))?.status
+}
+
+pub fn Signaling.remove_participant(signaling: Signaling, conversation: Conversation, from: Participant, target: OrganizerTarget, callbacks: CallbackLinks) -> u32 needs { SignalIo } fails { Error } {
+    send_signal(signaling, "POST removeParticipant", .Post, conversation.link("removeParticipant")?, .Some(remove_participant_body(from.wire(), target, callbacks)))?.status
+}
+
+pub fn Signaling.mute_participant(signaling: Signaling, conversation: Conversation, from: Participant, mri: str) -> u32 needs { SignalIo } fails { Error } {
+    send_signal(signaling, "POST mute", .Post, conversation.link("mute")?, .Some(mute_participants_body(from.wire(), [mri.clone()])))?.status
+}
+
+pub fn Signaling.mute_everyone(signaling: Signaling, conversation: Conversation, from: Participant, others: Vec<str>) -> u32 needs { SignalIo } fails { Error } {
+    send_signal(signaling, "POST mute (all)", .Post, conversation.link("mute")?, .Some(mute_everyone_body(from.wire(), others)))?.status
+}
+
+pub fn Signaling.spotlight(signaling: Signaling, conversation: Conversation, from: Participant, mri: str) -> u32 needs { SignalIo } fails { Error } {
+    let body = spotlight_body(from.wire(), next_state_sequence(signaling), mri, from.mri)
+    send_signal(signaling, "POST publishState (spotlight)", .Post, conversation.link("publishState")?, .Some(body))?.status
+}
+
+pub fn Signaling.set_lock(signaling: Signaling, conversation: Conversation, from: Participant, locked: bool) -> u32 needs { SignalIo } fails { Error } {
+    let body = lock_body(from.wire(), locked, next_state_sequence(signaling))
+    send_signal(signaling, "PUT updateMeetingSettings", .Put, conversation.link("updateMeetingSettings")?, .Some(body))?.status
+}
+
+pub fn Signaling.change_role(signaling: Signaling, conversation: Conversation, from: Participant, mri: str, role: MeetingRole) -> u32 needs { SignalIo } fails { Error } {
+    send_signal(signaling, "POST updateParticipantRole", .Post, conversation.link("updateParticipantRole")?, .Some(role_body(from.wire(), mri, role)))?.status
+}
+
+pub fn Signaling.publish_attendee_state(signaling: Signaling, conversation: Conversation, from: Participant, state_type: str, mri: str) -> u32 needs { SignalIo } fails { Error } {
+    let body = attendee_state_body(from.wire(), state_type, next_state_sequence(signaling), mri)
+    send_signal(signaling, "POST publishState (attendee)", .Post, conversation.link("publishState")?, .Some(body))?.status
+}
+
+pub fn Signaling.add_participants(signaling: Signaling, conversation: Conversation, from: Participant, callees: Vec<Callee>, group_thread: Option<str>, meeting: Option<MeetingTarget>, callbacks: CallbackLinks) -> u32 needs { SignalIo } fails { Error } {
+    let invitees = [Invitee { callee: callee.clone(), participant_id: new_uuid() } for callee in callees]
+    let group_chat = match group_thread {
+        .Some(thread_id) => group_chat_for(thread_id, meeting.is_some()),
+        .None => jnull(),
+    }
+    let body = add_participants_body(from.wire(), invitees, group_chat, meeting, callbacks)
+    send_signal(signaling, "POST add (invite)", .Post, conversation.link(add_link_name(group_thread.is_some()))?, .Some(body))?.status
+}
+
+pub fn Signaling.add_caption_bot(signaling: Signaling, conversation: Conversation, from: Participant, thread_id: str, callbacks: CallbackLinks, threadless: bool) -> u32 needs { SignalIo } fails { Error } {
+    let body = add_bot_body(from.wire(), thread_id, callbacks.call_id(), from.display_name, callbacks, threadless)
+    let url = conversation.link(if threadless { "addParticipant" } else { "addParticipantAndModality" })?
+    let request = signaling_request(signaling, .Post, url, .Some(body))
+    request.body_token = .Some(BodyToken { resource: RECORDER_RESOURCE, scope: RECORDER_SCOPE, placeholder: INITIATOR_TOKEN_PLACEHOLDER })
+    check_response("POST add (caption bot)", exchange_raw(.Main, request, .None)?, false)?.status
+}
+
+pub fn Signaling.caption_command(signaling: Signaling, command_url: str, action: BotAction, from: Participant) -> () needs { SignalIo, std.sys.Clock } fails { Error } {
+    ensure_teams_url(command_url)?
+    let _ = bot_command(signaling, command_url, caption_command_body(action, from.mri, from.participant_id, utc_millis_text()), "caption command")?
+}
+
+pub fn Signaling.caption_language_command(signaling: Signaling, command_url: str, from: Participant, language_tag: str) -> () needs { SignalIo, std.sys.Clock } fails { Error } {
+    ensure_teams_url(command_url)?
+    let _ = bot_command(signaling, command_url, language_body(from.mri, from.participant_id, utc_millis_text(), language_tag), "caption language command")?
+}
+
+priv fn bot_command(signaling: Signaling, command_url: str, move body: std.json.Value, label: str) -> u32 needs { SignalIo } fails { Error } {
+    let trusted = trusted_teams_url(command_url)?
+    let arguments = jo([
+        ("url", js(trusted.text)),
+        ("body", body),
+        ("recorderResource", js(RECORDER_RESOURCE)),
+        ("recorderScope", js(RECORDER_SCOPE)),
+        ("requestId", js(new_uuid())),
+        ("chainId", js(signaling.chain_id)),
+    ])
+    let answer = try { SessionWire.run_with_token(spaces_scope(), CAPTION_COMMAND_SCRIPT, arguments)? } catch { error => fail .Wire(error) }
+    let status = json_u64(answer, "status") ?? 0
+    Timeline.record("POST $label", "HTTP $status")
+    if status >= 200 && status < 300 { return status.to_u32() }
+    fail .Signaling("$label answered HTTP $status ${json_owned(answer, "error") ?? "no answer"}")
+}
+
+pub fn Signaling.recording_command(signaling: Signaling, command_url: str, command: RecordingCommand, from: Participant, title: str) -> u32 needs { SignalIo, std.sys.Clock } fails { Error } {
+    ensure_teams_url(command_url)?
+    let now = std.time.Timestamp { ns: std.time.wall_ns() }
+    let details = StartDetails {
+        own_mri: from.mri.clone(),
+        participant_leg_id: from.participant_id.clone(),
+        timestamp: millis_text(now),
+        file_name: recording_file_name(title, now),
+        meeting_title: title.clone(),
+        organizer_name: from.display_name.clone(),
+        correlation_id: new_uuid(),
+    }
+    bot_command(signaling, command_url, recording_command_body(command, details), "recording command")?
+}
+
+pub fn Signaling.consent_to_recording(signaling: Signaling, conversation: Conversation, from: Participant, consent: Consent) -> u32 needs { SignalIo } fails { Error } {
+    let body = consent_body(from.wire(), next_state_sequence(signaling), consent)
+    send_signal(signaling, "POST publishState (recording consent)", .Post, conversation.link("publishState")?, .Some(body))?.status
+}
+
+pub fn Signaling.transfer(signaling: Signaling, transfer_url: str, from: Participant, target: TransferTarget, callbacks: CallbackLinks) -> () needs { SignalIo } fails { Error } {
+    signaling.post_json("POST transfer", transfer_url, transfer_body(from, target, callbacks))?
+}
+
+/// One broker long poll; answers the next subscribe URL.
+pub fn Signaling.poll_broker(signaling: Signaling, url: str) -> Option<str> needs { SignalIo } fails { Error } {
+    let request = signaling_request(signaling, .Get, url, .None)
+    request.headers.push(header("X-UseBatching", "1"))
+    json_owned(check_response("GET broker subscribe", exchange_raw(.Poll, request, .None)?, false)?.body, "nextSubscribeUrl")
+}
+
+pub fn Signaling.leave(signaling: Signaling, conversation: Conversation, from: Participant, reason: LeaveReason) -> () needs { SignalIo } fails { Error } {
+    signaling.post_json("POST leave", conversation.link("leave")?, leave_body(from, reason))?
+}
+
+pub fn Signaling.end_for_all(signaling: Signaling, conversation: Conversation, from: Participant) -> () needs { SignalIo } fails { Error } {
+    let _ = send_signal(signaling, "DELETE conversation", .Delete, conversation.controller, .Some(end_for_all_body(from)))?
+}
+
+pub fn Signaling.attach(signaling: Signaling, url: str, request: AttachRequest) -> Attached needs { SignalIo } fails { Error } {
+    attached_from(signaling.post_json_body("POST attach", url, attach_body(request))?)?
+}
+
+pub fn Signaling.send_ringing(signaling: Signaling, url: str, from: Participant) -> () needs { SignalIo } fails { Error } {
+    signaling.post_json("POST progress", url, ringing_body(from))?
+}
+
+pub fn Signaling.accept(signaling: Signaling, url: str, answer: CallAnswer) -> StrMap<str> needs { SignalIo } fails { Error } {
+    acknowledgement_links(signaling.post_json_body("POST acceptance", url, acceptance_body(answer))?)
+}
+
+pub fn Signaling.decline(signaling: Signaling, call_leg_url: str) -> () needs { SignalIo } fails { Error } {
+    let _ = send_signal(signaling, "DELETE callLeg (decline)", .Delete, call_leg_url, .Some(decline_body()))?
+}
+
+pub fn Signaling.end_call_leg(signaling: Signaling, call_leg_url: str) -> () needs { SignalIo } fails { Error } {
+    let _ = send_signal(signaling, "DELETE callLeg (hangup)", .Delete, call_leg_url, .Some(hangup_call_leg_body()))?
+}
+
+pub fn Signaling.reject_renegotiation(signaling: Signaling, url: str, from: Participant, call_id: str, failure: NegotiationFailure) -> () needs { SignalIo } fails { Error } {
+    signaling.post_json("POST rejection (renegotiation)", url, negotiation_failure_body(from, call_id, failure))?
+}
+
+pub fn Signaling.keep_call_alive(signaling: Signaling, call_leg_url: str) -> () needs { SignalIo } fails { Error } {
+    signaling.post_json("POST callLeg keep-alive", call_leg_url, jo([("callParticipantUpdate", jo([]))]))?
+}
+
+pub fn Signaling.refresh_call_links(signaling: Signaling, url: str, links: CallbackLinks) -> () needs { SignalIo } fails { Error } {
+    signaling.post_json("POST callLeg refresh", url, call_links_body(links))?
+}
+
+pub fn Signaling.keep_conversation_alive(signaling: Signaling, conversation: Conversation, from: Participant, callbacks: CallbackLinks) -> () needs { SignalIo } fails { Error } {
+    let _ = signaling.refresh_conversation_links(conversation, from, callbacks)?
+}
+
+pub fn Signaling.refresh_conversation_links(signaling: Signaling, conversation: Conversation, from: Participant, callbacks: CallbackLinks) -> Option<std.json.Value> needs { SignalIo } fails { Error } {
+    let answer = signaling.post_json_body("POST notificationLinks", conversation.link("notificationLinks")?, notification_links_body(from, callbacks))?
+    json_object(answer, "roster")
+}
+
+priv fn roster_request(callbacks: CallbackLinks) -> std.json.Value needs { std.sys.Random } {
+    jo([("type", js("Delta")), ("rosterUpdate", js(callbacks.conversation("rosterUpdate")))])
+}
+
+priv fn conversation_properties() -> std.json.Value {
+    jo([
+        ("allowConversationWithoutHost", jb(true)),
+        ("enableGroupCallEventMessages", jb(true)),
+        ("enableGroupCallUpgradeMessage", jb(false)),
+        ("enableGroupCallMeetupGeneration", jb(false)),
+    ])
+}
+
+pub fn endpoint_state() -> std.json.Value {
+    jo([("endpointStateSequenceNumber", ji(2)), ("endpointProperties", endpoint_properties())])
+}
+
+priv fn media_content(sdp: str, media_leg_id: str, with_descriptions: bool) -> std.json.Value {
+    let content = jo([
+        ("contentType", js(SDP_CONTENT_TYPE)),
+        ("blob", js(sdp)),
+        ("clientLocation", js("DE")),
+        ("mediaLegId", js(media_leg_id)),
+    ])
+    if with_descriptions { json_set(mut content, "mediaDescriptions", jo([("descriptions", ja([])), ("requestId", ji(1))])) }
+    content
+}
+
+priv fn media_controller_links(callbacks: CallbackLinks) -> std.json.Value needs { std.sys.Random } {
+    call_link_map(callbacks, ["controlVideoStreaming", "csrcInfo"])
+}
+
+/// The 1:1 chat of two people: both object ids sorted as plain strings.
+pub fn one_to_one_thread(own_object_id: str, peer_mri: str) -> Option<str> {
+    let peer = after_prefix(peer_mri, "8:orgid:")?
+    .Some(if std.text.cmp(own_object_id, peer) is .Greater { "19:${peer}_$own_object_id$ONE_TO_ONE_THREAD_SUFFIX" } else { "19:${own_object_id}_$peer$ONE_TO_ONE_THREAD_SUFFIX" })
+}
+
+pub fn InviteTarget.is_one_to_one(target: InviteTarget) -> bool {
+    match target {
+        .People { callees, thread_id } => callees.len() == 1 && thread_id.ends_with(ONE_TO_ONE_THREAD_SUFFIX),
+        .Echo => false,
+        .Meeting(_) => false,
+    }
+}
+
+priv fn invitation_media(invitation: Invitation) -> std.json.Value {
+    let direct = invitation.is_direct()
+    let content = media_content(invitation.offer_sdp, invitation.media_leg_id, !direct)
+    if direct { json_set(mut content, "requiredFeatures", js(DIRECT_REQUIRED_FEATURES)) }
+    content
+}
+
+priv fn meeting_chat(meeting: MeetingTarget) -> std.json.Value {
+    jo([("threadId", js(meeting.thread_id)), ("messageId", js(match meeting.message_id {
+        .Some(id) => id.clone(),
+        .None => MEETING_MESSAGE_ID,
+    }))])
+}
+
+priv fn invitation_chat(invitation: Invitation) -> std.json.Value {
+    if invitation.is_direct() { return .Null }
+    match invitation.target {
+        .Echo => .Null,
+        .People { thread_id, .. } => jo([("threadId", js(thread_id)), ("messageId", jnull())]),
+        .Meeting(meeting) => meeting_chat(meeting),
+    }
+}
+
+priv fn meeting_info(meeting: MeetingTarget) -> std.json.Value {
+    jo([("tenantId", js(meeting.tenant_id)), ("organizerId", js(meeting.organizer_id))])
+}
+
+priv fn pstn_content() -> std.json.Value {
+    jo([("emergencyCallCountry", js("")), ("platformName", js(PLATFORM_NAME)), ("publicApiCall", jb(false))])
+}
+
+priv fn holographic() -> std.json.Value { jo([("holographicCapabilities", ji(3))]) }
+
+pub fn epconv_body(invitation: Invitation) -> std.json.Value needs { std.sys.Random } {
+    let callbacks = invitation.callbacks.clone()
+    let to: Vec<std.json.Value> = []
+    let info = jnull()
+    let data = jnull()
+    match invitation.target {
+        .People { callees, .. } => {
+            for callee in callees { to.push(jo([("id", js(callee.mri)), ("displayName", js(callee.display_name))])) }
+        },
+        .Meeting(meeting) => {
+            info = meeting_info(meeting)
+            if meeting.meeting_data is .Some(value) { data = value.clone() }
+        },
+        .Echo => (),
+    }
+    let request = jo([
+        ("conversationType", jnull()),
+        ("subject", jnull()),
+        ("suppressDialout", jb(to.is_empty())),
+        ("roster", roster_request(callbacks)),
+        ("properties", conversation_properties()),
+        ("links", conversation_link_map(callbacks, conversation_link_names())),
+    ])
+    if invitation.target is .Echo { json_set(mut request, "scenario", js("UserInitiatedTestCall")) }
+    jo([
+        ("conversationRequest", request),
+        ("contentSharing", jnull()),
+        ("participants", jo([("from", invitation.from.wire()), ("to", ja(to))])),
+        ("capabilities", jnull()),
+        ("endpointCapabilities", ju(ENDPOINT_CAPABILITIES)),
+        ("clientEndpointCapabilities", ju(CLIENT_ENDPOINT_CAPABILITIES)),
+        ("endpointMetadata", holographic()),
+        ("groupContext", jnull()),
+        ("groupChat", invitation_chat(invitation)),
+        ("meetingInfo", info),
+        ("meetingData", data),
+        ("endpointState", endpoint_state()),
+        ("callInvitation", jo([
+            ("callModalities", ja([js(modality) for modality in invitation.modalities])),
+            ("replaces", jnull()),
+            ("transferor", jnull()),
+            ("clientTransferContext", jnull()),
+            ("customContext", jnull()),
+            ("links", call_link_map(callbacks, ["progress", "mediaAnswer", "acceptance", "redirection", "end"])),
+            ("clientContentForMediaController", media_controller_links(callbacks)),
+            ("pstnContent", pstn_content()),
+            ("emergencyContent", jnull()),
+            ("mediaContent", invitation_media(invitation)),
+        ])),
+    ])
+}
+
+pub fn subscribe_request(callbacks: CallbackLinks) -> std.json.Value needs { std.sys.Random } {
+    jo([
+        ("roster", roster_request(callbacks)),
+        ("properties", conversation_properties()),
+        ("links", conversation_link_map(callbacks, subscribe_link_names())),
+    ])
+}
+
+pub fn subscribe_body(from: Participant, callbacks: CallbackLinks, meeting: MeetingTarget) -> std.json.Value needs { std.sys.Random } {
+    jo([
+        ("conversationRequest", subscribe_request(callbacks)),
+        ("participants", jo([("from", from.wire())])),
+        ("groupChat", meeting_chat(meeting)),
+        ("meetingInfo", meeting_info(meeting)),
+        ("endpointState", endpoint_state()),
+    ])
+}
+
+priv fn successful_end(code: i64) -> std.json.Value {
+    jo([("code", ji(code)), ("subCode", ji(0)), ("phrase", js("CallEndReasonLocalUserInitiated")), ("resultCategories", ja([js("Success")]))])
+}
+
+priv fn transaction_end(phrase: str) -> std.json.Value { jo([("reason", js("noError")), ("code", ji(0)), ("phrase", js(phrase))]) }
+
+pub fn leave_body(from: Participant, reason: LeaveReason) -> std.json.Value {
+    let call_end = match reason {
+        .Hangup => successful_end(0),
+        .Cancel => jo([("code", ji(CANCEL_CODE)), ("subCode", ji(0)), ("phrase", js("CallEndReasonLocalUserInitiated"))]),
+    }
+    jo([
+        ("participants", jo([("from", from.wire())])),
+        ("conversationTransactionEnd", transaction_end("ConversationEndNoModalityConnected")),
+        ("callTransactionEnd", call_end),
+    ])
+}
+
+pub fn end_for_all_body(from: Participant) -> std.json.Value {
+    jo([
+        ("participants", jo([("from", from.wire())])),
+        ("conversationTransactionEnd", transaction_end("ConversationEndForAllInitiated")),
+        ("callTransactionEnd", jo([("code", ji(0)), ("phrase", js("CallEndReasonLocalUserInitiated"))])),
+    ])
+}
+
+pub fn decline_body() -> std.json.Value { jo([("callEnd", successful_end(DECLINE_CODE))]) }
+
+pub fn hangup_call_leg_body() -> std.json.Value { jo([("callEnd", successful_end(0))]) }
+
+pub fn ringing_body(from: Participant) -> std.json.Value {
+    jo([("callProgress", jo([("sender", from.wire()), ("status", js("ringing")), ("phrase", js("ringing"))]))])
+}
+
+pub fn attach_body(request: AttachRequest) -> std.json.Value needs { std.sys.Random } {
+    let callbacks: view CallbackLinks = request.callbacks
+    let body = jo([
+        ("attach", jo([("requireMediaContent", jb(request.needs_media)), ("links", call_link_map(callbacks, ["end"]))])),
+        ("capabilities", jnull()),
+        ("endpointCapabilities", ju(ENDPOINT_CAPABILITIES)),
+    ])
+    if request.controller is .Some(controller) {
+        let join = jo([
+            ("name", js("join")),
+            ("url", js(controller)),
+            ("waitForResponse", jb(true)),
+            ("input", jo([
+                ("conversationRequest", jo([("roster", roster_request(callbacks)), ("links", conversation_link_map(callbacks, subscribe_link_names()))])),
+                ("participants", jo([("from", request.from.wire())])),
+                ("endpointMetadata", holographic()),
+                ("endpointCapabilities", ju(ENDPOINT_CAPABILITIES)),
+            ])),
+        ])
+        json_set(mut body, "additionalActions", ja([join]))
+    }
+    body
+}
+
+pub fn acceptance_body(answer: CallAnswer) -> std.json.Value needs { std.sys.Random } {
+    let callbacks: view CallbackLinks = answer.callbacks
+    jo([("callAcceptance", jo([
+        ("acceptedBy", answer.from.wire()),
+        ("acceptedCallModalities", ja([js(modality) for modality in answer.modalities])),
+        ("endpointCapabilities", ju(ENDPOINT_CAPABILITIES)),
+        ("clientEndpointCapabilities", ju(CLIENT_ENDPOINT_CAPABILITIES)),
+        ("links", acceptance_links(callbacks)),
+        ("clientContentForMediaController", media_controller_links(callbacks)),
+        ("mediaContent", media_content(answer.answer_sdp, answer.media_leg_id, false)),
+        ("pstnContent", pstn_content()),
+        ("callKeepAliveInterval", jnull()),
+    ]))])
+}
+
+@derive(Copy, Eq, Show)
+pub enum NegotiationFailure { InProgress, AnswerError }
+
+pub fn negotiation_failure_body(from: Participant, call_id: str, failure: NegotiationFailure) -> std.json.Value {
+    let (code, sub_code, phrase): (i64, i64, str) = match failure {
+        .InProgress => (491, 3118, "NegotiationIsInProgress"),
+        .AnswerError => (488, 3102, "CallEndReasonMediaAnswerError"),
+    }
+    jo([
+        ("mediaNegotiationFailure", jo([("sender", from.wire()), ("code", ji(code)), ("subCode", ji(sub_code)), ("phrase", js(phrase))])),
+        ("debugContent", jo([("callId", js(call_id)), ("endpointId", js(from.endpoint_id))])),
+    ])
+}
+
+pub fn renegotiation_body(from: Participant, callbacks: CallbackLinks, offer_sdp: str, media_leg_id: str, modalities: Vec<str>, new_offer: bool, direct: bool) -> std.json.Value needs { std.sys.Random } {
+    let content = media_content(offer_sdp, media_leg_id, !direct)
+    if direct { json_set(mut content, "requiredFeatures", js(DIRECT_REQUIRED_FEATURES)) }
+    json_set(mut content, "newOffer", jb(new_offer))
+    jo([("mediaNegotiation", jo([
+        ("callModalities", ja([js(modality) for modality in modalities])),
+        ("sender", from.wire()),
+        ("links", call_link_map(callbacks, ["mediaAnswer", "rejection"])),
+        ("mediaContent", content),
+    ]))])
+}
+
+pub fn escalation_answer_body(from: Participant, callbacks: CallbackLinks, answer_sdp: str, media_leg_id: str, sharing: bool) -> std.json.Value needs { std.sys.Random } {
+    // A mixer re-offer during hold must not advertise Audio alongside an
+    // answer with every media direction inactive. Otherwise, like the Teams web
+    // client, a media answer says we view screen shares, or that we share while
+    // our own share runs. Without `ScreenViewer` the mixer accepts a screen
+    // source request but forwards no screen video.
+    let modalities: Vec<str> = if is_hold(answer_sdp) ?? false { [] } else { offer_modalities(false, sharing) }
+    jo([("mediaAnswer", jo([
+        ("callModalities", ja([js(modality) for modality in modalities])),
+        ("sender", from.wire()),
+        ("links", call_link_map(callbacks, ["mediaAcknowledgement"])),
+        ("clientContentForMediaController", media_controller_links(callbacks)),
+        ("mediaContent", media_content(answer_sdp, media_leg_id, false)),
+    ]))])
+}
+
+pub fn call_links_body(callbacks: CallbackLinks) -> std.json.Value needs { std.sys.Random } {
+    // Teams web updateKeepAliveUrl: replace the call and media controller URLs together.
+    let events: Vec<str> = [
+        "mediaAcknowledgement", "rejection", "acknowledgement", "mediaRenegotiation", "replacement", "progress",
+        "mediaAnswer", "newMediaOffer", "redirection", "balanceUpdate", "acceptance", "controlVideoStreaming",
+        "dominantSpeakerInfo", "csrcInfo", "end", "retargetCompletion", "transfer", "transferAcceptance",
+        "transferCompletion", "holdCompletion", "resumeCompletion", "updateMediaDescriptions", "monitorCompletion",
+        "updateCallStateCompletion",
+    ]
+    jo([("callParticipantUpdate", jo([
+        ("links", call_link_map(callbacks, events)),
+        ("clientContentForMediaController", media_controller_links(callbacks)),
+    ]))])
+}
+
+pub fn notification_links_body(from: Participant, callbacks: CallbackLinks) -> std.json.Value needs { std.sys.Random } {
+    jo([
+        ("participants", jo([("from", from.wire())])),
+        ("roster", roster_request(callbacks)),
+        ("links", conversation_link_map(callbacks, conversation_link_names())),
+    ])
+}
+
+/// The texts of the object at `path`.
+priv fn text_links(body: std.json.Value, path: str) -> StrMap<str> {
+    let links = StrMap.new<str>()
+    if json_at(body, path) is .Some(object) {
+        if object is .Object { keys, values } {
+            for i in 0..keys.len() {
+                if values.get(i).as_str() is .Some(url) { links.insert(keys.get(i).clone(), url.clone()) }
+            }
+        }
+    }
+    links
+}
+
+/// The value at `path` when it is an object.
+pub fn json_object(body: std.json.Value, path: str) -> Option<std.json.Value> {
+    match json_at(body, path) {
+        .Some(found) => if found.is_object() { .Some(found.to_owned()) } else { .None },
+        .None => .None,
+    }
+}
+
+pub fn conversation_from(body: std.json.Value) -> Conversation fails { Error } {
+    let .Some(controller) = json_owned(body, "conversationController") else { fail .Signaling("answer without conversationController") }
+    Conversation {
+        controller,
+        links: text_links(body, "links"),
+        chat_thread: chat_thread_id(body),
+        roster: json_object(body, "roster"),
+        meeting_state: meeting_state_from(body),
+    }
+}
+
+/// The parts of a conversation answer Teams applies like a conversationUpdate when the answer
+/// arrives (`processConversationServiceResponse` in the web client).
+priv fn meeting_state_from(body: std.json.Value) -> Option<std.json.Value> {
+    let state: Vec<(str, std.json.Value)> = []
+    for key in ["meetingDetails", "meetingStates"] {
+        if json_object(body, key) is .Some(value) { state.push((key.clone(), value.clone())) }
+    }
+    if state.is_empty() { .None } else { .Some(jo(state)) }
+}
+
+/// Teams applies the subscribe answer, then the join answer, so a key the join answer lacks
+/// keeps the subscribe answer's value.
+priv fn merged_meeting_state(subscribed: Option<std.json.Value>, joined: Option<std.json.Value>) -> Option<std.json.Value> {
+    let .Some(before) = subscribed else { return joined.clone() }
+    let merged = before.clone()
+    if joined is .Some(newer) {
+        for (key, value) in move json_members(newer, "") { json_set(mut merged, key, value) }
+    }
+    .Some(merged)
+}
+
+pub fn joined_conversation(subscribed: Conversation, answer: std.json.Value) -> Conversation {
+    // An answer without a conversation keeps what the subscribe answer gave.
+    let read = try conversation_from(answer)
+    let .Ok(joined) = read else { return subscribed.clone() }
+    let links = subscribed.links.clone()
+    links.extend(joined.links.clone())
+    Conversation {
+        controller: joined.controller.clone(),
+        links,
+        chat_thread: if joined.chat_thread.is_some() { joined.chat_thread.clone() } else { subscribed.chat_thread.clone() },
+        roster: if joined.roster.is_some() { joined.roster.clone() } else { subscribed.roster.clone() },
+        meeting_state: merged_meeting_state(subscribed.meeting_state, joined.meeting_state),
+    }
+}
+
+@derive(Eq, Show)
+pub struct HandReceipt { pub state_id: Option<str>, pub rank: u64 }
+
+pub fn hand_receipt_from(body: std.json.Value) -> HandReceipt {
+    HandReceipt {
+        state_id: json_owned(body, "publishStateResponse/stateId"),
+        rank: json_u64(body, "publishStateResponse/typeRank") ?? 0xffff_ffff_ffff_ffff,
+    }
+}
+
+pub fn raise_hand_body(move from: std.json.Value, sequence_number: u32) -> std.json.Value {
+    jo([("from", from), ("publishedState", jo([
+        ("stateType", js(RAISE_HANDS)),
+        ("level", js("user")),
+        ("content", jo([("skinTone", ju(DEFAULT_SKIN_TONE.to_u64()))])),
+        ("sequenceNumber", ju(sequence_number.to_u64())),
+    ]))])
+}
+
+pub fn remove_states_body(move from: std.json.Value, sequence_number: u32, state_ids: Vec<str>) -> std.json.Value {
+    jo([("from", from), ("sequenceNumber", ju(sequence_number.to_u64())), ("scope", js("specified")), ("stateIds", ja([js(id) for id in state_ids]))])
+}
+
+pub fn remove_all_hands_body(move from: std.json.Value, sequence_number: u32) -> std.json.Value {
+    jo([("from", from), ("sequenceNumber", ju(sequence_number.to_u64())), ("scope", js("all")), ("stateType", js(RAISE_HANDS))])
+}
+
+pub fn chat_thread_id(body: std.json.Value) -> Option<str> { json_owned(body, "activeModalities/groupChat/threadId") }
+
+pub fn attached_from(body: std.json.Value) -> Attached fails { Error } {
+    if json_is_null(body, "callInvitation") { fail .Signaling("attach answer without callInvitation") }
+    let modalities: Vec<str> = []
+    for item in json_items(body, "callInvitation/callModalities") {
+        if item.as_str() is .Some(modality) { modalities.push(modality.clone()) }
+    }
+    let conversation: Option<Conversation> = match json_at(body, "additionalActionResponses/0/output") {
+        .Some(output) => (try conversation_from(output)).ok(),
+        .None => .None,
+    }
+    Attached {
+        offer_sdp: json_owned(body, "callInvitation/mediaContent/blob"),
+        from_mixer: json_bool(body, "callInvitation/mediaContent/fromMixer") ?? false,
+        modalities,
+        links: text_links(body, "callInvitation/links"),
+        conversation,
+    }
+}
+
+@derive(Eq, Show)
+pub struct SelfIdentity { pub object_id: str, pub display_name: str }
+
+pub fn echo_bot_add_body(from: Participant, thread_id: Option<str>, callbacks: CallbackLinks) -> std.json.Value needs { std.sys.Random } {
+    let group_chat = match thread_id {
+        .Some(id) => jo([("threadId", js(id)), ("messageId", jnull())]),
+        .None => jnull(),
+    }
+    jo([
+        ("disableUnmute", jb(false)),
+        ("participants", jo([("from", from.wire()), ("to", ja([jo([("id", js(ECHO_BOT_MRI)), ("participantId", js(new_uuid()))])]))])),
+        ("participantInvitationData", jo([])),
+        ("replacementDetails", jnull()),
+        ("groupContext", jnull()),
+        ("groupChat", group_chat),
+        ("links", conversation_link_map(callbacks, ["addParticipantSuccess", "addParticipantFailure"])),
+    ])
+}

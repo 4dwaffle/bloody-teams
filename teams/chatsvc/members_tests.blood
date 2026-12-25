@@ -1,0 +1,142 @@
+namespace teams.chatsvc
+
+test "a group thread lists everyone as admin and reads its id from the location" {
+    let request = create_group_request("emea", ["me", "ann"], .Some(" Plan "))
+    assert request.url == "https://teams.cloud.microsoft/api/chatsvc/emea/v1/threads"
+    let body = body_of(request)
+    assert json_sorted(json_at(body, "members/1")) == sj(r#"{"id": "8:orgid:ann", "role": "Admin"}"#)
+    assert text_at(body, "properties/topic") == .Some("Plan")
+    assert created_thread_id(
+        sj(r#"{"location": "https://emea.ng.msg.teams.microsoft.com/v1/threads/19%3Aabc%40thread.v2"}"#),
+    ) == .Some("19:abc@thread.v2")
+    assert created_thread_id(sj(r#"{"location": "https://x/v1/threads/oops"}"#)) is .None
+    assert created_thread_id(sj(r#"{"id": "19:me_bot@unq.gbl.spaces"}"#)) == .Some("19:me_bot@unq.gbl.spaces")
+    assert created_thread_id(sj(r#"{"threadId": "19:me_bot@unq.gbl.spaces"}"#)) == .Some("19:me_bot@unq.gbl.spaces")
+}
+
+test "a one to one thread is a unique roster chat" {
+    let request = create_one_to_one_request("emea", ["me", "28:cf28171e-fcfd-47e4-a1d6-79460b0b3ca0"])
+    let body = body_of(request)
+    assert bool_at(body, "properties/fixedRoster") == .Some(true)
+    assert bool_at(body, "properties/uniquerosterthread") == .Some(true)
+    assert json_sorted(json_at(body, "members/0")) == sj(r#"{"id": "8:orgid:me", "role": "Admin"}"#)
+    assert json_sorted(json_at(body, "members/1")) == sj(r#"{"id": "28:cf28171e-fcfd-47e4-a1d6-79460b0b3ca0", "role": "Admin"}"#)
+}
+
+test "topic is put as the thread property" {
+    let request = topic_request("emea", THREAD, "Release crew")
+    assert request.method is .Put
+    assert request.url == "https://teams.cloud.microsoft/api/chatsvc/emea/v1/threads/19%3Aabc%40thread.v2/properties?name=topic"
+    assert request.body == .Some(sj(r#"{"topic": "Release crew"}"#))
+    assert topic_request("emea", THREAD, "").body == .Some(sj(r#"{"topic": ""}"#))
+}
+
+test "picture is put as the thread property with the url prefix" {
+    let picture = "https://de-prod.asyncgw.teams.microsoft.com/v1/objects/0-a/views/avatar_fullsize"
+    let request = picture_request("emea", THREAD, picture)
+    assert request.method is .Put
+    assert request.url == "https://teams.cloud.microsoft/api/chatsvc/emea/v1/threads/19%3Aabc%40thread.v2/properties?name=picture"
+    assert request.body == .Some(sorted_object([("picture", jv("URL@${picture}"))]))
+}
+
+test "topic rules follow teams" {
+    assert topic_problem("Release crew") is .None
+    assert topic_problem("a".repeat(MAX_TOPIC_LENGTH)) is .None
+    assert topic_problem("a".repeat(MAX_TOPIC_LENGTH + 1)) == .Some(TopicProblem.TooLong)
+    assert topic_problem("Team: ops") == .Some(TopicProblem.InvalidCharacter)
+}
+
+const NOW: i64 = 1_792_200_000_000
+const THREAD: str = "19:abc@thread.v2"
+test "history share maps to the teams share history time" {
+    assert HistoryShare.None.share_history_time(NOW) == -1
+    assert HistoryShare.All.share_history_time(NOW) == 0
+    assert HistoryShare.Days(3).share_history_time(NOW) == NOW - 3 * 86_400_000
+}
+
+test "add request puts every member with role and history" {
+    let request = add_members_request("emea", THREAD, ["user-a", "8:orgid:user-b"], HistoryShare.Days(1), NOW)
+    assert request.method is .Put
+    assert request.url == "https://teams.cloud.microsoft/api/chatsvc/emea/v1/threads/19%3Aabc%40thread.v2/members"
+    assert request.body == .Some(sorted_object([
+        ("members", json_list([
+            sorted_object([
+                ("id", json_text("8:orgid:user-a")),
+                ("role", json_text("Admin")),
+                ("shareHistoryTime", jv(NOW - 86_400_000)),
+            ]),
+            sorted_object([
+                ("id", json_text("8:orgid:user-b")),
+                ("role", json_text("Admin")),
+                ("shareHistoryTime", jv(NOW - 86_400_000)),
+            ]),
+        ])),
+    ]))
+}
+
+test "remove request deletes the member mri" {
+    let request = remove_member_request("emea", THREAD, "user-a")
+    assert request.method is .Delete
+    assert request.url == "https://teams.cloud.microsoft/api/chatsvc/emea/v1/threads/19%3Aabc%40thread.v2/members/8:orgid:user-a"
+    assert request.body is .None
+}
+
+test "add sends one request and reports failures" {
+    provide { Canned([(200, .Null)]) } {
+        ThreadMembers.with_transport("emea").add(THREAD, ["user-a"], HistoryShare.All, NOW)?
+        assert Sent.requests().len() == 1
+        provide { Canned([(403, .Null)]) } {
+            let result = try ThreadMembers.with_transport("emea").remove(THREAD, "user-a")
+            assert result.is_err()
+        }
+    }
+}
+
+test "opening a pair only probes and prefers an existing thread" {
+    let sorted = "19:ann_bob@unq.gbl.spaces"
+    let reversed = "19:bob_ann@unq.gbl.spaces"
+    let cases: Vec<(Vec<u32>, str)> = [([200], sorted.clone()), ([404, 200], reversed.clone()), ([404, 404], sorted.clone()), ([503], sorted.clone())]
+    for (statuses, expected) in cases {
+        provide { Canned(statuses.map({ status => (status, .Null) })) } {
+            let id = ThreadMembers.with_transport("emea").one_to_one_id("8:orgid:bob", "ann")?
+            assert id == expected
+            assert Sent.requests().len() == statuses.len()
+            let requests = Sent.requests()
+            for (request, candidate) in zip(requests, [sorted.clone(), reversed.clone()]) {
+                assert request.method is .Get
+                assert request.url == conversations_thread_url("emea", candidate)
+            }
+        }
+    }
+}
+
+test "missing pair posts a unique fixed roster and uses the returned id" {
+    provide { Canned([
+        (404, .Null),
+        (404, .Null),
+        (201, sj(r#"{"location": "/v1/threads/19%3Abob_ann%40unq.gbl.spaces"}"#)),
+    ]) } {
+        let id = ThreadMembers.with_transport("emea").ensure_one_to_one("bob", "ann")?
+        assert id == "19:bob_ann@unq.gbl.spaces"
+        let requests = Sent.requests()
+        assert requests[0].url == conversations_thread_url("emea", "19:ann_bob@unq.gbl.spaces")
+        assert requests[1].url == conversations_thread_url("emea", id)
+        assert requests[2].method is .Post
+        assert requests[2].url == threads_url("emea")
+        let body = body_of(requests[2])
+        assert bool_at(body, "properties/fixedRoster") == .Some(true)
+        assert bool_at(body, "properties/uniquerosterthread") == .Some(true)
+        assert json_sorted(json_at(body, "members")) == sj(r#"[{"id": "8:orgid:ann", "role": "Admin"}, {"id": "8:orgid:bob", "role": "Admin"}]"#)
+    }
+}
+
+test "reversed thread is reused even after a create race" {
+    let cases: Vec<Vec<u32>> = [[404, 200], [404, 404, 409, 404, 200]]
+    for statuses in cases {
+        provide { Canned(statuses.map({ status => (status, .Null) })) } {
+            let id = ThreadMembers.with_transport("emea").ensure_one_to_one("ann", "bob")?
+            assert id == "19:bob_ann@unq.gbl.spaces"
+        }
+    }
+}
+

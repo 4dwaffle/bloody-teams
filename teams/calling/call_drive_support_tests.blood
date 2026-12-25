@@ -1,0 +1,137 @@
+namespace teams.calling
+
+/// The callback socket of a test: links under a base the test can move, and callbacks it pushes.
+shareable service RouteScript {
+    /// The socket has another address now.
+    fn announce(base: str) -> ()
+    fn push_callback(path: str, body: str) -> ()
+    fn waiting_callbacks() -> u64
+    fn drop_callbacks() -> ()
+    fn recovery_notes() -> Vec<str>
+    fn is_registered(call_id: str) -> bool
+}
+
+struct RoutesState { base: str = "", changes: u64 = 0, ids: u64 = 0, routes: Vec<str> = [], callbacks: Vec<TrouterCallback> = [], notes: Vec<str> = [] }
+
+layer CallRoutes.Scripted(base: str): CallRoutes, RouteScript {
+    let shared: std.sync.Mutex<RoutesState> = std.sync.Mutex.new(RoutesState {})
+
+    fn register() -> CallbackLinks {
+        shared.with { mut held =>
+            held.ids += 1
+            held.routes.push("call-${held.ids}")
+            CallbackLinks.new(if held.base.is_empty() { base } else { held.base }, "call-${held.ids}")
+        }
+    }
+    fn refresh(call_id: str) -> CallbackLinks { shared.with { mut held => CallbackLinks.new(if held.base.is_empty() { base } else { held.base }, call_id) } }
+    fn unregister(call_id: str) -> () { shared.with { mut held => held.routes.retain { own => own != call_id } } }
+    fn next_callback(call_id: str) -> Option<TrouterCallback> { shared.with { mut held => held.callbacks.try_remove(0) } }
+    fn changes() -> u64 { shared.with { mut held => held.changes } }
+    fn confirm() -> Confirmed { .Alive }
+    fn note_recovery(detail: str) -> () { shared.with { mut held => held.notes.push(detail.clone()) } }
+    fn announce(base: str) -> () {
+        shared.with { mut held =>
+            held.base = base.clone()
+            held.changes += 1
+        }
+    }
+    fn push_callback(path: str, body: str) -> () { shared.with { mut held => held.callbacks.push(TrouterCallback { request_id: 1, path: path.clone(), content_encoding: .None, body: body.clone() }) } }
+    fn waiting_callbacks() -> u64 { shared.with { mut held => held.callbacks.len() } }
+    fn drop_callbacks() -> () { shared.with { mut held => { held.callbacks = [] } } }
+    fn recovery_notes() -> Vec<str> { shared.with { mut held => held.notes.clone() } }
+    fn is_registered(call_id: str) -> bool { shared.with { mut held => held.routes.contains(call_id) } }
+}
+
+const LEG: str = "https://teams.microsoft.com/original"
+const NEXT_LEG: str = "https://teams.microsoft.com/successor"
+const NEW_CONTROL: str = "https://teams.microsoft.com/new-control"
+const NOTIFY: str = "https://teams.microsoft.com/notify"
+const OFFER_LINK: str = "https://teams.microsoft.com/offer"
+
+/// What a request asked for.
+@derive(Eq, Show)
+struct SentRequest { url: str, body: str }
+
+shareable service WireLog {
+    fn sent_requests() -> Vec<SentRequest>
+}
+
+struct TabState { requests: Vec<SentRequest> = [], snapshots: u64 = 0 }
+
+fn missed_mute_answer(snapshots: u64) -> str {
+    if snapshots <= 2 { return "{}" }
+    r#"{"roster":{"type":"Delta","sequenceNumber":3,"participants":{"gone":{"state":"active","endpoints":{"ep":{"call":{},"endpointState":{"state":{"isMuted":true}}}}}}}}"#
+}
+
+fn tab_links() -> str {
+    let names: Vec<str> = ["addParticipantAndModality", "admit", "leave", "mute", "publishState", "removeParticipant", "removeState", "sendMessage", "updateEndpointMetadata", "updateEndpointState", "updateMeetingSettings", "updateParticipantRole"]
+    std.text.join(["\"$name\":\"https://teams.microsoft.com/do/$name\"" for name in names], ",")
+}
+
+fn tab_answer(mut tab: TabState, url: str, missed_mute: bool) -> str {
+    if url.contains("/trap/tokens") { return r#"{"tokens":[{"username":"demo","password":"demo"}],"expires":3600}"# }
+    if url.contains("/epconv") { return "{\"conversationController\":\"https://teams.microsoft.com/join\",\"links\":{\"notificationLinks\":\"$NOTIFY\",${tab_links()}},\"roster\":{\"sequenceNumber\":1,\"participants\":{\"gone\":{\"state\":\"active\"}}}}" }
+    if !url.contains(NOTIFY) { return "{}" }
+    tab.snapshots += 1
+    if missed_mute { return missed_mute_answer(tab.snapshots) }
+    "{\"roster\":{\"type\":\"Delta\",\"sequenceNumber\":${tab.snapshots + 1},\"participants\":{\"joined-${tab.snapshots}\":{\"state\":\"active\"}}}}"
+}
+
+fn tab_answers(shared: std.sync.Mutex<TabState>, request: SessionRequest, missed_mute: bool) -> str {
+    let body = match request.body {
+        .Some(sent) => std.json.encode<std.json.Value>(sent),
+        .None => "",
+    }
+    shared.with { mut tab =>
+        tab.requests.push(SentRequest { url: request.url.clone(), body: body.clone() })
+        tab_answer(mut tab, request.url, missed_mute)
+    }
+}
+
+/// A Teams tab with one mixer meeting.
+layer SessionWire.MeetingTab(missed_mute: bool): SessionWire, WireLog {
+    let shared: std.sync.Mutex<TabState> = std.sync.Mutex.new(TabState {})
+
+    fn batch(lane: SessionLane, request: SessionRequest, scope: SessionScope, trace: Option<str>) -> ApiResponse fails { WireError } {
+        ApiResponse { status: 200, body: json_parse(tab_answers(shared, request, missed_mute)) ?? .Null }
+    }
+    fn run_with_token(scope: SessionScope, script: str, arguments: std.json.Value) -> std.json.Value fails { WireError } { .Null }
+    fn sent_requests() -> Vec<SentRequest> { shared.with { mut tab => tab.requests.clone() } }
+}
+
+/// The same tab, but it never answers a request whose URL holds `mark`.
+layer SessionWire.StalledTab(mark: str): SessionWire, WireLog needs { std.tasks.Tasks } {
+    let shared: std.sync.Mutex<TabState> = std.sync.Mutex.new(TabState {})
+
+    fn batch(lane: SessionLane, request: SessionRequest, scope: SessionScope, trace: Option<str>) -> ApiResponse fails { WireError } {
+        let answer = tab_answers(shared, request, false)
+        if request.url.contains(mark) {
+            // Wakes up when the request is given up.
+            let _ = try std.tasks.sleep(std.time.seconds(600))
+            fail .Other("the test tab never answers")
+        }
+        ApiResponse { status: 200, body: json_parse(answer) ?? .Null }
+    }
+    fn run_with_token(scope: SessionScope, script: str, arguments: std.json.Value) -> std.json.Value fails { WireError } { .Null }
+    fn sent_requests() -> Vec<SentRequest> { shared.with { mut tab => tab.requests.clone() } }
+}
+
+/// The chat service of a test.
+layer ChatDirectory.Plain(): ChatDirectory {
+    fn rewrite_url(url: str) -> str { url.clone() }
+    fn thread_url(chat_region: str, thread_id: str) -> str { "https://teams.microsoft.com/threads/$thread_id" }
+    fn create_one_to_one(chat_region: str, members: Vec<str>) -> str fails { Error } { "19:new-echo@unq.gbl.spaces" }
+}
+
+/// Runs the jobs that wait, as the workers would. The broker poll has no end and stays out.
+fn run_waiting_jobs(signaling: Signaling) needs { JobIo } {
+    for lane in [JobLane.General, JobLane.Sources] {
+        while CallJobs.next_job(lane) is .Some(job) { run_job(job, signaling) }
+    }
+}
+
+fn demo_identity() -> CallIdentity { CallIdentity { object_id: "local", display_name: "Demo", endpoint_id: "demo" } }
+
+fn demo_meeting() -> MeetingTarget { MeetingTarget { thread_id: "demo", message_id: .None, tenant_id: "tenant", organizer_id: "organizer", meeting_data: .None } }
+
+fn drive_options() -> CallOptions { CallOptions { audio: .Silence, relay_host: "127.0.0.1", reconnect_window: std.time.seconds(120), data_channel: false } }

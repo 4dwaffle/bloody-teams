@@ -1,0 +1,131 @@
+/// The real WebView2, on pages that need no network. Each test uses a fresh browser profile.
+///
+/// The tests need WebView2Loader.dll, which is not in this repository: they take the file
+/// `WEBVIEW2_LOADER` names or the one in the NuGet cache (package `Microsoft.Web.WebView2`), and fail without it.
+namespace teams.webview
+
+bundle Real = { Live, std.os.Libc, teams.session.State.Live, Offline, std.sys.Host, std.tasks.PoolTasks, std.Log.Null }
+
+priv struct NoLoader { looked_in: str }
+
+priv fn find_loader() -> str needs { std.sys.Env, std.sys.Fs } fails { NoLoader } {
+    if std.sys.Env.var("WEBVIEW2_LOADER") is .Some(path) { return path }
+    let packages = std.sys.Env.var("NUGET_PACKAGES") ?? "${std.sys.Env.var("USERPROFILE") ?? ""}/.nuget/packages"
+    let sources = "$packages/microsoft.web.webview2"
+    for version in std.sys.Fs.list(sources) ?? [] {
+        // Windows wants backslashes in a path it loads code from.
+        return "$sources/${version.name}/runtimes/win-x64/native/WebView2Loader.dll".replace("/", "\\")
+    }
+    fail NoLoader { looked_in: sources }
+}
+
+/// Removes the profile once the browser processes let go of it, after five seconds at most.
+priv fn clean_up(profile: str) needs { std.os.Libc, std.sys.Clock } {
+    for _ in 0..50 {
+        if (try std.os.remove_all(profile)).is_ok() { return }
+        std.time.sleep(std.time.millis(100))
+    }
+}
+
+/// Pumps messages until `wanted` happened. False after 20 s.
+priv fn pump_until(mut host: EmbedHost, embed: MainEmbed, wanted: EmbedEvent) -> bool needs { Sys, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 20_000_000_000
+    while std.sys.Clock.now() < deadline {
+        Sys.test_pump()
+        if host.events(embed).contains(wanted) { return true }
+        std.time.sleep(std.time.millis(5))
+    }
+    false
+}
+
+/// Shape, visibility, width and height of the view's container; all -1 when it is gone.
+priv fn container(embed: MainEmbed) -> [i32; 4] needs { Sys } {
+    Sys.test_pump()
+    let out: [i32; 4] = [-1; 4]
+    let _ = Sys.test_container(embed.id, mut out)
+    out
+}
+
+test "live: an embedded view loads, moves, hides, gets holes and closes" {
+    provide { Real } {
+        let profile = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("webview-embed")?)
+        let host = EmbedHost.new(profile.clone(), false, find_loader()?)
+        let .Some(embed) = host.open(EmbedSpec { parent: Sys.test_window(), url: "data:text/html,<h1>probe</h1>", background: 0x1f1f1f }) else { return }
+        embed.place(EmbedBounds { x: 0, y: 0, width: 640, height: 480 }, true)
+        // The page is no Microsoft page, so it is refused; the navigation still ends.
+        assert pump_until(mut host, embed, .Loaded)
+        embed.place(EmbedBounds { x: 10, y: 20, width: 800, height: 600 }, true)
+        assert container(embed) == [0, 1, 800, 600]
+        embed.place(EmbedBounds { x: 10, y: 20, width: 800, height: 600 }, false)
+        assert container(embed) == [0, 0, 800, 600]
+        embed.place(EmbedBounds { x: 10, y: 20, width: 800, height: 600 }, true)
+        embed.set_cutouts([EmbedBounds { x: 500, y: 400, width: 300, height: 200 }])
+        assert container(embed) == [3, 1, 800, 600]
+        embed.set_cutouts([])
+        assert container(embed) == [0, 1, 800, 600]
+        let id = embed.id
+        host.close(move embed)
+        assert container(MainEmbed { id }) == [-1, -1, -1, -1]
+        clean_up(profile)
+    }
+}
+
+/// The next event that is not about loading.
+priv fn next_event(wanted: |Happened| -> bool) -> Option<Happened> needs { Windows, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 20_000_000_000
+    while std.sys.Clock.now() < deadline {
+        if Windows.next() is .Some(event) { if wanted(event) { return .Some(event) } } else { std.time.sleep(std.time.millis(5)) }
+    }
+    .None
+}
+
+priv fn called(id: u64, method: str, params: str) -> Option<Happened> needs { Windows, std.sys.Clock } {
+    let _ = Windows.order(.Call { view: 0, id, method: method.clone(), params: params.clone() })
+    next_event({ event => event is .Answer { .. } })
+}
+
+test "live: the window thread builds a view, runs protocol calls, forwards events and closes" {
+    provide { Real } {
+        let profile = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("webview-host")?)
+        assert Windows.start("Test", find_loader()?, 1) is .None
+        defer Windows.stop()
+        let page = "data:text/html;charset=utf-8,<title>č</title>"
+        let _ = Windows.order(.Create { os_sso: false, folder: profile.clone(), arguments: BROWSER_ARGUMENTS, urls: [page] })
+        assert next_event({ event => event is .Ready | .Failed { .. } }) == .Some(.Ready)
+        assert next_event({ event => event is .Loaded { .. } }) == .Some(.Loaded { view: 0 })
+        assert !Windows.visible(0)
+
+        let title = called(1, "Runtime.evaluate", r#"{"expression":"document.title","returnByValue":true}"#)
+        assert title is .Some(.Answer { id, ok, json, .. }) && id == 1 && ok && json.contains("\"value\":\"č\"")
+        let refused = called(2, "Foo.bar", "{}")
+        assert refused is .Some(.Answer { id, ok, reason, .. }) && id == 2 && !ok && reason.contains("0x80070057")
+
+        let _ = called(3, "Runtime.enable", "{}")
+        let _ = called(4, "Runtime.addBinding", r#"{"name":"sink"}"#)
+        let _ = Windows.order(.Call { view: 0, id: 5, method: "Runtime.evaluate", params: r#"{"expression":"sink('hello')"}"# })
+        let event = next_event({ event => event is .Protocol { .. } })
+        assert event is .Some(.Protocol { view, method, params }) && view == 0 && method == "Runtime.bindingCalled" && params.contains("\"payload\":\"hello\"")
+
+        // The embedded browser speaks the protocol of the session's page scripts.
+        let script = "{\"expression\":${std.json.Value.Str { value: teams.session.token_acquirer_script() }.encode()}}"
+        assert called(6, "Runtime.evaluate", script) is .Some(.Answer { ok, json, .. }) && ok && !json.contains("exceptionDetails")
+
+        let _ = Windows.order(.Navigate { view: 0, url: "about:blank" })
+        assert next_event({ event => event is .Source { .. } }) == .Some(.Source { view: 0, url: "about:blank" })
+        let _ = Windows.order(.CloseViews)
+        assert called(7, "Runtime.evaluate", r#"{"expression":"1"}"#) is .Some(.Answer { ok, .. }) && !ok
+        clean_up(profile)
+    }
+}
+
+test "live: the trusted hosts of an embed are those of the session" {
+    provide { Sys } {
+        let hosts = "microsoft.com\nlive.com"
+        for good in ["https://teams.microsoft.com/v2/", "https://microsoft.com", "https://login.live.com?x", "https://a.b.microsoft.com#x"] { assert Sys.test_trusted(good, hosts) == 1 }
+        for bad in [
+            "http://teams.microsoft.com/", "https://evilmicrosoft.com/", "https://microsoft.com.evil.example/", "https://.microsoft.com/",
+            "https://teams.microsoft.com:8443/", "https://microsoft.com@evil.example/", r#"https://evil.example\.microsoft.com/"#, "https://evil.example/.microsoft.com",
+            "https://evil.example?.microsoft.com", "about:blank", "data:text/html,x", "",
+        ] { assert Sys.test_trusted(bad, hosts) == 0 }
+    }
+}

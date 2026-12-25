@@ -1,0 +1,149 @@
+/// What the user did on adaptive cards: running actions, open parts, typed inputs. Keys start with the card's key.
+namespace teams.state
+
+pub const DONE_HOLD: std.time.Duration = std.time.millis(1600)
+pub const MAX_REASON_CHARS: u64 = 160
+const MAX_REFRESHES_IN_FLIGHT: u64 = 3
+const DIALOG_KEY: str = "task-dialog"
+
+@derive(Eq, Show) pub enum ActionPhase { Busy, Done, Failed { reason: str } }
+
+@derive(Eq, Show) pub struct BotIdentity { pub name: str, pub icon_url: Option<str> }
+
+@derive(Copy, Eq, Show) pub enum Surface { Message, Dialog }
+
+@derive(Eq, Show) pub struct CardScope { pub conversation_id: str, pub message_id: str, pub card_index: u64, pub surface: Surface }
+
+pub fn CardScope.message(conversation_id: str, message_id: str, card_index: u64) -> CardScope {
+    CardScope { conversation_id: conversation_id.clone(), message_id: message_id.clone(), card_index, surface: .Message }
+}
+
+pub fn CardScope.card_key(s: CardScope) -> str {
+    match s.surface { .Message => "${s.message_id}-card-${s.card_index}", .Dialog => CardScope.dialog_key() }
+}
+
+pub fn CardScope.input_key(s: CardScope, input_id: str) -> str { "${s.card_key()}/$input_id" }
+
+pub fn CardScope.dialog_key() -> str { DIALOG_KEY }
+
+pub struct CardState {
+    phases: std.SecureMap<str, ActionPhase>
+    visibility: std.SecureMap<str, bool>
+    open_cards: std.SecureMap<str, u64>
+    slots: std.SecureMap<str, u64>
+    notes: std.SecureMap<str, str>
+    input_values: std.SecureMap<str, str>
+    input_errors: std.SecureMap<str, str>
+    /// What the search of a list field found.
+    found_choices: std.SecureMap<str, Vec<teams.core.InputChoice>>
+    /// Cards that replace a message's own, by conversation and message.
+    overrides: std.SecureMap<str, std.BTreeMap<str, CardOverride>>
+    refreshed: IdSet
+    refreshes_in_flight: u64
+}
+
+pub fn CardState.new() -> CardState needs { std.sys.Random } fails { std.sys.IoError } {
+    CardState {
+        phases: std.SecureMap.new()?,
+        visibility: std.SecureMap.new()?,
+        open_cards: std.SecureMap.new()?,
+        slots: std.SecureMap.new()?,
+        notes: std.SecureMap.new()?,
+        input_values: std.SecureMap.new()?,
+        input_errors: std.SecureMap.new()?,
+        found_choices: std.SecureMap.new()?,
+        overrides: std.SecureMap.new()?,
+        refreshed: IdSet.new()?,
+        refreshes_in_flight: 0,
+    }
+}
+
+pub fn CardState.phase(s: CardState, action_key: str) -> Option<ActionPhase> { s.phases.get_cloned(action_key) }
+pub fn CardState.is_busy(s: CardState, action_key: str) -> bool { s.phase(action_key) == .Some(.Busy) }
+pub fn CardState.set_phase(mut s: CardState, action_key: str, move phase: ActionPhase) { s.phases.insert(action_key.clone(), phase) }
+
+pub fn CardState.clear_done(mut s: CardState, action_key: str) {
+    if s.phase(action_key) == .Some(.Done) { let _ = s.phases.remove(action_key) }
+}
+
+pub fn CardState.clear_card(mut s: CardState, card_key: str) {
+    s.phases.retain({ key, _v => !key.starts_with(card_key) })
+    s.visibility.retain({ key, _v => !key.starts_with(card_key) })
+    s.open_cards.retain({ key, _v => !key.starts_with(card_key) })
+    s.slots.retain({ key, _v => !key.starts_with(card_key) })
+    s.clear_note(card_key)
+    s.input_values.retain({ key, _v => !key.starts_with(card_key) })
+    s.input_errors.retain({ key, _v => !key.starts_with(card_key) })
+    s.found_choices.retain({ key, _v => !key.starts_with(card_key) })
+}
+
+pub fn CardState.has_input(s: CardState, input_key: str) -> bool { s.input_values.contains(input_key) }
+pub fn CardState.seed_input(mut s: CardState, input_key: str, value: str) { s.input_values.insert(input_key.clone(), value.clone()) }
+pub fn CardState.input_value(s: CardState, input_key: str) -> str { s.input_values.get_cloned(input_key) ?? "" }
+
+/// Whether an error was shown at the input, which goes with the new value.
+pub fn CardState.set_input_value(mut s: CardState, input_key: str, value: str) -> bool {
+    s.seed_input(input_key, value)
+    s.input_errors.remove(input_key).is_some()
+}
+
+pub fn CardState.input_error(s: CardState, input_key: str) -> Option<str> { s.input_errors.get_cloned(input_key) }
+
+/// `teams.core` gives the English default; a card's own `errorMessage` is shown as sent.
+pub fn CardState.set_input_error(mut s: CardState, input_key: str, message: str) needs { teams.base.Locale } {
+    s.input_errors.insert(input_key.clone(), if message == "Invalid value" { teams.base.ui_locale.tr("state.card.invalid_value") } else { message.clone() })
+}
+
+pub fn CardState.clear_input_errors(mut s: CardState, input_keys: Vec<str>) {
+    for input_key in input_keys { let _ = s.input_errors.remove(input_key) }
+}
+
+pub fn CardState.is_visible(s: CardState, element_key: str, initial: bool) -> bool { s.visibility.get_cloned(element_key) ?? initial }
+
+pub fn CardState.toggle_visibility(mut s: CardState, element_key: str, initial: bool, forced: Option<bool>) {
+    let next = forced ?? !s.is_visible(element_key, initial)
+    s.visibility.insert(element_key.clone(), next)
+}
+
+pub fn CardState.open_card(s: CardState, actions_key: str) -> Option<u64> { s.open_cards.get_cloned(actions_key) }
+
+pub fn CardState.toggle_open_card(mut s: CardState, actions_key: str, index: u64) {
+    if s.open_card(actions_key) == .Some(index) { let _ = s.open_cards.remove(actions_key) } else { s.open_cards.insert(actions_key.clone(), index) }
+}
+
+pub fn CardState.slot(s: CardState, slot_key: str, default: u64) -> u64 { s.slots.get_cloned(slot_key) ?? default }
+pub fn CardState.set_slot(mut s: CardState, slot_key: str, value: u64) { s.slots.insert(slot_key.clone(), value) }
+pub fn CardState.note(s: CardState, card_key: str) -> Option<str> { s.notes.get_cloned(card_key) }
+pub fn CardState.set_note(mut s: CardState, card_key: str, text: str) { s.notes.insert(card_key.clone(), text.clone()) }
+pub fn CardState.clear_note(mut s: CardState, card_key: str) { let _ = s.notes.remove(card_key) }
+
+/// Whether the card of a message may refresh now: by itself once, and only a few at a time; by hand always.
+pub fn CardState.begin_refresh(mut s: CardState, conversation_id: str, message_id: str, manual: bool) -> bool {
+    let key = pair_id(conversation_id, message_id)
+    if !manual && (s.refreshed.contains(key) || s.refreshes_in_flight >= MAX_REFRESHES_IN_FLIGHT) { return false }
+    let _ = s.refreshed.insert(key)
+    s.refreshes_in_flight = s.refreshes_in_flight + 1
+    true
+}
+
+pub fn CardState.cancel_refresh(mut s: CardState, conversation_id: str, message_id: str) {
+    let _ = s.refreshed.remove(pair_id(conversation_id, message_id))
+    let _ = s.finish_refresh()
+}
+
+/// True when the throttle was full, so a deferred refresh may start now.
+pub fn CardState.finish_refresh(mut s: CardState) -> bool {
+    let was_full = s.refreshes_in_flight >= MAX_REFRESHES_IN_FLIGHT
+    if s.refreshes_in_flight > 0 { s.refreshes_in_flight = s.refreshes_in_flight - 1 }
+    was_full
+}
+
+pub fn CardState.set_override(mut s: CardState, conversation_id: str, message_id: str, replaced: CardOverride) {
+    let all = s.overrides_for(conversation_id)
+    all.insert(message_id.clone(), replaced.clone())
+    s.overrides.insert(conversation_id.clone(), all)
+}
+
+pub fn CardState.overrides_for(s: CardState, conversation_id: str) -> std.BTreeMap<str, CardOverride> { s.overrides.get_cloned(conversation_id) ?? std.BTreeMap.new() }
+
+pub fn short_reason(reason: str) -> str { first_chars(reason, MAX_REASON_CHARS) }

@@ -1,0 +1,134 @@
+/// The client side: an agent the app runs itself reaches its tools through the same server.
+namespace teams.mcp
+
+pub struct ListedTool {
+    pub name: str
+    pub description: str
+    /// The JSON schema of the arguments.
+    pub parameters: std.json.Value
+}
+
+@derive(Eq)
+pub enum RemoteError {
+    /// The server did not answer as it should.
+    Failed { message: str }
+}
+
+impl Show for RemoteError {
+    fn show(x: Self, mut s: str) { match x { .Failed(message) => s.push(message) } }
+}
+
+/// An open connection. End it with `close`.
+pub struct ToolSession { priv url: str, priv token: str, priv session_id: str, priv next_id: u64 }
+
+priv const CLIENT_INFO: str = "{\"name\":\"rmcp\",\"version\":\"3.5.1\"}"
+
+pub fn ToolSession.connect(endpoint: McpEndpoint) -> ToolSession needs { teams.net.Http } fails { RemoteError } {
+    let session = ToolSession { url: endpoint.url.clone(), token: endpoint.token.clone(), session_id: "", next_id: 1 }
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"$LATEST_WITH_INITIALIZE\",\"capabilities\":{},\"clientInfo\":$CLIENT_INFO}}"
+    let answer = send_to(session, .Post, body)?
+    let _ = result_of(answer, 0)?
+    session.session_id = teams.net.header(answer.headers, "mcp-session-id") ?? ""
+    let _ = send_to(session, .Post, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)?
+    session
+}
+
+pub fn ToolSession.tools(mut s: ToolSession) -> Vec<ListedTool> needs { teams.net.Http } fails { RemoteError } {
+    let tools: Vec<ListedTool> = []
+    let params = "{}"
+    loop {
+        let result = request(mut s, "tools/list", params)?
+        let listed = part(result, "tools")
+        for i in 0..listed.len() {
+            let tool = item(listed, i)
+            tools.push(ListedTool { name: part_text(tool, "name"), description: part_text(tool, "description"), parameters: part(tool, "inputSchema") })
+        }
+        let cursor = part_text(result, "nextCursor")
+        if cursor.is_empty() { return tools }
+        params = "{\"cursor\":${std.json.encode(cursor)}}"
+    }
+}
+
+/// Runs a tool and gives the text of its answer. `arguments` is a JSON object, or empty.
+pub fn ToolSession.call(mut s: ToolSession, name: str, arguments: str) -> str needs { teams.net.Http } fails { RemoteError } {
+    let given = if arguments.trim().is_empty() { "{}" } else { arguments.clone() }
+    let parsed: std.json.Value = std.json.Value.parse(given) ?? .Null
+    if !parsed.is_object() { fail .Failed("arguments are not a JSON object") }
+    let result = request(mut s, "tools/call", "{\"name\":${std.json.encode(name)},\"arguments\":${parsed.encode()}}")?
+    let texts: Vec<str> = []
+    let content = part(result, "content")
+    for i in 0..content.len() {
+        let block = item(content, i)
+        if part_text(block, "type") == "text" { texts.push(part_text(block, "text")) }
+    }
+    let text = std.text.join(texts, "\n")
+    if part(result, "isError").as_bool() == .Some(true) { fail .Failed(if text.is_empty() { "$name failed" } else { text }) }
+    text
+}
+
+/// Tells the server that the connection is over. A server that is gone needs no telling.
+pub fn ToolSession.close(s: ToolSession) needs { teams.net.Http } {
+    if !s.session_id.is_empty() { let _ = (try send_to(s, .Delete, "")).ok() }
+}
+
+priv fn request(mut s: ToolSession, method: str, params: str) -> std.json.Value needs { teams.net.Http } fails { RemoteError } {
+    let id = s.next_id
+    s.next_id += 1
+    result_of(send_to(s, .Post, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}")?, id)?
+}
+
+/// A tool may wait for an event for a long time, so there is no limit on the time.
+priv fn send_to(s: ToolSession, method: teams.net.Method, body: str) -> teams.net.Response needs { teams.net.Http } fails { RemoteError } {
+    let headers: Vec<teams.net.Header> = [
+        teams.net.Header { name: "Authorization", value: "Bearer ${s.token}" },
+        teams.net.Header { name: "Accept", value: "application/json, text/event-stream" },
+        teams.net.Header { name: "Content-Type", value: "application/json" },
+    ]
+    if !s.session_id.is_empty() {
+        headers.push(teams.net.Header { name: "Mcp-Session-Id", value: s.session_id.clone() })
+        headers.push(teams.net.Header { name: "MCP-Protocol-Version", value: LATEST_WITH_INITIALIZE.clone() })
+    }
+    let sent: Result<teams.net.Response, teams.net.Error> = try teams.net.Http.send(teams.net.Request { method, url: s.url.clone(), headers, body: std.bytes.of_str(body), timeout_ms: 0 })
+    let answer = match move sent {
+        .Ok(response) => response,
+        .Err(error) => fail .Failed("Transport send error: $error"),
+    }
+    if answer.status < 200 || answer.status > 299 {
+        let text = std.text.from_utf8_lossy(answer.body)
+        fail .Failed("Transport send error: HTTP ${answer.status}${if text.is_empty() { "" } else { ": $text" }}")
+    }
+    answer
+}
+
+/// The result with this id, from a JSON answer or from the events of a stream.
+priv fn result_of(answer: teams.net.Response, id: u64) -> std.json.Value fails { RemoteError } {
+    let text = std.text.from_utf8_lossy(answer.body)
+    let is_stream = (teams.net.header(answer.headers, "content-type") ?? "").starts_with("text/event-stream")
+    let messages: Vec<str> = if is_stream { event_data(text) } else { [text] }
+    for message in messages {
+        let value: std.json.Value = std.json.Value.parse(message) ?? .Null
+        if part(value, "id").as_u64() != .Some(id) { continue }
+        let error = part(value, "error")
+        if error.is_null() { return part(value, "result") }
+        let data = part(error, "data")
+        fail .Failed("Mcp error: ${part(error, "code").as_i64() ?? 0}: ${part_text(error, "message")}${if data.is_null() { "" } else { "(${data.encode()})" }}")
+    }
+    fail .Failed("Transport closed")
+}
+
+/// The data of each event of a stream; the lines of one event belong together.
+priv fn event_data(text: str) -> Vec<str> {
+    let events: Vec<str> = []
+    let lines: Vec<str> = []
+    for line in text.replace("\r\n", "\n").split("\n") {
+        if line.is_empty() {
+            if !lines.is_empty() { events.push(std.text.join(lines, "\n")) }
+            lines = []
+        } else if line.starts_with("data:") {
+            let data = line[5..]
+            lines.push((if data.starts_with(" ") { data[1..] } else { data }).clone())
+        }
+    }
+    if !lines.is_empty() { events.push(std.text.join(lines, "\n")) }
+    events
+}

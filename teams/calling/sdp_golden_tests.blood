@@ -1,0 +1,155 @@
+namespace teams.calling
+
+fn captured_plan() -> OfferPlan { OfferPlan { screen_share_mids: ["18"], gallery_mids: ["$mid" for mid in 10..18] } }
+
+fn golden_counter() -> NumberSource { NumberSource { next: 1_000_001, step: 1 } }
+
+fn is_number(token: str) -> bool {
+    for at in 0..token.len() {
+        if token.byte(at) < '0' || token.byte(at) > '9' { return false }
+    }
+    !token.is_empty()
+}
+
+fn is_address(token: str) -> bool {
+    let parts = token.split(".")
+    let dotted_quad = parts.len() == 4 && parts.all({ part => part == "x" || is_number(part) })
+    token == "IP4" || token == "IP6" || dotted_quad || token.split(":").len() > 2
+}
+
+fn masked_value(prefix: str, token: str, value: str) -> str {
+    if prefix.ends_with("cname") || token.starts_with("cname:") { return "<C>" }
+    if is_address(value) { return "<addr>" }
+    if is_number(value) && value.len() >= 4 && value != "8100" { return "<n>" }
+    let parts = value.split("-")
+    if parts.len() > 1 {
+        let last = parts[parts.len() - 1].clone()
+        if is_number(last) { return "${value[..value.len() - last.len() - 1]}-<n>" }
+    }
+    value.clone()
+}
+
+/// Masks what differs per call or capture run: SSRCs, ports, addresses, candidate foundations, session ids.
+fn normalize(line: str) -> str {
+    if line.starts_with("o=") { return "o=<origin>" }
+    if after_prefix(line, "a=x-ssrc-range:") is .Some(rest) { return if rest == "1-1" { line.clone() } else { "a=x-ssrc-range:<range>" } }
+    let masked: Vec<str> = []
+    for token in line.split(" ") {
+        let pair = split_once(token, ":")
+        if token.starts_with("a=") && pair is .Some(found) { masked.push("${found.0}:${masked_value(found.0, token, found.1)}") }
+        else { masked.push(masked_value("", token, token)) }
+    }
+    std.text.join(masked, " ")
+}
+
+fn sections(sdp: str) -> Vec<Vec<str>> fails { Error } {
+    let found: Vec<Vec<str>> = [[]]
+    for line in write_sdp(parse_sdp(sdp)?).split("\r\n") {
+        if line.is_empty() { continue }
+        if line.starts_with("m=") { found.push([]) }
+        let last = found.len() - 1
+        found[last].push(normalize(line))
+    }
+    found
+}
+
+/// Which lines a comparison leaves out.
+enum Skipped { CodecPolicy, PerRun, PerRunSsrcs }
+
+fn is_skipped(skipped: Skipped, index: u64, line: str) -> bool {
+    // Teams pins the first H264 payload of each video line to its own High-profile fmtp; that is codec policy, not dialect.
+    let codec_policy = line.starts_with("a=fmtp:102 ")
+    match skipped {
+        .CodecPolicy => codec_policy,
+        // The browser answer was captured in another run than the Teams answer, so per-run values are masked too:
+        // bandwidth, video fmtp levels and the per-run `x-mediabw` session lines.
+        .PerRun => line.starts_with("b=AS:") || line.starts_with("a=x-mediabw:") || (index > 1 && line.starts_with("a=fmtp:") && !line.contains("apt=")),
+        // libwebrtc keeps the send quality of the remote offer to itself, unlike this direct trip.
+        .PerRunSsrcs => codec_policy || line.starts_with("a=fmtp:111 ") || line.starts_with("a=ssrc:") || line.starts_with("a=x-ssrc-range:"),
+    }
+}
+
+fn check_same(actual: Vec<Vec<str>>, expected: Vec<Vec<str>>, skipped: Skipped) {
+    assert actual.len() == expected.len()
+    for index in 0..actual.len() {
+        let ours = [line.clone() for line in actual[index] if !is_skipped(skipped, index, line)]
+        let theirs = [line.clone() for line in expected[index] if !is_skipped(skipped, index, line)]
+        assert ours == theirs
+    }
+}
+
+test "captured browser offer translates to the captured teams offer" {
+    provide { std.sys.Random.Fixed } {
+        let numbers = golden_counter()
+        let offer = to_teams_offer(BROWSER_OFFER_FIXTURE, captured_plan(), mut numbers)?
+        check_same(sections(offer.sdp)?, sections(TEAMS_OFFER_FIXTURE)?, .CodecPolicy)
+        assert offer.lines.len() == 13
+        assert offer.lines[10].browser_mids.len() == 8
+    }
+}
+
+test "captured teams answer translates to the captured browser answer" {
+    provide { std.sys.Random.Fixed } {
+        let numbers = golden_counter()
+        let offer = to_teams_offer(BROWSER_OFFER_FIXTURE, captured_plan(), mut numbers)?
+        let answer = to_browser_answer(TEAMS_ANSWER_FIXTURE, offer, BROWSER_OFFER_FIXTURE)?
+        // The answer only goes into the local libwebrtc, never to Teams; it sizes our Opus encoder (fullband, 48 kbps, in-band FEC).
+        let expected = sections(BROWSER_ANSWER_FIXTURE.replace("a=fmtp:111 usedtx=1\n", "a=fmtp:111 usedtx=1;maxaveragebitrate=48000;maxplaybackrate=48000;useinbandfec=1\n"))?
+        assert expected[1].contains("a=fmtp:111 usedtx=1;maxaveragebitrate=48000;maxplaybackrate=48000;useinbandfec=1")
+        check_same(sections(answer)?, expected, .PerRun)
+    }
+}
+
+test "captured teams offer translates to a browser offer" {
+    let remote = from_teams_offer(TEAMS_OFFER_FIXTURE)?
+    let browser = parse_sdp(remote.browser_sdp)?
+    assert browser.media.len() == 20
+    assert [media.mid() ?? "" for media in browser.media] == ["$mid" for mid in 0..20]
+    assert [1u64 for media in browser.media if media.kind == "audio"].len() == 1
+    assert [1u64 for media in browser.media if media.kind == "video"].len() == 18
+    assert browser.media[19].kind == "application"
+    assert browser.media.all({ media => media.port == "9" })
+    for index in 0..19 { assert browser.media[index].proto == "UDP/TLS/RTP/SAVPF" }
+    assert !remote.browser_sdp.contains("x-ssrc-range") && !remote.browser_sdp.contains("a=label")
+    assert !remote.browser_sdp.contains("10.10.10.10") && !remote.browser_sdp.contains("1234")
+    assert remote.browser_sdp.contains("a=group:BUNDLE 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19")
+    assert remote.lines.len() == 13
+    assert remote.lines[10].browser_mids.len() == 8
+}
+
+test "a teams offer survives the trip through libwebrtc form and back" {
+    provide { std.sys.Random.Fixed } {
+        let remote = from_teams_offer(TEAMS_OFFER_FIXTURE)?
+        let numbers = golden_counter()
+        let back = to_teams_offer(remote.browser_sdp, remote.plan(), mut numbers)?
+        check_same(sections(back.sdp)?, sections(TEAMS_OFFER_FIXTURE)?, .PerRunSsrcs)
+        assert back.lines == remote.lines
+    }
+}
+
+test "an answer to a teams offer comes back in the teams dialect" {
+    provide { std.sys.Random.Fixed } {
+        let remote = from_teams_offer(TEAMS_OFFER_FIXTURE)?
+        let numbers = golden_counter()
+        let answer = to_teams_answer(BROWSER_ANSWER_FIXTURE, remote, mut numbers)?
+        let described = parse_sdp(answer.sdp)?
+        let captured = parse_sdp(TEAMS_ANSWER_FIXTURE)?
+        assert described.media.len() == captured.media.len()
+        for index in 0..described.media.len() {
+            assert described.media[index].kind == captured.media[index].kind
+            assert described.media[index].value("label") == captured.media[index].value("label")
+            assert described.media[index].port == "1234"
+            assert described.media[index].proto == "RTP/SAVP"
+        }
+        assert answer.lines == remote.lines
+        let bundle = [(attribute.value ?? "").clone() for attribute in described.session.attributes if attribute.name == "group"]
+        assert bundle[0] == "BUNDLE 0 1 2 3 4 5 6 7 8 9 17 18 19"
+    }
+}
+
+test "a teams offer without opus fmtp gets the send quality too" {
+    let kept = [line.clone() for line in TEAMS_P2P_OFFER_FIXTURE.split("\n") if !line.starts_with("a=fmtp:102 ")]
+    let browser = from_teams_offer(std.text.join(kept, "\n"))?.browser_sdp
+    let opus = [trim_end_of(line, '\r') for line in browser.split("\n") if line.starts_with("a=fmtp:102 ")]
+    assert opus == ["a=fmtp:102 maxaveragebitrate=48000;maxplaybackrate=48000;useinbandfec=1"]
+}

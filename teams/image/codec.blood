@@ -1,0 +1,195 @@
+/// Reading and writing files. Sizes come from the header and are checked against [[Limits]] before memory
+/// is taken: the pictures come from other people.
+namespace teams.image
+
+shareable extern service Native {
+    fn open(format: i32, bytes: [u8], mut frames: u32, mut missing: bool) -> u64 = "rt_image_open"
+    fn frame(handle: u64, index: u32, width: u32, height: u32, mut out: [u8]) -> bool = "rt_image_frame"
+    fn close(handle: u64) = "rt_image_close"
+    fn encode(format: i32, alpha: bool, quality: f32, rgba: [u8], width: u32, height: u32, mut out: [u8]) -> u64 = "rt_image_encode"
+}
+
+/// What a file may ask for. The picture is refused before anything is allocated for it.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub max_width: u32 = 16384,
+    pub max_height: u32 = 16384,
+    /// Of the decoded picture, four bytes for each pixel. For an animation, of all its frames together.
+    pub max_bytes: u64 = 268_435_456,
+    /// Of the file.
+    pub max_file_bytes: u64 = 134_217_728,
+    pub max_frames: u64 = 2000,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The bytes are no PNG, JPEG, GIF, WebP or BMP.
+    UnknownFormat,
+    /// The file is damaged.
+    Damaged,
+    /// Larger than the limits allow.
+    TooLarge,
+    /// This Windows has no decoder for the format. It happens with WebP only.
+    NoDecoder,
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .UnknownFormat => "not a picture in a known format",
+        .Damaged => "the picture cannot be read",
+        .TooLarge => "the picture is too large",
+        .NoDecoder => "Windows cannot read this format",
+    }
+}
+
+/// What the header says.
+@derive(Copy, Eq, Show)
+pub struct Info { pub format: Format, pub width: u32, pub height: u32 }
+
+/// The format and size of a picture that the limits allow, without decoding it.
+pub fn inspect(bytes: [u8], limits: Limits) -> Info fails { Error } {
+    if bytes.len > limits.max_file_bytes { fail Error.TooLarge }
+    let .Some(format) = guess_format(bytes) else { fail Error.UnknownFormat }
+    let .Some(size) = dimensions(bytes) else { fail Error.Damaged }
+    let (width, height) = size
+    if width > limits.max_width || height > limits.max_height || raster_bytes(width, height) > limits.max_bytes { fail Error.TooLarge }
+    Info { format, width, height }
+}
+
+fn raster_bytes(width: u32, height: u32) -> u64 { width.to_u64() * height.to_u64() * 4 }
+
+fn Format.code(f: Format) -> i32 {
+    match f {
+        .Png => 0,
+        .Jpeg => 1,
+        .Gif => 2,
+        .Webp => 3,
+        .Bmp => 4,
+    }
+}
+
+/// A file open in the decoder.
+linear struct Reader { handle: u64, frames: u32 }
+
+fn Reader.open(format: Format, bytes: [u8]) -> Reader needs { Native } fails { Error } {
+    let frames = 0u32
+    let missing = false
+    let handle = Native.open(format.code(), bytes, mut frames, mut missing)
+    if handle == 0 { fail if missing { Error.NoDecoder } else { Error.Damaged } }
+    Reader { handle, frames }
+}
+
+fn Reader.close(move r: Reader) needs { Native } {
+    let Reader { handle, frames: _ } = move r
+    Native.close(handle)
+}
+
+/// One frame, when it has the size that was checked.
+fn Reader.frame(r: Reader, index: u32, width: u32, height: u32) -> Option<Vec<u8>> needs { Native } {
+    if index >= r.frames { return .None }
+    let need = raster_bytes(width, height)
+    let pixels: Vec<u8> = Vec.filled(need, 0u8)
+    if Native.frame(r.handle, index, width, height, mut pixels.items.slice_mut(0, need)) { .Some(pixels) } else { .None }
+}
+
+/// The picture, of an animation its first frame. A rotation noted by a camera is not applied.
+pub fn decode(bytes: [u8], limits: Limits) -> Picture needs { Native } fails { Error } {
+    let info = inspect(bytes, limits)?
+    if info.format is .Gif { return decode_gif(bytes, limits, 1)?.frames[0].picture.clone() }
+    let reader = Reader.open(info.format, bytes)?
+    defer reader.close()
+    let .Some(pixels) = reader.frame(0, info.width, info.height) else { fail Error.Damaged }
+    Picture { width: info.width, height: info.height, pixels }
+}
+
+pub struct Frame {
+    /// The whole canvas as it looks with this frame.
+    pub picture: Picture,
+    /// How long it shows, as the file says. Many files say 0; browsers show those for 100 ms.
+    pub delay_ms: u32,
+}
+
+pub struct Animation {
+    pub width: u32,
+    pub height: u32,
+    pub frames: Vec<Frame>,
+    /// How often it plays; 0 is for ever, and none says once.
+    pub loop_count: Option<u32>,
+    /// False when the file ends early or a later frame is damaged. The frames before are there.
+    pub complete: bool,
+}
+
+/// All frames of a GIF; any other format gives one frame.
+pub fn decode_frames(bytes: [u8], limits: Limits) -> Animation needs { Native } fails { Error } {
+    let info = inspect(bytes, limits)?
+    if info.format is .Gif { return decode_gif(bytes, limits, limits.max_frames)? }
+    let picture = decode(bytes, limits)?
+    Animation { width: info.width, height: info.height, frames: [Frame { picture, delay_ms: 0 }], loop_count: .None, complete: true }
+}
+
+fn decode_gif(bytes: [u8], limits: Limits, max_frames: u64) -> Animation needs { Native } fails { Error } {
+    // One more than allowed, to see that there are too many.
+    let .Some(header) = gif_header(bytes, if max_frames == 1 { 1 } else { max_frames + 1 }) else { fail Error.Damaged }
+    if header.frames.is_empty() { fail Error.Damaged }
+    if header.frames.len() > max_frames { fail Error.TooLarge }
+    if raster_bytes(header.width, header.height) * header.frames.len() > limits.max_bytes { fail Error.TooLarge }
+    for frame in header.frames {
+        if raster_bytes(frame.width, frame.height) > limits.max_bytes { fail Error.TooLarge }
+    }
+    let reader = Reader.open(.Gif, bytes)?
+    defer reader.close()
+    let canvas = Picture.filled(header.width, header.height, [0, 0, 0, 0])
+    let out: Vec<Frame> = []
+    let complete = header.complete
+    for i in 0..header.frames.len() {
+        let frame = header.frames[i]
+        let .Some(pixels) = reader.frame(i.to_u32(), frame.width, frame.height) else {
+            if out.is_empty() { fail Error.Damaged }
+            complete = false
+            break
+        }
+        out.push(Frame { picture: canvas.draw(frame, pixels), delay_ms: frame.delay_ms })
+    }
+    Animation { width: header.width, height: header.height, frames: out, loop_count: header.loop_count, complete }
+}
+
+/// Draws a frame over the canvas and gives what is seen, then leaves on the canvas what the next frame
+/// is drawn over. The background color of the file is not used, as in browsers.
+fn Picture.draw(mut p: Picture, frame: GifFrame, pixels: Vec<u8>) -> Picture {
+    let seen = p.clone()
+    for y in 0..frame.height {
+        let row = frame.top.to_u64() + y.to_u64()
+        if row >= p.height.to_u64() { break }
+        for x in 0..frame.width {
+            let column = frame.left.to_u64() + x.to_u64()
+            if column >= p.width.to_u64() { break }
+            let source = (y.to_u64() * frame.width.to_u64() + x.to_u64()) * 4
+            let target = (row * p.width.to_u64() + column) * 4
+            let is_drawn = pixels[source + 3] != 0
+            for i in 0..4u64 {
+                if is_drawn { seen.pixels[target + i] = pixels[source + i] }
+                if frame.disposal is .Keep { p.pixels[target + i] = seen.pixels[target + i] }
+                if frame.disposal is .Background { p.pixels[target + i] = 0 }
+            }
+        }
+    }
+    seen
+}
+
+/// Without transparent pixels the file has no alpha channel.
+pub fn Picture.encode_png(p: Picture) -> Option<Vec<u8>> needs { Native } { p.encoded(0, p.has_transparency(), 1.0) }
+
+/// `quality` from 1 to 100. JPEG has no transparency: call [[Picture.on_white]] first when there is some.
+pub fn Picture.encode_jpeg(p: Picture, quality: u8) -> Option<Vec<u8>> needs { Native } {
+    p.encoded(1, false, (if quality > 100 { 100u8 } else if quality < 1 { 1 } else { quality }).to_f32() / 100.0)
+}
+
+fn Picture.encoded(p: Picture, format: i32, alpha: bool, quality: f32) -> Option<Vec<u8>> needs { Native } {
+    // Incompressible pixels take little more than themselves.
+    let cap = p.pixels.len() + p.pixels.len() / 8 + 65536
+    let out: Vec<u8> = Vec.filled(cap, 0u8)
+    let len = Native.encode(format, alpha, quality, p.pixels, p.width, p.height, mut out.items.slice_mut(0, cap))
+    if len == 0 || len > cap { return .None }
+    out.truncate(len)
+    .Some(out)
+}

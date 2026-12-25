@@ -1,0 +1,697 @@
+/// The tests of `AppState`: chat actions, loading the sidebar, organizations, chat settings, the width of the chat list,
+/// local previews and sections.
+namespace teams.state.app_state_tests
+
+const ENGINE: teams.state.EngineId = teams.state.EngineId { raw: 1 }
+const GUEST: str = "11111111-2222-3333-4444-555555555555"
+
+pub fn new_state(mode: teams.state.Mode) -> teams.state.AppState needs { teams.state.Ui } fails { std.sys.IoError, teams.store.Error } {
+    let s = teams.state.AppState.new(teams.store.Store.open_in_memory()?, mode, teams.state.message_rows_tests.emoticons())?
+    // Nothing of a test lies with the data of the user.
+    s.account = teams.store.account.Account.below(std.path.join_in(std.path.host_flavor(), teams.base.temporary_folder() ?? ".", "bloody-teams-state-tests"))
+    // The report of a call goes there and not to the user's folder.
+    s.call_report_dir = std.path.join_in(std.path.host_flavor(), teams.base.temporary_folder() ?? ".", "bloody-teams-state-tests")
+    s
+}
+
+pub fn state() -> teams.state.AppState needs { teams.state.Ui } fails { std.sys.IoError, teams.store.Error } { new_state(std.Default.default())? }
+
+pub fn demo_state() -> teams.state.AppState needs { teams.state.Ui } fails { std.sys.IoError, teams.store.Error } {
+    let mode: teams.state.Mode = std.Default.default()
+    mode.demo = true
+    new_state(mode)?
+}
+
+fn chat(id: str, title: str, unread: bool) -> teams.store.ChatRecord {
+    teams.store.ChatRecord { id: id.clone(), kind: "group", title: title.clone(), member_summary: "Member", unread }
+}
+
+fn channel(id: str, unread: bool) -> teams.store.ChannelRecord {
+    teams.store.ChannelRecord { id: id.clone(), team_id: "t", name: "General", membership_type: .None, last_message_at: .None, unread }
+}
+
+fn sidebar() -> teams.store.Sidebar needs { std.sys.Random } fails { std.sys.IoError } {
+    teams.store.Sidebar {
+        chats: [chat("c1", "First", true), chat("c2", "", false)],
+        teams: [teams.store.SidebarTeam {
+            rights: teams.store.TeamRights {},
+            team: teams.store.TeamRecord { id: "t", name: "Team" },
+            channels: [channel("ch", false)],
+            hidden: false,
+            hidden_channel_ids: [],
+            notifications: std.SecureMap.new()?,
+            mentions: std.SecureMap.new()?,
+        }],
+    }
+}
+
+pub fn count(events: Vec<teams.state.AppEvent>, wanted: (teams.state.AppEvent) -> bool) -> u64 {
+    let n: u64 = 0
+    for event in events { if wanted(event) { n = n + 1 } }
+    n
+}
+
+/// Runs every job the state asked for, and the jobs that follow, as the shell does.
+pub fn run_jobs(mut s: teams.state.AppState, mut cx: teams.state.Cx) needs { teams.state.Ui } {
+    loop {
+        let jobs = cx.take_jobs()
+        if jobs.is_empty() { return }
+        provide { teams.state.testing_tests.NoServer, std.Log.Null } {
+            for job in move jobs { s.finish(teams.state.run_job(job), mut cx) }
+        }
+    }
+}
+
+/// Answers the first waiting engine call that `wanted` picks.
+pub fn answer(mut s: teams.state.AppState, mut cx: teams.state.Cx, move reply: teams.state.Answer, wanted: (teams.state.EngineCall) -> bool) -> bool needs { teams.state.Ui } {
+    let at: Option<u64> = .None
+    for i in 0..cx.jobs.len() { if at.is_none() && cx.jobs[i] is .Engine { call, .. } && wanted(call) { at = .Some(i) } }
+    let .Some(i) = at else { return false }
+    if move cx.jobs.try_remove(i) is .Some(job) { s.finish(teams.state.Done { job, answer: reply }, mut cx) }
+    true
+}
+
+test "a section change fails when teams refuses it or the save is dropped" {
+    assert !teams.state.Answer.Done.is_failure()
+    assert teams.state.Answer.Failed { reason: "403" }.is_failure()
+    assert teams.state.Answer.Cancelled.is_failure()
+}
+
+/// Rows saved by a lookup that could not find pictures must not hide them for good.
+test "only a recent answer says a person has no picture" {
+    provide { teams.image.Native, std.sys.Host, teams.state.testing_tests.QuietEngine, teams.base.Native, teams.base.Locale.Live, teams.core.LocalTime.Local, teams.store.Native } {
+        let mode: teams.state.Mode = std.Default.default()
+        mode.context = .Personal
+        let s = new_state(mode)?
+        for row in [("old-lookup", "not-found", 0i64), ("recent", teams.state.NO_PERSONAL_PICTURE, 1i64), ("expired", teams.state.NO_PERSONAL_PICTURE, 4i64)] {
+            let fetched_at = teams.state.time_after(teams.state.now_utc(), std.time.seconds(-row.2 * 86_400))
+            s.store.upsert_avatar(teams.store.AvatarRecord { user_id: row.0.clone(), bytes: .None, content_type: row.1.clone(), fetched_at })?
+        }
+        assert s.cached_avatar_for_mode("old-lookup").is_none()
+        assert s.cached_avatar_for_mode("recent").is_some()
+        assert s.cached_avatar_for_mode("expired").is_none()
+    }
+}
+
+test "selection kind follows sidebar" {
+    provide { std.sys.Host } {
+        assert teams.state.selection_for(sidebar()?, "c1") == .Some(.Chat { id: "c1" })
+        assert teams.state.selection_for(sidebar()?, "ch") == .Some(.Channel { id: "ch" })
+        assert teams.state.selection_for(sidebar()?, "x") == .None
+    }
+}
+
+test "empty chat title falls back to members" {
+    provide { teams.base.Native, teams.base.Locale.Live, std.sys.Host } {
+        assert teams.state.chat_title(sidebar()?.chats[1]) == "Member"
+    }
+}
+
+test "selection titles" {
+    provide { teams.base.Native, teams.base.Locale.Live, std.sys.Host } {
+        assert teams.state.selection_title(sidebar()?, .Channel { id: "ch" }) == "Team / General"
+        assert teams.state.selection_title(sidebar()?, .Chat { id: "c1" }) == "First"
+    }
+}
+
+test "custom emoji request resumes when the engine arrives" {
+    provide { std.sys.Host, teams.state.testing_tests.QuietEngine, teams.base.Native, teams.base.Locale.Live, teams.image.Native, teams.core.LocalTime.Local, teams.store.Native } {
+        let s = state()?
+        let now = teams.state.instant_now()
+        assert !s.custom_emoji_loading()
+        assert s.custom_emoji_engine(now) == .None && s.custom_emoji_loading()
+        s.engine = .Some(ENGINE)
+        assert s.custom_emoji_engine(now) == .Some(ENGINE) && !s.custom_emoji_deferred
+    }
+}
+
+test "custom emoji failed refresh keeps the catalog and backs off" {
+    provide { std.sys.Host, teams.state.testing_tests.QuietEngine, teams.base.Native, teams.base.Locale.Live, teams.image.Native, teams.core.LocalTime.Local, teams.store.Native } {
+        let s = state()?
+        s.engine = .Some(ENGINE)
+        let now = teams.state.instant_now()
+        s.finish_custom_emoji(.Some(["party;0-demo"]), now)
+        assert s.custom_emoji_engine(teams.state.instant_after(now, std.time.seconds(60))) == .None
+        let refresh = teams.state.instant_after(now, std.time.seconds(300))
+        assert s.custom_emoji_engine(refresh).is_some()
+        s.finish_custom_emoji(.None, refresh)
+        assert s.custom_emoji == ["party;0-demo"] && !s.custom_emoji_loading()
+        assert s.custom_emoji_engine(teams.state.instant_after(refresh, std.time.seconds(15))) == .None
+        assert s.custom_emoji_engine(teams.state.instant_after(refresh, std.time.seconds(30))).is_some()
+    }
+}
+
+test "a jump in the selected chat closes the page over it" {
+    provide { std.sys.Host, teams.state.testing_tests.QuietEngine, teams.base.Native, teams.base.Locale.Live, teams.image.Native, teams.core.LocalTime.Local, teams.store.Native } {
+        let s = state()?
+        let cx = teams.state.Cx.new()
+        s.selection = .Some(.Chat { id: "chat" })
+        s.quick_view = .Some(.Saved)
+        s.jump_to_message(.Chat { id: "chat" }, "message", mut cx)
+        assert s.quick_view == .None && s.pending_jump.is_some()
+    }
+}
+
+test "sidebar reload that picks up presence repaints the chat" {
+    provide { teams.image.Native, std.sys.Host, teams.state.testing_tests.QuietEngine, teams.base.Native, teams.base.Locale.Live, teams.core.LocalTime.Local, teams.store.Native } {
+        let s = state()?
+        let cx = teams.state.Cx.new()
+        // The layer knows "alice" as available.
+        s.engine = .Some(ENGINE)
+        s.directory.mark_presence_requested(["alice"], teams.state.instant_now())
+        s.adopt_loaded_sidebar(teams.state.LoadedSidebar { sidebar: teams.store.Sidebar {}, unread: teams.state.unread_of(.None, [])? }, mut cx)
+        assert count(cx.events, { event => event is .Directory }) == 1
+        assert s.store.presences()? == [("alice", "Available")]
+    }
+}
+
+test "only an unread chat has a read horizon to send" {
+    assert teams.state.writes_read_horizon(.Some(chat("c1", "First", true)))
+    assert !teams.state.writes_read_horizon(.Some(chat("c2", "", false)))
+    assert !teams.state.writes_read_horizon(.None)
+}
+
+fn unread_now(id: str) -> teams.store.ChatRecord needs { std.sys.Clock } {
+    let one = chat(id, "First", true)
+    one.last_message_at = .Some(teams.state.now_utc())
+    one
+}
+
+test "a work chat stays unread while the connection is not up" {
+    provide { std.sys.Host, teams.state.testing_tests.QuietEngine, teams.base.Native, teams.base.Locale.Live, teams.image.Native, teams.core.LocalTime.Local, teams.store.Native } {
+        let s = state()?
+        let cx = teams.state.Cx.new()
+        s.store.upsert_chats([unread_now("c1")])?
+        s.engine = .Some(ENGINE)
+        s.reload_sidebar(mut cx)
+        s.mark_chat_read("c1", mut cx)
+        assert s.sidebar.chats[0].unread
+        assert cx.jobs.is_empty()
+    }
+}
+
+test "the badge goes while the read mark is on its way and returns when it fails" {
+    provide { std.sys.Host, teams.state.testing_tests.QuietEngine, teams.base.Native, teams.base.Locale.Live, teams.image.Native, teams.core.LocalTime.Local, teams.store.Native } {
+        let s = state()?
+        let cx = teams.state.Cx.new()
+        s.store.upsert_chats([unread_now("c1")])?
+        s.store.upsert_teams([teams.store.TeamRecord { id: "t", name: "Team" }])?
+        let general = channel("channel", true)
+        general.last_message_at = .Some(teams.state.now_utc())
+        s.store.upsert_channels([general])?
+        s.reload_sidebar(mut cx)
+        assert s.sidebar.chats[0].unread && s.sidebar.teams[0].channels[0].unread
+        let now = teams.state.instant_now()
+        assert s.work_read_marks.begin("c1", now) && s.work_read_marks.begin("channel", now)
+        s.reload_sidebar(mut cx)
+        assert !s.sidebar.chats[0].unread && !s.sidebar.teams[0].channels[0].unread
+        assert (s.store.chat("c1")? ?? chat("c1", "", false)).unread
+        assert (s.store.channel("channel")? ?? channel("channel", false)).unread
+        s.work_read_marks.finish("c1", false, now)
+        s.work_read_marks.finish("channel", false, now)
+        s.reload_sidebar(mut cx)
+        assert s.sidebar.chats[0].unread && s.sidebar.teams[0].channels[0].unread
+    }
+}
+
+test "a read mark is sent once online and its answer reloads the list" {
+    provide { std.sys.Host, teams.state.testing_tests.QuietEngine, teams.base.Native, teams.base.Locale.Live, teams.image.Native, teams.core.LocalTime.Local, teams.store.Native } {
+        let s = state()?
+        let cx = teams.state.Cx.new()
+        s.store.upsert_chats([unread_now("c1")])?
+        s.engine = .Some(ENGINE)
+        s.connection = .Online
+        s.reload_sidebar(mut cx)
+        s.mark_chat_read("c1", mut cx)
+        assert !s.sidebar.chats[0].unread
+        assert answer(mut s, mut cx, .Failed { reason: "403" }, { call => call is .MarkRead { .. } })
+        assert s.sidebar.chats[0].unread
+    }
+}
+
+test "coming online asks the open chat to be read again" {
+    provide { std.sys.Host, teams.state.testing_tests.QuietEngine, teams.base.Native, teams.base.Locale.Live, teams.image.Native, teams.core.LocalTime.Local, teams.store.Native } {
+        let s = state()?
+        let cx = teams.state.Cx.new()
+        s.apply(.Connection { state: .Online }, mut cx)
+        assert count(cx.events, { event => event is .Sidebar }) == 1
+        s.apply(.Connection { state: .Online }, mut cx)
+        // Only the change counts.
+        assert count(cx.events, { event => event is .Sidebar }) == 1
+    }
+}
+
+/// The chats that were fetched ahead by the jobs that wait.
+fn warmed(mut cx: teams.state.Cx) -> Vec<str> {
+    let ids: Vec<str> = []
+    for job in move cx.take_jobs() { if job is .Engine { call: .WarmChats { chat_ids }, .. } { ids.append_cloned(chat_ids) } }
+    ids
+}
+
+test "the newest chats are fetched ahead once the list is there, and each only once" {
+    provide { std.sys.Host, teams.state.testing_tests.QuietEngine, teams.base.Native, teams.base.Locale.Live, teams.image.Native, teams.core.LocalTime.Local, teams.store.Native } {
+        let s = state()?
+        let cx = teams.state.Cx.new()
+        s.engine = .Some(ENGINE)
+        // The first half of the list, while the rest is on its way.
+        s.adopt_synced_sidebar(teams.state.LoadedSidebar { sidebar: sidebar()?, unread: teams.state.unread_of(.None, [])? }, mut cx)
+        assert warmed(mut cx) == []
+        s.apply(.Connection { state: .Online }, mut cx)
+        assert warmed(mut cx) == ["c1", "c2"]
+        let more = sidebar()?
+        more.chats.push(chat("c3", "Third", false))
+        s.adopt_synced_sidebar(teams.state.LoadedSidebar { sidebar: more, unread: teams.state.unread_of(.None, [])? }, mut cx)
+        assert warmed(mut cx) == ["c3"]
+    }
+}
+
+test "toggle collapsed ignores pending sections" {
+    provide { std.sys.Host, teams.state.testing_tests.QuietEngine, teams.base.Native, teams.base.Locale.Live, teams.image.Native, teams.core.LocalTime.Local, teams.store.Native } {
+        let s = state()?
+        let cx = teams.state.Cx.new()
+        s.toggle_collapsed("pending-section:1", mut cx)
+        assert s.collapsed.is_empty()
+    }
+}
+
+fn typing_event(user_id: str, name: str, active: bool) -> teams.state.BackendEvent needs { std.sys.Clock } {
+    .Typing { event: teams.chatsvc.TypingEvent { conversation_id: "c1", user_id: user_id.clone(), display_name: name.clone(), active, received_at: teams.state.now_utc() } }
+}
+
+test "typing events track other users and ignore me" {
+    provide { std.sys.Host, teams.state.testing_tests.QuietEngine, teams.base.Native, teams.base.Locale.Live, teams.image.Native, teams.core.LocalTime.Local, teams.store.Native } {
+        let s = state()?
+        let cx = teams.state.Cx.new()
+        s.directory.me = .Some(teams.state.Person { user_id: "me", display_name: "Me" })
+        s.apply(typing_event("me", "Name me", true), mut cx)
+        s.apply(typing_event("ada", "Name ada", true), mut cx)
+        assert s.typing.names("c1") == ["Name ada"]
+        let message = teams.store.MessageRecord { conversation_id: "c1", message_id: "m1", sender_id: .Some("ada"), created_at: teams.state.time_after(teams.state.now_utc(), std.time.seconds(1)) }
+        s.store.upsert_messages([message])?
+        s.apply(.Core { event: .MessagesChanged { conversation_id: "c1" } }, mut cx)
+        assert s.typing.names("c1").is_empty()
+        s.apply(typing_event("ada", "Name ada", true), mut cx)
+        s.apply(typing_event("ada", "Name ada", false), mut cx)
+        assert s.typing.names("c1").is_empty()
+    }
+}
+
+test "typing without a display name uses the chat member name" {
+    provide { std.sys.Host, teams.state.testing_tests.QuietEngine, teams.base.Native, teams.base.Locale.Live, teams.image.Native, teams.core.LocalTime.Local, teams.store.Native } {
+        let s = state()?
+        let cx = teams.state.Cx.new()
+        let member_chat = chat("c1", "First", false)
+        member_chat.members = [teams.store.MemberRecord { user_id: .Some("ada"), display_name: "Ada Lovelace" }]
+        s.sidebar.chats = [member_chat]
+        s.apply(typing_event("ada", "", true), mut cx)
+        assert s.typing.names("c1") == ["Ada Lovelace"]
+    }
+}
+
+fn titles(s: teams.state.AppState) -> Vec<str> {
+    let ids = [one.id.clone() for one in s.sidebar.chats]
+    ids.sort_by({ a, b => std.text.cmp(a, b) })
+    ids
+}
+
+test "a synced sidebar loads in the background and bursts load once more" {
+    provide { teams.image.Native, std.sys.Host, teams.state.testing_tests.QuietEngine, teams.base.Native, teams.base.Locale.Live, teams.core.LocalTime.Local, teams.store.Native } {
+        let s = state()?
+        let cx = teams.state.Cx.new()
+        s.store.upsert_chats([chat("first", "first", false)])?
+        s.apply(.Core { event: .SidebarChanged }, mut cx)
+        assert titles(s).is_empty()
+        s.store.upsert_chats([chat("second", "second", false)])?
+        s.apply(.Core { event: .SidebarChanged }, mut cx)
+        assert cx.jobs.len() == 1
+        run_jobs(mut s, mut cx)
+        assert titles(s) == ["first", "second"]
+    }
+}
+
+test "rekey redirects selection without closing the quick view" {
+    provide { std.sys.Host, teams.state.testing_tests.QuietEngine, teams.base.Native, teams.base.Locale.Live, teams.image.Native, teams.core.LocalTime.Local, teams.store.Native } {
+        let s = state()?
+        let cx = teams.state.Cx.new()
+        s.store.upsert_chats([chat("new", "new", false)])?
+        s.selection = .Some(.Chat { id: "old" })
+        s.open_quick_view(.Saved, mut cx)
+        s.apply(.Core { event: .ChatRekeyed { old_id: "old", new_id: "new", kept_target_draft: false } }, mut cx)
+        assert s.selection == .Some(.Chat { id: "new" }) && s.quick_view == .Some(.Saved)
+    }
+}
+
+test "a selected chat gone after sync moves the selection on" {
+    provide { teams.image.Native, std.sys.Host, teams.state.testing_tests.QuietEngine, teams.base.Native, teams.base.Locale.Live, teams.core.LocalTime.Local, teams.store.Native } {
+        let s = state()?
+        let cx = teams.state.Cx.new()
+        s.store.upsert_chats([chat("kept", "kept", false), chat("gone", "gone", false)])?
+        s.reload_sidebar(mut cx)
+        s.selection = .Some(.Chat { id: "gone" })
+        let _ = s.store.remove_chats(["gone"])?
+        s.apply(.Core { event: .SidebarChanged }, mut cx)
+        run_jobs(mut s, mut cx)
+        assert s.selection == .Some(.Chat { id: "kept" })
+    }
+}
+
+fn direct(id: str) -> teams.store.ChatRecord { teams.store.ChatRecord { id: id.clone(), kind: "oneOnOne", title: id.clone() } }
+
+test "undo hide restores only a missing local one on one" {
+    provide { teams.store.Native } {
+        let store = teams.store.Store.open_in_memory()?
+        let hidden = direct("19:ada_me@unq.gbl.spaces")
+        hidden.muted = true
+        teams.state.restore_missing_chat(store, hidden)?
+        let restored = store.chat(hidden.id)? ?? direct("none")
+        assert restored.muted && restored.title == hidden.title
+        let stale = hidden.clone()
+        stale.title = "Stale"
+        teams.state.restore_missing_chat(store, stale)?
+        assert (store.chat(hidden.id)? ?? direct("none")).title == hidden.title
+        let _ = store.remove_chats([hidden.id.clone()])?
+        store.upsert_chats([direct("19:me_ada@unq.gbl.spaces")])?
+        teams.state.restore_missing_chat(store, hidden)?
+        assert store.chat(hidden.id)? == .None && store.chat("19:me_ada@unq.gbl.spaces")?.is_some()
+    }
+}
+
+test "sidebar reloads keep a previewed one on one removed" {
+    provide { teams.image.Native, std.sys.Host, teams.state.testing_tests.QuietEngine, teams.base.Native, teams.base.Locale.Live, teams.core.LocalTime.Local, teams.store.Native } {
+        let s = state()?
+        let cx = teams.state.Cx.new()
+        let listed = direct("19:ada_me@unq.gbl.spaces")
+        listed.last_message_preview = .Some("Hello")
+        s.store.upsert_chats([listed])?
+        s.engine = .Some(ENGINE)
+        s.reload_sidebar(mut cx)
+        assert s.chat_record("19:ada_me@unq.gbl.spaces").is_some()
+        s.remove_chat_locally("19:ada_me@unq.gbl.spaces", mut cx)
+        s.reload_sidebar(mut cx)
+        assert s.chat_record("19:ada_me@unq.gbl.spaces").is_none()
+        s.reload_sidebar_after_sync(mut cx)
+        run_jobs(mut s, mut cx)
+        assert s.chat_record("19:ada_me@unq.gbl.spaces").is_none()
+    }
+}
+
+test "a hidden chat comes back when teams refuses and offers undo when not" {
+    provide { std.sys.Host, teams.state.testing_tests.QuietEngine, teams.base.Native, teams.base.Locale.Live, teams.image.Native, teams.core.LocalTime.Local, teams.store.Native } {
+        let s = state()?
+        let cx = teams.state.Cx.new()
+        s.store.upsert_chats([chat("a", "Plan", false)])?
+        s.engine = .Some(ENGINE)
+        s.reload_sidebar(mut cx)
+        s.hide_chat("a", mut cx)
+        assert s.chat_record("a").is_none()
+        assert answer(mut s, mut cx, .Failed { reason: "HTTP 500" }, { call => call is .HideChat { .. } })
+        assert s.chat_record("a").is_some()
+        assert (s.notice.clone() ?? teams.state.Notice { id: 0, text: "", action: .None }).text.contains("HTTP 500")
+        s.hide_chat("a", mut cx)
+        assert answer(mut s, mut cx, .Done, { call => call is .HideChat { .. } })
+        assert s.chat_record("a").is_none()
+        s.run_notice_action(mut cx)
+        assert answer(mut s, mut cx, .Done, { call => call is .UnhideChat { .. } })
+        assert s.notice == .None
+    }
+}
+
+test "a chat with someone from another organization is external" {
+    provide { std.sys.Host, teams.state.testing_tests.QuietEngine, teams.base.Native, teams.base.Locale.Live, teams.image.Native, teams.core.LocalTime.Local, teams.store.Native } {
+        let s = state()?
+        let mixed = chat("mixed", "mixed", false)
+        mixed.members = [teams.store.MemberRecord { user_id: .Some("me"), display_name: "me" }, teams.store.MemberRecord { user_id: .Some("ann"), display_name: "ann" }]
+        let own = chat("own", "own", false)
+        own.members = [teams.store.MemberRecord { user_id: .Some("me"), display_name: "me" }, teams.store.MemberRecord { user_id: .Some("bob"), display_name: "bob" }]
+        s.sidebar.chats = [mixed, own]
+        s.directory.external.insert("ann", .Some("Other Corp"))
+        assert s.chat_has_external_member("mixed") && !s.chat_has_external_member("own") && !s.chat_has_external_member("unknown")
+    }
+}
+
+test "a demo group chat shows the picture chosen for it" {
+    provide { teams.image.Native, std.sys.Host, teams.state.testing_tests.QuietEngine, teams.base.Native, teams.base.Locale.Live, teams.core.LocalTime.Local, teams.store.Native } {
+        let s = demo_state()?
+        let cx = teams.state.Cx.new()
+        s.store.upsert_chats([chat("group", "group", false), direct("direct")])?
+        s.reload_sidebar(mut cx)
+        let pixels = teams.image.Picture { width: 30, height: 30, pixels: Vec.filled(30 * 30 * 4, 200u8) }
+        let png = pixels.encode_png() ?? []
+        s.set_chat_picture("group", png, mut cx)
+        s.set_chat_picture("direct", png, mut cx)
+        let url = (s.chat_record("group") ?? chat("", "", false)).picture_url ?? ""
+        assert teams.chatsvc.is_ams_object_url(url)
+        let shown = if s.directory.avatar(teams.core.chat_picture_key(url)) is .Some(avatar) { avatar is .Ready { .. } } else { false }
+        assert shown
+        assert (s.chat_record("direct") ?? chat("", "", false)).picture_url == .None
+    }
+}
+
+fn org(id: str, guest: bool) -> teams.base.orgs.Org { teams.base.orgs.Org { id: id.clone(), name: id.clone(), guest, member: false } }
+
+test "a guest org that removed the account leaves the list for good" {
+    provide { std.sys.Host, teams.state.testing_tests.QuietEngine, teams.base.Native, teams.base.Locale.Live, teams.image.Native, teams.core.LocalTime.Local, teams.store.Native } {
+        // Demo mode: the state must not save the org list over the developer's own.
+        let s = demo_state()?
+        let cx = teams.state.Cx.new()
+        let list: Vec<teams.base.orgs.Org> = [org("home", false), org(GUEST, true)]
+        s.orgs.list = list.clone()
+        let _ = s.org_sign_in.insert(GUEST)
+        s.org_unread.insert(GUEST.clone(), ["chat"])
+        s.apply(.OrgGone { org_id: GUEST }, mut cx)
+        assert s.orgs.list == [org("home", false)]
+        assert s.org_sign_in.is_empty() && s.org_unread.is_empty()
+        // The next org list of a start still names it, as Teams does.
+        assert !s.take_org_list(list)
+        assert s.orgs.list == [org("home", false)]
+        // The open guest org keeps its own org until the window has closed it.
+        s.gone_orgs.clear()
+        let _ = s.take_org_list(list)
+        s.orgs.activate(list[1])
+        s.apply(.OrgGone { org_id: GUEST }, mut cx)
+        assert s.orgs.list == list
+        assert (s.org() ?? org("", false)).id == GUEST
+    }
+}
+
+test "an org that refuses its session is marked until it works again" {
+    provide { std.sys.Host, teams.state.testing_tests.QuietEngine, teams.base.Native, teams.base.Locale.Live, teams.image.Native, teams.core.LocalTime.Local, teams.store.Native } {
+        let s = demo_state()?
+        let cx = teams.state.Cx.new()
+        s.orgs.list = [org("home", false), org(GUEST, true)]
+        let guest = org(GUEST, true)
+        assert !s.any_org_needs_sign_in()
+        s.apply(.OrgSignIn { org_id: GUEST, needed: true }, mut cx)
+        assert s.org_needs_sign_in(guest) && s.any_org_needs_sign_in()
+        s.apply(.OrgSignIn { org_id: GUEST, needed: false }, mut cx)
+        assert !s.any_org_needs_sign_in()
+        // A guest org left because its sign-in was refused counts too.
+        s.announce_refused_org(GUEST, mut cx)
+        assert s.org_needs_sign_in(guest)
+        // The open org is never marked.
+        s.orgs.active = .Some(GUEST)
+        assert !s.org_needs_sign_in(guest)
+    }
+}
+
+test "an org the proxy blocks is marked until it works again" {
+    provide { std.sys.Host, teams.state.testing_tests.QuietEngine, teams.base.Native, teams.base.Locale.Live, teams.image.Native, teams.core.LocalTime.Local, teams.store.Native } {
+        let s = demo_state()?
+        let cx = teams.state.Cx.new()
+        s.orgs.list = [org("home", false), org(GUEST, true)]
+        let guest = org(GUEST, true)
+        s.apply(.OrgLiveBlocked { org_id: GUEST, blocked: true }, mut cx)
+        assert s.org_live_blocked(guest)
+        // A sign-in warning wins, two signs on one org say nothing more.
+        s.announce_refused_org(GUEST, mut cx)
+        assert !s.org_live_blocked(guest)
+        s.org_sign_in.clear()
+        assert s.org_live_blocked(guest)
+        s.orgs.active = .Some(GUEST)
+        assert !s.org_live_blocked(guest)
+        s.orgs.active = .None
+        s.apply(.OrgLiveBlocked { org_id: GUEST, blocked: false }, mut cx)
+        assert !s.org_live_blocked(guest)
+    }
+}
+
+test "receipts disappear while the own setting is off" {
+    let settings: teams.chatsvc.ChatAccountSettings = std.Default.default()
+    assert teams.state.shown_receipt(settings, .Read) == .Read && teams.state.shown_receipt(settings, .Sent) == .Sent
+    settings.read_receipts = false
+    assert teams.state.shown_receipt(settings, .Read) == .Hidden && teams.state.shown_receipt(settings, .Sent) == .Hidden
+}
+
+test "the settings of this device survive a restart and start off" {
+    provide { std.sys.Host, teams.state.testing_tests.QuietEngine, teams.base.Native, teams.base.Locale.Live, teams.image.Native, teams.core.LocalTime.Local, teams.store.Native } {
+        let s = state()?
+        let cx = teams.state.Cx.new()
+        assert !s.actions_on_right_click && !s.markdown_mode && s.channel_post_order is .NewestFirst
+        s.set_actions_on_right_click(true, mut cx)
+        s.set_markdown_mode(true, mut cx)
+        s.set_channel_post_order(.OldestFirst, mut cx)
+        assert teams.state.stored_actions_on_right_click(s.store) && teams.state.stored_markdown_mode(s.store)
+        assert teams.state.stored_channel_post_order(s.store) is .OldestFirst
+        s.store.set_meta("chat.channel_post_order", "unknown")?
+        assert teams.state.stored_channel_post_order(s.store) is .NewestFirst
+    }
+}
+
+fn width(chosen: f32) -> teams.state.ChatListWidth { teams.state.ChatListWidth.of(.Some(chosen)) }
+
+test "the list keeps its limits and leaves room for the conversation" {
+    let rail = teams.state.RAIL_WIDTH
+    let gap = teams.state.ISLAND_GAP
+    assert width(teams.state.SIDEBAR_WIDTH).shown(1280.0) == teams.state.SIDEBAR_WIDTH
+    assert width(100.0).shown(1280.0) == teams.state.CHAT_LIST_MIN_WIDTH
+    assert width(900.0).shown(1920.0) == teams.state.CHAT_LIST_MAX_WIDTH
+    assert width(500.0).shown(900.0) == 900.0 - rail - 2.0 * gap - 360.0
+    // The rail has folded away at 640, so the list gets its room.
+    assert width(500.0).shown(640.0) == 640.0 - gap - 2.0 * gap - 360.0
+    assert width(100.0).shown(640.0) == teams.state.CHAT_LIST_NARROW_MIN_WIDTH
+    // The lower floor starts where the rail folds, not before.
+    assert width(100.0).shown(teams.state.RAIL_COLLAPSE_WIDTH) == teams.state.CHAT_LIST_MIN_WIDTH
+    assert width(100.0).shown(teams.state.RAIL_COLLAPSE_WIDTH - 1.0) == teams.state.CHAT_LIST_NARROW_MIN_WIDTH
+}
+
+test "a narrow window holds the list back without changing the choice" {
+    let start = width(450.0)
+    assert start.shown(1920.0) == 450.0
+    assert start.shown(teams.state.RAIL_COLLAPSE_WIDTH) == teams.state.RAIL_COLLAPSE_WIDTH - teams.state.RAIL_WIDTH - 2.0 * teams.state.ISLAND_GAP - 360.0
+    assert start.shown(700.0) == 322.0
+    // Narrower and back to the limit within one drag keeps the wider width.
+    assert start.dragged(250.0, 700.0) == width(250.0)
+    assert start.dragged(600.0, 700.0) == start && start.dragged(322.0, 700.0) == start
+    // From the default in a narrow window, pushing wider keeps the default.
+    let default = teams.state.ChatListWidth.of(.None)
+    assert default.dragged(600.0, 600.0) == default
+    // In a wide window the drag is the new choice.
+    assert start.dragged(300.4, 1920.0) == width(300.0)
+}
+
+test "a drag and a reset are still there after a restart" {
+    provide { std.sys.Host, teams.state.testing_tests.QuietEngine, teams.base.Native, teams.base.Locale.Live, teams.image.Native, teams.core.LocalTime.Local, teams.store.Native } {
+        let s = state()?
+        let cx = teams.state.Cx.new()
+        assert teams.state.ChatListWidth.load(s.store).shown(1920.0) == teams.state.SIDEBAR_WIDTH
+        s.set_chat_list_width(width(450.0), mut cx)
+        assert teams.state.ChatListWidth.load(s.store).shown(1920.0) == 450.0
+        s.set_chat_list_width(teams.state.ChatListWidth.of(.None), mut cx)
+        assert teams.state.ChatListWidth.load(s.store).shown(1920.0) == teams.state.SIDEBAR_WIDTH
+    }
+}
+
+test "a failed send beats the draft in the same chat" {
+    provide { teams.store.Native, std.sys.Host } {
+        let store = teams.store.Store.open_in_memory()?
+        for row in [("a", "typing"), ("b", "also typing")] {
+            store.save_draft(teams.store.DraftRecord { conversation_id: row.0.clone(), payload: "{}", preview: row.1.clone(), images: [], updated_at: teams.state.now_utc() })?
+        }
+        store.put_outbox(teams.store.OutboxRecord {
+            id: "row", conversation_id: "a", target: .Flat, thread_root_id: .None, payload: "{}", images: [], state: .Failed, last_error: .None, created_at: teams.state.now_utc(),
+        })?
+        let previews = teams.state.load_local_previews(store)?
+        assert previews.get_cloned("a") == .Some(.NotSent)
+        assert previews.get_cloned("b") == .Some(.Draft { text: "also typing" })
+    }
+}
+
+test "folder changes run one at a time in order" {
+    let changes = teams.state.SectionChanges {}
+    assert changes.in_flight() == .None
+    let _ = changes.push(.Create { name: "a" }, "New section")
+    let _ = changes.push(.Create { name: "b" }, "New section")
+    let first_change = changes.in_flight()
+    assert first_change.is_some()
+    let first = first_change ?? return
+    assert first.change == .Create { name: "a" }
+    let second_change = changes.finish()
+    assert second_change.is_some()
+    let second = second_change ?? return
+    assert second.change == .Create { name: "b" }
+    assert changes.finish() == .None && changes.in_flight() == .None
+}
+
+test "same name creates get distinct pending ids" {
+    provide { std.sys.Host } {
+        let changes = teams.state.SectionChanges {}
+        let _ = changes.push(.Create { name: "Todo" }, "New section")
+        let _ = changes.push(.Create { name: "Todo" }, "New section")
+        let directory = teams.state.Directory.new()?
+        changes.reapply(mut directory)
+        assert directory.folders.len() == 2 && directory.folders[0].id != directory.folders[1].id
+    }
+}
+
+fn reloaded() -> teams.state.Directory needs { std.sys.Random } fails { std.sys.IoError } {
+    let directory = teams.state.Directory.new()?
+    directory.folders = [teams.state.FolderInfo { id: "recent", name: "", kind: .Recent, expanded: .None, conversation_ids: [] }]
+    directory
+}
+
+test "pending create survives a directory reload" {
+    provide { std.sys.Host } {
+        let changes = teams.state.SectionChanges {}
+        let _ = changes.push(.Create { name: "Todo" }, "New section")
+        let directory = reloaded()?
+        changes.reapply(mut directory)
+        assert directory.folders[0].name == "Todo"
+        let _ = changes.finish()
+        let again = reloaded()?
+        changes.reapply(mut again)
+        assert again.folders.len() == 1
+    }
+}
+
+test "a refused setting goes back and says why" {
+    provide { std.sys.Host, teams.state.testing_tests.QuietEngine, teams.base.Native, teams.base.Locale.Live, teams.image.Native, teams.core.LocalTime.Local, teams.store.Native } {
+        let s = state()?
+        let cx = teams.state.Cx.new()
+        s.engine = .Some(ENGINE)
+        s.set_chat_section(.Muted, true, mut cx)
+        assert s.directory.section_settings.enabled(.Muted)
+        assert answer(mut s, mut cx, .Failed { reason: "offline" }, { call => call is .SetSectionEnabled { .. } })
+        assert !s.directory.section_settings.enabled(.Muted)
+        assert s.notice.is_some()
+        let timer = cx.take_timers()[0].timer
+        s.on_timer(timer, mut cx)
+        assert s.notice == .None
+    }
+}
+
+test "a new connection sends what waited and reads the settings again" {
+    provide { std.sys.Host, teams.state.testing_tests.QuietEngine, teams.base.Native, teams.base.Locale.Live, teams.core.LocalTime.Local, teams.store.Native, teams.image.Native } {
+        let s = state()?
+        let cx = teams.state.Cx.new()
+        s.apply(.Engine { engine: ENGINE }, mut cx)
+        let (outbox, scheduled, languages, policy, recording) = (false, false, false, false, false)
+        for job in cx.take_jobs() {
+            match job {
+                .ReadOutbox { .. } => { outbox = true }
+                .Engine { then: .LanguageSettings, .. } => { languages = true }
+                .Engine { then: .MessagingPolicy, .. } => { policy = true }
+                .Engine { call: .ScheduledMessages, .. } => { scheduled = true }
+                .Engine { call: .RecordingPolicy, .. } => { recording = true }
+                _ => {}
+            }
+        }
+        assert outbox && scheduled && languages && policy && recording
+    }
+}
+
+test "news of the pins of a chat reads them and opening another chat ends the choice of messages" {
+    provide { std.sys.Host, teams.state.testing_tests.QuietEngine, teams.base.Native, teams.base.Locale.Live, teams.core.LocalTime.Local, teams.store.Native, teams.image.Native } {
+        let s = state()?
+        let cx = teams.state.Cx.new()
+        s.engine = .Some(ENGINE)
+        s.apply(.Core { event: .PinsChanged { conversation_id: "c1" } }, mut cx)
+        assert cx.take_jobs().any({ job => job is .Engine { call: .ChatPins { chat_id }, .. } && chat_id == "c1" })
+        s.select(.Chat { id: "c1" }, mut cx)
+        s.start_forward_selection("c1", "1", mut cx)
+        assert s.forward_selection.is_some()
+        s.select(.Chat { id: "c2" }, mut cx)
+        assert s.forward_selection.is_none()
+        s.open_quick_view(.Saved, mut cx)
+        assert cx.take_jobs().any({ job => job is .Engine { then: .Saved, .. } })
+    }
+}

@@ -1,0 +1,142 @@
+namespace teams.session
+
+const FLIGHTPROXY: str = "api-emea.flightproxy.teams.microsoft.com"
+
+test "seconds drop a zero fraction" {
+    assert seconds(std.time.seconds(5)) == "5"
+    assert seconds(std.time.millis(1500)) == "1.5"
+    assert seconds(std.time.millis(30)) == "0"
+}
+
+test "only call setup hosts are named" {
+    assert shown_host(FLIGHTPROXY) == FLIGHTPROXY
+    for host in ["contoso-my.sharepoint.com", "login.microsoftonline.com", "teams.microsoft.com.evil.example", "evil.example.com", "localhost"] {
+        assert shown_host(host) == "other host"
+    }
+}
+
+/// For a test without other tasks: time moves only when the test moves it.
+bundle ByHandClock = { State.Live, std.sys.Clock.Test, std.Log.Null }
+
+/// A connect that resolves `host` in `dns_ms` and ends `connect_ms` later as `how`.
+priv fn dial(trace: RequestTrace, host: str, dns_ms: u64, connect_ms: u64, how: teams.net.ConnectEnd) needs { State, std.sys.Clock } {
+    let watch = ConnectWatch {}
+    watch.note(trace, .Started { host: host.clone() })
+    std.time.sleep(std.time.nanos(dns_ms * 1_000_000))
+    watch.note(trace, .Resolved { ms: dns_ms })
+    std.time.sleep(std.time.nanos(connect_ms * 1_000_000))
+    watch.note(trace, .Ended { how, ms: dns_ms + connect_ms })
+}
+
+test "a native attempt names its token and its new connection" {
+    provide { ByHandClock } {
+        let trace = RequestTrace.new("POST epconv")
+        trace.begin(1)
+        trace.token("token cached")
+        dial(trace, FLIGHTPROXY, 12, 6938, .Connected)
+        std.sys.Clock.TestControl.advance(std.time.millis(62))
+        trace.finish([201], false)
+        assert lines_of(trace) == ["POST epconv attempt 1 HTTP 201 in 7012 ms, token cached, new connection to $FLIGHTPROXY in 6950 ms (dns 12 ms)"]
+    }
+}
+
+test "only an answer without a connect counts as a reused connection" {
+    provide { Quiet } {
+        let trace = RequestTrace.new("POST epconv")
+        trace.begin(1)
+        trace.token("token from page in 85 ms")
+        trace.finish([201], false)
+        trace.begin(2)
+        trace.token("token cached")
+        trace.finish([0], false)
+        trace.begin(3)
+        trace.token("token cached")
+        dial(trace, "other.example.com", 3, 40, .Failed)
+        trace.finish([0], false)
+        assert lines_of(trace) == [
+            "POST epconv attempt 1 HTTP 201 in 0 ms, token from page in 85 ms, reused connection",
+            "POST epconv attempt 2 no answer in 0 ms, token cached, no new connection",
+            "POST epconv attempt 3 no answer in 43 ms, token cached, connect to other host failed after 43 ms (dns 3 ms)",
+        ]
+    }
+}
+
+test "a connect cut off by the request timeout says abandoned" {
+    provide { Quiet } {
+        let trace = RequestTrace.new("POST epconv")
+        trace.begin(1)
+        trace.token("token cached")
+        scope {
+            let reporter = fork { trace.report_pending() }
+            dial(trace, FLIGHTPROXY, 12, 2988, .Abandoned)
+            let stuck_in_dns = ConnectWatch {}
+            stuck_in_dns.note(trace, .Started { host: FLIGHTPROXY })
+            try std.tasks.sleep(std.time.millis(1000))
+            stuck_in_dns.note(trace, .Ended { how: .Abandoned, ms: 1000 })
+            // The work ends before the reporter wakes for the timer that is due at the same moment.
+            std.tasks.Task.cancel(move reporter)
+        }
+        trace.finish([0], false)
+        let lines = lines_of(trace)
+        assert lines[0] == "POST epconv attempt 1 pending 2000 ms, connecting, token cached"
+        assert lines[lines.len() - 1] == "POST epconv attempt 1 no answer in 4000 ms, token cached, connect to $FLIGHTPROXY abandoned after 3000 ms (dns 12 ms), connect to $FLIGHTPROXY abandoned after 1000 ms (dns still running)"
+    }
+}
+
+test "a connect that finishes after its attempt writes its own line" {
+    provide { ByHandClock } {
+        let trace = RequestTrace.new("POST epconv")
+        trace.begin(1)
+        trace.token("token cached")
+        let watch = ConnectWatch {}
+        watch.note(trace, .Started { host: FLIGHTPROXY })
+        trace.finish([201], false)
+        trace.begin(2)
+        trace.token("token cached")
+        watch.note(trace, .Resolved { ms: 12 })
+        std.sys.Clock.TestControl.advance(std.time.millis(512))
+        watch.note(trace, .Ended { how: .Connected, ms: 512 })
+        trace.finish([201], false)
+        assert lines_of(trace) == [
+            "POST epconv attempt 1 HTTP 201 in 0 ms, token cached, reused connection, new connect still running",
+            "POST epconv background connect to $FLIGHTPROXY from attempt 1 done in 512 ms (dns 12 ms)",
+            "POST epconv attempt 2 HTTP 201 in 512 ms, token cached, reused connection",
+        ]
+    }
+}
+
+test "a native try keeps its notes when the page takes over" {
+    provide { Quiet } {
+        let trace = RequestTrace.new("POST epconv")
+        trace.begin(1)
+        trace.token("no native token after 40 ms")
+        trace.finish([201], true)
+        assert lines_of(trace) == ["POST epconv attempt 1 HTTP 201 in 0 ms, no native token after 40 ms, token and request in page"]
+    }
+}
+
+test "a stuck attempt reports pending then cancelled" {
+    provide { Quiet } {
+        let trace = RequestTrace.new("POST epconv")
+        trace.begin(1)
+        trace.token("token cached")
+        let _ = trace.connect_started()
+        assert try { with_timeout(std.time.millis(4500)) { trace.report_pending(); false } } catch { std.tasks.Timeout {} => true }
+        trace.stopped("cancelled")
+        assert lines_of(trace) == [
+            "POST epconv attempt 1 pending 2000 ms, connecting, token cached",
+            "POST epconv attempt 1 pending 4000 ms, connecting, token cached",
+            "POST epconv attempt 1 cancelled after 4500 ms, connecting, token cached",
+        ]
+    }
+}
+
+test "pending lines space out while an attempt hangs" {
+    provide { Quiet } {
+        let trace = RequestTrace.new("POST epconv")
+        trace.begin(1)
+        assert try { with_timeout(std.time.millis(60_500)) { trace.report_pending(); false } } catch { std.tasks.Timeout {} => true }
+        let at = [line.detail.split(" ms")[0].clone() for line in trace.close()]
+        assert at == ["attempt 1 pending ${n}000" for n in [2u64, 4, 8, 16, 32, 48]]
+    }
+}

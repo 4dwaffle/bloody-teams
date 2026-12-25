@@ -1,0 +1,113 @@
+/// Loads the visible range from every calendar source.
+namespace teams.calendar_state
+
+/// What a load needs in every task it starts.
+pub bundle LoadIo = {
+    teams.net.Http, teams.chatsvc.CardTransport, teams.chatsvc.SessionApi, teams.chatsvc.SessionCache, teams.chatsvc.DavTransport, teams.state.calendar_sync.Keyring, teams.store.Native,
+    teams.base.Locale, std.tasks.Tasks, std.sys.Clock, std.Log,
+}
+
+/// One load of a range. `google_client` is the answer of `environment_google_client`.
+pub struct WeekRequest {
+    pub store: teams.store.Store
+    pub teams_account: teams.store.account.Account
+    pub from: std.time.Timestamp
+    pub to: std.time.Timestamp
+    pub google_client: Option<teams.chatsvc.GoogleOAuth>
+}
+
+/// What a load brought. The events are not merged yet.
+@derive(Eq, Show)
+pub struct WeekLoad {
+    pub events: Vec<teams.chatsvc.CalendarEvent> = []
+    pub failures: Vec<CalendarLoadFailure> = []
+    pub failed_google: Vec<teams.state.calendar_sync.FailedCalendar> = []
+    pub home: teams.store.CalendarRef
+}
+
+/// The load task itself broke off.
+pub fn WeekLoad.broken() -> WeekLoad needs { teams.base.Locale } {
+    WeekLoad { failures: [CalendarLoadFailure { source: .Outlook, message: tr("calls.notice.calendar_load_failed"), sign_in: false }], home: teams.store.CalendarRef.outlook() }
+}
+
+priv fn fetch_outlook(r: WeekRequest, accounts: teams.store.CalendarAccounts) -> Option<Result<teams.state.calendar_sync.SourceEvents, teams.state.calendar_sync.CalendarError>> needs { LoadIo } {
+    if !accounts.outlook_selected { return .None }
+    match (try teams.chatsvc.Calendar.new().calendar_view(r.from, r.to)) {
+        .Ok(events) => .Some(.Ok(teams.state.calendar_sync.SourceEvents { events: events.clone() }))
+        .Err(error) => .Some(.Err(failure_of(error.to_string())))
+    }
+}
+
+priv struct GoogleFetch { fetched: Option<Result<teams.state.calendar_sync.SourceEvents, teams.state.calendar_sync.CalendarError>>, failed: Vec<teams.state.calendar_sync.FailedCalendar> }
+
+priv fn fetch_google(r: WeekRequest, accounts: teams.store.CalendarAccounts) -> GoogleFetch needs { LoadIo } {
+    if !accounts.has_google() { return GoogleFetch { fetched: .None, failed: [] } }
+    let fetched_accounts = accounts.clone()
+    let failed: Vec<teams.state.calendar_sync.FailedCalendar> = []
+    let oauth = google_client_for(r.teams_account, r.store, r.google_client)
+    let result = try teams.state.calendar_sync.fetch_google_events(oauth, mut fetched_accounts, r.from, r.to, mut failed)
+    // Keep only refreshed tokens: a toggle made meanwhile must survive.
+    if result is .Ok(_) { with_keyring_turn({ => teams.store.merge_google_tokens(r.store, fetched_accounts) ?? () }) }
+    GoogleFetch { fetched: .Some(move result), failed }
+}
+
+/// The two merges into the store hold the keyring turn, so they never interleave.
+priv fn with_keyring_turn(merge: || -> ()) needs { teams.store.Native } {
+    let turn = teams.store.keyring_lock()
+    merge()
+    turn.release()
+}
+
+priv fn fetch_caldav(r: WeekRequest, accounts: teams.store.CalendarAccounts) -> Option<Result<teams.state.calendar_sync.SourceEvents, teams.state.calendar_sync.CalendarError>> needs { LoadIo } {
+    if !accounts.has_caldav() { return .None }
+    let found = teams.state.calendar_sync.fetch_caldav_events(accounts, r.from, r.to)
+    .Some(.Ok(found))
+}
+
+priv fn fetch_ics(r: WeekRequest, accounts: teams.store.CalendarAccounts) -> Option<Result<teams.state.calendar_sync.SourceEvents, teams.state.calendar_sync.CalendarError>> needs { LoadIo } {
+    if !accounts.has_ics() { return .None }
+    .Some(.Ok(fetch_ics_events(accounts, r.from, r.to)))
+}
+
+priv fn fetch_mailboxes(r: WeekRequest, accounts: teams.store.CalendarAccounts) -> (Option<Result<teams.state.calendar_sync.SourceEvents, teams.state.calendar_sync.CalendarError>>, GoogleFetch) needs { LoadIo } {
+    let (outlook, google) = all { fetch_outlook(r, accounts), fetch_google(r, accounts) }
+    (outlook, google)
+}
+
+priv fn fetch_others(r: WeekRequest, accounts: teams.store.CalendarAccounts, known: OutlookMemory) -> (Option<Result<teams.state.calendar_sync.SourceEvents, teams.state.calendar_sync.CalendarError>>, Option<Result<teams.state.calendar_sync.SourceEvents, teams.state.calendar_sync.CalendarError>>, OtherEvents) needs { LoadIo } {
+    let (files, other) = all { fetch_files(r, accounts), fetch_other_outlook_events(teams.chatsvc.Calendar.new(), r.store, r.from, r.to, known) }
+    let (caldav, ics) = move files
+    (caldav, ics, other)
+}
+
+priv fn fetch_files(r: WeekRequest, accounts: teams.store.CalendarAccounts) -> (Option<Result<teams.state.calendar_sync.SourceEvents, teams.state.calendar_sync.CalendarError>>, Option<Result<teams.state.calendar_sync.SourceEvents, teams.state.calendar_sync.CalendarError>>) needs { LoadIo } {
+    let (caldav, ics) = all { fetch_caldav(r, accounts), fetch_ics(r, accounts) }
+    (caldav, ics)
+}
+
+/// Loads a range. `known` is what the other Outlook calendars gave a moment ago, and the second value
+/// what to remember for the next load.
+///
+/// The sources do not depend on each other, so they are asked together: a load takes as long as the
+/// slowest source, not the sum. Results go in a fixed source order, whichever finished first.
+pub fn load_week(r: WeekRequest, known: OutlookMemory) -> (WeekLoad, OutlookMemory) needs { LoadIo } {
+    let started = instant_now()
+    let accounts = teams.store.load_calendar_accounts(r.store)
+    // The mailbox's other calendars and the group calendars are read through Graph.
+    // Refusals for lack of permission stay out of the failures.
+    // Pairs of pairs: a native build refuses five of them in one `all`.
+    let (mailboxes, others) = all { fetch_mailboxes(r, accounts), fetch_others(r, accounts, known) }
+    let (outlook, google) = move mailboxes
+    let (caldav, ics, other) = move others
+    let events: Vec<teams.chatsvc.CalendarEvent> = []
+    let failures: Vec<CalendarLoadFailure> = []
+    let outlook_count = take_source(outlook, .Outlook, { _ => false }, mut events, mut failures)
+    let google_count = take_source(google.fetched, .Google, { message => teams.state.calendar_sync.needs_sign_in(message) }, mut events, mut failures)
+    for i in 0..failures.len() { if failures[i].source == .Google { failures[i].message = teams.state.calendar_sync.localize_error(failures[i].message) } }
+    let caldav_count = take_source(caldav, .CalDav, { _ => false }, mut events, mut failures)
+    let _ = take_source(ics, .Ics, { _ => false }, mut events, mut failures)
+    let _ = take_source(.Some(.Ok(other.found)), .OutlookOther, { _ => false }, mut events, mut failures)
+    let counts = SourceCounts { outlook: outlook_count, google: google_count, caldav: caldav_count }
+    std.Log.info(load_summary(r.from, r.to, counts, std.time.since(started, instant_now()).ns.to_u64() / 1000000u64, failures))
+    (WeekLoad { events, failures, failed_google: google.failed, home: accounts.home.clone() }, other.memory)
+}

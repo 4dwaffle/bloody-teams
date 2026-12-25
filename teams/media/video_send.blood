@@ -1,0 +1,635 @@
+/// Camera and screen share of the local user: which line they go out on, what the encoders may
+/// send, and the captures behind them. Frames come from devices or a generated pattern.
+///
+/// `LocalVideo` only decides and hands orders over; `run_camera_desk` and `run_share_desk` carry
+/// them out, each in a task of its own for the whole call.
+namespace teams.media.video_send
+
+pub const VIDEO_MODE_ENV: str = "CALLING_VIDEO"
+const CAMERA_LABEL: str = "camera"
+const SCREEN_LABEL: str = "screen"
+pub const SCREEN_SHARE_FPS: u32 = 15u32
+pub const MOTION_SHARE_FPS: u32 = 30u32
+
+@derive(Copy, Eq, Show) pub enum VideoMode { Platform, Pattern, Off }
+pub fn VideoMode.from_env() -> VideoMode needs { std.sys.Env } { VideoMode.parse(std.sys.Env.var(VIDEO_MODE_ENV)) }
+pub fn VideoMode.parse(value: Option<str>) -> VideoMode {
+    let text = if value is .Some(v) { std.text.ascii_lower_str(v) } else { "" }
+    if text == "pattern" { .Pattern } else if text == "off" { .Off } else { .Platform }
+}
+
+@derive(Copy, Eq, Show) pub enum SendSource { Camera, Screen }
+pub fn SendSource.name(s: SendSource) -> str { if s == .Camera { "Camera" } else { "Screen" } }
+
+// ---- where a captured frame goes ----
+
+/// The encoder source and, for the self view, the UI hub.
+pub struct LocalSink {
+    priv source: teams.media.webrtc.NativeVideoSource
+    priv kind: SendSource
+    /// The hub's camera generation this capture belongs to.
+    priv generation: u64
+    priv self_view: Option<teams.media.video_frame.FrameGate>
+    priv standout: teams.media.standout.StandoutOverlay
+}
+
+/// Real shares have no self view: only the pattern shows one, because turning every shared
+/// picture into pixels for the UI costs more than sending it.
+pub fn LocalSink.new(source: teams.media.webrtc.NativeVideoSource, kind: SendSource, generation: u64, self_view: bool) -> LocalSink {
+    let fps = if kind == .Screen { teams.media.video_frame.SCREEN_FPS } else { teams.media.video_frame.PERSON_FPS }
+    LocalSink { source, kind, generation, self_view: if self_view { .Some(teams.media.video_frame.FrameGate.new(fps)) } else { .None }, standout: teams.media.standout.StandoutOverlay.new() }
+}
+
+pub fn LocalSink.push(mut s: LocalSink, move given: teams.media.webrtc.I420Buffer, hub: teams.media.video_frame.VideoHub, updates: std.sync.Channel<teams.media.video_frame.VideoUpdate>, settings: teams.media.blur.BlurSettings) needs { teams.media.webrtc.Native, std.sys.Clock } {
+    let buffer = move given
+    if s.kind == .Screen { s.standout.apply(mut buffer, settings) }
+    if s.kind == .Camera { hub.note_camera_size((buffer.width, buffer.height)) } else { hub.note_screen_size((buffer.width, buffer.height)) }
+    let _ = s.source.capture_i420(buffer, 0i64) ?? false
+    let .Some(kept) = s.self_view else { return }
+    let gate = kept
+    let due = gate.admit(std.sys.Clock.now())
+    s.self_view = .Some(gate)
+    if !due { return }
+    let key: teams.media.video_frame.VideoKey = if s.kind == .Camera { .LocalCamera } else { .LocalScreen }
+    let .Some(shown) = teams.media.video_frame.picture_from_i420(buffer, key.max_width()) else { return }
+    let picture = shown.clone()
+    if s.kind == .Camera {
+        if settings.effects().mirror { picture.flip_horizontally() }
+        let _ = hub.publish_camera(updates, s.generation, picture)
+    } else {
+        hub.publish(updates, key, picture)
+    }
+}
+
+// ---- the captures ----
+
+/// Start a capture. A stop needs no order: it takes the number away.
+pub struct CameraOrder {
+    run: u64
+    generation: u64
+    pattern: bool
+    source: teams.media.webrtc.NativeVideoSource
+    selection: teams.media.camera.CameraSelection
+    choice: teams.media.devices.DeviceChoice
+    quality: teams.media.video_quality.VideoQuality
+}
+pub struct ShareOrder { run: u64, pattern: bool, source: teams.media.webrtc.NativeVideoSource, wanted: teams.media.screen.ShareSource }
+
+/// What the call and its captures share: the orders, the news, and the state both look at. Only
+/// views, so each side makes its own.
+pub struct VideoShared {
+    pub hub: teams.media.video_frame.VideoHub
+    pub settings: teams.media.blur.BlurSettings
+    pub stats: view std.sync.Shared<std.sync.Mutex<teams.media.camera.CameraCaptureStats>>
+    pub camera_runs: view std.sync.Shared<std.sync.Mutex<u64>>
+    pub share_runs: view std.sync.Shared<std.sync.Mutex<u64>>
+    pub share_fps: view std.sync.Shared<std.sync.Mutex<u32>>
+    pub cameras: view std.sync.Channel<CameraOrder>
+    pub shares: view std.sync.Channel<ShareOrder>
+    pub updates: view std.sync.Channel<teams.media.video_frame.VideoUpdate>
+}
+pub fn VideoShared.over(
+    hub: std.sync.Shared<std.sync.Mutex<teams.media.video_frame.HubState>>, settings: std.sync.Shared<std.sync.Mutex<teams.media.blur.SettingsState>>, stats: std.sync.Shared<std.sync.Mutex<teams.media.camera.CameraCaptureStats>>
+    camera_runs: std.sync.Shared<std.sync.Mutex<u64>>, share_runs: std.sync.Shared<std.sync.Mutex<u64>>, share_fps: std.sync.Shared<std.sync.Mutex<u32>>
+    cameras: std.sync.Channel<CameraOrder>, shares: std.sync.Channel<ShareOrder>, updates: std.sync.Channel<teams.media.video_frame.VideoUpdate>
+) -> VideoShared {
+    VideoShared { hub: teams.media.video_frame.VideoHub.over(hub), settings: teams.media.blur.BlurSettings.over(settings), stats, camera_runs, share_runs, share_fps, cameras, shares, updates }
+}
+/// Ends what runs and then both desks.
+pub fn VideoShared.stop(shared: VideoShared) {
+    teams.media.capture.stop(shared.camera_runs)
+    teams.media.capture.stop(shared.share_runs)
+    std.sync.Channel.close(shared.cameras)
+    std.sync.Channel.close(shared.shares)
+}
+
+priv fn next_order<T: std.Portable>(orders: std.sync.Channel<T>) -> Option<T> { (try orders.recv()).ok() }
+
+pub const CAMERA_FAILED_EVENT: str = "camera capture failed"
+
+/// Runs every camera the call starts, one after the other, until `orders` closes.
+pub fn run_camera_desk(shared: VideoShared, ladder: Vec<teams.media.segmentation.Rung>) needs { teams.media.camera_capture.Needs } {
+    while next_order(shared.cameras) is .Some(order) {
+        if !teams.media.capture.is_current(shared.camera_runs, order.run) { continue }
+        let sink = LocalSink.new(order.source, .Camera, order.generation, true)
+        if order.pattern {
+            run_camera_pattern(shared.camera_runs, order.run, shared.settings, ladder) { frame => sink.push(frame.clone(), shared.hub, shared.updates, shared.settings) }
+            continue
+        }
+        let failed = teams.media.camera_capture.run_camera(order.selection, order.quality, shared.settings, shared.stats, ladder, shared.camera_runs, order.run, { check =>
+            let _ = shared.hub.publish_camera_check(shared.updates, order.generation, order.choice, check, true)
+        }, { line =>
+            let _ = shared.updates.send(.Report { event: "camera capture", detail: line.clone() })
+        }) { frame => sink.push(frame.clone(), shared.hub, shared.updates, shared.settings) }
+        // Only the newest capture may report and clear the stats.
+        if failed is .Some(reason) && teams.media.capture.is_current(shared.camera_runs, order.run) {
+            shared.stats.with_mutex() { mut s => s.reset() }
+            let _ = shared.updates.send(.Report { event: CAMERA_FAILED_EVENT, detail: reason.clone() })
+            let _ = shared.updates.send(.CaptureStopped { source: .Camera, reason: reason.clone() })
+        }
+    }
+}
+
+/// The moving picture through the same effects as a camera.
+priv fn run_camera_pattern(runs: std.sync.Shared<std.sync.Mutex<u64>>, run: u64, settings: teams.media.blur.BlurSettings, ladder: Vec<teams.media.segmentation.Rung>, deliver: (teams.media.webrtc.I420Buffer) -> ()) needs { teams.media.segmentation.Models, std.sys.Clock, std.tasks.Tasks } {
+    let frames = teams.media.latest.slot<teams.media.webrtc.I420Buffer>()
+    scope {
+        let feeding = fork { feed_pattern(frames, runs, run) }
+        teams.media.effects.run_effects(frames, settings, ladder) { frame => if teams.media.capture.is_current(runs, run) { deliver(frame) } }
+        std.tasks.Task.join_ok(move feeding)
+    }
+    std.sync.Channel.release(move frames)
+}
+priv fn feed_pattern(frames: std.sync.Channel<teams.media.webrtc.I420Buffer>, runs: std.sync.Shared<std.sync.Mutex<u64>>, run: u64) needs { std.sys.Clock } {
+    run_pattern(.Camera, runs, run) { frame => let _ = teams.media.latest.put(frames, frame.clone()) }
+    std.sync.Channel.close(frames)
+}
+/// Draws until another capture takes over.
+pub fn run_pattern(kind: teams.media.video_pattern.PatternKind, runs: std.sync.Shared<std.sync.Mutex<u64>>, run: u64, deliver: (teams.media.webrtc.I420Buffer) -> ()) needs { std.sys.Clock } {
+    let period = 1000000000 / kind.fps().to_u64()
+    let due = std.sys.Clock.now()
+    let tick: u32 = 0
+    while teams.media.capture.is_current(runs, run) {
+        deliver(teams.media.video_pattern.pattern_frame(kind, tick))
+        tick = (tick + 1u32) % 1000000u32
+        let now = std.sys.Clock.now()
+        due = std.num.max(due + period, now)
+        if due > now { teams.media.capture.pause(due - now) }
+    }
+}
+
+/// Runs every share the call starts, one after the other, until `orders` closes.
+pub fn run_share_desk(shared: VideoShared) needs { teams.media.screen.Native, teams.media.webrtc.Native, std.sys.Clock } {
+    while next_order(shared.shares) is .Some(order) {
+        if !teams.media.capture.is_current(shared.share_runs, order.run) { continue }
+        let sink = LocalSink.new(order.source, .Screen, 0, order.pattern)
+        if order.pattern {
+            run_pattern(.Screen, shared.share_runs, order.run) { frame => sink.push(frame.clone(), shared.hub, shared.updates, shared.settings) }
+            continue
+        }
+        let ended = teams.media.screen.run_screen_capture(order.wanted, shared.share_fps, shared.share_runs, order.run) { frame => sink.push(frame.clone(), shared.hub, shared.updates, shared.settings) }
+        if ended is .Some(reason) && teams.media.capture.is_current(shared.share_runs, order.run) { let _ = shared.updates.send(.CaptureStopped { source: .Screen, reason: reason.clone() }) }
+    }
+}
+
+// ---- the local video of a call ----
+
+struct RequestedLimits { limits: Vec<teams.media.send_control.SendLimit>, applied_for: Option<(u32, u32)> }
+
+struct Outgoing { source: teams.media.webrtc.NativeVideoSource, track: teams.media.webrtc.MediaStreamTrack, capturing: bool, requested: Option<RequestedLimits> }
+
+priv fn outgoing(factory: teams.media.webrtc.PeerConnectionFactory, label: str, kind: teams.media.video_pattern.PatternKind, screencast: bool) -> Outgoing needs { teams.media.webrtc.Native } fails { teams.media.webrtc.RtcError } {
+    let (width, height) = kind.size()
+    let source = teams.media.webrtc.NativeVideoSource.new(teams.media.webrtc.VideoResolution { width, height }, screencast)?
+    Outgoing { source, track: factory.create_video_track(label, source)?, capturing: false, requested: .None }
+}
+
+/// Plain data: the captures and what they share are in `VideoShared`.
+pub struct LocalVideo {
+    priv mode: VideoMode
+    priv camera: Outgoing
+    priv screen: Outgoing
+    priv lines: Option<teams.media.video_lines.VideoLines>
+    priv camera_preview: bool
+    priv preview_binding: Option<teams.media.camera.CameraBinding>
+    priv quality: teams.media.video_quality.VideoQuality
+    /// libwebrtc refuses sender parameters on a line whose offer was rolled
+    /// back until the next offer is set. They are applied after that answer.
+    priv share_parameters_pending: bool
+    priv camera_bitrate_cap: Option<u64>
+}
+
+priv fn refuse<T>(message: str) -> T fails { teams.media.webrtc.RtcError } { fail teams.media.webrtc.RtcError { error_type: .InvalidState, message: message.clone() } }
+
+pub fn LocalVideo.new(factory: teams.media.webrtc.PeerConnectionFactory, mode: VideoMode) -> LocalVideo needs { teams.media.webrtc.Native } fails { teams.media.webrtc.RtcError } {
+    let camera = outgoing(factory, CAMERA_LABEL, .Camera, false)?
+    let screen = outgoing(factory, SCREEN_LABEL, .Screen, true)?
+    LocalVideo {
+        mode, camera, screen
+        lines: .None, camera_preview: false, preview_binding: .None, quality: .Auto, share_parameters_pending: false, camera_bitrate_cap: .None
+    }
+}
+
+/// Stops both captures, takes the tracks off their lines and lets them go.
+pub fn LocalVideo.close(move v: LocalVideo, shared: VideoShared) needs { teams.media.webrtc.Native } {
+    v.stop_all(shared)
+    v.clear_lines()
+    for o in [v.camera, v.screen] {
+        o.track.release()
+        o.source.release()
+    }
+}
+
+pub fn LocalVideo.is_available(v: LocalVideo) -> bool { v.mode != .Off }
+pub fn LocalVideo.video_quality(v: LocalVideo) -> teams.media.video_quality.VideoQuality { v.quality }
+pub fn LocalVideo.set_video_quality(mut v: LocalVideo, quality: teams.media.video_quality.VideoQuality) { v.quality = quality }
+pub fn LocalVideo.camera_track(v: LocalVideo) -> teams.media.webrtc.MediaStreamTrack { v.camera.track }
+pub fn LocalVideo.share_track(v: LocalVideo) -> teams.media.webrtc.MediaStreamTrack { v.screen.track }
+
+// ---- what runs ----
+
+pub fn LocalVideo.camera_on(v: LocalVideo) -> bool { v.camera.capturing && !v.camera_preview }
+pub fn LocalVideo.camera_previewing(v: LocalVideo) -> bool { v.camera.capturing && v.camera_preview }
+pub fn LocalVideo.sharing(v: LocalVideo) -> bool { v.screen.capturing }
+/// A share the far side may be told about in offers and answers.
+pub fn LocalVideo.share_live(v: LocalVideo) -> bool { v.screen.capturing }
+pub fn LocalVideo.camera_size(v: LocalVideo, shared: VideoShared) -> Option<(u32, u32)> { if v.camera_on() { shared.hub.camera_size() } else { .None } }
+pub fn LocalVideo.blur_average_ms(v: LocalVideo, shared: VideoShared) -> Option<f64> { if v.camera_on() && shared.settings.active() { .Some(shared.settings.average_ms()) } else { .None } }
+pub fn LocalVideo.blur_model(v: LocalVideo, shared: VideoShared) -> Option<str> {
+    let model = shared.settings.model()
+    if v.camera_on() && shared.settings.active() && model != "" { .Some(model) } else { .None }
+}
+pub fn LocalVideo.effects_label(v: LocalVideo, shared: VideoShared) -> str {
+    let e = shared.settings.effects()
+    "blur=${on_off(shared.settings.enabled())} compose=${if shared.settings.composed_on_gpu() { "gpu" } else { "cpu" }} standout=${on_off(shared.settings.standout())} framing=${on_off(e.auto_framing)} brightness=${on_off(e.adjust_brightness)} soft_focus=${on_off(e.soft_focus)}"
+}
+priv fn on_off(on: bool) -> str { if on { "on" } else { "off" } }
+pub fn LocalVideo.camera_capture_summary(v: LocalVideo, shared: VideoShared) -> Option<str> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let line = shared.stats.with_mutex() { mut s => s.summary(now) }?
+    if shared.settings.take_steps_summary() is .Some(steps) { .Some("$line$steps") } else { .Some(line) }
+}
+
+// ---- lines ----
+
+pub fn LocalVideo.has_lines(v: LocalVideo) -> bool { v.lines.is_some() }
+pub fn LocalVideo.camera_mid(v: LocalVideo) -> Option<str> needs { teams.media.webrtc.Native } { if v.lines is .Some(l) { l.camera.mid() } else { .None } }
+pub fn LocalVideo.share_mid(v: LocalVideo) -> Option<str> needs { teams.media.webrtc.Native } { if v.lines is .Some(l) && l.share is .Some(s) { s.mid() } else { .None } }
+/// The sharing line a share can start on. A line the far side stopped
+/// with port 0 does not count: a share needs a new one.
+pub fn LocalVideo.share_line(v: LocalVideo) -> Option<teams.media.webrtc.RtpTransceiver> needs { teams.media.webrtc.Native } {
+    if v.lines is .Some(l) && l.share is .Some(s) && s.direction() != .Stopped { .Some(s) } else { .None }
+}
+pub fn LocalVideo.has_share_line(v: LocalVideo) -> bool needs { teams.media.webrtc.Native } { v.share_line().is_some() }
+pub fn LocalVideo.share_sending(v: LocalVideo) -> bool needs { teams.media.webrtc.Native } { if v.lines is .Some(l) && l.share is .Some(s) { line_sends(s) } else { false } }
+pub fn line_sends(line: teams.media.webrtc.RtpTransceiver) -> bool needs { teams.media.webrtc.Native } {
+    let now = line.current_direction()
+    now == .Some(.SendOnly) || now == .Some(.SendRecv)
+}
+
+priv fn clear_line(line: teams.media.webrtc.RtpTransceiver) needs { teams.media.webrtc.Native } {
+    if line.direction() == .Stopped { return }
+    let sender = line.sender()
+    sender.set_track(.None) ?? ()
+    set_sender_active(sender, false) ?? ()
+}
+pub fn LocalVideo.clear_lines(mut v: LocalVideo) needs { teams.media.webrtc.Native } {
+    v.share_parameters_pending = false
+    if v.camera.requested is .Some(r) { v.camera.requested = .Some(RequestedLimits { limits: r.limits.clone(), applied_for: .None }) }
+    if v.screen.requested is .Some(r) { v.screen.requested = .Some(RequestedLimits { limits: r.limits.clone(), applied_for: .None }) }
+    if v.lines is .Some(l) {
+        clear_line(l.camera)
+        if l.share is .Some(s) { clear_line(s) }
+    }
+    v.lines = .None
+}
+pub fn LocalVideo.set_lines(mut v: LocalVideo, lines: teams.media.video_lines.VideoLines, shared: VideoShared) needs { teams.media.webrtc.Native } fails { teams.media.webrtc.RtcError } {
+    v.clear_lines()
+    if v.camera_on() { begin_sending_on(lines.camera, v.camera.track, v.camera_cap_for_begin())? }
+    if v.share_live() && lines.share is .Some(share) { v.share_parameters_pending = !begin_share_on(share, v.screen.track, v.effective_share_fps_limit(shared))? }
+    v.lines = .Some(lines)
+    v.record_refreshed_send_limits(shared)
+}
+pub fn LocalVideo.add_share_line(mut v: LocalVideo, share: teams.media.webrtc.RtpTransceiver, camera: Option<teams.media.webrtc.RtpTransceiver>) fails { teams.media.webrtc.RtcError } {
+    if v.lines is .Some(l) {
+        v.lines = .Some(teams.media.video_lines.VideoLines { camera: l.camera, share: .Some(share) })
+    } else if camera is .Some(c) {
+        v.lines = .Some(teams.media.video_lines.VideoLines { camera: c, share: .Some(share) })
+    } else {
+        refuse<()>("no video line negotiated")?
+    }
+}
+/// Only retire a rolled-back line once the caller's line owns a negotiated
+/// slot. Otherwise libwebrtc can bind the next offer to the stopped line.
+pub fn LocalVideo.replace_unbound_share(mut v: LocalVideo, line: teams.media.webrtc.RtpTransceiver, shared: VideoShared) needs { teams.media.webrtc.Native } fails { teams.media.webrtc.RtcError } {
+    let .Some(kept) = v.share_line() else { return }
+    if kept.mid().is_some() { return }
+    kept.stop()?
+    v.add_share_line(line, .None)?
+    v.share_parameters_pending = v.share_live() && !begin_share_on(line, v.screen.track, v.effective_share_fps_limit(shared))?
+}
+/// Drops a sharing line Teams refused with port 0. A line whose offer was
+/// rolled back stays: libwebrtc hands its m-line to it again, so a new one
+/// would never be negotiated.
+pub fn LocalVideo.forget_stopped_share_line(mut v: LocalVideo) needs { teams.media.webrtc.Native } {
+    if v.lines is .Some(l) && l.share is .Some(s) && s.direction() == .Stopped {
+        v.lines = .Some(teams.media.video_lines.VideoLines { camera: l.camera, share: .None })
+        v.share_parameters_pending = false
+    }
+}
+
+priv fn ensure_send_direction(line: teams.media.webrtc.RtpTransceiver) needs { teams.media.webrtc.Native } fails { teams.media.webrtc.RtcError } {
+    match line.direction() {
+        .SendRecv | .SendOnly => ()
+        .RecvOnly | .Inactive => line.set_direction(.SendRecv)?
+        .Stopped => refuse<()>("video line is stopped")?
+    }
+}
+
+// ---- encoder parameters ----
+
+pub fn set_sender_active(sender: teams.media.webrtc.RtpSender, active: bool) needs { teams.media.webrtc.Native } fails { teams.media.webrtc.RtcError } {
+    let p = sender.parameters()
+    for i in 0..p.encodings.len() { p.encodings[i].active = active }
+    sender.set_parameters(p)?
+}
+
+/// `.None` keeps the bitrate the encoder has now, `.Some(.None)` takes its limit away.
+priv fn begin_sending_on(line: teams.media.webrtc.RtpTransceiver, track: teams.media.webrtc.MediaStreamTrack, cap: Option<Option<u64>>) needs { teams.media.webrtc.Native } fails { teams.media.webrtc.RtcError } {
+    ensure_send_direction(line)?
+    let sender = line.sender()
+    sender.set_track(.Some(track))?
+    // Prefer dropping resolution over framerate when the uplink is tight.
+    let p = sender.parameters()
+    p.degradation_preference = .Some(.MaintainFramerate)
+    if cap is .Some(limit) { for i in 0..p.encodings.len() { p.encodings[i].max_bitrate = limit } }
+    sender.set_parameters(p)?
+    set_sender_active(sender, true)?
+}
+priv fn LocalVideo.camera_cap_for_begin(v: LocalVideo) -> Option<Option<u64>> { if v.camera.requested.is_none() { .Some(v.camera_bitrate_cap) } else { .None } }
+
+priv fn set_share_parameters(sender: teams.media.webrtc.RtpSender, fps: f64, activate: bool) needs { teams.media.webrtc.Native } fails { teams.media.webrtc.RtcError } {
+    let p = sender.parameters()
+    // Software H.264 (OpenH264) screen-content rate control floors QP at
+    // 26, above libwebrtc's H.264 QualityScaler low threshold (24), so
+    // MaintainFramerate cannot recover after a downscale.
+    p.degradation_preference = .Some(.MaintainResolution)
+    for i in 0..p.encodings.len() {
+        p.encodings[i].max_framerate = .Some(fps)
+        if activate { p.encodings[i].active = true }
+    }
+    sender.set_parameters(p)?
+}
+
+/// False when the sender takes its parameters only after the next offer. The encoder stays
+/// libwebrtc's choice.
+priv fn begin_share_on(line: teams.media.webrtc.RtpTransceiver, track: teams.media.webrtc.MediaStreamTrack, fps: f64) -> bool needs { teams.media.webrtc.Native } fails { teams.media.webrtc.RtcError } {
+    let sender = line.sender()
+    // Configure share parameters before attaching the track so the first
+    // frame never encodes under another degradation preference.
+    let configured = true
+    let result = try set_share_parameters(sender, fps, true)
+    match result {
+        .Ok(_) => ()
+        .Err(e) => {
+            if e.error_type != .InvalidState { fail e }
+            configured = false
+        }
+    }
+    sender.set_track(.Some(track))?
+    let result = try ensure_send_direction(line)
+    match result {
+        .Ok(_) => ()
+        .Err(e) => {
+            sender.set_track(.None) ?? ()
+            fail e
+        }
+    }
+    configured
+}
+/// A rolled-back offer that goes out again (glare) must bring the share
+/// parameters back too.
+pub fn LocalVideo.share_offer_rolled_back(mut v: LocalVideo) { v.share_parameters_pending = v.share_parameters_pending || v.share_live() }
+/// Applies share parameters libwebrtc refused until our next offer was
+/// set. Call it right after that offer, before the answer starts sending.
+pub fn LocalVideo.apply_pending_share_parameters(mut v: LocalVideo, shared: VideoShared) needs { teams.media.webrtc.Native } fails { teams.media.webrtc.RtcError } {
+    if !v.share_parameters_pending { return }
+    if v.share_line() is .Some(share) {
+        if v.share_live() { set_share_parameters(share.sender(), v.effective_share_fps_limit(shared), true)? } else { set_sender_active(share.sender(), false)? }
+    }
+    v.share_parameters_pending = false
+}
+
+pub fn LocalVideo.set_motion(mut v: LocalVideo, motion: bool, shared: VideoShared) needs { teams.media.webrtc.Native } {
+    shared.share_fps.with_mutex() { mut fps => fps = if motion { MOTION_SHARE_FPS } else { SCREEN_SHARE_FPS } }
+    if v.share_live() && v.lines is .Some(l) && l.share is .Some(share) { set_share_parameters(share.sender(), v.effective_share_fps_limit(shared), false) ?? () }
+}
+priv fn LocalVideo.share_fps_limit(v: LocalVideo, shared: VideoShared) -> f64 { shared.share_fps.with_mutex() { mut fps => fps.to_f64() } }
+priv fn LocalVideo.effective_share_fps_limit(v: LocalVideo, shared: VideoShared) -> f64 {
+    let local = v.share_fps_limit(shared)
+    if v.screen.requested is .Some(r) && !r.limits.is_empty() && teams.media.send_control.encoder_limits(r.limits[0], shared.hub.screen_size()).max_framerate is .Some(mixer) { std.f64.min(local, mixer) } else { local }
+}
+
+priv fn lower(limit: Option<u64>, cap: Option<u64>) -> Option<u64> {
+    let .Some(c) = cap else { return limit }
+    if limit is .Some(l) { .Some(std.num.min(l, c)) } else { .Some(c) }
+}
+priv fn lower_rate(limit: Option<f64>, cap: f64) -> Option<f64> { if limit is .Some(l) { .Some(std.f64.min(l, cap)) } else { .Some(cap) } }
+
+/// The mixer's limit under our own: the bitrate the call allows the camera, and the frame rate of the share.
+priv fn LocalVideo.capped(v: LocalVideo, source: SendSource, limits: teams.media.send_control.EncoderLimits, shared: VideoShared) -> teams.media.send_control.EncoderLimits {
+    if source == .Camera { teams.media.send_control.EncoderLimits { max_bitrate: lower(limits.max_bitrate, v.camera_bitrate_cap), ..limits } } else { teams.media.send_control.EncoderLimits { max_framerate: lower_rate(limits.max_framerate, v.share_fps_limit(shared)), ..limits } }
+}
+priv fn put_limits(mut e: teams.media.webrtc.RtpEncodingParameters, limits: teams.media.send_control.EncoderLimits) {
+    e.scale_resolution_down_by = .Some(limits.scale_down_by)
+    if limits.max_framerate.is_some() { e.max_framerate = limits.max_framerate }
+    e.max_bitrate = limits.max_bitrate
+}
+
+/// Applies what a mixer or a peer asked for and says what the encoder does now. `None` when
+/// nothing is sent yet: the limit is kept until then.
+pub fn LocalVideo.apply_send_limit(mut v: LocalVideo, source: SendSource, limits: Vec<teams.media.send_control.SendLimit>, shared: VideoShared) -> Option<Vec<teams.media.send_control.LayerPlan>> needs { teams.media.webrtc.Native } fails { teams.media.webrtc.RtcError } {
+    if source == .Camera { shared.settings.set_send_max_fs(teams.media.send_control.largest_max_fs(limits)) }
+    let target: Option<teams.media.webrtc.RtpSender> = .None
+    let sending = if source == .Camera { v.camera_on() } else { v.share_live() }
+    if sending && v.lines is .Some(l) {
+        if source == .Camera { target = .Some(l.camera.sender()) } else if l.share is .Some(s) { target = .Some(s.sender()) }
+    }
+    let .Some(sender) = target else {
+        // The controller often sends the limit before the source exists.
+        // Keep it. A repeat of the same limit is dropped by the filter,
+        // and refresh applies this copy once sending and a frame size exist.
+        v.keep_limits(source, limits, .None)
+        return .None
+    }
+    let frame = if source == .Camera { shared.hub.camera_size() } else { shared.hub.screen_size() }
+    v.keep_limits(source, limits, frame)
+    let parameters = sender.parameters()
+    let rids: Vec<str> = [e.rid.clone() for e in parameters.encodings]
+    if rids.len() > 1 {
+        let plans: Vec<teams.media.send_control.LayerPlan> = []
+        for plan in teams.media.send_control.plan_layers(limits, frame, rids) { plans.push(teams.media.send_control.LayerPlan { rid: plan.rid.clone(), active: plan.active, limits: if plan.limits is .Some(l) { .Some(v.capped(source, l, shared)) } else { .None }, keyframe: plan.keyframe }) }
+        for i in 0..parameters.encodings.len() {
+            for plan in plans {
+                if plan.rid != parameters.encodings[i].rid { continue }
+                parameters.encodings[i].active = plan.active
+                if plan.limits is .Some(l) { put_limits(mut parameters.encodings[i], l) }
+            }
+        }
+        sender.set_parameters(parameters)?
+        let wanted = teams.media.send_control.keyframe_rids(plans)
+        if !wanted.is_empty() { sender.generate_key_frame(wanted)? }
+        return .Some(plans)
+    }
+    if limits.is_empty() { return .None }
+    let encoder = v.capped(source, teams.media.send_control.encoder_limits(limits[0], frame), shared)
+    for i in 0..parameters.encodings.len() { put_limits(mut parameters.encodings[i], encoder) }
+    sender.set_parameters(parameters)?
+    if limits[0].keyframe { sender.generate_key_frame([])? }
+    .Some([teams.media.send_control.LayerPlan { rid: if rids.is_empty() { "" } else { rids[0].clone() }, active: true, limits: .Some(encoder), keyframe: limits[0].keyframe }])
+}
+priv fn LocalVideo.keep_limits(mut v: LocalVideo, source: SendSource, limits: Vec<teams.media.send_control.SendLimit>, applied_for: Option<(u32, u32)>) {
+    let kept = RequestedLimits { limits: limits.clone(), applied_for }
+    if source == .Camera { v.camera.requested = .Some(kept) } else { v.screen.requested = .Some(kept) }
+}
+
+/// The mixer sends its limits once, often before the first frame tells the size to scale from.
+pub fn LocalVideo.refresh_send_limits(mut v: LocalVideo, shared: VideoShared) -> Vec<(SendSource, Result<Option<Vec<teams.media.send_control.LayerPlan>>, teams.media.webrtc.RtcError>)> needs { teams.media.webrtc.Native } {
+    let out: Vec<(SendSource, Result<Option<Vec<teams.media.send_control.LayerPlan>>, teams.media.webrtc.RtcError>)> = []
+    for source in [SendSource.Camera, SendSource.Screen] {
+        let frame = if source == .Camera { shared.hub.camera_size() } else { shared.hub.screen_size() }
+        let requested = if source == .Camera { v.camera.requested.clone() } else { v.screen.requested.clone() }
+        let .Some(kept) = requested else { continue }
+        if frame.is_none() || kept.applied_for == frame { continue }
+        out.push((source, try v.apply_send_limit(source, kept.limits, shared)))
+    }
+    out
+}
+/// Applies a limit that was waiting for this source and writes it on the call report.
+priv fn LocalVideo.record_refreshed_send_limits(mut v: LocalVideo, shared: VideoShared) needs { teams.media.webrtc.Native } {
+    for (source, result) in v.refresh_send_limits(shared) {
+        match result {
+            .Ok(.Some(plans)) => { let _ = shared.updates.send(.Report { event: "send limits", detail: "${source.name()} ${teams.media.send_control.plans_text(plans)}" }) }
+            .Ok(.None) => ()
+            .Err(e) => { let _ = shared.updates.send(.Report { event: "send limits failed", detail: e.message.clone() }) }
+        }
+    }
+}
+
+pub fn LocalVideo.camera_bitrate_cap(v: LocalVideo) -> Option<u64> { v.camera_bitrate_cap }
+pub fn LocalVideo.cap_camera_bitrate(mut v: LocalVideo, cap: Option<u64>, shared: VideoShared) needs { teams.media.webrtc.Native } fails { teams.media.webrtc.RtcError } {
+    if v.camera_bitrate_cap == cap { return }
+    let previous = v.camera_bitrate_cap
+    v.camera_bitrate_cap = cap
+    let result = try v.apply_camera_cap(shared)
+    if result is .Err(e) {
+        v.camera_bitrate_cap = previous
+        fail e.clone()
+    }
+}
+priv fn LocalVideo.apply_camera_cap(mut v: LocalVideo, shared: VideoShared) needs { teams.media.webrtc.Native } fails { teams.media.webrtc.RtcError } {
+    if v.camera.requested.clone() is .Some(kept) {
+        let _ = v.apply_send_limit(.Camera, kept.limits, shared)?
+        return
+    }
+    if !v.camera_on() { return }
+    let .Some(l) = v.lines else { return }
+    let sender = l.camera.sender()
+    let p = sender.parameters()
+    for i in 0..p.encodings.len() { p.encodings[i].max_bitrate = v.camera_bitrate_cap }
+    sender.set_parameters(p)?
+}
+
+// ---- the camera ----
+
+/// Quality changes and hold/resume can reopen capture before the user
+/// chooses another camera. Keep the preview binding across those opens.
+pub fn LocalVideo.bind_preview_camera(mut v: LocalVideo, binding: teams.media.camera.CameraBinding) { v.preview_binding = .Some(binding.clone()) }
+pub fn LocalVideo.release_preview_camera(mut v: LocalVideo) { v.preview_binding = .None }
+priv fn LocalVideo.camera_selection(v: LocalVideo, choice: teams.media.devices.DeviceChoice) -> teams.media.camera.CameraSelection {
+    if v.preview_binding is .Some(binding) { .Bound { binding: binding.clone() } } else { .Saved { choice: choice.clone() } }
+}
+
+/// Starts a new capture; the one before it ends.
+priv fn LocalVideo.capture_camera(mut v: LocalVideo, choice: teams.media.devices.DeviceChoice, shared: VideoShared) {
+    let run = teams.media.capture.begin(shared.camera_runs)
+    shared.hub.reset_camera_key(shared.updates)
+    v.camera.capturing = true
+    let _ = shared.cameras.send(CameraOrder { run, generation: shared.hub.camera_generation(), pattern: v.mode == .Pattern, source: v.camera.source, selection: v.camera_selection(choice), choice: choice.clone(), quality: v.quality })
+}
+
+pub fn LocalVideo.preview_camera(mut v: LocalVideo, choice: teams.media.devices.DeviceChoice, shared: VideoShared) fails { teams.media.webrtc.RtcError } {
+    if !v.is_available() { refuse<()>("video is switched off")? }
+    v.capture_camera(choice, shared)
+    v.camera_preview = true
+}
+pub fn LocalVideo.start_camera(mut v: LocalVideo, choice: teams.media.devices.DeviceChoice, shared: VideoShared) needs { teams.media.webrtc.Native } fails { teams.media.webrtc.RtcError } {
+    let .Some(lines) = v.lines else { return refuse<()>("no video line negotiated")? }
+    if !v.is_available() { refuse<()>("video is switched off")? }
+    if !v.camera_previewing() { v.capture_camera(choice, shared) }
+    begin_sending_on(lines.camera, v.camera.track, v.camera_cap_for_begin())?
+    v.camera_preview = false
+    v.record_refreshed_send_limits(shared)
+}
+/// The camera could not be switched: stop it and forget its stats.
+pub fn LocalVideo.camera_failed(mut v: LocalVideo, reason: str, shared: VideoShared) needs { teams.media.webrtc.Native } {
+    let _ = shared.updates.send(.Report { event: CAMERA_FAILED_EVENT, detail: reason.clone() })
+    v.stop_camera(shared)
+    shared.stats.with_mutex() { mut s => s.reset() }
+}
+/// Restart capture with the current quality if the camera is already running.
+pub fn LocalVideo.refresh_camera_capture(mut v: LocalVideo, choice: teams.media.devices.DeviceChoice, shared: VideoShared) needs { teams.media.webrtc.Native } fails { teams.media.webrtc.RtcError } {
+    if !v.camera.capturing { return }
+    v.capture_camera(choice, shared)
+    if !v.camera_preview && v.lines is .Some(l) { begin_sending_on(l.camera, v.camera.track, v.camera_cap_for_begin())? }
+}
+pub fn LocalVideo.stop_camera(mut v: LocalVideo, shared: VideoShared) needs { teams.media.webrtc.Native } {
+    teams.media.capture.stop(shared.camera_runs)
+    v.camera_preview = false
+    v.camera.capturing = false
+    shared.hub.reset_camera_key(shared.updates)
+    shared.settings.set_cutout(.None)
+    if v.lines is .Some(l) && l.camera.direction() != .Stopped { set_sender_active(l.camera.sender(), false) ?? () }
+}
+
+/// The camera the running capture resolved to, once it listed the
+/// cameras. `None` without a platform camera capture.
+priv fn LocalVideo.running_camera(v: LocalVideo, shared: VideoShared) -> Option<teams.media.devices.DeviceChoice> { if v.mode != .Platform || !v.camera.capturing { .None } else { shared.hub.camera_target() } }
+priv fn LocalVideo.running_dshow_default_key(v: LocalVideo, shared: VideoShared) -> Option<str> {
+    if v.running_camera(shared) != .Some(.SystemDefault) { return .None }
+    let key = shared.hub.camera_key()?
+    if teams.media.camera_dshow.is_dshow_key(key) { .Some(key) } else { .None }
+}
+/// Whether `keeps_camera_for` needs the camera list to decide on a
+/// pick of `wanted`: a camera other than the default while a camera
+/// runs, or the default when it fell back to a DirectShow source so a
+/// newly available Media Foundation camera can take over.
+pub fn LocalVideo.camera_list_needed_for(v: LocalVideo, wanted: teams.media.devices.DeviceChoice, shared: VideoShared) -> bool { if wanted == .SystemDefault { v.running_dshow_default_key(shared).is_some() } else { v.running_camera(shared).is_some() } }
+
+/// Whether picking `wanted` can leave the running camera alone: it
+/// resolves to the camera that runs, e.g. a missing camera while the
+/// default camera runs. The pick is then
+/// reported as if the capture had restarted. Partial discovery
+/// failures neither mark a saved camera missing nor restart a running
+/// DirectShow default without an established replacement.
+pub fn LocalVideo.keeps_camera_for(v: LocalVideo, wanted: teams.media.devices.DeviceChoice, inventory: teams.media.camera.CameraInventory, shared: VideoShared) -> bool {
+    let .Some(running) = v.running_camera(shared) else { return false }
+    let resolved = teams.media.camera.resolved_choice_for_inventory(inventory, wanted)
+    if running != resolved { return false }
+    if resolved == .SystemDefault && v.running_dshow_default_key(shared) is .Some(key) && teams.media.camera.default_camera_key_for_inventory(inventory) is .Some(replacement) && !teams.media.camera_dshow.same(replacement, key) { return false }
+    let check = teams.media.camera.CameraCheck { capture_key: .None, saved_missing: resolved != wanted, cameras: if inventory.media_foundation_ok && inventory.directshow_ok { inventory.cameras.clone() } else { [] } }
+    let _ = shared.hub.publish_camera_check(shared.updates, shared.hub.camera_generation(), wanted, check, false)
+    true
+}
+
+// ---- the share ----
+
+pub fn LocalVideo.start_share(mut v: LocalVideo, source: teams.media.screen.ShareSource, shared: VideoShared) needs { teams.media.webrtc.Native } fails { teams.media.webrtc.RtcError } {
+    let .Some(lines) = v.lines else { return refuse<()>("no video line negotiated")? }
+    let .Some(share) = lines.share else { return refuse<()>("sharing needs a meeting")? }
+    if !v.is_available() { refuse<()>("video is switched off")? }
+    let run = teams.media.capture.begin(shared.share_runs)
+    v.screen.capturing = true
+    let _ = shared.shares.send(ShareOrder { run, pattern: v.mode == .Pattern, source: v.screen.source, wanted: source.clone() })
+    let result = try begin_share_on(share, v.screen.track, v.effective_share_fps_limit(shared))
+    match result {
+        .Ok(configured) => v.share_parameters_pending = !configured
+        .Err(e) => {
+            // The capture has no Stop button yet. Stop it so a
+            // later offer cannot send it.
+            v.stop_share(shared)
+            fail e
+        }
+    }
+    v.record_refreshed_send_limits(shared)
+}
+pub fn LocalVideo.stop_share(mut v: LocalVideo, shared: VideoShared) needs { teams.media.webrtc.Native } {
+    teams.media.capture.stop(shared.share_runs)
+    v.screen.capturing = false
+    shared.hub.forget(.LocalScreen)
+    if v.share_line() is .Some(share) { v.share_parameters_pending = (try set_sender_active(share.sender(), false)).is_err() }
+}
+pub fn LocalVideo.stop_all(mut v: LocalVideo, shared: VideoShared) needs { teams.media.webrtc.Native } {
+    v.stop_camera(shared)
+    v.stop_share(shared)
+}

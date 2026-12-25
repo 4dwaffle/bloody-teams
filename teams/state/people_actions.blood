@@ -1,0 +1,330 @@
+/// The `AppState` methods about people and me: profiles, followed status, absence, own status, reactions, sounds, notices.
+namespace teams.state
+
+@derive(Eq, Show) pub enum NoticeRun { UndoHideChat { chat: teams.store.ChatRecord }, SignIn, OpenCalendar, RevealFolder { path: str }, Open { selection: Selection } }
+
+@derive(Eq, Show) pub struct NoticeAction { pub label: str, pub run: NoticeRun }
+
+@derive(Eq, Show) pub struct Notice { pub id: u64, pub text: str, pub action: Option<NoticeAction> }
+
+pub fn AppState.raise_notice(mut s: AppState, text: str, action: Option<NoticeAction>, mut cx: Cx) {
+    s.notice_count = s.notice_count + 1
+    s.notice = .Some(Notice { id: s.notice_count, text: text.clone(), action: action.clone() })
+    cx.after(NOTICE_DURATION, .NoticeExpired { id: s.notice_count })
+    cx.emit(.Status)
+    cx.notify()
+}
+
+pub fn AppState.dismiss_notice(mut s: AppState, mut cx: Cx) {
+    if s.notice.is_none() { return }
+    s.notice = .None
+    cx.emit(.Status)
+    cx.notify()
+}
+
+pub fn AppState.run_notice_action(mut s: AppState, mut cx: Cx) needs { Ui } {
+    let .Some(notice) = std.mem.replace(mut s.notice, .None) else { return }
+    cx.emit(.Status)
+    cx.notify()
+    let .Some(action) = notice.action else { return }
+    match action.run { .UndoHideChat { chat } => s.undo_hide_chat(chat, mut cx), .SignIn => cx.ask(.OpenSignIn), .OpenCalendar => s.open_calendar(mut cx), .RevealFolder { path } => teams.base.downloads.reveal_in_file_manager(path), .Open { selection } => s.select(selection, mut cx) }
+}
+
+pub fn load_followed(store: teams.store.Store) -> Vec<FollowedPerson> needs { teams.store.Native } { parse_followed(stored_meta(store, FOLLOWED_META_KEY) ?? "") }
+
+/// A status change of a followed person that the user was not told about yet.
+@derive(Eq, Show) pub struct FollowedChange { pub user_id: str, pub text: str }
+
+pub fn AppState.one_on_one_partner(s: AppState, chat_id: str) -> Option<FollowedPerson> {
+    if teams.core.is_notes_chat(chat_id) { return .None }
+    let .Some(chat) = s.chat_record(chat_id) else { return .None }
+    if !is_one_on_one(chat) { return .None }
+    for face in others(chat, s.directory.me) {
+        if face.user_id is .Some(user_id) && !teams.store.is_bot_id(user_id) { return .Some(FollowedPerson { user_id: user_id.clone(), name: face.name.clone() }) }
+    }
+    .None
+}
+
+pub fn AppState.is_presence_followed(s: AppState, user_id: str) -> bool { s.followed_presence.any({ person => person.user_id == user_id }) }
+
+pub fn AppState.set_presence_followed(mut s: AppState, user_id: str, name: str, follow: bool, mut cx: Cx) needs { Ui } {
+    if follow == s.is_presence_followed(user_id) { return }
+    if follow {
+        s.followed_presence.push(FollowedPerson { user_id: user_id.clone(), name: name.clone() })
+        s.request_presence([user_id.clone()], mut cx)
+    } else {
+        s.followed_presence.retain({ person => person.user_id != user_id })
+    }
+    save_meta(s.store, FOLLOWED_META_KEY, serialize_followed(s.followed_presence))
+    s.raise_notice(presence_follow_notice(name, follow), .None, mut cx)
+    s.changed(mut cx)
+}
+
+pub fn AppState.watch_followed_presence(mut s: AppState, mut cx: Cx) needs { Ui } {
+    let user_ids = [person.user_id.clone() for person in s.followed_presence]
+    if !user_ids.is_empty() { s.request_presence(user_ids, mut cx) }
+}
+
+fn AppState.note_followed_change(mut s: AppState, user_id: str, previous: Presence, next: PresenceKind) needs { teams.base.Locale } {
+    if !s.is_presence_followed(user_id) { return }
+    if status_change_text(previous, next) is .Some(text) { s.followed_changes.push(FollowedChange { user_id: user_id.clone(), text: text.clone() }) }
+}
+
+fn AppState.announce_followed_changes(mut s: AppState, mut cx: Cx) {
+    for change in std.mem.replace(mut s.followed_changes, []) { cx.emit(.FollowedStatus { user_id: change.user_id.clone(), text: change.text.clone() }) }
+}
+
+pub fn AppState.refresh_partner_absence(mut s: AppState, conversation_id: str, mut cx: Cx) needs { Ui } {
+    if s.mode.demo { return }
+    if s.one_on_one_partner(conversation_id) is .Some(partner) { s.request_profile(partner.user_id, false, mut cx) }
+}
+
+pub fn AppState.absence_notice(s: AppState, conversation_id: str) -> Option<AbsenceNotice> {
+    let .Some(partner) = s.one_on_one_partner(conversation_id) else { return .None }
+    let .Some(entry) = s.profiles.get(partner.user_id) else { return .None }
+    let .Some(profile) = entry.profile else { return .None }
+    absence_notice_for(s.dismissed_absence_notices.contains(conversation_id), profile.out_of_office, profile.display_name, partner.name)
+}
+
+pub fn AppState.dismiss_absence_notice(mut s: AppState, conversation_id: str, mut cx: Cx) {
+    let _ = s.dismissed_absence_notices.insert(conversation_id)
+    s.changed(mut cx)
+}
+
+@derive(Eq, Show)
+pub struct ProfileEntry {
+    pub profile: Option<teams.core.PersonProfile> = .None
+    pub fetching: bool = false
+    pub failed: bool = false
+    pub fetched_at: Option<std.time.Instant> = .None
+}
+
+fn ProfileEntry.is_fresh(e: ProfileEntry, now: std.time.Instant) -> bool {
+    if e.profile.is_none() { return false }
+    if e.fetched_at is .Some(at) { !is_stale(at, now) } else { false }
+}
+
+pub struct ProfileCache { entries: std.SecureMap<str, ProfileEntry> }
+
+pub fn ProfileCache.new() -> ProfileCache needs { std.sys.Random } fails { std.sys.IoError } { ProfileCache { entries: std.SecureMap.new()? } }
+
+pub fn ProfileCache.get(c: ProfileCache, user_id: str) -> Option<ProfileEntry> { c.entries.get_cloned(user_id) }
+
+pub fn ProfileCache.put(mut c: ProfileCache, user_id: str, entry: ProfileEntry) { c.entries.insert(user_id.clone(), entry.clone()) }
+
+/// The profile card to open, and the point of the window it belongs to.
+@derive(Eq, Show) pub struct ProfileRequest { pub user_id: str, pub x: f32, pub y: f32 }
+
+pub fn AppState.open_profile_card(mut s: AppState, user_id: str, x: f32, y: f32, mut cx: Cx) needs { Ui } {
+    s.profile_request = .Some(ProfileRequest { user_id: user_id.clone(), x, y })
+    s.request_profile(user_id, false, mut cx)
+    s.request_avatars([user_id.clone()], mut cx)
+    cx.emit(.Profile)
+    cx.notify()
+}
+
+pub fn AppState.take_profile_request(mut s: AppState) -> Option<ProfileRequest> { std.mem.replace(mut s.profile_request, .None) }
+
+pub fn AppState.request_profile(mut s: AppState, user_id: str, force: bool, mut cx: Cx) needs { Ui } {
+    let entry = s.profiles.get(user_id) ?? ProfileEntry {}
+    if entry.fetching || (!force && entry.is_fresh(instant_now())) { return }
+    if !s.mode.demo && s.engine.is_none() && s.personal is .Some(page) {
+        s.show_personal_profile(page, user_id, mut cx)
+        return
+    }
+    entry.fetching = s.engine.is_some() || s.mode.demo
+    entry.failed = !entry.fetching
+    s.profiles.put(user_id, entry)
+    s.changed(mut cx)
+    if s.mode.demo { cx.after(s.demo_switches.profile_delay, .DemoProfile { user_id: user_id.clone() }) }
+    else if s.engine is .Some(engine) { cx.call(engine, .PersonProfile { user_id: user_id.clone() }, .Profile { user_id: user_id.clone() }) }
+}
+
+fn AppState.finish_profile(mut s: AppState, user_id: str, answer: Answer, mut cx: Cx) needs { Ui } {
+    let entry = s.profiles.get(user_id) ?? ProfileEntry {}
+    entry.fetching = false
+    entry.failed = true
+    let related: Vec<str> = []
+    if answer is .Profile { profile } {
+        if profile.manager is .Some(manager) { related.push(manager.id.clone()) }
+        for person in profile.direct_reports { related.push(person.id.clone()) }
+        entry.profile = .Some(profile.clone())
+        entry.failed = false
+        entry.fetched_at = .Some(instant_now())
+    }
+    s.profiles.put(user_id, entry)
+    s.request_avatars(related, mut cx)
+    s.changed(mut cx)
+}
+
+pub fn AppState.copy_profile_email(mut s: AppState, email: str, mut cx: Cx) needs { teams.base.Locale } {
+    cx.ask(.CopyText { text: email.clone() })
+    s.raise_notice(teams.base.ui_locale.tr("state.profile.email_copied"), .None, mut cx)
+}
+
+pub fn AppState.open_chat_with(mut s: AppState, user_id: str, mut cx: Cx) needs { Ui } { s.with_one_on_one(user_id, .Open, mut cx) }
+
+/// Calls a person: `call_person`. Without a chat with them one is made first.
+pub fn AppState.call_person(mut s: AppState, user_id: str, with_video: bool, mut cx: Cx) needs { Ui } { s.with_one_on_one(user_id, .Call { video: with_video }, mut cx) }
+
+fn AppState.with_one_on_one(mut s: AppState, user_id: str, chat_use: ChatUse, mut cx: Cx) needs { Ui } {
+    if existing_one_on_one(s.sidebar.chats, s.directory.me, user_id) is .Some(chat) {
+        s.use_one_on_one(chat.id, chat_use, mut cx)
+        return
+    }
+    if s.mode.read_only {
+        s.raise_notice(teams.base.ui_locale.tr("state.read_only.chat_not_created"), .None, mut cx)
+        return
+    }
+    let .Some(engine) = s.engine else {
+        s.raise_notice(teams.base.ui_locale.tr("state.profile.no_chat_yet"), .None, mut cx)
+        return
+    }
+    cx.call(engine, .CreateOneOnOne { user_id: user_id.clone() }, .OneOnOne { chat_use })
+}
+
+fn AppState.finish_one_on_one(mut s: AppState, chat_use: ChatUse, answer: Answer, mut cx: Cx) needs { Ui } {
+    if answer is .Text { text: chat_id } {
+        s.reload_sidebar(mut cx)
+        s.use_one_on_one(chat_id, chat_use, mut cx)
+    } else {
+        s.raise_notice(teams.base.ui_locale.tr_with("state.profile.chat_open_failed", [("reason", answer.failure() ?? "")]), .None, mut cx)
+    }
+}
+
+fn AppState.use_one_on_one(mut s: AppState, chat_id: str, chat_use: ChatUse, mut cx: Cx) needs { Ui } {
+    match chat_use {
+        .Open => s.select(.Chat { id: chat_id.clone() }, mut cx),
+        .Call { video } => if video { s.start_chat_video_call(chat_id, mut cx) } else { s.start_chat_call(chat_id, mut cx) },
+    }
+}
+
+pub fn presence_kind_for(kind: teams.chatsvc.ForcedKind) -> PresenceKind {
+    match kind {
+        .Available => .Available,
+        .Busy => .Busy,
+        .DoNotDisturb => .DoNotDisturb,
+        .BeRightBack | .Away => .Away,
+        .Offline => .Offline,
+    }
+}
+
+pub fn AppState.own_presence_kind(s: AppState) -> PresenceKind { if s.directory.me is .Some(person) { s.directory.presence_of(person.user_id).kind() } else { .Unknown } }
+
+pub fn AppState.set_status_menu_open(mut s: AppState, open: bool, mut cx: Cx) {
+    if s.status_menu_open == open { return }
+    s.status_menu_open = open
+    s.changed(mut cx)
+}
+
+pub fn AppState.request_status_message(mut s: AppState, mut cx: Cx) {
+    s.status_message_request = true
+    cx.emit(.StatusMessage)
+    cx.notify()
+}
+
+pub fn AppState.take_status_message_request(mut s: AppState) -> bool { std.mem.replace(mut s.status_message_request, false) }
+
+pub fn AppState.refresh_own_status(mut s: AppState, mut cx: Cx) {
+    let .Some(engine) = s.engine else { return }
+    if s.mode.demo { return }
+    cx.call(engine, .RefreshOwnStatus, .Nothing)
+    s.changed(mut cx)
+}
+
+pub fn AppState.apply_own_status(mut s: AppState, status: teams.chatsvc.PresenceStatus, mut cx: Cx) {
+    s.own_status = status.clone()
+    cx.emit(.Directory)
+    cx.notify()
+}
+
+pub fn with_forced(status: teams.chatsvc.PresenceStatus, forced: Option<teams.chatsvc.ForcedAvailability>) -> teams.chatsvc.PresenceStatus {
+    let changed = status.clone()
+    if forced is .Some(chosen) { changed.availability = chosen.kind.code() }
+    changed.forced = forced
+    changed
+}
+
+pub fn AppState.set_own_availability(mut s: AppState, forced: Option<teams.chatsvc.ForcedAvailability>, mut cx: Cx) needs { Ui } {
+    let .Some(engine_or_demo) = s.own_status_engine(mut cx) else { return }
+    let previous = s.own_status.clone()
+    let presence = s.own_presence_kind()
+    s.own_status = with_forced(previous, forced)
+    if forced is .Some(chosen) { s.show_own_presence(presence_kind_for(chosen.kind), mut cx) }
+    let .Some(engine) = engine_or_demo else { return }
+    s.run_chat_action(engine, teams.base.ui_locale.tr("state.label.status"), .SetOwnAvailability { forced }, .OwnStatus { previous, presence }, .Nothing, mut cx)
+}
+
+pub fn AppState.set_own_status_note(mut s: AppState, note: Option<teams.chatsvc.StatusNote>, mut cx: Cx) needs { Ui } {
+    let .Some(engine_or_demo) = s.own_status_engine(mut cx) else { return }
+    let previous = s.own_status.clone()
+    s.own_status.note = note.clone()
+    cx.emit(.Directory)
+    cx.notify()
+    let .Some(engine) = engine_or_demo else { return }
+    s.run_chat_action(engine, teams.base.ui_locale.tr("state.label.status_message"), .SetOwnStatusNote { note: note.clone() }, .StatusNote { previous }, .Nothing, mut cx)
+}
+
+pub fn AppState.set_own_work_location(mut s: AppState, kind: Option<teams.chatsvc.WorkLocationKind>, mut cx: Cx) needs { Ui } {
+    let .Some(engine_or_demo) = s.own_status_engine(mut cx) else { return }
+    let previous = s.own_status.clone()
+    s.own_status.work_location = if kind is .Some(chosen) { .Some(teams.chatsvc.WorkLocation { kind: chosen, source: .Set }) } else { .None }
+    cx.emit(.Directory)
+    cx.notify()
+    let .Some(engine) = engine_or_demo else { return }
+    let until = teams.desktop.end_of_day(now_utc(), { at => local_offset(at) })
+    cx.call(engine, .SetOwnWorkLocation { kind, until }, .WorkLocation { previous })
+}
+
+/// The local offset from UTC in seconds, at a moment in seconds since 1970.
+pub fn local_offset(at: i64) -> i64 needs { std.sys.Clock } { std.sys.Clock.zone_offset(std.time.Timestamp { ns: at * 1_000_000_000 }) ?? 0 }
+
+fn AppState.show_own_presence(mut s: AppState, kind: PresenceKind, mut cx: Cx) needs { std.sys.Clock } {
+    if s.directory.me is .Some(person) && !(kind is .Unknown) { let _ = s.directory.set_presence(person.user_id.clone(), kind) }
+    cx.emit(.Directory)
+    cx.notify()
+}
+
+fn AppState.own_status_engine(mut s: AppState, mut cx: Cx) -> Option<Option<EngineId>> needs { teams.base.Locale } {
+    if s.mode.read_only {
+        s.raise_notice(teams.base.ui_locale.tr("state.read_only.status"), .None, mut cx)
+        return .None
+    }
+    if s.engine.is_some() || s.mode.demo { .Some(s.engine) } else { .None }
+}
+
+pub fn AppState.refresh_sound_settings(mut s: AppState, mut cx: Cx) { if s.engine is .Some(engine) { cx.call(engine, .SoundSettings, .SoundSettings) } }
+
+pub fn AppState.save_sound_settings(mut s: AppState, previous: teams.chatsvc.SoundSettings, updated: teams.chatsvc.SoundSettings, mut cx: Cx) needs { Ui } {
+    let .Some(engine_or_demo) = s.chat_action_engine(mut cx) else {
+        s.apply_account_sounds(previous, mut cx)
+        return
+    }
+    let .Some(engine) = engine_or_demo else {
+        s.account_sounds = .Some(updated)
+        return
+    }
+    let .Some(person) = s.directory.me.clone() else {
+        s.apply_account_sounds(previous, mut cx)
+        return
+    }
+    s.account_sounds = .Some(updated)
+    let call: EngineCall = .SaveSoundSettings { user_mri: user_mri(person.user_id), previous: previous, updated: updated }
+    s.run_chat_action(engine, teams.base.ui_locale.tr("state.label.sound_setting"), call, .Sounds { previous: previous }, .Nothing, mut cx)
+}
+
+fn AppState.apply_account_sounds(mut s: AppState, settings: teams.chatsvc.SoundSettings, mut cx: Cx) {
+    s.account_sounds = .Some(settings)
+    cx.emit(.SoundSettings)
+}
+
+pub fn AppState.default_reactions(s: AppState) -> Vec<str> needs { teams.store.Native } { stored_default_reactions(s.store) }
+
+pub fn AppState.set_default_reactions(mut s: AppState, reaction_ids: Vec<str>, mut cx: Cx) needs { Ui } {
+    let .Some(engine_or_demo) = s.chat_action_engine(mut cx) else { return }
+    let previous = s.default_reactions()
+    store_account_default_reactions(s.store, .Some(reaction_ids.clone()))
+    s.changed(mut cx)
+    let .Some(engine) = engine_or_demo else { return }
+    s.run_chat_action(engine, teams.base.ui_locale.tr("state.label.default_reactions"), .SetDefaultReactions { reaction_ids: reaction_ids.clone() }, .DefaultReactions { previous }, .Nothing, mut cx)
+}

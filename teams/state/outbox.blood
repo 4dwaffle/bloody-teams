@@ -1,0 +1,277 @@
+/// Messages that wait to be sent: one row in the store for each, sent again after a restart or a lost connection.
+namespace teams.state
+
+const RETRY_BACKOFF: [std.time.Duration; 3] = [std.time.seconds(2), std.time.seconds(8), std.time.seconds(30)]
+const DUPLICATE_WINDOW: std.time.Duration = std.time.seconds(5)
+const RECENT_MESSAGES: u64 = 30
+
+pub fn new_outbox_id() -> str needs { std.sys.Random } fails { std.os.Errno } { random_guid()? }
+
+/// A random GUID (version 4).
+pub fn random_guid() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(16)?
+    let high: u64 = 0
+    let low: u64 = 0
+    for i in 0..8u64 {
+        high = (high << 8) | raw[i].to_u64()
+        low = (low << 8) | raw[i + 8].to_u64()
+    }
+    let a = hex16(high)
+    let b = hex16(low)
+    let variant: [str; 4] = ["8", "9", "a", "b"]
+    "${a[0..8]}-${a[8..12]}-4${a[13..16]}-${variant[low >> 62]}${b[1..4]}-${b[4..16]}"
+}
+
+pub fn outbox_record(id: str, conversation_id: str, target: teams.store.OutboxTarget, thread_root_id: Option<str>, outgoing: Outgoing, created_at: std.time.Timestamp) -> teams.store.OutboxRecord {
+    let stored = encode_outgoing(outgoing)
+    teams.store.OutboxRecord {
+        id: id.clone(),
+        conversation_id: conversation_id.clone(),
+        target,
+        thread_root_id: thread_root_id.clone(),
+        payload: stored.payload,
+        images: stored.images,
+        state: .Sending,
+        last_error: .None,
+        created_at,
+    }
+}
+
+pub fn outgoing_of(record: teams.store.OutboxRecord) -> Option<Outgoing> { decode_outgoing(record.payload, record.images) }
+
+/// Where a message goes.
+@derive(Eq, Show) pub struct SendTarget { pub conversation_id: str, pub target: teams.store.OutboxTarget, pub thread_root_id: Option<str> }
+
+/// The engine call that sends this message: a reply, a chat message, a post, an announcement or an answer in a thread.
+pub fn delivery_call(to: SendTarget, outgoing: Outgoing, body: str) -> EngineCall {
+    let extras = outgoing.extras()
+    let mentions = outgoing.mentions.clone()
+    let conversation_id = to.conversation_id.clone()
+    let html = body.clone()
+    if outgoing.reply is .Some(reply) {
+        return .ReplyInThread { conversation_id, message_id: reply.message_id.clone(), thread_root_id: to.thread_root_id.clone(), html, mentions, extras }
+    }
+    match to.target {
+        .Flat => .SendMessage { conversation_id, html, thread_root_id: .None, mentions, extras },
+        .Thread => .SendMessage { conversation_id, html, thread_root_id: to.thread_root_id.clone(), mentions, extras },
+        .Post => if outgoing.banner is .Some(banner) {
+            .PostAnnouncement { channel_id: conversation_id, html, subject: outgoing.subject.clone(), mentions, extras, banner: banner.clone() }
+        } else {
+            .PostToChannel { channel_id: conversation_id, html, subject: outgoing.subject.clone(), mentions, extras }
+        },
+    }
+}
+
+/// Sends one message and waits for the answer: `Delivered`, `PostedWithoutBanner` or a failure. For a job. The caller
+/// attaches the link preview afterwards with `AttachLinkPreview`, so the message does not wait for it. `html` is
+/// `outgoing.html(..)`.
+pub fn deliver(account: teams.store.account.Account, engine: EngineId, to: SendTarget, outgoing: Outgoing, html: str) -> Answer needs { Engines, teams.store.Native, std.sys.Fs } {
+    if engine.is_personal() { return send_call(engine, .PersonalSend { to: to.clone(), outgoing: outgoing.clone(), html: html.clone(), row: "" }) }
+    let answer = send_call(engine, delivery_call(to, outgoing, html))
+    if !answer.is_failure() && outgoing.banner is .Some(banner) && banner.background is .LocalImage(path) { discard_banner_image(account, path) }
+    answer
+}
+
+/// Whether sending the same message again cannot work. `Engines.call` tells it with each failure.
+pub fn is_permanent(error: teams.graph.Error) -> bool {
+    match error {
+        .Session { error: inner } => if inner is .Api { status, .. } { status >= 400 && status < 500 && status != 408 && status != 429 } else { false },
+        .NotAMember => true,
+        _ => false,
+    }
+}
+
+/// The letters and digits of a text.
+fn comparable(text: str) -> str {
+    let kept = ""
+    for c in text.chars() { if std.text.is_alphanumeric(c) { kept.push_scalar(c) } }
+    kept
+}
+
+pub fn is_duplicate(recent: [teams.store.MessageRecord], my_user_id: str, created_at: std.time.Timestamp, text: str) -> bool {
+    let wanted = comparable(text)
+    if wanted.is_empty() { return false }
+    let since = created_at.ns - DUPLICATE_WINDOW.ns
+    for message in recent {
+        if message.deleted || message.sender_id != .Some(my_user_id.clone()) || message.created_at.ns < since { continue }
+        if comparable(teams.store.plain_text(message.body_html)) == wanted { return true }
+    }
+    false
+}
+
+/// Sends a stored row once. Graph has no idempotency key: a send cut off by the quit may have gone through,
+/// so the newest messages are read first.
+fn send_row(account: teams.store.account.Account, engine: EngineId, store: teams.store.Store, record: teams.store.OutboxRecord, html: str) -> Answer needs { Engines, teams.store.Native, teams.base.Locale, std.sys.Fs } {
+    let .Some(outgoing) = outgoing_of(record) else { return .Refused { reason: teams.base.ui_locale.tr("state.outbox.unreadable") } }
+    let fetched = send_call(engine, .FetchNewerRecovering { conversation_id: record.conversation_id.clone() })
+    let conversation_id = record.conversation_id.clone()
+    match fetched {
+        .Text { text } => { conversation_id = text.clone() }
+        // Personal replay goes on without the newest messages.
+        .Failed { .. } | .Refused { .. } | .Cancelled => if !engine.is_personal() { return fetched }
+        _ => {}
+    }
+    if stored_meta(store, "me_user_id") is .Some(me) {
+        let recent = store.messages(conversation_id, .None, RECENT_MESSAGES) ?? []
+        if is_duplicate(recent, me, record.created_at, outgoing.text()) { return .Done }
+    }
+    if engine.is_personal() { return send_call(engine, .PersonalSend { to: SendTarget { conversation_id, target: record.target, thread_root_id: .None }, outgoing, html: html.clone(), row: record.id.clone() }) }
+    deliver(account, engine, SendTarget { conversation_id, target: record.target, thread_root_id: record.thread_root_id.clone() }, outgoing, html)
+}
+
+/// Keeps what became of a row, and gives the conversation it is in now: a chat can get another id while its
+/// messages wait.
+pub fn settle_resend(store: teams.store.Store, record: teams.store.OutboxRecord, failure: Option<str>) -> str needs { teams.store.Native } {
+    let conversation_id = (store.outbox_conversation(record.id) ?? .None) ?? record.conversation_id
+    if failure is .Some(reason) { let _ = try store.mark_outbox_failed(record.id, reason) } else { let _ = try store.delete_outbox(record.id) }
+    conversation_id.clone()
+}
+
+/// The store keeps `created_at` in whole milliseconds: a row saved later in the same millisecond
+/// reads back before `now`. (Not a rowid cutoff: a retry keeps its rowid with a new `created_at`.)
+pub fn resend_cutoff(now: std.time.Timestamp) -> std.time.Timestamp { std.time.Timestamp { ns: now.ns.div_floor(1_000_000) * 1_000_000 } }
+
+@derive(Eq, Show) pub struct ConversationRows { pub conversation_id: str, pub records: Vec<teams.store.OutboxRecord> }
+
+/// The rows saved before `cutoff`, by conversation in first-seen order.
+pub fn saved_before(records: Vec<teams.store.OutboxRecord>, cutoff: std.time.Timestamp, released: Vec<str>) -> Vec<ConversationRows> {
+    let groups: Vec<ConversationRows> = []
+    for record in records {
+        if record.created_at >= cutoff && !released.contains(record.id) { continue }
+        let at = groups.find_index({ group => group.conversation_id == record.conversation_id }) ?? groups.len()
+        if at == groups.len() { groups.push(ConversationRows { conversation_id: record.conversation_id.clone(), records: [] }) }
+        groups[at].records.push(record.clone())
+    }
+    groups
+}
+
+/// The sends that run and those that wait.
+pub struct Outbox {
+    /// A resend of the outbox runs: a second Engine or PersonalSession event would send its rows again.
+    resending: bool = false
+    /// Compose still owns these rows. A resend must not post a copied row while that send
+    /// can still succeed and delete it.
+    compose: Vec<str> = []
+    /// A compose send left a row queued while a resend was running. Replay it when that pass ends.
+    resend_again: bool = false
+    /// Rows compose released as still sending. The next resend takes them even when the cutoff
+    /// falls in the same stored millisecond.
+    replay_now: Vec<str> = []
+    /// What this pass has left to send, by conversation: one row of each at a time.
+    waiting: Vec<ConversationRows> = []
+}
+
+/// A copied row is replayed only while compose does not still own it and the store still has it
+/// as sending. Compose deletes the row after its own post succeeds.
+fn replay_row(store: teams.store.Store, held: Vec<str>, id: str) -> bool needs { teams.store.Native } { !held.contains(id) && (store.outbox_is_sending(id) ?? false) }
+
+/// Sends what an earlier run or a lost connection left. The rows are read in a job, as sync holds the store at
+/// startup. A row saved after the cutoff belongs to a send that delivers it itself.
+pub fn AppState.resend_outbox(mut s: AppState, mut cx: Cx) needs { teams.store.Native, std.sys.Fs, std.sys.Clock } {
+    if s.mode.demo || s.mode.read_only || s.outbox.resending || s.sender().is_none() { return }
+    if s.engine.is_none() && !s.personal_queue_belongs_to_session() { return }
+    s.outbox.resending = true
+    cx.start(.ReadOutbox { store: s.store, cutoff: resend_cutoff(now_utc()), released: std.mem.replace(mut s.outbox.replay_now, []) })
+}
+
+/// What sends the waiting messages: the engine, or the page of a personal account.
+fn AppState.sender(s: AppState) -> Option<EngineId> { if s.engine.is_some() { s.engine } else { s.personal } }
+
+fn AppState.start_resend(mut s: AppState, answer: Answer, cutoff: std.time.Timestamp, released: Vec<str>, mut cx: Cx) needs { Ui } {
+    if answer is .OutboxRows { records } { s.outbox.waiting = saved_before(records, cutoff, released) }
+    for conversation_id in [group.conversation_id.clone() for group in s.outbox.waiting] { s.resend_next(conversation_id, mut cx) }
+    s.end_resend_when_done(mut cx)
+}
+
+/// Sends the next waiting row of a conversation. Rows compose took or sent meanwhile are skipped.
+fn AppState.resend_next(mut s: AppState, conversation_id: str, mut cx: Cx) needs { Ui } {
+    let .Some(at) = s.outbox.waiting.find_index({ group => group.conversation_id == conversation_id }) else { return }
+    while !s.outbox.waiting[at].records.is_empty() {
+        let record = s.outbox.waiting[at].records[0].clone()
+        if s.sender() is .Some(engine) && replay_row(s.store, s.outbox.compose, record.id) {
+            record.conversation_id = (s.store.outbox_conversation(record.id) ?? .None) ?? record.conversation_id
+            cx.start(.Resend { account: s.account.clone(), engine, store: s.store, group: conversation_id.clone(), html: s.stored_html(record), record, attempt: 0 })
+            return
+        }
+        let _ = s.outbox.waiting[at].records.try_remove(0)
+        s.outbox_changed(conversation_id, mut cx)
+    }
+    let _ = s.outbox.waiting.try_remove(at)
+}
+
+/// A withdrawn personal session must not fail a queued message; the next verified session resends it.
+fn AppState.drop_resend(mut s: AppState, group: str, mut cx: Cx) needs { teams.store.Native, std.sys.Fs, std.sys.Clock } {
+    s.outbox.waiting.retain({ one => one.conversation_id != group })
+    s.end_resend_when_done(mut cx)
+}
+
+fn AppState.finish_resend(mut s: AppState, engine: EngineId, group: str, record: teams.store.OutboxRecord, attempt: u64, answer: Answer, mut cx: Cx) needs { Ui } {
+    if answer.is_failure() && s.engine.is_none() && s.personal != .Some(engine) {
+        s.drop_resend(group, mut cx)
+        return
+    }
+    if answer is .Failed { .. } | .Cancelled && attempt < RETRY_BACKOFF.len() {
+        cx.after(RETRY_BACKOFF[attempt], .Resend { group: group.clone(), attempt: attempt + 1 })
+        return
+    }
+    s.outbox_changed(settle_resend(s.store, record, answer.failure()), mut cx)
+    s.attach_link_preview(answer, record, mut cx)
+    if s.outbox.waiting.find_index({ one => one.conversation_id == group }) is .Some(at) { let _ = s.outbox.waiting[at].records.try_remove(0) }
+    s.resend_next(group, mut cx)
+    s.end_resend_when_done(mut cx)
+}
+
+/// Tries the first row of a conversation once more.
+fn AppState.retry_resend(mut s: AppState, group: str, attempt: u64, mut cx: Cx) needs { Ui } {
+    let .Some(at) = s.outbox.waiting.find_index({ one => one.conversation_id == group }) else { return }
+    let .Some(record) = s.outbox.waiting[at].records.get_cloned(0) else { return }
+    let .Some(engine) = s.sender() else { return s.drop_resend(group, mut cx) }
+    // A previous send may have rekeyed this queued row, even if the retry failed.
+    let found = try { s.store.outbox_conversation(record.id)? } catch { _ => {
+        s.finish_resend(engine, group, record, attempt, .Refused { reason: teams.base.ui_locale.tr("state.outbox.unreadable") }, mut cx)
+        return
+    } }
+    let .Some(conversation_id) = found else {
+        // The row is gone: compose sent it.
+        s.finish_resend(engine, group, record, attempt, .Done, mut cx)
+        return
+    }
+    record.conversation_id = conversation_id
+    cx.start(.Resend { account: s.account.clone(), engine, store: s.store, group: group.clone(), html: s.stored_html(record), record, attempt })
+}
+
+/// The body of a waiting message. Empty for a row that cannot be read; `send_row` refuses it.
+fn AppState.stored_html(s: AppState, record: teams.store.OutboxRecord) -> str { if outgoing_of(record) is .Some(outgoing) { outgoing.html(s.emoticons) } else { "" } }
+
+/// Shows the preview of a link once its message is out.
+fn AppState.attach_link_preview(mut s: AppState, answer: Answer, record: teams.store.OutboxRecord, mut cx: Cx) {
+    let .Delivered { conversation_id, message_id } = answer else { return }
+    let .Some(outgoing) = outgoing_of(record) else { return }
+    if outgoing.link_preview is .Some(preview) && s.engine is .Some(engine) {
+        cx.call(engine, .AttachLinkPreview { conversation_id: conversation_id.clone(), message_id: message_id.clone(), preview: preview.clone() }, .Nothing)
+    }
+}
+
+fn AppState.end_resend_when_done(mut s: AppState, mut cx: Cx) needs { teams.store.Native, std.sys.Fs, std.sys.Clock } {
+    if !s.outbox.waiting.is_empty() { return }
+    s.outbox.resending = false
+    if std.mem.replace(mut s.outbox.resend_again, false) { s.resend_outbox(mut cx) }
+}
+
+pub fn AppState.outbox_changed(mut s: AppState, conversation_id: str, mut cx: Cx) needs { teams.store.Native, std.sys.Random } {
+    s.refresh_local_previews(mut cx)
+    cx.emit(.Outbox { conversation_id: conversation_id.clone() })
+}
+
+/// Marks a row as owned by the compose send that is about to post it.
+pub fn AppState.begin_outbox_compose(mut s: AppState, id: str) { push_new(mut s.outbox.compose, id) }
+
+/// Compose settled. A row it left queued is replayed now, or when the current pass ends.
+pub fn AppState.end_outbox_compose(mut s: AppState, id: str, replay_queued: bool, mut cx: Cx) needs { teams.store.Native, std.sys.Clock, std.sys.Fs } {
+    remove_value(mut s.outbox.compose, id)
+    if !replay_queued || !(s.store.outbox_is_sending(id) ?? false) { return }
+    // The cutoff can land in the same stored millisecond as this row. Compose no longer
+    // owns it, so this pass must still be allowed to take it.
+    push_new(mut s.outbox.replay_now, id)
+    if s.outbox.resending { s.outbox.resend_again = true } else { s.resend_outbox(mut cx) }
+}

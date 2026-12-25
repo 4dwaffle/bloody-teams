@@ -1,0 +1,233 @@
+/// Tab connections of `teams.session` served over the debugging pipe or over WebDriver BiDi.
+/// Whoever waits on the tab moves it along through `Transport.pump`.
+namespace teams.browser
+
+/// Where the commands of a tab go.
+@derive(Copy)
+enum TabLink { Pipe { pipe: PipeConnection }, Bidi { bidi: Bidi } }
+
+/// One message to the browser on behalf of a command.
+struct Step { method: str, params: std.json.Value }
+
+/// What the command is answered with once its last step was answered.
+@derive(Copy, Eq, Show)
+enum AnswerShape {
+    /// The answer itself.
+    Plain
+    /// Nothing but that it was done.
+    Empty
+    /// A `script.evaluate` result.
+    Evaluation
+    /// The id of a preload script.
+    Script
+    Cookies
+}
+
+/// A command on its way: `call` waits for its answer, `rest` goes out after that.
+struct Job { command: teams.session.TabCommand, call: u64, method: str, rest: Vec<Step>, shape: AnswerShape }
+
+struct ServedTab {
+    link: TabLink
+    /// The flat session or the browsing context.
+    target: str
+    commands: teams.session.TabCommands
+    sink: Option<teams.session.EventSink>
+    pipe_events: Option<PipeEvents> = .None
+    bidi_events: Option<BidiEvents> = .None
+    jobs: Vec<Job> = []
+    /// BiDi channel id to the CDP binding name.
+    bindings: Map<str, str> = Map.new<str, str>()
+    /// Unlike CDP, BiDi keeps preload scripts after the connection is gone.
+    scripts: Vec<str> = []
+    /// Someone hands commands, answers and events on right now.
+    handing: bool = false
+    /// Someone waits for that to end.
+    awaited: bool = false
+}
+
+/// Everything a served tab may use.
+pub bundle ServedIo = { State, teams.session.State, PipeIo, teams.net.Ws, std.sys.Clock, std.tasks.Tasks }
+
+fn serve(tab: ServedTab, channel: teams.session.TabChannel) -> teams.session.OpenedTab needs { State } {
+    State.with { mut d => d.served.insert(channel.control.tab, tab.clone()) }
+    teams.session.OpenedTab { control: channel.control, events: channel.events }
+}
+
+/// `Transport.pump` for a served tab.
+fn pump_served(id: u64, seen: u64, wait_ms: u64) needs { ServedIo } {
+    let ours = State.generation()
+    let taken: Option<ServedTab> = .None
+    let busy = false
+    State.with { mut d =>
+        let _ = d.served.modify(id, { mut tab =>
+            busy = tab.handing
+            if tab.handing { tab.awaited = true } else {
+                tab.handing = true
+                taken = .Some(tab.clone())
+            }
+        })
+    }
+    let .Some(tab) = taken else {
+        // An answer may be on its way from there to its call, where a wait on the browser would miss it.
+        if busy { State.wait(ours, wait_ms * 1_000_000) }
+        return
+    }
+    let handed = hand_on(id, tab)
+    State.with { mut d =>
+        let awaited = false
+        let _ = d.served.modify(id, { mut t =>
+            t.handing = false
+            awaited = t.awaited
+            t.awaited = false
+        })
+        if handed || awaited { d.changed = true }
+    }
+    if handed || teams.session.State.generation() != seen { return }
+    match tab.link {
+        .Pipe(pipe) => pipe.pump_after(ours, wait_ms),
+        .Bidi(bidi) => bidi.pump_after(ours, wait_ms),
+    }
+}
+
+/// Hands on what is there without waiting: events, answers and new commands. True when there was something.
+priv fn hand_on(id: u64, tab: ServedTab) -> bool needs { ServedIo } {
+    let sink_wanted = tab.sink is .Some(sink) && !sink.is_closed()
+    if tab.commands.is_closed() && !sink_wanted {
+        end_tab(id, tab, true)
+        return true
+    }
+    let handed = false
+    loop {
+        match next_event(tab) {
+            .Event(event) => {
+                handed = true
+                if tab.sink is .Some(sink) && tab_event_of(id, tab, event) is .Some(mapped) { let _ = sink.send(mapped.clone()) }
+            }
+            .Idle => break,
+            // The tab went away, or its connection did.
+            .Closed => {
+                end_tab(id, tab, false)
+                return true
+            }
+        }
+    }
+    for job in tab.jobs {
+        let answer = match tab.link {
+            .Pipe(pipe) => pipe.take_answer(job.call, false),
+            .Bidi(bidi) => bidi.take_answer(job.call, false),
+        }
+        if answer is .Some(outcome) {
+            handed = true
+            State.with { mut d => let _ = d.served.modify(id, { mut t => drop_job(mut t, job.call) }) }
+            take_outcome(id, tab, job, outcome)
+        }
+    }
+    while tab.commands.try_recv() is .Some(command) {
+        handed = true
+        if command.begin_dispatch() { start_command(id, tab, command) }
+    }
+    handed
+}
+
+priv fn start_command(id: u64, tab: ServedTab, command: teams.session.TabCommand) needs { ServedIo } {
+    if tab.link is .Pipe(_) { return send_step(id, tab, command, Step { method: command.method.clone(), params: command.params.clone() }, [], .Plain) }
+    let translated: Result<Translation, teams.session.Error> = try translate(tab.target, command.method, command.params)
+    match translated {
+        .Err(error) => command.clone().respond(.Err(error.clone())),
+        .Ok(work) => {
+            if work.binding is .Some(binding) {
+                State.with { mut d => let _ = d.served.modify(id, { mut t => t.bindings.insert(binding.channel.clone(), binding.name.clone()) }) }
+            }
+            if work.steps.is_empty() { return command.clone().respond(.Ok(json_value("{}"))) }
+            if command.method == "Page.removeScriptToEvaluateOnNewDocument" { forget_script(id, json_text(command.params, "identifier")) }
+            let rest = work.steps.clone()
+            if rest.try_remove(0) is .Some(first) { send_step(id, tab, command, first, rest, work.shape) }
+        }
+    }
+}
+
+priv fn drop_job(mut tab: ServedTab, call: u64) { tab.jobs.retain { job => job.call != call } }
+
+priv fn drop_script(mut tab: ServedTab, script: str) { tab.scripts.retain { known => known != script } }
+
+priv fn forget_script(id: u64, script: str) needs { State } {
+    State.with { mut d => let _ = d.served.modify(id, { mut t => drop_script(mut t, script) }) }
+}
+
+priv fn send_step(id: u64, tab: ServedTab, command: teams.session.TabCommand, step: Step, rest: Vec<Step>, shape: AnswerShape) needs { ServedIo } {
+    let sent: Result<u64, BrowserError> = match tab.link {
+        .Pipe(pipe) => try pipe.begin(step.method, step.params, .Some(tab.target.clone())),
+        .Bidi(bidi) => try begin_connected(bidi, step),
+    }
+    match sent {
+        .Err(error) => command.clone().respond(.Err(link_error(tab.link, error))),
+        .Ok(call) => {
+            let job = Job { command: command.clone(), call, method: step.method.clone(), rest: rest.clone(), shape }
+            State.with { mut d => let _ = d.served.modify(id, { mut t => t.jobs.push(job.clone()) }) }
+        }
+    }
+}
+
+priv fn begin_connected(bidi: Bidi, step: Step) -> u64 needs { BidiIo } fails { BrowserError } {
+    bidi.connect()?
+    bidi.begin(step.method, step.params)?
+}
+
+/// The next step of a command whose last one was answered, or its answer.
+priv fn take_outcome(id: u64, tab: ServedTab, job: Job, outcome: Result<std.json.Value, BrowserError>) needs { ServedIo } {
+    let result = match outcome {
+        .Ok(value) => value.clone(),
+        .Err(error) => return job.command.clone().respond(.Err(link_error(tab.link, error))),
+    }
+    if job.method == "script.addPreloadScript" {
+        let script = json_text(result, "script")
+        State.with { mut d => let _ = d.served.modify(id, { mut t => t.scripts.push(script.clone()) }) }
+    }
+    if job.rest.is_empty() { return job.command.clone().respond(.Ok(shaped(job.shape, result))) }
+    let rest = job.rest.clone()
+    if rest.try_remove(0) is .Some(next) { send_step(id, tab, job.command, next, rest, job.shape) }
+}
+
+priv fn link_error(link: TabLink, error: BrowserError) -> teams.session.Error {
+    match link { .Pipe(_) => pipe_error(error), .Bidi(_) => bidi_error(error) }
+}
+
+priv fn next_event(tab: ServedTab) -> Received needs { State } {
+    if tab.pipe_events is .Some(events) { return events.take() }
+    if tab.bidi_events is .Some(events) { return events.take() }
+    .Idle
+}
+
+priv fn tab_event_of(id: u64, tab: ServedTab, event: std.json.Value) -> Option<teams.session.TabEvent> needs { State } {
+    if tab.link is .Pipe(_) {
+        let method = member(event, "method").as_str()?
+        return .Some(teams.session.TabEvent { method, params: member(event, "params") })
+    }
+    let bindings: Map<str, str> = Map.new<str, str>()
+    State.with { mut d => if d.served.get_view(id) is .Some(t) { bindings = t.bindings.clone() } }
+    tab_event(tab.target, bindings, event)
+}
+
+/// Ends the connection: every call still waiting fails. With `tell` the browser hears that it is over.
+priv fn end_tab(id: u64, tab: ServedTab, tell: bool) needs { ServedIo } {
+    let ended: Option<ServedTab> = .None
+    State.with { mut d => ended = d.served.remove(id) }
+    tab.commands.close()
+    if tab.sink is .Some(sink) { sink.close() }
+    if tab.bidi_events is .Some(events) { events.forget() }
+    if tab.pipe_events is .Some(events) { events.forget() }
+    if !tell { return }
+    // Nobody waits for these answers.
+    match tab.link {
+        .Pipe(pipe) => {
+            let detach = json_value("{\"sessionId\":${std.json.encode(tab.target)}}")
+            if (try pipe.begin("Target.detachFromTarget", detach, .None)).ok() is .Some(call) { let _ = pipe.take_answer(call, true) }
+        }
+        .Bidi(bidi) => if ended is .Some(last) {
+            for script in last.scripts {
+                let gone = json_value("{\"script\":${std.json.encode(script)}}")
+                if (try bidi.begin("script.removePreloadScript", gone)).ok() is .Some(call) { let _ = bidi.take_answer(call, true) }
+            }
+        }
+    }
+}

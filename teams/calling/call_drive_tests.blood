@@ -1,0 +1,374 @@
+namespace teams.calling
+
+// Exercises the real drive loop and the SDP translation. The tab, the
+// callback socket and the media engine are scripted; no account, camera or microphone is used.
+
+@derive(Copy, Eq, Show)
+enum Scenario { ParkedShareSound, Escalate, MissedMute, Promote, RecoveredBeforeOffer, LateReplacement, OriginalRecovered, ReplacementFailed, Timeout }
+
+struct MeetingScript {
+    scenario: Scenario
+    started: bool = false
+    sent_answer: Option<str> = .None
+    connected: bool = false
+    periodic: bool = false
+    finished: bool = false
+    deadline: Option<std.time.Instant> = .None
+    retrying: bool = false
+    stale_original: bool = false
+    delayed_ack: bool = false
+    interrupted: bool = false
+    retry_started: Option<std.time.Instant> = .None
+}
+
+bundle DriveTest = { MediaScript, RouteScript, WireLog }
+
+fn MeetingScript.hang_up(mut script: MeetingScript) needs { CallPipe } {
+    script.finished = true
+    CallPipe.send_command(.Hangup)
+}
+
+fn has_member(s: CallLoop, mri: str) -> bool { s.roster.members.any({ member => member.mri == mri }) }
+
+/// Echoes the negotiated codecs without the sender's own stream IDs or
+/// candidates. The test controls which peer connects first.
+fn push_mixer_answer(next: NextPeer, call_id: str) -> str needs { RouteScript } {
+    let offer = if next.offered is .Some(media) { media.signaled.sdp.clone() } else { "" }
+    let lines = [line.clone() for line in offer.split("\r\n") if !line.is_empty() && !line.starts_with("a=msid:") && !line.starts_with("a=ssrc") && !line.starts_with("a=x-ssrc-range:")]
+    let answer = "${std.text.join(lines, "\r\n")}\r\n".replace("setup:actpass", "setup:active").replace("a=recvonly", "a=inactive")
+    let links = if next.recovery { jo([("callLeg", js(NEXT_LEG))]) } else { jo([]) }
+    let body = jo([("mediaAnswer", jo([("mediaContent", jo([("blob", js(answer)), ("fromMixer", jb(true))])), ("links", links)]))])
+    RouteScript.push_callback("callAgent/$call_id/${next.reply_tags[0]}/call/mediaAnswer/", std.json.encode<std.json.Value>(body))
+    if !next.recovery { return answer }
+    // A superseded answer on this same peer must not consume the live tag.
+    RouteScript.push_callback("callAgent/$call_id/obsolete/call/mediaAcknowledgement/", "{\"mediaAcknowledgement\":{\"links\":{\"callLeg\":\"$OFFER_LINK\"}}}")
+    RouteScript.push_callback("callAgent/$call_id/live/call/mediaAcknowledgement/", "{\"mediaAcknowledgement\":{\"links\":{\"mediaRenegotiation\":\"$NEW_CONTROL\"}}}")
+    answer
+}
+
+/// Starts at an accepted mixer meeting and interrupts the active peer.
+fn MeetingScript.begin(mut script: MeetingScript, mut s: CallLoop) needs { DriveTest, CallPipe } {
+    script.started = true
+    if script.scenario == .ParkedShareSound {
+        s.local_hold = true
+        s.share_sound_wanted = false
+        CallPipe.send_command(.SetShareSound(true))
+        return
+    }
+    s.remote_set = true
+    s.negotiator.answered_incoming(script.scenario != .Escalate)
+    s.keep_alive_link = .Some(LEG)
+    s.media_links.insert("callLeg", LEG.clone())
+    s.media_links.insert("mediaRenegotiation", OFFER_LINK.clone())
+    MediaScript.connect(s.current.peer, .Connected)
+    if script.scenario == .RecoveredBeforeOffer { MediaScript.connect(s.current.peer, .Failed) }
+    if script.scenario == .Escalate {
+        RouteScript.push_callback("callAgent/${s.links.call_id()}/mixer/call/acceptance/", "{\"callAcceptance\":{\"mediaContent\":{\"blob\":\"\",\"fromMixer\":true},\"links\":{\"callLeg\":\"$NEXT_LEG\",\"mediaRenegotiation\":\"$OFFER_LINK\"}}}")
+        return
+    }
+    RouteScript.announce("https://example.test/after/")
+}
+
+fn MeetingScript.watch_parked(mut script: MeetingScript, s: CallLoop) needs { CallPipe } {
+    assert !s.share_sound_wanted
+    while CallPipe.try_recv_update() is .Some(update) {
+        if update == .Notice(ON_HOLD_NOTICE) {
+            script.hang_up()
+            return
+        }
+    }
+}
+
+fn MeetingScript.watch_escalation(mut script: MeetingScript, s: CallLoop) needs { DriveTest, CallPipe } {
+    if s.next is .Some(next) {
+        assert !next.recovery
+        if script.sent_answer.is_none() { script.sent_answer = .Some(push_mixer_answer(next, s.links.call_id())) }
+        else if RouteScript.waiting_callbacks() == 0 && !script.connected {
+            script.connected = true
+            MediaScript.connect(next.session.peer, .Connected)
+        }
+    } else if script.connected {
+        assert s.keep_alive_link == .Some(NEXT_LEG)
+        script.hang_up()
+    }
+}
+
+fn MeetingScript.watch_missed_mute(mut script: MeetingScript, mut s: CallLoop) needs { DriveTest, CallPipe, std.sys.Clock } {
+    assert s.next.is_none() && s.reconnect_deadline.is_none()
+    if script.retry_started.is_none() && RouteScript.recovery_notes().contains("no roster snapshot, retrying conversation once") {
+        script.retry_started = .Some(clock_now())
+        s.keep_alive_at = .Some(clock_now())
+    }
+    if script.retry_started is .Some(start) { assert elapsed(start, clock_now()) < std.time.seconds(10) }
+    if s.roster.members.any({ member => member.mri == "gone" && member.muted }) { script.hang_up() }
+}
+
+fn MeetingScript.watch_early_recovery(mut script: MeetingScript, mut s: CallLoop) needs { DriveTest, CallPipe } {
+    assert s.next.is_none()
+    if s.state is .Reconnecting { .. } {
+        assert s.restart_requested
+        script.deadline = s.reconnect_deadline
+        // The peer is back, but its notification comes only after the restart wakes.
+        MediaScript.recover_silently(s.current.peer)
+    } else if script.deadline.is_some() {
+        assert s.state is .Connected { .. }
+        assert !s.restart_requested && !s.restart_attempted
+        assert s.reconnect_deadline.is_none()
+        script.hang_up()
+    }
+}
+
+/// A replacement peer negotiates.
+fn MeetingScript.watch_replacement(mut script: MeetingScript, mut s: CallLoop, next: NextPeer) needs { DriveTest, CallPipe, std.sys.Clock } {
+    let scenario = script.scenario
+    assert next.recovery
+    assert s.state is .Reconnecting { .. }
+    if script.deadline.is_none() { script.deadline = s.reconnect_deadline }
+    assert script.deadline == s.reconnect_deadline
+    if scenario == .LateReplacement && next.connected {
+        // The connection event won just as the window expired.
+        s.reconnect_deadline = .Some(clock_now())
+        script.finished = true
+        return
+    }
+    if scenario == .Timeout {
+        if script.retrying {
+            assert next.offered.is_some()
+            assert [1u64 for sent in WireLog.sent_requests() if sent.url.contains(OFFER_LINK) && sent.body.contains("newOffer")].len() == 2
+            script.hang_up()
+            return
+        }
+        s.portal_pending = .Some(.Window)
+        s.share_pending = .Some(ShareSource { id: 7, kind: .Screen, title: "demo" })
+        let waiting = next.clone()
+        waiting.deadline = .Some(clock_now())
+        s.next = .Some(waiting)
+        return
+    }
+    if script.sent_answer.is_none() {
+        let waiting = next.clone()
+        waiting.deadline = script.deadline
+        s.next = .Some(waiting)
+        // A second, rejected answer must not consume the first one's callback.
+        s.current.note_answer(.Some("live"), false)
+        s.current.note_answer(.Some("rejected"), true)
+        script.sent_answer = .Some(push_mixer_answer(next, s.links.call_id()))
+        return
+    }
+    // A retried link refresh may already have replaced joined-1.
+    // Only Promote asserts the exact adoption/keep-alive sequence.
+    let joined = s.roster.members.any({ member => member.mri == "joined-1" || (scenario != .Promote && member.mri.starts_with("joined-")) })
+    if next.recovery_answer.is_none() || RouteScript.waiting_callbacks() > 0 || script.connected || !joined { return }
+    assert next.recovery_answer == script.sent_answer
+    assert s.media_links.get_cloned("callLeg") == .Some(LEG)
+    assert s.media_links.get_cloned("mediaRenegotiation") == .Some(NEW_CONTROL)
+    assert !next.leg_links.contains("mediaRenegotiation")
+    assert s.roster.members.len() == 1
+    if !script.stale_original {
+        script.stale_original = true
+        MediaScript.connect(s.current.peer, .Connected)
+        MediaScript.connect(s.current.peer, .Failed)
+        return
+    }
+    if MediaScript.waiting() > 0 { return }
+    script.connected = true
+    if scenario == .Promote { s.current.answer_ack = .Some("late") }
+    if scenario == .ReplacementFailed {
+        MediaScript.connect(next.session.peer, .Connected)
+        MediaScript.connect(next.session.peer, .Failed)
+        return
+    }
+    MediaScript.connect(if scenario == .Promote || scenario == .LateReplacement { next.session.peer } else { s.current.peer }, .Connected)
+}
+
+fn MeetingScript.watch_after(mut script: MeetingScript, mut s: CallLoop) needs { DriveTest, CallPipe, std.sys.Clock } {
+    let scenario = script.scenario
+    if scenario == .Timeout && script.deadline.is_some() {
+        assert s.reconnect_deadline == script.deadline
+        if script.retrying { return }
+        assert s.restart_at.is_some()
+        assert s.share_pending.is_some() && s.portal_pending == .Some(.Window)
+        s.share_pending = .None
+        s.portal_pending = .None
+        script.retrying = true
+        return
+    }
+    if !script.connected { return }
+    if scenario == .ReplacementFailed {
+        assert s.reconnect_deadline == script.deadline
+        assert s.restart_at.is_some()
+        assert s.keep_alive_link == .Some(LEG)
+        script.hang_up()
+        return
+    }
+    assert s.state is .Connected { .. }
+    assert s.reconnect_deadline.is_none()
+    assert s.media_links.get_cloned("mediaRenegotiation") == .Some(NEW_CONTROL)
+    if scenario != .Promote {
+        assert s.keep_alive_link == .Some(LEG)
+        script.hang_up()
+        return
+    }
+    assert s.keep_alive_link == .Some(NEXT_LEG)
+    if !script.delayed_ack {
+        script.delayed_ack = true
+        RouteScript.push_callback("callAgent/${s.links.call_id()}/late/call/mediaAcknowledgement/", "{\"mediaAcknowledgement\":{\"links\":{\"callLeg\":\"$LEG\",\"mediaRenegotiation\":\"$OFFER_LINK\"}}}")
+        return
+    }
+    // Leg adoption must repair the new leg before a periodic
+    // keep-alive renews the same conversation again.
+    if !script.periodic && has_member(s, "joined-2") {
+        script.periodic = true
+        s.keep_alive_at = .Some(clock_now())
+    }
+    if has_member(s, "joined-3") {
+        assert RouteScript.waiting_callbacks() == 0
+        script.hang_up()
+    }
+}
+
+/// Runs before every turn.
+fn MeetingScript.before_turn(mut script: MeetingScript, mut s: CallLoop) needs { DriveTest, CallPipe, std.sys.Clock } {
+    if script.finished {
+        // Expired recovery must not continue.
+        assert script.scenario != .LateReplacement
+        return
+    }
+    if !script.started {
+        script.begin(mut s)
+        return
+    }
+    if script.scenario == .ParkedShareSound { return script.watch_parked(s) }
+    if script.scenario == .Escalate { return script.watch_escalation(s) }
+    if script.scenario == .MissedMute { return script.watch_missed_mute(mut s) }
+    if script.scenario == .RecoveredBeforeOffer { return script.watch_early_recovery(mut s) }
+    if !script.interrupted && s.state is .Connected { .. } && MediaScript.waiting() == 0 {
+        script.interrupted = true
+        MediaScript.connect(s.current.peer, .Failed)
+    }
+    if s.next.clone() is .Some(next) { script.watch_replacement(mut s, next) } else { script.watch_after(mut s) }
+}
+
+/// What a scenario leaves behind.
+struct MeetingEnd { state: CallState, peers: Vec<u64>, retrying: bool, script_finished: bool, retry_ms: u64, roster: Vec<RosterEntry>, connected_ms: Option<u64> }
+
+bundle DriveAll = { CallIo, DriveTest }
+
+fn run_scenario(scenario: Scenario) -> MeetingEnd needs { DriveAll } fails { Error } {
+    let signaling = Signaling.new(TenantRouting.default())
+    let leaving = Leaving {}
+    let s = prepare(demo_identity(), drive_options(), .Outgoing(.Meeting(demo_meeting())), signaling, CallControl {}, mut leaving)?
+    let script = MeetingScript { scenario }
+    let turns: u64 = 0
+    let step: DriveStep = .Stay
+    while step != .Stop {
+        script.before_turn(mut s)
+        step = drive_turn(mut s, signaling, 0)?
+        run_waiting_jobs(signaling)
+        std.sys.Clock.sleep(std.time.millis(5))
+        turns += 1
+        // A scenario that hangs is a failure, not an endless test.
+        assert turns < 6000
+        if turns >= 6000 { break }
+    }
+    let roster: Vec<RosterEntry> = []
+    while CallPipe.try_recv_update() is .Some(update) {
+        assert update != .Notice(VIDEO_FAILED_NOTICE)
+        if update is .Roster(entries) { roster = entries.clone() }
+    }
+    MeetingEnd {
+        state: s.state.clone(),
+        peers: s.peers.clone(),
+        retrying: script.retrying,
+        script_finished: script.finished,
+        retry_ms: match script.retry_started { .Some(start) => elapsed_ms(start, clock_now()), .None => 0 },
+        roster,
+        connected_ms: s.report.peer_connected_ms,
+    }
+}
+
+fn check_replacement_end(end: MeetingEnd, new_peer_stays: bool) needs { MediaScript } {
+    assert end.script_finished
+    assert end.peers.len() == (if end.retrying { 3 } else { 2 })
+    assert MediaScript.is_closed(end.peers[0]) == new_peer_stays
+    assert MediaScript.is_closed(end.peers[1]) == !new_peer_stays
+}
+
+test "a parked meeting rejects queued share sound changes" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), CallJobs.Live(), CallRoutes.Scripted("https://example.test/before/"), ChatDirectory.Plain(), SessionWire.MeetingTab(false), std.sys.Clock.Test, std.tasks.Tasks.Deterministic, RelayProbe.Unavailable, RelayCache.Live(.None, []), Timeline.Live(0), std.sys.Random.Fixed } {
+        let end = run_scenario(.ParkedShareSound)?
+        assert end.script_finished && end.peers.len() == 1
+    }
+}
+
+test "drive uses mixer acceptance leg when escalation answer omits it" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), CallJobs.Live(), CallRoutes.Scripted("https://example.test/before/"), ChatDirectory.Plain(), SessionWire.MeetingTab(false), std.sys.Clock.Test, std.tasks.Tasks.Deterministic, RelayProbe.Unavailable, RelayCache.Live(.None, []), Timeline.Live(0), std.sys.Random.Fixed } {
+        check_replacement_end(run_scenario(.Escalate)?, true)
+    }
+}
+
+test "drive repairs a missed mute even after an early empty heartbeat" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), CallJobs.Live(), CallRoutes.Scripted("https://example.test/before/"), ChatDirectory.Plain(), SessionWire.MeetingTab(true), std.sys.Clock.Test, std.tasks.Tasks.Deterministic, RelayProbe.Unavailable, RelayCache.Live(.None, []), Timeline.Live(0), std.sys.Random.Fixed } {
+        let end = run_scenario(.MissedMute)?
+        assert end.script_finished && end.peers.len() == 1
+        assert end.roster.len() == 1 && end.roster[0].muted
+        assert end.retry_ms >= 1900
+        let requests = WireLog.sent_requests()
+        assert [1u64 for sent in requests if sent.url.contains(NOTIFY)].len() == 3
+        assert [1u64 for sent in requests if sent.url.contains(LEG) && sent.body.contains("mediaAnswer")].len() == 1
+    }
+}
+
+test "drive promotes answered replacement repairs its leg and renews roster" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), CallJobs.Live(), CallRoutes.Scripted("https://example.test/before/"), ChatDirectory.Plain(), SessionWire.MeetingTab(false), std.sys.Clock.Test, std.tasks.Tasks.Deterministic, RelayProbe.Unavailable, RelayCache.Live(.None, []), Timeline.Live(0), std.sys.Random.Fixed } {
+        let end = run_scenario(.Promote)?
+        check_replacement_end(end, true)
+        assert [entry.mri.clone() for entry in end.roster] == ["joined-3"]
+        let requests = WireLog.sent_requests()
+        let notifications = [sent.clone() for sent in requests if sent.url.contains(NOTIFY)]
+        assert notifications.len() == 3
+        for sent in notifications {
+            for field in ["participants", "rosterUpdate", "conversationUpdate", "example.test/after/callAgent/"] { assert sent.body.contains(field) }
+        }
+        for leg in [LEG, NEXT_LEG] {
+            assert requests.any({ sent => sent.url.contains(leg) && sent.body.contains("mediaAnswer") && sent.body.contains("example.test/after/callAgent/") })
+        }
+    }
+}
+
+test "drive records queued connection and skips offer when failed peer recovers" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), CallJobs.Live(), CallRoutes.Scripted("https://example.test/before/"), ChatDirectory.Plain(), SessionWire.MeetingTab(false), std.sys.Clock.Test, std.tasks.Tasks.Deterministic, RelayProbe.Unavailable, RelayCache.Live(.None, []), Timeline.Live(0), std.sys.Random.Fixed } {
+        let end = run_scenario(.RecoveredBeforeOffer)?
+        assert end.script_finished && end.peers.len() == 1
+        assert end.connected_ms.is_some()
+        assert !WireLog.sent_requests().any({ sent => sent.body.contains("newOffer") })
+    }
+}
+
+test "drive drops meeting instead of promoting after reconnect deadline" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), CallJobs.Live(), CallRoutes.Scripted("https://example.test/before/"), ChatDirectory.Plain(), SessionWire.MeetingTab(false), std.sys.Clock.Test, std.tasks.Tasks.Deterministic, RelayProbe.Unavailable, RelayCache.Live(.None, []), Timeline.Live(0), std.sys.Random.Fixed } {
+        let end = run_scenario(.LateReplacement)?
+        assert end.script_finished
+        assert end.state == .Ended(.Dropped)
+        assert end.peers.len() == 2
+        assert !MediaScript.is_closed(end.peers[0])
+    }
+}
+
+test "drive cancels answered replacement when original recovers" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), CallJobs.Live(), CallRoutes.Scripted("https://example.test/before/"), ChatDirectory.Plain(), SessionWire.MeetingTab(false), std.sys.Clock.Test, std.tasks.Tasks.Deterministic, RelayProbe.Unavailable, RelayCache.Live(.None, []), Timeline.Live(0), std.sys.Random.Fixed } {
+        check_replacement_end(run_scenario(.OriginalRecovered)?, false)
+    }
+}
+
+test "drive keeps original and deadline when replacement connected then failed" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), CallJobs.Live(), CallRoutes.Scripted("https://example.test/before/"), ChatDirectory.Plain(), SessionWire.MeetingTab(false), std.sys.Clock.Test, std.tasks.Tasks.Deterministic, RelayProbe.Unavailable, RelayCache.Live(.None, []), Timeline.Live(0), std.sys.Random.Fixed } {
+        check_replacement_end(run_scenario(.ReplacementFailed)?, false)
+    }
+}
+
+test "drive retries lost answer without consuming queued sharing or failing video" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), CallJobs.Live(), CallRoutes.Scripted("https://example.test/before/"), ChatDirectory.Plain(), SessionWire.MeetingTab(false), std.sys.Clock.Test, std.tasks.Tasks.Deterministic, RelayProbe.Unavailable, RelayCache.Live(.None, []), Timeline.Live(0), std.sys.Random.Fixed } {
+        check_replacement_end(run_scenario(.Timeout)?, false)
+    }
+}

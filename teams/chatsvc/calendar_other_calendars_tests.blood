@@ -1,0 +1,183 @@
+namespace teams.chatsvc
+
+test "the default calendar stays out of the other calendars" {
+    let me = sj(r#"{"name": "Me", "address": "me@example.com"}"#)
+    let body = sorted_object([
+        ("value", json_list([
+            sorted_object([
+                ("id", json_text("AAA")),
+                ("name", json_text("Calendar")),
+                ("isDefaultCalendar", json_bool(true)),
+                ("owner", jv(me)),
+            ]),
+            sorted_object([
+                ("id", json_text("BBB")),
+                ("name", json_text("Holidays in Italy")),
+                ("isDefaultCalendar", json_bool(false)),
+                ("owner", jv(me)),
+            ]),
+            sj(r#"{"id": "CCC", "name": "Birthdays"}"#),
+            sj(r#"{"id": "DDD", "name": "Megan Bowen", "owner": {"address": "megan@example.com"}}"#),
+        ])),
+    ])
+    let calendars = parse_mailbox_calendars(body)
+    let names: Vec<(str, bool)> = calendars.map({ c => (c.name.clone(), c.owned) })
+    assert names == [("Holidays in Italy", true), ("Birthdays", true), ("Megan Bowen", false)]
+    assert calendars.all({ calendar => !calendar.group })
+}
+
+test "only microsoft 365 groups have a calendar" {
+    let body = sj(r#"
+        {
+            "value": [
+                {"id": "g1", "displayName": "Team vacation", "groupTypes": ["Unified"]},
+                {"id": "g2", "displayName": "Security group", "groupTypes": []},
+                {"id": "g3", "displayName": "Dynamic", "groupTypes": ["DynamicMembership", "Unified"]}
+            ]
+        }
+    "#)
+    let groups = parse_group_calendars(body)
+    let ids: Vec<str> = groups.map({ group => group.id.clone() })
+    assert ids == ["g1", "g3"]
+    assert groups.all({ group => group.group })
+}
+
+fn offset(hours: i64) -> i64 { hours * 3600 }
+
+test "a holiday keeps its day from samoa to new zealand summer" {
+    let christmas = utc_at(2026, 12, 25, 0, 0, 0)
+    let zones: Vec<i64> = [-11, -10, -5, 0, 1, 9, 13, 14]
+    for hours in zones {
+        let start = later(christmas, -hours * 3600)
+        let body = sorted_object([
+            ("value", json_list([
+                sorted_object([
+                    ("id", json_text("h1")),
+                    ("isAllDay", json_bool(true)),
+                    ("start", sorted_object([
+                        ("dateTime", jv("${time_text(start)}")),
+                    ])),
+                    ("end", sorted_object([
+                        ("dateTime", jv("${time_text(later(start, 86400))}")),
+                    ])),
+                ]),
+            ])),
+        ])
+        let events = parse_graph_events(body, offset(hours))
+        assert events[0].start == christmas
+        assert events[0].end == later(christmas, 86400)
+    }
+}
+
+test "a holiday moved into utc keeps its own day" {
+    let body = sj(r#"
+        {
+            "value": [
+                {
+                    "id": "h1",
+                    "subject": "Christmas Day",
+                    "isAllDay": true,
+                    "showAs": "free",
+                    "start": {"dateTime": "2026-12-24T23:00:00.0000000", "timeZone": "UTC"},
+                    "end": {"dateTime": "2026-12-25T23:00:00.0000000", "timeZone": "UTC"}
+                }
+            ]
+        }
+    "#)
+    let events = parse_graph_events(body, offset(1))
+    assert events.len() == 1
+    let holiday = events[0]
+    assert holiday.all_day
+    assert holiday.start == utc_at(2026, 12, 25, 0, 0, 0)
+    assert holiday.end == utc_at(2026, 12, 26, 0, 0, 0)
+    assert holiday.source == CalendarSource.OutlookOther
+    assert holiday.show_as == ShowAs.Free
+}
+
+test "a timed group event reads its organizer and join link" {
+    let body = sj(r#"
+        {
+            "value": [
+                {
+                    "id": "e1",
+                    "subject": "Planning",
+                    "start": {"dateTime": "2026-12-14T09:30:00.0000000", "timeZone": "UTC"},
+                    "end": {"dateTime": "2026-12-14T10:00:00.0000000", "timeZone": "UTC"},
+                    "organizer": {"emailAddress": {"name": "Megan Bowen", "address": "megan@example.com"}},
+                    "onlineMeeting": {"joinUrl": "https://teams.microsoft.com/l/meetup-join/x"},
+                    "responseStatus": {"response": "accepted"},
+                    "iCalUId": "uid-1"
+                }
+            ]
+        }
+    "#)
+    let event = parse_graph_events(body, offset(1))[0]
+    assert !event.all_day
+    assert event.start == utc_at(2026, 12, 14, 9, 30, 0)
+    assert event.organizer_name == .Some("Megan Bowen")
+    assert event.online
+    assert event.ical_uid == .Some("uid-1")
+    assert event.response == ResponseType.Accepted
+}
+
+fn refused(status: u32) -> Error { api_error(status, "u", sorted_object([])) }
+fn no_token(detail: str) -> Error { Error.Session { error: .NoFreshToken { scope: "s", detail: detail.clone() } } }
+fn login_needed(detail: str) -> Error { Error.Session { error: .LoginRequired { detail: detail.clone() } } }
+
+test "a refused scope counts as missing permission and a timeout does not" {
+    assert missing_permission(refused(403))
+    assert missing_permission(refused(401))
+    assert !missing_permission(refused(429))
+    assert missing_permission(no_token(" (AADSTS65001: The user or administrator has not consented)"))
+    assert !missing_permission(no_token(" [teams: waiting for the tab]"))
+    assert missing_permission(
+        no_token(" (token refresh failed in teams: the app is not granted https://graph.microsoft.com/Group.Read.All)"),
+    )
+    assert missing_permission(login_needed("the Teams web app is not granted https://graph.microsoft.com/Group.Read.All"))
+    assert !missing_permission(login_needed("the session expired"))
+}
+
+test "a group calendar reads from the group" {
+    let start = utc_at(2026, 12, 14, 0, 0, 0)
+    let end = later(start, WEEK_SECS)
+    let group = OtherCalendar { id: "g1", name: "Team", group: true, owned: false }
+    assert calendar_view_url(group, start, end) == "https://graph.microsoft.com/v1.0/groups/g1/calendar/calendarView?startDateTime=2026-12-14T00:00:00Z&endDateTime=2026-12-21T00:00:00Z&$$top=100"
+    let mailbox = OtherCalendar { group: false, ..group }
+    assert calendar_view_url(mailbox, start, end).starts_with("https://graph.microsoft.com/v1.0/me/calendars/g1/calendarView?")
+}
+
+test "views of several calendars keep their order and their failures" {
+    let calendars: Vec<OtherCalendar> = []
+    for id in ["a", "b", "c", "d", "e"] { calendars.push(OtherCalendar { id: id.clone(), name: id.clone(), group: id == "c", owned: true }) }
+    let start = utc_at(2026, 12, 14, 0, 0, 0)
+    provide { CalendarById, std.Log.Null, std.sys.Clock.Live, std.tasks.Tasks.Deterministic } {
+        let views = Calendar.with_transport("emea").other_calendar_views(calendars, start, later(start, WEEK_SECS))
+        assert views.len() == 5
+        for i in 0..5 {
+            match views[i] {
+                .Ok(events) => { assert events[0].calendar_id == .Some(calendars[i].id.clone()) && events[0].account_id == .Some("mailbox") },
+                .Err(error) => { assert i == 2 && missing_permission(error) },
+            }
+        }
+    }
+}
+
+/// One event for every mailbox calendar; group calendars are refused.
+layer CalendarById: CardTransport {
+    fn send(request: teams.session.Request, scope_: teams.session.Scope) -> teams.session.ApiResponse {
+        if request.url.contains("/groups/") { return answer_of(403, .Null) }
+        answer_of(200, sj(r#"{"value": [{"id": "e", "start": {"dateTime": "2026-12-14T09:30:00"}, "end": {"dateTime": "2026-12-14T10:00:00"}}]}"#))
+    }
+}
+
+test "pages follow the next link with the UTC preference" {
+    let first_page = sj(r#"{"value": [{"id": "BBB", "name": "Holidays"}], "@odata.nextLink": "https://graph.microsoft.com/v1.0/next"}"#)
+    provide { CannedCards(ok_all([first_page, sj(r#"{"value": [{"id": "CCC", "name": "Birthdays"}]}"#)])), std.Log.Null } {
+        let found = Calendar.with_transport("emea").mailbox_calendars()?
+        assert found.map({ c => c.id.clone() }) == ["BBB", "CCC"]
+        let sent = sent_scoped()
+        assert sent[0].0.url == "https://graph.microsoft.com/v1.0/me/calendars?$$select=id,name,isDefaultCalendar,owner&$$top=100"
+        assert sent[0].0.headers.contains(("Prefer", UTC_PREFERENCE)) && sent[0].1 == teams.session.Scope.graph(CALENDARS_SCOPE)
+        assert sent[1].0.url == "https://graph.microsoft.com/v1.0/next"
+    }
+}

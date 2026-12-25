@@ -1,0 +1,278 @@
+namespace teams.chatsvc
+
+const MEMBERS_ORGID_PREFIX: str = "8:orgid:"
+const MEMBER_ROLE: str = "Admin"
+const DAY_MS: i64 = 86_400_000
+const TOPIC_PROPERTY: str = "topic"
+const PICTURE_PROPERTY: str = "picture"
+const PICTURE_PREFIX: str = "URL@"
+pub const MAX_TOPIC_LENGTH: u64 = 250
+pub const INVALID_TOPIC_CHARACTER: str = ":"
+pub const MAX_HISTORY_DAYS: u32 = 999
+/// How much chat history new members see, as the Teams add-people dialog offers it.
+@derive(Show, Copy, Eq, std.Default) pub enum HistoryShare {
+    @std.Default(default) None
+    Days { value: u32 }
+    All
+}
+
+/// The `shareHistoryTime` Teams sends: -1 for none, 0 for all, else the start in epoch ms.
+pub fn HistoryShare.share_history_time(me: HistoryShare, now_ms: i64) -> i64 {
+    match me {
+        .None => -1,
+        .All => 0,
+        .Days(days) => now_ms - days.to_i64() * DAY_MS,
+    }
+}
+
+pub fn user_mri(user_id: str) -> str {
+    if user_id.contains(":") {
+        user_id.clone()
+    } else {
+        "${MEMBERS_ORGID_PREFIX}${user_id}"
+    }
+}
+
+pub fn threads_url(region_: str) -> str {
+    "https://teams.cloud.microsoft/api/chatsvc/${region_}/v1/threads"
+}
+
+pub fn add_members_body(user_ids: Vec<str>, share: HistoryShare, now_ms: i64) -> std.json.Value {
+    let share_history_time = share.share_history_time(now_ms)
+    let members: Vec<std.json.Value> = user_ids.map({ user_id =>
+        json_object([
+            ("id", jv(user_mri(user_id))),
+            ("role", jv(MEMBER_ROLE)),
+            ("shareHistoryTime", jv(share_history_time)),
+        ])
+    })
+    json_object([("members", jv(members))])
+}
+
+pub fn add_members_request(
+    region_: str,
+    thread_id: str,
+    user_ids: Vec<str>,
+    share: HistoryShare,
+    now_ms: i64,
+) -> teams.session.Request {
+    teams.session.Request.with_body(
+        .Put,
+        "${threads_url(region_)}/${encode(thread_id)}/members",
+        add_members_body(user_ids, share, now_ms),
+    )
+}
+
+pub fn remove_member_request(region_: str, thread_id: str, user_id: str) -> teams.session.Request {
+    teams.session.Request.delete("${threads_url(region_)}/${encode(thread_id)}/members/${user_mri(user_id)}")
+}
+
+pub fn create_group_request(region_: str, user_ids: Vec<str>, topic: Option<str>) -> teams.session.Request {
+    let members: Vec<std.json.Value> = user_ids.map({ user_id => json_object([("id", jv(user_mri(user_id))), ("role", jv(MEMBER_ROLE))]) })
+    let properties = js(r#"{"threadType": "chat", "fixedRoster": false, "uniquerosterthread": false, "chatFilesIndexId": "2"}"#)
+    let topic = (topic.clone() ?? "").trim()
+    if !topic.is_empty() { properties = json_with(properties, "topic", json_text(topic)) }
+    teams.session.Request.with_body(
+        .Post,
+        threads_url(region_),
+        json_object([("members", jv(members)), ("properties", jv(properties))]),
+    )
+}
+
+/// 1:1 chat (person or bot): unique roster so Teams can address it as `groupChat` on a call.
+pub fn create_one_to_one_request(region_: str, member_mris: Vec<str>) -> teams.session.Request {
+    let members: Vec<std.json.Value> = member_mris.map({ mri => json_object([("id", jv(user_mri(mri))), ("role", jv(MEMBER_ROLE))]) })
+    teams.session.Request.with_body(
+        .Post,
+        threads_url(region_),
+        json_object([
+            ("members", jv(members)),
+            ("properties", js(r#"{"threadType": "chat", "fixedRoster": true, "uniquerosterthread": true, "chatFilesIndexId": "2"}"#)),
+        ]),
+    )
+}
+
+fn created_thread_id(body: std.json.Value) -> Option<str> {
+    for key in ["id", "threadId"] {
+        if text_at(body, key) is .Some(id) && id.starts_with("19:") { return .Some(id) }
+    }
+    let path = first((text_at(body, "location") ?? return .None).split("?")) ?? return .None
+    let decoded = decode_percent(last(path.split("/")) ?? return .None) ?? return .None
+    if decoded.starts_with("19:") { .Some(decoded) } else { .None }
+}
+
+fn one_to_one_candidates(first_user_id: str, second_user_id: str) -> Vec<str> {
+    let a = strip_prefix(first_user_id, MEMBERS_ORGID_PREFIX) ?? first_user_id.clone()
+    let b = strip_prefix(second_user_id, MEMBERS_ORGID_PREFIX) ?? second_user_id.clone()
+    if a == b { return ["19:${a}_${b}@unq.gbl.spaces"] }
+    let (low, high) = if a < b { (a, b) } else { (b, a) }
+    ["19:${low}_${high}@unq.gbl.spaces", "19:${high}_${low}@unq.gbl.spaces"]
+}
+
+fn should_reprobe_one_to_one(error: Error) -> bool {
+    match error {
+        .UnexpectedAnswer { .. } => true,
+        .Session { error: .Api { status, .. } } => status == 409,
+        _ => false,
+    }
+}
+
+/// Teams renames a group chat by setting the thread property `topic`; an empty topic removes the name.
+pub fn topic_request(region_: str, thread_id: str, topic: str) -> teams.session.Request {
+    teams.session.Request.with_body(
+        .Put,
+        "${threads_url(region_)}/${encode(thread_id)}/properties?name=${TOPIC_PROPERTY}",
+        json_object([(TOPIC_PROPERTY, jv(topic))]),
+    )
+}
+
+/// Teams sets a group chat's picture as the thread property `picture`: `URL@` and the uploaded AMS view.
+pub fn picture_request(region_: str, thread_id: str, picture_url: str) -> teams.session.Request {
+    teams.session.Request.with_body(
+        .Put,
+        "${threads_url(region_)}/${encode(thread_id)}/properties?name=${PICTURE_PROPERTY}",
+        json_object([(PICTURE_PROPERTY, jv("${PICTURE_PREFIX}${picture_url}"))]),
+    )
+}
+
+@derive(Show, Copy, Eq) pub enum TopicProblem {
+    TooLong
+    InvalidCharacter
+}
+
+pub fn topic_problem(topic: str) -> Option<TopicProblem> {
+    if std.text.char_count(topic) > MAX_TOPIC_LENGTH {
+        .Some(TopicProblem.TooLong)
+    } else if topic.contains(INVALID_TOPIC_CHARACTER) {
+        .Some(TopicProblem.InvalidCharacter)
+    } else {
+        .None
+    }
+}
+
+pub struct ThreadMembers {
+    region_: str
+}
+
+pub fn ThreadMembers.new() -> ThreadMembers {
+    ThreadMembers.with_region(DEFAULT_REGION)
+}
+
+pub fn ThreadMembers.with_region(region_: str) -> ThreadMembers {
+    ThreadMembers.with_transport(region_)
+}
+
+pub fn ThreadMembers.with_transport(region_: str) -> ThreadMembers {
+    ThreadMembers { region_: region_.clone() }
+}
+
+pub fn ThreadMembers.add(
+    me: ThreadMembers,
+    thread_id: str,
+    user_ids: Vec<str>,
+    share: HistoryShare,
+    now_ms: i64,
+) needs { MessageTransport } fails { Error } {
+    let request = add_members_request(me.region_, thread_id, user_ids, share, now_ms)
+    ensure_success(MessageTransport.send(request)?)?
+}
+
+pub fn ThreadMembers.remove(
+    me: ThreadMembers,
+    thread_id: str,
+    user_id: str,
+) needs { MessageTransport } fails { Error } {
+    let request = remove_member_request(me.region_, thread_id, user_id)
+    ensure_success(MessageTransport.send(request)?)?
+}
+
+/// Teams' `createThread` for a group chat; answers with the new thread id.
+pub fn ThreadMembers.create_group(
+    me: ThreadMembers,
+    user_ids: Vec<str>,
+    topic: Option<str>,
+) -> str needs { MessageTransport } fails { Error } {
+    let request = create_group_request(me.region_, user_ids, topic)
+    let answer = MessageTransport.send(request)?
+    ensure_success(answer)?
+    created_thread_id(answer.body) ?? fail Error.UnexpectedAnswer("thread creation has no location")
+}
+
+/// Teams' `createThread` for a 1:1 unique-roster chat; answers with the new thread id.
+pub fn ThreadMembers.create_one_to_one(
+    me: ThreadMembers,
+    member_mris: Vec<str>,
+) -> str needs { MessageTransport } fails { Error } {
+    let request = create_one_to_one_request(me.region_, member_mris)
+    let answer = MessageTransport.send(request)?
+    ensure_success(answer)?
+    created_thread_id(answer.body) ?? fail Error.UnexpectedAnswer("thread creation has no location (HTTP ${answer.status} ${answer.body.encode()})")
+}
+
+fn ThreadMembers.find_existing_conversation(
+    me: ThreadMembers,
+    candidates: Vec<str>,
+) -> Option<str> needs { MessageTransport } fails { Error } {
+    for candidate in candidates {
+        let answer = MessageTransport.send(teams.session.Request.get(conversations_thread_url(me.region_, candidate)))?
+        if answer.is_success() {
+            return .Some(candidate.clone())
+        }
+        if answer.status != 400 && answer.status != 403 && answer.status != 404 {
+            ensure_success(answer)?
+        }
+    }
+    .None
+}
+
+/// Opening a new 1:1 only needs a local draft id. The sorted candidate is provisional.
+pub fn ThreadMembers.one_to_one_id(
+    me: ThreadMembers,
+    first_user_id: str,
+    second_user_id: str,
+) -> str needs { MessageTransport } fails { Error } {
+    let candidates = one_to_one_candidates(first_user_id, second_user_id)
+    if (try me.find_existing_conversation(candidates)) is .Ok(.Some(existing)) { return existing }
+    candidates[0].clone()
+}
+
+/// Only for send recovery: another client may have created the thread since it was opened.
+pub fn ThreadMembers.ensure_one_to_one(
+    me: ThreadMembers,
+    first_user_id: str,
+    second_user_id: str,
+) -> str needs { MessageTransport } fails { Error } {
+    let candidates = one_to_one_candidates(first_user_id, second_user_id)
+    if me.find_existing_conversation(candidates)? is .Some(existing) {
+        return existing
+    }
+    let members: Vec<str> = [user_mri(first_user_id), user_mri(second_user_id)]
+    members.sort()
+    members.dedup()
+    match (try me.create_one_to_one(members)) {
+        .Ok(thread_id) => thread_id,
+        .Err(error) => {
+            if should_reprobe_one_to_one(error) && me.find_existing_conversation(candidates)? is .Some(existing) { return existing }
+            fail error
+        },
+    }
+}
+
+pub fn ThreadMembers.set_topic(
+    me: ThreadMembers,
+    thread_id: str,
+    topic: str,
+) needs { MessageTransport } fails { Error } {
+    let request = topic_request(me.region_, thread_id, topic)
+    ensure_success(MessageTransport.send(request)?)?
+}
+
+pub fn ThreadMembers.set_picture(
+    me: ThreadMembers,
+    thread_id: str,
+    picture_url: str,
+) needs { MessageTransport } fails { Error } {
+    let request = picture_request(me.region_, thread_id, picture_url)
+    ensure_success(MessageTransport.send(request)?)?
+}
+

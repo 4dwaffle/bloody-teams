@@ -1,0 +1,112 @@
+namespace teams.calendar_state
+
+fn monday() -> std.time.Timestamp { at("2026-11-16T00:00:00Z") }
+
+fn next_monday() -> std.time.Timestamp { at("2026-11-23T00:00:00Z") }
+
+fn failed(source: teams.chatsvc.CalendarSource, message: str) -> CalendarLoadFailure { CalendarLoadFailure { source, message: message.clone(), sign_in: false } }
+
+/// The ids on screen after a round with failures.
+fn kept(previous: Vec<teams.chatsvc.CalendarEvent>, fresh: Vec<teams.chatsvc.CalendarEvent>, failures: Vec<CalendarLoadFailure>, failed_google: Vec<teams.state.calendar_sync.FailedCalendar>) -> Vec<str> {
+    merge_fresh_and_restored(fresh, failed_source_events(previous, fresh, failures, failed_google), .None).map({ e => e.object_id.clone() })
+}
+
+test "a saved range replaces what was cached for it" {
+    provide { teams.store.Native, std.sys.Clock.Live, std.Log.Null } {
+        let store = teams.store.Store.open_in_memory()?
+        defer store.close()
+        let google = event("google", .Google, 10i64)
+        save_cached_events(store, monday(), next_monday(), [event("outlook", .Outlook, 9i64), google.clone()], [])
+        save_cached_events(store, monday(), next_monday(), [google.clone()], [])
+        assert cached_source_events(store, monday(), next_monday()) == ([google], [])
+        forget_calendar_cache(store)
+        assert cached_source_events(store, monday(), next_monday()).0.is_empty()
+    }
+}
+
+test "a failed source keeps its previous events" {
+    let previous: Vec<teams.chatsvc.CalendarEvent> = [event("outlook-old", .Outlook, 9i64), event("google-old", .Google, 10i64)]
+    let fresh: Vec<teams.chatsvc.CalendarEvent> = [event("google-new", .Google, 8i64)]
+    assert kept(previous, fresh, [failed(.Outlook, "HTTP 503")], []) == ["google-new", "outlook-old"]
+    assert kept(previous, fresh, [], []) == ["google-new"]
+}
+
+test "a partial source failure does not duplicate fresh events" {
+    let previous: Vec<teams.chatsvc.CalendarEvent> = [event("caldav-old-a", .CalDav, 9i64), event("caldav-old-b", .CalDav, 10i64)]
+    assert kept(previous, [event("caldav-new", .CalDav, 8i64)], [failed(.CalDav, "CalDAV Work: timeout")], []) == ["caldav-new"]
+}
+
+fn in_google_calendar(id: str, account: str, calendar: str, hour: i64) -> teams.chatsvc.CalendarEvent {
+    teams.chatsvc.CalendarEvent { account_id: .Some(account.clone()), calendar_id: .Some(calendar.clone()), ..event(id, .Google, hour) }
+}
+
+test "a failed google calendar keeps only its own events" {
+    let previous: Vec<teams.chatsvc.CalendarEvent> = [in_google_calendar("deleted", "account", "loaded", 9i64), in_google_calendar("kept", "account", "failed", 10i64)]
+    let failures: Vec<CalendarLoadFailure> = [failed(.Google, "HTTP 503")]
+    let failed_google: Vec<teams.state.calendar_sync.FailedCalendar> = [teams.state.calendar_sync.FailedCalendar { account_id: "account", calendar_id: "failed" }]
+    assert kept(previous, [], failures, failed_google) == ["kept"]
+    assert kept(previous, [in_google_calendar("new", "account", "loaded", 8i64)], failures, failed_google) == ["new", "kept"]
+}
+
+fn google_home(account: str, calendar: str) -> Option<teams.chatsvc.HomeCalendar> {
+    .Some(teams.chatsvc.HomeCalendar { source: .Google, account_id: account.clone(), calendar_id: calendar.clone() })
+}
+
+test "failed google contributor stays available after a deduplicated refresh" {
+    let a = teams.chatsvc.CalendarEvent { ical_uid: .Some("shared-meeting"), ..in_google_calendar("a", "account-a", "calendar", 9i64) }
+    let b = teams.chatsvc.CalendarEvent { ical_uid: .Some("shared-meeting"), ..in_google_calendar("b", "account-b", "calendar", 9i64) }
+    let home = google_home("account-b", "calendar")
+    assert teams.chatsvc.merge_calendar_events([a.clone(), b.clone()], home)[0].object_id == "b"
+    let restored = failed_source_events([a.clone(), b.clone()], [], [failed(.Google, "HTTP 503")], [teams.state.calendar_sync.FailedCalendar { account_id: "account-a", calendar_id: "calendar" }])
+    assert restored == [a.clone()]
+    let visible = merge_fresh_and_restored([b.clone()], restored, home)
+    assert visible.len() == 1u64 && visible[0].object_id == "b"
+    // Even when the failed calendar was the configured home, the fresh copy wins.
+    assert merge_fresh_and_restored([b], restored, google_home("account-a", "calendar"))[0].object_id == "b"
+    assert merge_fresh_and_restored([], restored, home) == [a]
+}
+
+test "cached week preserves distinct calendar copies" {
+    provide { teams.store.Native, std.sys.Clock.Live, std.Log.Null } {
+        let store = teams.store.Store.open_in_memory()?
+        defer store.close()
+        let event_a = teams.chatsvc.CalendarEvent { ical_uid: .Some("shared-meeting"), ..in_google_calendar("event", "account", "calendar-a", 9i64) }
+        let event_b = teams.chatsvc.CalendarEvent { calendar_id: .Some("calendar-b"), ..event_a.clone() }
+        save_cached_events(store, monday(), next_monday(), [event_b.clone()], [event_a.clone()])
+        let (fresh, restored) = cached_source_events(store, monday(), next_monday())
+        assert fresh == [event_b.clone()]
+        assert restored == [event_a]
+        assert merge_fresh_and_restored(fresh, restored, google_home("account", "calendar-a")) == [event_b]
+    }
+}
+
+test "the cache key and the saved text keep their shape" {
+    let copy = in_google_calendar("event", "account", "calendar-a", 9i64)
+    assert cache_key(copy) == "Google:account:calendar-a:event@${unix_seconds(copy.start)}"
+    let plain = event("event", .Outlook, 9i64)
+    assert cache_key(plain) == "Outlook:::event@${unix_seconds(plain.start)}"
+    assert cached_payload(plain, true).starts_with("{\"object_id\":\"event\"")
+    assert cached_payload(plain, true).ends_with(",\"restored\":true}")
+    // Rows of older versions have no mark.
+    assert !was_restored(std.json.encode(plain))
+}
+
+test "the load summary names counts and failures" {
+    let from = at("2026-11-15T23:00:00Z")
+    let to = at("2026-11-20T23:00:00Z")
+    let counts = SourceCounts { outlook: .Some(3u64), google: .None, caldav: .None }
+    assert load_summary(from, to, counts, 412u64, [failed(.Google, "client_secret is missing")]) == "calendar grid: 2026-11-15T23:00Z..2026-11-20T23:00Z outlook=3 google=- caldav=- in 412 ms; Google failed: client_secret is missing"
+    assert load_summary(from, to, counts, 1u64, [failed(.Outlook, std.text.repeat("é", 200u64))]).ends_with("Outlook failed: ${std.text.repeat("é", 160u64)}")
+}
+
+test "sources add events and failures in source order" {
+    let events: Vec<teams.chatsvc.CalendarEvent> = []
+    let failures: Vec<CalendarLoadFailure> = []
+    let outlook = take_source(.Some(.Ok(teams.state.calendar_sync.SourceEvents { events: [event("outlook", .Outlook, 9i64)] })), .Outlook, { _ => false }, mut events, mut failures)
+    let google = take_source(.Some(.Ok(teams.state.calendar_sync.SourceEvents { events: [event("google", .Google, 10i64)], failures: ["token expired"] })), .Google, { message => message.starts_with("token") }, mut events, mut failures)
+    let caldav = take_source(.Some(.Err(teams.state.calendar_sync.CalendarError { message: "server down" })), .CalDav, { _ => false }, mut events, mut failures)
+    let ics = take_source(.None, .Ics, { _ => false }, mut events, mut failures)
+    assert outlook == .Some(1u64) && google == .Some(1u64) && caldav == .None && ics == .None
+    assert events.map({ e => e.object_id.clone() }) == ["outlook", "google"]
+    assert failures == [CalendarLoadFailure { source: .Google, message: "token expired", sign_in: true }, failed(.CalDav, "server down")]
+}

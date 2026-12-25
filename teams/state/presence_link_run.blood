@@ -1,0 +1,291 @@
+/// Registers the live connection of an organization with the presence service, so others see whether the user is active
+/// or in a call.
+namespace teams.state
+
+const CHECK_INTERVAL: std.time.Duration = std.time.seconds(30)
+const MAX_RETIRED_ENDPOINTS: u64 = 64
+
+/// What a request to the presence service needs, and the state the link shares.
+pub bundle LinkNeeds = {
+    Backends, Diagnostics, teams.chatsvc.CardTransport, teams.chatsvc.SessionApi, teams.chatsvc.SessionCache,
+    std.sys.Random, std.tasks.Tasks,
+}
+
+struct RetiredEndpoint { id: str, retry: RetryState }
+
+pub struct PresenceLink {
+    service: teams.chatsvc.PresenceService
+    backend: BackendId
+    /// The changes this link has seen, see `BackendState.activity_changes`.
+    seen_activity: u64 = 0
+    seen_presence: u64 = 0
+    endpoint_id: Option<str> = .None
+    retired_endpoints: Vec<RetiredEndpoint> = []
+    registered: bool = false
+    applied: teams.chatsvc.ActivityReporting = .Transport
+    applied_presence: Option<teams.chatsvc.EndpointPresence> = .None
+    down_since: Option<std.time.Instant> = .None
+    last_report: Option<std.time.Instant> = .None
+    retry: RetryState = RetryState { failures: 0, next_attempt: .None, last_error: .None, permanent: false }
+    endpoint_logged: bool = false
+}
+
+pub fn PresenceLink.new(service: teams.chatsvc.PresenceService, backend: BackendId) -> PresenceLink { PresenceLink { service, backend } }
+
+/// What woke the link.
+enum LinkWake { Nothing, Signal { signal: LinkSignal }, Activity, CallPresence, Unregister }
+
+/// Runs until the organization stops, then drops the registration so others do not keep seeing "In a call".
+pub fn PresenceLink.run(mut l: PresenceLink) needs { LinkNeeds } {
+    Backends.with(l.backend) { mut s => s.linked = true }
+    let check = instant_now()
+    loop {
+        let wake: LinkWake = .Nothing
+        let backend = l.backend
+        let ended = backend.wait_until(std.time.since(instant_now(), check)) { mut s =>
+            wake = l.take_wake(mut s)
+            !(wake is .Nothing)
+        }
+        match ended {
+            .Stopped => break,
+            .TimedOut => {
+                check = instant_after(instant_now(), CHECK_INTERVAL)
+                l.reconcile(false)
+            }
+            .Resumed => {}
+            .Ready => match wake {
+                .Signal { signal } => l.apply(signal),
+                .Activity => l.reconcile(true),
+                .CallPresence => l.on_call_presence_changed(),
+                .Unregister => {
+                    l.unregister_now()
+                    Backends.with(l.backend) { mut s => s.unregister = false }
+                }
+                .Nothing => {}
+            }
+        }
+    }
+    l.unregister_now()
+    Backends.with(l.backend) { mut s => s.unregister = false; s.linked = false }
+}
+
+fn PresenceLink.take_wake(mut l: PresenceLink, mut s: BackendState) -> LinkWake {
+    if s.signals.try_remove(0) is .Some(signal) { return .Signal { signal: signal.clone() } }
+    if s.unregister { return .Unregister }
+    if s.activity_changes != l.seen_activity {
+        l.seen_activity = s.activity_changes
+        return .Activity
+    }
+    if s.call_presence_changes != l.seen_presence { return .CallPresence }
+    .Nothing
+}
+
+fn PresenceLink.on_call_presence_changed(mut l: PresenceLink) needs { LinkNeeds } {
+    let _ = l.take_call_presence()
+    l.retry.clear_backoff()
+    l.reconcile(false)
+}
+
+/// The presence calls ask for now, and whether it changed since the last look.
+fn PresenceLink.take_call_presence(mut l: PresenceLink) -> (teams.chatsvc.EndpointPresence, bool) needs { Backends } {
+    let wanted: teams.chatsvc.EndpointPresence = .Available
+    let changes: u64 = 0
+    Backends.look(l.backend) { mut s =>
+        wanted = s.call_presence
+        changes = s.call_presence_changes
+    }
+    let changed = changes != l.seen_presence
+    l.seen_presence = changes
+    (wanted, changed)
+}
+
+fn PresenceLink.queue_retired(mut l: PresenceLink, endpoint_id: str) needs { Diagnostics } {
+    if l.retired_endpoints.any({ entry => entry.id == endpoint_id }) { return }
+    if l.retired_endpoints.len() >= MAX_RETIRED_ENDPOINTS {
+        let _ = l.retired_endpoints.try_remove(0)
+        teams.base.diagnostics.record("presence: retired endpoint queue full; dropped oldest")
+    }
+    l.retired_endpoints.push(RetiredEndpoint { id: endpoint_id.clone(), retry: std.Default.default() })
+}
+
+/// The answer of a removal, `.None` when a new call presence came first.
+priv fn remove_unless_changed(service: teams.chatsvc.PresenceService, backend: BackendId, seen: u64, endpoint_id: str) -> Option<Result<(), teams.chatsvc.Error>> needs { LinkNeeds } {
+    race {
+        Option<Result<(), teams.chatsvc.Error>>.Some(try service.unregister_endpoint(endpoint_id)),
+        { wait_for_call_presence(backend, seen); Option<Result<(), teams.chatsvc.Error>>.None },
+    }
+}
+
+/// Returns on a new call presence. After a stop it waits for the removal to end, or for the race to be over.
+priv fn wait_for_call_presence(backend: BackendId, seen: u64) needs { Backends, std.sys.Clock, std.tasks.Tasks } {
+    while !std.tasks.scope_cancelled() {
+        if backend.wait_until(CHECK_INTERVAL, { mut s => s.call_presence_changes != seen }) is .Ready { return }
+        if backend.is_stopped() { std.time.sleep(std.time.millis(20)) }
+    }
+}
+
+/// Attempts to remove retired endpoints. When `interruptible` is true, any new call presence change
+/// cancels a removal on its way at once and returns `true`, and the retired endpoint stays queued for retry.
+fn PresenceLink.retire_endpoints(mut l: PresenceLink, now: std.time.Instant, interruptible: bool) -> bool needs { LinkNeeds } {
+    let index: u64 = 0
+    while index < l.retired_endpoints.len() {
+        if !l.retired_endpoints[index].retry.may_attempt(now) {
+            index += 1
+            continue
+        }
+        let previous = l.retired_endpoints[index].id.clone()
+        let answer: Result<(), teams.chatsvc.Error> = .Ok(())
+        if interruptible {
+            let .Some(removed) = remove_unless_changed(l.service, l.backend, l.seen_presence, previous) else { return true }
+            answer = removed
+        } else {
+            answer = try l.service.unregister_endpoint(previous)
+        }
+        let .Err(error) = answer else {
+            let _ = l.retired_endpoints.try_remove(index)
+            continue
+        }
+        if teams.chatsvc.is_endpoint_missing(error) {
+            let _ = l.retired_endpoints.try_remove(index)
+            continue
+        }
+        if l.retired_endpoints[index].retry.failed(now, status_of(error), "$error") is .Some(message) { teams.base.diagnostics.record("presence: retired endpoint not removed: $message") }
+        // Keep retrying after PERMANENT_FAILURE_RETRY without blocking other endpoints.
+        if !l.retired_endpoints[index].retry.permanent { break }
+        index += 1
+    }
+    false
+}
+
+fn status_of(error: teams.chatsvc.Error) -> Option<u16> { if teams.chatsvc.error_status(error) is .Some(status) { .Some(status.to_u16()) } else { .None } }
+
+fn PresenceLink.apply(mut l: PresenceLink, signal: LinkSignal) needs { LinkNeeds } {
+    match signal {
+        .Endpoint { id } => {
+            if l.endpoint_id == .Some(id.clone()) { return }
+            l.retired_endpoints.retain { old => old.id != id }
+            if l.endpoint_id.clone() is .Some(previous) { l.queue_retired(previous) }
+            l.endpoint_id = .Some(id.clone())
+            l.registered = false
+            l.applied = .Transport
+            l.applied_presence = .None
+            l.down_since = .None
+            l.last_report = .None
+            l.retry.succeeded()
+        }
+        .Connected => if l.down_since.is_some() {
+            l.down_since = .None
+            l.last_report = .None
+            l.retry.succeeded()
+            for i in 0..l.retired_endpoints.len() { l.retired_endpoints[i].retry.succeeded() }
+        }
+        .Disconnected => if l.down_since.is_none() { l.down_since = .Some(instant_now()) }
+    }
+    l.reconcile(false)
+}
+
+fn PresenceLink.reconcile(mut l: PresenceLink, activity_changed: bool) needs { LinkNeeds } {
+    let changed_activity = activity_changed
+    loop {
+        let now = instant_now()
+        if l.endpoint_id.clone() is .Some(endpoint_id) {
+            let down_for: Option<std.time.Duration> = if l.down_since is .Some(since) { .Some(std.time.since(since, now)) } else { .None }
+            let wanted: teams.chatsvc.ActivityReporting = if down_for is .Some(down) && down >= FALLBACK_AFTER { .Direct } else { .Transport }
+            // A new call presence never waits behind a backoff, whichever event started
+            // this pass: a periodic check must not swallow the update a change resets on.
+            let (wanted_presence, presence_changed) = l.take_call_presence()
+            if presence_changed { l.retry.clear_backoff() }
+            if (!l.registered || l.applied != wanted || l.applied_presence != .Some(wanted_presence)) && l.retry.may_attempt(now) { l.register(endpoint_id, wanted, wanted_presence, now) }
+            if wanted == .Direct && l.registered && l.applied == wanted {
+                let since_last: Option<std.time.Duration> = if l.last_report is .Some(last) { .Some(std.time.since(last, now)) } else { .None }
+                if report_due(down_for, since_last, changed_activity) {
+                    l.last_report = .Some(now)
+                    let active = false
+                    Backends.look(l.backend) { mut s => active = s.active }
+                    l.report_with_recovery(endpoint_id, active)
+                }
+            }
+        }
+        // Old endpoints go only once the current one has registered: a failed first
+        // replacement PUT must not leave the link without any registration. After that,
+        // a later failed PUT must not keep the predecessor around.
+        let replacement_ready = l.endpoint_id.is_none() || l.registered
+        if !replacement_ready || !l.retire_endpoints(instant_now(), true) { return }
+        let _ = l.take_call_presence()
+        l.retry.clear_backoff()
+        changed_activity = false
+    }
+}
+
+fn PresenceLink.register(mut l: PresenceLink, endpoint_id: str, reporting: teams.chatsvc.ActivityReporting, presence: teams.chatsvc.EndpointPresence, now: std.time.Instant) needs { LinkNeeds } {
+    if !l.endpoint_logged {
+        l.endpoint_logged = true
+        let endpoint = l.service.endpoint()
+        teams.base.diagnostics.record("presence: service ${endpoint.base} with a token for ${endpoint.resource}")
+    }
+    if (try l.service.register_endpoint_with_presence(endpoint_id, reporting, presence)) is .Err(error) {
+        // The server may have applied the write before the response was lost,
+        // so treat the remote presence as unknown until a later PUT succeeds.
+        l.applied_presence = .None
+        if l.retry.failed(now, status_of(error), "$error") is .Some(message) { teams.base.diagnostics.record("presence: endpoint not registered: $message") }
+        return
+    }
+    let back_to_transport = !l.registered || l.applied != .Transport || (l.applied_presence != .Some(.Available) && presence == .Available)
+    l.registered = true
+    l.applied = reporting
+    l.applied_presence = .Some(presence)
+    l.retry.succeeded()
+    if reporting == .Transport && back_to_transport { Backends.with(l.backend) { mut s => s.resend = true } }
+}
+
+fn PresenceLink.report_with_recovery(mut l: PresenceLink, endpoint_id: str, active: bool) needs { LinkNeeds } {
+    let .Err(error) = try l.service.report_activity(endpoint_id, active) else { return }
+    let presence: teams.chatsvc.EndpointPresence = .Available
+    Backends.look(l.backend) { mut s => presence = s.call_presence }
+    if teams.chatsvc.is_endpoint_missing(error) {
+        if (try l.service.register_endpoint_with_presence(endpoint_id, .Direct, presence)).is_ok() {
+            l.registered = true
+            l.applied = .Direct
+            l.applied_presence = .Some(presence)
+            l.retry.succeeded()
+            if (try l.service.report_activity(endpoint_id, active)).is_ok() { return }
+        } else {
+            l.registered = false
+            l.applied_presence = .None
+        }
+    }
+    teams.base.diagnostics.record("presence: activity not reported: $error")
+}
+
+fn PresenceLink.unregister_now(mut l: PresenceLink) needs { LinkNeeds } {
+    if l.endpoint_id is .Some(endpoint_id) { let _ = try l.service.unregister_endpoint(endpoint_id) }
+    // Last chance: a permanent DELETE backoff must not leave a predecessor registered
+    // after this link exits.
+    for i in 0..l.retired_endpoints.len() { l.retired_endpoints[i].retry.clear_backoff() }
+    let _ = l.retire_endpoints(instant_now(), false)
+}
+
+/// `Unregister.on_exit`: removes the presence endpoints of every organization when the app quits. Gives up after
+/// `timeout` so quitting is never held back.
+pub fn unregister_on_exit(timeout: std.time.Duration) needs { Backends, std.sys.Clock, std.tasks.Tasks } {
+    let waiting: Vec<BackendId> = []
+    for id in Backends.all() {
+        Backends.with(id) { mut s =>
+            if s.linked {
+                s.unregister = true
+                waiting.push(id)
+            }
+        }
+    }
+    let deadline = instant_after(instant_now(), timeout)
+    for id in waiting {
+        loop {
+            let seen = Backends.generation()
+            let done = false
+            Backends.look(id) { mut s => done = !s.unregister }
+            let now = instant_now()
+            if done || now >= deadline || std.tasks.scope_cancelled() { break }
+            Backends.wait(seen, std.time.since(now, deadline))
+        }
+    }
+}

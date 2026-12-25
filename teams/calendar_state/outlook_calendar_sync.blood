@@ -1,0 +1,157 @@
+/// The Outlook mailbox's other calendars and the Microsoft 365 group calendars.
+namespace teams.calendar_state
+
+/// The list of calendars changes rarely: ask again at most this often.
+pub const LIST_REFRESH: std.time.Duration = std.time.Duration { ns: 600000000000i64 }
+
+/// A week seen a moment ago is not asked for again: going back and forth stays quiet.
+pub const VIEW_CACHE: std.time.Duration = std.time.Duration { ns: 120000000000i64 }
+
+/// The signed-in user's id. A store opened for another account after a switch may reuse the
+/// old store's address, so the address alone could serve the old account's list and events.
+pub fn account_key(store: teams.store.Store) -> str needs { teams.store.Native } { (store.meta("me_user_id") ?? Option<str>.None) ?? "store-$store" }
+
+/// When an account last got a list. Another account lists at once.
+@derive(Eq, Show) pub struct LastList { priv listed: Option<(str, std.time.Instant)> }
+
+pub fn LastList.new() -> LastList { LastList { listed: .None } }
+
+/// True when this account's list was never read, or was read more than `LIST_REFRESH` ago.
+pub fn LastList.list_due(l: LastList, account: str, now: std.time.Instant) -> bool {
+    let .Some(last) = l.listed else { return true }
+    last.0 != account || std.time.since(last.1, now) >= LIST_REFRESH
+}
+
+/// Only a list that came back waits for the next refresh. A failed one is asked again on the
+/// next load, so a sign-in that was not ready yet does not hide the calendars for ten minutes.
+pub fn LastList.mark_listed(mut l: LastList, account: str, now: std.time.Instant) { l.listed = .Some((account.clone(), now)) }
+
+/// One range of one calendar. The times are Unix seconds.
+@derive(Eq, Show) pub struct ViewKey { pub account: str, pub calendar_id: str, pub group: bool, pub from: i64, pub to: i64 }
+
+@derive(Eq, Show) priv struct SavedView { key: ViewKey, saved: std.time.Instant, events: Vec<teams.chatsvc.CalendarEvent> }
+
+/// The events of the ranges seen a moment ago.
+@derive(Eq, Show) pub struct ViewCache { priv views: Vec<SavedView> }
+
+pub fn ViewCache.new() -> ViewCache { ViewCache { views: [] } }
+
+pub fn ViewCache.cached_view(c: ViewCache, key: ViewKey, now: std.time.Instant) -> Option<Vec<teams.chatsvc.CalendarEvent>> {
+    for view in c.views { if view.key == key && std.time.since(view.saved, now) < VIEW_CACHE { return .Some(view.events.clone()) } }
+    .None
+}
+
+pub fn ViewCache.remember_view(mut c: ViewCache, move key: ViewKey, move events: Vec<teams.chatsvc.CalendarEvent>, now: std.time.Instant) {
+    c.views.retain({ view => view.key != key && std.time.since(view.saved, now) < VIEW_CACHE })
+    c.views.push(SavedView { key, saved: now, events })
+}
+
+/// What one load leaves for the next.
+@derive(Eq, Show) pub struct OutlookMemory { pub list: LastList, pub views: ViewCache }
+
+pub fn OutlookMemory.new() -> OutlookMemory { OutlookMemory { list: LastList.new(), views: ViewCache.new() } }
+
+/// The fresh list, or `.None` to keep the calendars listed before, with their check boxes.
+/// The flag is true when the list counts as read: it came back, or Graph refused it for lack
+/// of permission. A refused list is not asked again on every load and shows no banner; a grant
+/// that comes back later finds the user's choices still there.
+priv fn listed_or_kept(listed: Result<Vec<teams.chatsvc.OtherCalendar>, teams.chatsvc.Error>, what: str, outlook_on: bool) -> (Option<Vec<teams.store.OutlookCalendarInfo>>, bool) needs { std.Log } {
+    match listed {
+        .Ok(calendars) => (.Some(infos(calendars, outlook_on)), true)
+        .Err(error) => {
+            let refused = teams.chatsvc.missing_permission(error)
+            std.Log.info(if refused { "calls: $what kept, no permission: ${error.to_string()}" } else { "calls: $what not listed: ${error.to_string()}" })
+            (.None, refused)
+        }
+    }
+}
+
+/// A new calendar starts on only when it is the user's own (holidays, birthdays) and the
+/// default calendar is on. A colleague's shared calendar and a group start off.
+priv fn infos(listed: Vec<teams.chatsvc.OtherCalendar>, outlook_on: bool) -> Vec<teams.store.OutlookCalendarInfo> {
+    listed.map({ calendar => teams.store.OutlookCalendarInfo {
+        id: calendar.id.clone(), name: calendar.name.clone(), group: calendar.group, selected: outlook_on && calendar.owned && !calendar.group,
+        shared: !calendar.owned && !calendar.group,
+    } })
+}
+
+priv fn list_size(list: Option<Vec<teams.store.OutlookCalendarInfo>>) -> str { if list is .Some(calendars) { "${calendars.len()}" } else { "kept" } }
+
+/// Counts only: names can name a private team.
+priv fn list_summary(mailbox: Option<Vec<teams.store.OutlookCalendarInfo>>, groups: Option<Vec<teams.store.OutlookCalendarInfo>>) -> str {
+    let shared = if mailbox is .Some(calendars) { calendars.filter({ info => info.shared }).len() } else { 0u64 }
+    "calls: other calendars listed: mailbox ${list_size(mailbox)} ($shared shared), groups ${list_size(groups)}"
+}
+
+/// One line for every calendar that did not load. Calendar names stay out: they can name a
+/// private team, and the line goes to the diagnostics log.
+priv fn failure_message(failed: u64, total: u64, first: str) -> str { "$failed of $total calendars did not load: $first" }
+
+@derive(Eq, Show) pub struct OtherEvents { pub found: teams.state.calendar_sync.SourceEvents, pub memory: OutlookMemory }
+
+/// Events of every selected other calendar, a few at a time, from the cache when the same
+/// range was loaded a moment ago. A calendar that fails does not hide the others; all failures
+/// make one message. A calendar the token may not read is left out without a message. A failed
+/// list keeps the calendars listed before.
+pub fn fetch_other_outlook_events(
+    calendar: teams.chatsvc.Calendar, store: teams.store.Store, start: std.time.Timestamp, end: std.time.Timestamp, known: OutlookMemory,
+) -> OtherEvents needs { teams.chatsvc.CardTransport, teams.store.Native, std.tasks.Tasks, std.sys.Clock, std.Log } {
+    let memory = known.clone()
+    let account = account_key(store)
+    let accounts = teams.store.load_calendar_accounts(store)
+    let relisting = memory.list.list_due(account, instant_now())
+    if relisting && list_again(calendar, store, mut accounts) { memory.list.mark_listed(account, instant_now()) }
+    let range = ViewKey { account: account.clone(), calendar_id: "", group: false, from: unix_seconds(start), to: unix_seconds(end) }
+    let found = teams.state.calendar_sync.SourceEvents {}
+    let wanted: Vec<teams.chatsvc.OtherCalendar> = []
+    for info in accounts.outlook_calendars {
+        // A refused calendar is asked again only with a new list, not on every load.
+        if !info.selected || (info.no_access && !relisting) { continue }
+        if memory.views.cached_view(ViewKey { calendar_id: info.id.clone(), group: info.group, ..range.clone() }, instant_now()) is .Some(cached) {
+            for event in cached { found.events.push(event.clone()) }
+        } else {
+            wanted.push(teams.chatsvc.OtherCalendar { id: info.id.clone(), name: info.name.clone(), group: info.group, owned: !info.shared })
+        }
+    }
+    let failed = 0u64
+    let first_error = ""
+    // (id, group, no access) for the calendars that answered or were refused.
+    let access: Vec<(str, bool, bool)> = []
+    let results = calendar.other_calendar_views(wanted, start, end)
+    for i in 0..results.len() {
+        match results[i] {
+            .Ok(events) => {
+                for event in events { found.events.push(event.clone()) }
+                memory.views.remember_view(ViewKey { calendar_id: wanted[i].id.clone(), group: wanted[i].group, ..range.clone() }, events.clone(), instant_now())
+                access.push((wanted[i].id.clone(), wanted[i].group, false))
+            }
+            .Err(error) => if teams.chatsvc.missing_permission(error) {
+                std.Log.info("calls: a calendar left out, no permission: ${error.to_string()}")
+                access.push((wanted[i].id.clone(), wanted[i].group, true))
+            } else {
+                failed += 1u64
+                if first_error.is_empty() { first_error = error.to_string() }
+            }
+        }
+    }
+    if (try teams.store.set_outlook_calendar_access(store, access)) is .Err(error) { std.Log.info("calls: calendar access not saved: ${error.to_string()}") }
+    if !wanted.is_empty() { std.Log.info("calls: other calendars: ${wanted.len()} asked, $failed failed, ${found.events.len()} events") }
+    if failed > 0u64 { found.failures.push(failure_message(failed, wanted.len(), first_error)) }
+    OtherEvents { found, memory }
+}
+
+/// Reads both lists and saves them. Says whether one of them counts as read.
+priv fn list_again(calendar: teams.chatsvc.Calendar, store: teams.store.Store, mut accounts: teams.store.CalendarAccounts) -> bool needs {
+    teams.chatsvc.CardTransport, teams.store.Native, std.tasks.Tasks, std.Log,
+} {
+    let on = accounts.outlook_selected
+    let (listed_mailbox, listed_groups) = all { (try calendar.mailbox_calendars()), (try calendar.group_calendars()) }
+    let (mailbox, mailbox_read) = listed_or_kept(listed_mailbox, "outlook calendars", on)
+    let (groups, groups_read) = listed_or_kept(listed_groups, "group calendars", on)
+    std.Log.info(list_summary(mailbox, groups))
+    match (try teams.store.merge_outlook_calendars(store, mailbox, groups)) {
+        .Ok(merged) => accounts = merged.clone()
+        .Err(error) => std.Log.info("calls: outlook calendars not saved: ${error.to_string()}")
+    }
+    mailbox_read || groups_read
+}

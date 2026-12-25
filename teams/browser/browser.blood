@@ -1,0 +1,1041 @@
+/// The one browser that keeps the user signed in to Teams: started without a window, shown for a sign-in,
+/// put to sleep while nobody needs it.
+namespace teams.browser
+
+priv const OPEN_TAB_TIMEOUT: std.time.Duration = std.time.Duration { ns: 10_000_000_000 }
+priv const CDP_TIMEOUT: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+/// How long a fresh browser may take to show its first tab.
+priv const START_TAB_WAIT_NS: u64 = 3_000_000_000
+/// How often a stopped browser's process is looked at.
+priv const EXIT_POLL: std.time.Duration = std.time.Duration { ns: 20_000_000 }
+/// How long Firefox gets to answer `browser.close`.
+priv const QUIT_ANSWER: std.time.Duration = std.time.Duration { ns: 2_000_000_000 }
+/// How long Firefox gets to quit by itself after `browser.close` before SIGTERM. Firefox 162 on
+/// Linux quit in about 2 s and had written its cookies after 5 s.
+priv const QUIT_GRACE_NS: u64 = 5_000_000_000
+priv const PIPE_CLOSED: str = "the browser's debugging pipe is closed"
+
+pub struct Status {
+    pub running: bool
+    pub mode: Mode
+    pub tabs: Vec<Tab>
+    pub login_state: LoginState
+    /// The host of the page a pending sign-in shows.
+    pub sign_in_host: Option<str>
+}
+
+/// The Teams Free tab when the window has no usable work Teams tab: a sign-in that ended on
+/// a personal Microsoft account. Its token is checked with `Browser.personal_sign_in`.
+pub fn Status.personal_only_tab(s: Status) -> Option<Tab> { teams.browser.personal_only_tab(s.tabs) }
+
+@derive(Copy, Eq, Show)
+pub enum RendererState { Ok, Hung, NoTab }
+
+pub fn RendererState.label(s: RendererState) -> str { match s { .Ok => "ok", .Hung => "hung", .NoTab => "no tab" } }
+
+@derive(Copy)
+pub struct Timeouts {
+    pub start: std.time.Duration = std.time.Duration { ns: 20_000_000_000 }
+    pub stop: std.time.Duration = std.time.Duration { ns: 15_000_000_000 }
+    pub probe: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+    pub poll: std.time.Duration = std.time.Duration { ns: 250_000_000 }
+    pub profile_release: std.time.Duration = std.time.Duration { ns: 2_000_000_000 }
+    pub msal_key: std.time.Duration = std.time.Duration { ns: 500_000_000 }
+    pub jitter_min: std.time.Duration = std.time.Duration { ns: 0 }
+    pub jitter_max: std.time.Duration = std.time.Duration { ns: 0 }
+}
+
+/// What a browser remembers between calls.
+struct BrowserState {
+    wanted: bool = false
+    /// The idle work browser was stopped on purpose and must not come back until a call needs it.
+    asleep: bool = false
+    /// Teams of this profile runs behind the MCAS proxy, loaded from the marker next to the
+    /// mode file.
+    mcas: bool
+    /// How long the Teams page has fresh tokens but none for IC3, for the sign-in fallback.
+    other_wait: Option<OtherWait> = .None
+    /// When the home sign-in window opened, in unix ms. 0 while there is none.
+    sign_in_since_ms: u64 = 0
+    /// The port's owner, kept while the port answers; this profile's browser only while its
+    /// process runs, so a listener that replaced it is checked again.
+    owner: Option<Owner> = .None
+    /// The user name of the account that signs in, when the app knows one.
+    login_hint: Option<str> = .None
+    /// The app's end of the debugging pipe of the browser it started last, for Chromium on
+    /// Linux and macOS. Replaced on every launch; closed once that browser is gone.
+    pipe: Option<PipeConnection> = .None
+    /// Who starts or stops the browser now, and who waits to.
+    operations: Vec<u64> = []
+}
+
+/// Every copy names the one browser.
+pub struct Browser {
+    priv id: u64
+    priv config: Config
+    priv timeouts: Timeouts
+    /// Work or personal surface(s) this browser session opens and parks.
+    priv apps: Vec<App>
+    /// Set for a Firefox browser, which speaks WebDriver BiDi instead of CDP.
+    priv bidi: Option<Bidi>
+}
+
+/// The mode file of a browser and the marker next to it, one word each.
+pub shareable service BrowserFiles {
+    /// `None` when there is no such file or it cannot be read.
+    fn read(path: str) -> Option<str>
+    /// Writes the file, and its folder when that is missing.
+    fn write(path: str, text: str) -> () fails { std.sys.IoError }
+    /// A file that is gone already is fine.
+    fn remove(path: str) -> () fails { std.sys.IoError }
+}
+
+pub layer BrowserFiles.Live: BrowserFiles needs { std.sys.Fs } {
+    fn read(path: str) -> Option<str> { (try std.sys.Fs.read_text(path)).ok() }
+    fn write(path: str, text: str) -> () fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all(std.path.parent_in(std.path.host_flavor(), path) ?? ".")?
+        std.sys.write_text(path, text)?
+    }
+    fn remove(path: str) -> () fails { std.sys.IoError } {
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    }
+}
+
+/// Everything a browser may use.
+pub bundle BrowserIo = { DevtoolsIo, Launcher, BrowserFiles, std.sys.Random, std.Log }
+
+/// Marker that Teams runs behind the MCAS proxy, next to the mode file
+/// (`bloody-teams-chrome.mode` gives `bloody-teams-chrome.mcas`).
+priv fn mcas_marker(config: Config) -> str {
+    let end = config.mode_file.len()
+    for i in 0..config.mode_file.len() { if config.mode_file.byte(i) == '.' { end = i } }
+    "${config.mode_file[..end]}.mcas"
+}
+
+/// `text` as `application/x-www-form-urlencoded`. `std.url.encode_form` does the same, but no test on a virtual
+/// clock can run it.
+priv fn push_form(mut out: str, text: str) {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if (c < 128 && std.text.is_alphanumeric(std.text.Char(c.to_u32()))) || c == '*' || c == '-' || c == '.' || c == '_' {
+            out.push(text[i..i + 1])
+        } else if c == ' ' {
+            out.push("+")
+        } else {
+            out.push("%${std.text.ascii_upper_str(std.text.fmt_hex_u64(c.to_u64(), 2))}")
+        }
+    }
+}
+
+/// The Teams start URLs among `urls` with `login_hint` added; the others unchanged.
+priv fn with_login_hint(urls: Vec<str>, hint: Option<str>) -> Vec<str> {
+    let name = (hint.clone() ?? "").trim()
+    if !name.contains("@") { return urls.clone() }
+    let teams: Vec<str> = [App.Teams.start_url(false), App.Teams.start_url(true), App.Personal.start_url(false), App.Personal.start_url(true)]
+    let out: Vec<str> = []
+    for start in urls {
+        let hinted = start.clone()
+        if teams.any({ url => start.starts_with(url) }) && parse_url(start).is_some() {
+            hinted.push(if start.contains("?") { "&" } else { "?" })
+            hinted.push("login_hint=")
+            push_form(mut hinted, name)
+        }
+        out.push(hinted)
+    }
+    out
+}
+
+priv fn start_urls(apps: Vec<App>, mcas: bool) -> Vec<str> { apps.map { app => app.start_url(mcas) } }
+
+priv fn park_urls(apps: Vec<App>, mcas: bool) -> Vec<str> { apps.map { app => app.park_url(mcas) } }
+
+/// Teams opened in a guest tenant, as its deep links do; that tenant's sign-in (e.g. MFA) shows there.
+/// `None` for anything that is not a tenant id.
+pub fn tenant_start_url(tenant_id: str) -> Option<str> { tenant_url(tenant_id, false) }
+
+priv fn tenant_url(tenant_id: str, mcas: bool) -> Option<str> {
+    if tenant_id.is_empty() { return .None }
+    for i in 0..tenant_id.len() {
+        let c = tenant_id.byte(i)
+        if !std.text.is_ascii_hexdigit(c) && c != '-' { return .None }
+    }
+    .Some("${App.Teams.start_url(mcas)}?tenantId=$tenant_id")
+}
+
+/// The normal start URLs, with Teams pointed at `tenant_id` so a later load stays in that org.
+priv fn start_urls_for_tenant(mcas: bool, tenant_id: str) -> Vec<str> {
+    let urls = start_urls(APPS(), mcas)
+    let .Some(teams) = tenant_url(tenant_id, mcas) else { return urls }
+    urls.map { url => if url.starts_with(App.Teams.start_url(mcas)) { teams.clone() } else { url.clone() } }
+}
+
+priv fn jitter_between(min: std.time.Duration, max: std.time.Duration, random: u64) -> std.time.Duration {
+    if max.ns <= min.ns { return min }
+    let span = ((max.ns - min.ns) / 1_000_000).to_u64()
+    if span == 0 { return min }
+    std.time.Duration { ns: min.ns + (random % (span + 1)).to_i64() * 1_000_000 }
+}
+
+priv fn random_u64() -> u64 needs { std.sys.Random } {
+    let bytes = (try std.sys.Random.bytes(8)).ok() ?? []
+    let number: u64 = 0
+    for byte in bytes { number = (number << 8) | byte.to_u64() }
+    number
+}
+
+pub fn Browser.detect() -> Browser needs { State, BrowserFiles, std.sys.Env, std.sys.Fs, std.sys.Process } fails { BrowserError } { Browser.new(Config.detect()?) }
+
+pub fn Browser.detect_with_profile_names(chrome_profile: str, firefox_profile: str) -> Browser needs { State, BrowserFiles, std.sys.Env, std.sys.Fs, std.sys.Process } fails { BrowserError } {
+    Browser.new(Config.detect_with_profile_names(chrome_profile, firefox_profile)?)
+}
+
+pub fn Browser.new(config: Config) -> Browser needs { State, BrowserFiles } { Browser.with_apps(config, APPS()) }
+
+pub fn Browser.with_apps(config: Config, apps: Vec<App>) -> Browser needs { State, BrowserFiles } { Browser.with_timeouts(config, Timeouts {}, apps) }
+
+/// The browser of `config`. The layer of `Launcher` around the calls starts and stops it, for the same `config`.
+pub fn Browser.with_timeouts(config: Config, timeouts: Timeouts, apps: Vec<App>) -> Browser needs { State, BrowserFiles } {
+    let bidi: Option<Bidi> = if config.engine is .Firefox { .Some(Bidi.new(config.port)) } else { .None }
+    let mcas = file_exists(mcas_marker(config))
+    let id: u64 = 0
+    State.with { mut d =>
+        id = d.id()
+        d.browsers.insert(id, BrowserState { mcas })
+    }
+    Browser { id, config: config.clone(), timeouts, apps: apps.clone(), bidi }
+}
+
+/// Forgets the browser, which goes on running. Its connections close.
+pub fn Browser.release(b: Browser) needs { State, PipeIo, teams.net.Ws } {
+    if b.bidi is .Some(bidi) { bidi.release() }
+    b.set_pipe(.None)
+    State.with { mut d => let _ = d.browsers.remove(b.id) }
+}
+
+priv fn file_exists(path: str) -> bool needs { BrowserFiles } { BrowserFiles.read(path).is_some() }
+
+pub fn Browser.config(b: Browser) -> view Config { b.config }
+
+fn Browser.change(b: Browser, change: |mut BrowserState| -> ()) needs { State } {
+    State.with { mut d =>
+        let _ = d.browsers.modify(b.id, change)
+        d.changed = true
+    }
+}
+
+/// Waits for its turn to start or stop the browser. The turn ends with `done`.
+fn Browser.operate(b: Browser) -> u64 needs { State, std.tasks.Tasks } fails { BrowserError } {
+    let turn: u64 = 0
+    State.with { mut d =>
+        turn = d.id()
+        let _ = d.browsers.modify(b.id, { mut s => s.operations.push(turn) })
+    }
+    loop {
+        let seen = State.generation()
+        let first: Option<u64> = .Some(turn)
+        State.with { mut d => if d.browsers.get_view(b.id) is .Some(s) && !s.operations.is_empty() { first = .Some(s.operations[0]) } }
+        if first == .Some(turn) { return turn }
+        if teams.net.cancelled() {
+            b.done(turn)
+            fail .Cdp("cancelled")
+        }
+        State.wait(seen, PUMP_MS * 1_000_000)
+    }
+}
+
+fn Browser.done(b: Browser, turn: u64) needs { State } { b.change { mut s => end_turn(mut s, turn) } }
+
+priv fn end_turn(mut s: BrowserState, turn: u64) { s.operations.retain { waiting => waiting != turn } }
+
+/// The user name of the account that signs in: the one the app is signed in as, or before that the
+/// one its user named. Teams passes a `login_hint` of its start URL on to its sign-in, so a
+/// sign-in in a fresh profile already names the account. The next start uses it.
+pub fn Browser.set_login_hint(b: Browser, hint: Option<str>) needs { State } { b.change { mut s => s.login_hint = hint.clone() } }
+
+/// The app this profile is managing: `Personal` for a browser built with `PERSONAL_APPS`,
+/// `Teams` otherwise. `probe_renderer` and `teams_sign_in_ready` use this instead of hardcoding
+/// Teams, so one browser can serve either surface.
+fn Browser.primary_app(b: Browser) -> App { if b.apps.is_empty() { .Teams } else { b.apps[0] } }
+
+/// The shared BiDi session of a Firefox browser; `None` for Chromium.
+pub fn Browser.bidi(b: Browser) -> Option<Bidi> { b.bidi }
+
+/// The open debugging pipe of the browser this app started, when it talks over one.
+pub fn Browser.pipe(b: Browser) -> Option<PipeConnection> needs { State } {
+    if !b.config.uses_pipe() { return .None }
+    let held: Option<PipeConnection> = .None
+    State.with { mut d => if d.browsers.get_view(b.id) is .Some(s) { held = s.pipe } }
+    if held is .Some(pipe) && !pipe.is_closed() { held } else { .None }
+}
+
+/// The channel to the running Chromium: its pipe, or its port. `None` while a pipe
+/// browser is not running.
+fn Browser.devtools(b: Browser) -> Option<Devtools> needs { State } {
+    if !b.config.uses_pipe() { return .Some(.Port(b.config.port)) }
+    if b.pipe() is .Some(pipe) { .Some(.Pipe(pipe)) } else { .None }
+}
+
+fn Browser.open_devtools(b: Browser) -> Devtools needs { State } fails { BrowserError } { b.devtools() ?? fail .NoBrowser(PIPE_CLOSED) }
+
+fn Browser.set_pipe(b: Browser, pipe: Option<PipeConnection>) needs { State, PipeIo } {
+    let previous: Option<PipeConnection> = .None
+    b.change { mut s =>
+        previous = s.pipe
+        s.pipe = pipe
+    }
+    if previous is .Some(old) && previous != pipe { old.release() }
+}
+
+pub fn Browser.status(b: Browser) -> Status needs { BrowserIo } fails { BrowserError } {
+    if !b.is_running() { return Status { running: false, mode: .Visible, tabs: [], login_state: .Unknown, sign_in_host: .None } }
+    let tabs = b.tabs()?
+    let from_teams = b.from_teams(tabs)
+    let host: Option<str> = .None
+    if sign_in_page(tabs, b.apps, from_teams) is .Some(tab) { host = tab.host.clone() }
+    Status { running: true, mode: b.mode(), login_state: login_state(tabs, b.apps, from_teams), sign_in_host: host, tabs }
+}
+
+/// The `provider_candidates` whose tab started on Teams: Chromium answers from the
+/// tab's history, Firefox from the first page its session saw in the tab.
+fn Browser.from_teams(b: Browser, tabs: Vec<Tab>) -> Set<str> needs { BrowserIo } {
+    let candidates = provider_candidates(tabs, b.apps)
+    if b.bidi is .Some(bidi) { return bidi.started_on_teams(candidates.map({ tab => tab.id.clone() })) }
+    let started: Set<str> = Set.new<str>()
+    let .Some(devtools) = b.devtools() else { return started }
+    for tab in candidates {
+        let history = (try devtools.page_call(tab.id, "Page.getNavigationHistory", json_value("{}"), CDP_TIMEOUT)).ok()
+        if history is .Some(pages) && started_on_teams(pages) { let _ = started.insert(tab.id.clone()) }
+    }
+    started
+}
+
+pub fn Browser.is_running(b: Browser) -> bool needs { BrowserIo } {
+    let running = if b.config.uses_pipe() {
+        // An open pipe to a live process: a slow answer is no sign of a dead browser, and
+        // a hung renderer is the watchdog's probe to find.
+        b.pipe().is_some() && Launcher.child_alive() != .Some(false)
+    } else if b.bidi is .None {
+        Devtools.Port(b.config.port).answers()
+    } else {
+        (try DebugPort.request(b.config.port, "GET", "/", VERSION_TIMEOUT)).ok() is .Some(response) && response.status == 200
+    }
+    if !running { b.forget_owner() }
+    running
+}
+
+/// Whether the browser process is still there: on the pipe the process this app started,
+/// which may still be writing its profile after its pipe closed; on a port, `is_running`.
+fn Browser.alive(b: Browser) -> bool needs { BrowserIo } {
+    if !b.config.uses_pipe() { return b.is_running() }
+    Launcher.child_alive() ?? b.pipe().is_some()
+}
+
+/// Whether the browser answers on its debugging channel now.
+fn Browser.answers(b: Browser) -> bool needs { BrowserIo } {
+    if !b.config.uses_pipe() { return b.is_running() }
+    if b.devtools() is .Some(devtools) { devtools.answers() } else { false }
+}
+
+/// What `expression` gives on tab `id`, as plain JSON; `None` when it fails or takes too long.
+fn Browser.page_value(b: Browser, id: str, expression: str) -> Option<std.json.Value> needs { BrowserIo } {
+    if b.bidi is .Some(bidi) { return (try bidi.evaluate_within(id, expression, b.timeouts.probe)).ok() }
+    let .Some(devtools) = b.devtools() else { return .None }
+    let params = json_value("{\"expression\":${std.json.encode(expression)},\"returnByValue\":true,\"awaitPromise\":true}")
+    let .Some(answer) = (try devtools.page_call(id, "Runtime.evaluate", params, b.timeouts.probe)).ok() else { return .None }
+    (try member(answer, "result").get("value")).ok()
+}
+
+pub fn Browser.probe_renderer(b: Browser) -> RendererState needs { BrowserIo } {
+    let .Some(tabs) = (try b.tabs()).ok() else {
+        // On the pipe `is_running` only sees a live process, so a browser that stopped
+        // answering shows up here and nowhere else.
+        return if b.config.uses_pipe() { .Hung } else { .NoTab }
+    }
+    let .Some(tab) = app_tab(tabs, b.primary_app()) else { return .NoTab }
+    if b.bidi is .Some(bidi) { return if (try bidi.evaluate_within(tab.id, "1+1", b.timeouts.probe)).is_ok() { .Ok } else { .Hung } }
+    let .Some(devtools) = b.devtools() else { return .Hung }
+    let answer = try devtools.page_call(tab.id, "Runtime.evaluate", json_value(r#"{"expression":"1+1"}"#), b.timeouts.probe)
+    if answer.is_ok() { .Ok } else { .Hung }
+}
+
+fn Browser.restart_hung(b: Browser) needs { BrowserIo } fails { BrowserError } {
+    let turn = b.operate()?
+    defer b.done(turn)
+    let headless = b.mode() is .Headless
+    b.stop_locked(true)?
+    b.launch_locked(headless)?
+}
+
+pub fn Browser.tabs(b: Browser) -> Vec<Tab> needs { BrowserIo } fails { BrowserError } {
+    if b.port_taken() { fail .PortTaken(b.config.port) }
+    let tabs = if b.bidi is .Some(bidi) { bidi.tabs()? } else { parse_tabs(b.open_devtools()?.target_list()?)? }
+    b.note_mcas(tabs)
+    tabs
+}
+
+/// Once Teams shows up behind the MCAS proxy, later launches and parking go there too.
+/// The marker next to the mode file keeps that across app restarts.
+fn Browser.note_mcas(b: Browser, tabs: Vec<Tab>) needs { State, BrowserFiles, std.Log } {
+    if b.behind_mcas() || !has_mcas_app_tab(tabs) { return }
+    std.Log.info("browser: Teams runs behind the Defender for Cloud Apps proxy: using the proxied origin")
+    b.change { mut s => s.mcas = true }
+    let marker = mcas_marker(b.config)
+    let written: Result<(), std.sys.IoError> = try BrowserFiles.write(marker, "mcas")
+    if written is .Err(error) { std.Log.warn("browser: could not remember the MCAS proxy: ${io_reason(error.kind, error.path)}") }
+}
+
+/// True when this profile's Teams runs behind the MCAS proxy: start and park go there.
+pub fn Browser.behind_mcas(b: Browser) -> bool needs { State } { b.reads { s => s.mcas } }
+
+fn Browser.reads(b: Browser, what: |BrowserState| -> bool) -> bool needs { State } {
+    let found = false
+    State.with { mut d => if d.browsers.get_view(b.id) is .Some(s) { found = what(s) } }
+    found
+}
+
+/// Teams signed in on its own host, so the MCAS proxy is not needed (anymore).
+fn Browser.forget_mcas(b: Browser) needs { State, BrowserFiles, std.Log } {
+    if !b.behind_mcas() { return }
+    std.Log.info("browser: Teams signed in without the Defender for Cloud Apps proxy: using the plain origin")
+    b.change { mut s => s.mcas = false }
+    let removed: Result<(), std.sys.IoError> = try BrowserFiles.remove(mcas_marker(b.config))
+    if removed is .Err(error) { std.Log.warn("browser: could not remove the MCAS marker: ${io_reason(error.kind, error.path)}") }
+}
+
+pub fn Browser.ensure_running(b: Browser) needs { BrowserIo } fails { BrowserError } {
+    let turn = b.operate()?
+    defer b.done(turn)
+    b.change { mut s => s.wanted = true }
+    let waking = b.is_asleep()
+    if b.is_running() {
+        if b.port_taken() { fail .PortTaken(b.config.port) }
+        b.adopt_session_locked()?
+        b.ensure_tabs_locked()?
+        b.change { mut s => s.asleep = false }
+        return
+    }
+    // A sleeping session comes back on the park page, not the Teams web app.
+    let urls = if waking { park_urls(b.apps, b.behind_mcas()) } else { start_urls(b.apps, b.behind_mcas()) }
+    try { b.launch_with_urls_locked(true, urls)? } catch {
+        BrowserError.PortBusy(_) => b.ensure_tabs_locked()?
+        _ => ?,
+    }
+    // Best effort: a second tab of Teams costs memory, nothing else.
+    let _ = (try b.dedupe_app_tabs()).ok()
+    b.change { mut s => s.asleep = false }
+}
+
+pub fn Browser.wake(b: Browser, app: App) needs { BrowserIo } fails { BrowserError } {
+    let turn = b.operate()?
+    defer b.done(turn)
+    let candidates = b.tabs()?.filter { tab => tab.app == .Some(app) }
+    if candidates.is_empty() { return b.open_tab(app)? }
+    let at = candidates.find_index({ tab => tab.parked }) ?? 0
+    let id = candidates[at].id.clone()
+    let url = app.start_url(b.behind_mcas())
+    if b.bidi is .Some(bidi) { return bidi.navigate_within(id, url, CDP_TIMEOUT)? }
+    let _ = b.open_devtools()?.page_call(id, "Page.navigate", json_value("{\"url\":${std.json.encode(url)}}"), CDP_TIMEOUT)?
+}
+
+pub fn Browser.ensure_tabs(b: Browser) needs { BrowserIo } fails { BrowserError } {
+    let turn = b.operate()?
+    defer b.done(turn)
+    b.ensure_tabs_locked()?
+}
+
+pub fn Browser.is_visible_managed(b: Browser) -> bool needs { BrowserFiles } { file_exists(b.config.mode_file) && b.mode() is .Visible }
+
+pub fn Browser.teams_has_msal_cache(b: Browser) -> bool needs { BrowserIo } { b.teams_msal_cache(false) }
+
+/// Same cache check as `Browser.teams_has_msal_cache`, including a tab parked on `robots.txt`.
+/// Sleep uses this: the park page is the Teams origin, so the token cache is still readable.
+pub fn Browser.teams_has_msal_cache_on_parked_tab(b: Browser) -> bool needs { BrowserIo } { b.teams_msal_cache(true) }
+
+priv const MSAL_CACHE_EXPRESSION: str = r#"(() => { let access = false, refresh = false; for (let i = 0; i < localStorage.length; i++) { const key = localStorage.key(i) || ''; if (key.includes('accesstoken')) access = true; if (key.includes('refreshtoken')) refresh = true; } return access && refresh; })()"#
+
+fn Browser.teams_msal_cache(b: Browser, allow_parked: bool) -> bool needs { BrowserIo } {
+    let .Some(tabs) = (try b.tabs()).ok() else { return false }
+    let .Some(tab) = app_tab(tabs, .Teams) else { return false }
+    if tab.parked && !allow_parked { return false }
+    b.page_value(tab.id, MSAL_CACHE_EXPRESSION) is .Some(value) && value.as_bool() == .Some(true)
+}
+
+/// The loaded tab of `app`; `None` without one or when it is parked.
+fn Browser.loaded_tab(b: Browser, app: App) -> Option<Tab> needs { BrowserIo } {
+    let tabs = (try b.tabs()).ok()?
+    let tab = app_tab(tabs, app)?
+    if tab.parked { .None } else { .Some(tab) }
+}
+
+/// True when the app tab is signed in. For Work: the Teams page holds a still-valid access
+/// token for IC3, plain or decrypted from a sealed cache entry; other fresh tokens count
+/// only after `IC3_GRACE_NS`. For Personal there is no IC3 token: it checks a fresh
+/// auth.fl.teams access token in page storage instead. Key names and expired unsealed
+/// entries do not count.
+pub fn Browser.teams_sign_in_ready(b: Browser) -> bool needs { BrowserIo } {
+    if b.primary_app() is .Personal {
+        let .Some(tab) = b.loaded_tab(.Personal) else { return false }
+        return b.personal_sign_in_ready(tab)
+    }
+    let tokens = b.teams_page_tokens()
+    let now = std.sys.Clock.now()
+    let ready = false
+    let waited = false
+    b.change { mut s =>
+        waited = s.other_wait.is_some()
+        ready = sign_in_ready(tokens, mut s.other_wait, now)
+    }
+    if ready && tokens is .OnlyOther && waited { std.Log.warn("browser: Teams has no chat (IC3) token after sign-in, going on with its other tokens") }
+    ready
+}
+
+/// True when the Teams page holds a fresh access token of `realm` that the refused guest call
+/// can use, or one cached at or after `since_ms`. Any other fresh token of that tenant does
+/// not count: MFA often leaves those in the cache.
+pub fn Browser.teams_guest_sign_in_ready(b: Browser, realm: str, since_ms: u64) -> bool needs { BrowserIo } {
+    if tenant_start_url(realm) is .None { return false }
+    b.teams_page_value(guest_page_expression(realm, since_ms)) is .Some(value) && guest_sign_in_ready(value)
+}
+
+fn Browser.teams_page_tokens(b: Browser) -> PageTokens needs { BrowserIo } {
+    let .Some(tabs) = (try b.tabs()).ok() else { return .None }
+    let .Some(tab) = app_tab(tabs, .Teams) else { return .None }
+    if tab.parked { return .None }
+    let since_ms: u64 = 0
+    b.change { mut s => since_ms = s.sign_in_since_ms }
+    let tokens = b.page_tokens_of(tab, since_ms)
+    // Only forget when no tab at all is proxied, else a plain tab next to a proxied one
+    // would flip the flag on every poll. Any fresh token shows the plain host works.
+    if tokens != .None && !has_mcas_app_tab(tabs) { b.forget_mcas() }
+    tokens
+}
+
+/// `since_ms` 0 counts every token, else only the ones of a sign-in after it.
+fn Browser.page_tokens_of(b: Browser, tab: Tab, since_ms: u64) -> PageTokens needs { BrowserIo } {
+    if b.page_value(tab.id, page_expression(since_ms)) is .Some(value) { page_tokens(value) } else { .None }
+}
+
+/// What `expression` gives on the Teams tab. `None` without such a tab, or when it is parked.
+fn Browser.teams_page_value(b: Browser, expression: str) -> Option<std.json.Value> needs { BrowserIo } {
+    let tab = b.loaded_tab(.Teams)?
+    b.page_value(tab.id, expression)
+}
+
+/// Closes the login pages of `tenants` (Chromium only; Firefox keeps them). Returns how many.
+pub fn Browser.close_tenant_login_tabs(b: Browser, tenants: Vec<str>) -> u64 needs { BrowserIo } {
+    if b.bidi.is_some() || tenants.is_empty() { return 0 }
+    let .Some(turn) = (try b.operate()).ok() else { return 0 }
+    defer b.done(turn)
+    if b.port_taken() { return 0 }
+    let .Some(devtools) = b.devtools() else { return 0 }
+    let .Some(list) = (try devtools.target_list()).ok() else { return 0 }
+    let closed: u64 = 0
+    for id in tenant_login_tab_ids(list, tenants) { if (try devtools.close_tab(id)).is_ok() { closed += 1 } }
+    closed
+}
+
+/// Personal (`teams.live.com`) ready check and account name: a fresh auth.fl.teams access
+/// token in page storage (used by consumer authz inside the page). Bearers never leave the
+/// page.
+pub fn Browser.personal_sign_in(b: Browser, tab: Tab) -> teams.session.PersonalSignIn needs { BrowserIo } {
+    let .Some(value) = b.page_value(tab.id, teams.session.PERSONAL_SIGN_IN_EXPRESSION) else { return teams.session.PersonalSignIn {} }
+    teams.session.parse_personal_sign_in(value)
+}
+
+pub fn Browser.personal_sign_in_ready(b: Browser, tab: Tab) -> bool needs { BrowserIo } { b.personal_sign_in(tab).ready }
+
+/// The account name the personal tab names, when that same account is ready.
+pub fn Browser.personal_account(b: Browser) -> Option<str> needs { BrowserIo } { teams.session.ready_personal_account(b.personal_sign_in_report()) }
+
+/// Ready flag and account name from the unparked Teams Free tab, if any.
+pub fn Browser.personal_sign_in_report(b: Browser) -> teams.session.PersonalSignIn needs { BrowserIo } {
+    if b.loaded_tab(.Personal) is .Some(tab) { b.personal_sign_in(tab) } else { teams.session.PersonalSignIn {} }
+}
+
+/// Closes the page tabs of `app` in this browser, including parked ones. Used to clear
+/// leftover personal tabs out of the work profile before a work sign-in.
+pub fn Browser.close_app_tabs(b: Browser, app: App) -> u64 needs { BrowserIo } fails { BrowserError } {
+    try { with_timeout(CDP_TIMEOUT) { b.close_app_tabs_inner(app)? } } catch {
+        std.tasks.Timeout {} => fail .Cdp("closing app tabs timed out")
+        _ => ?,
+    }
+}
+
+fn Browser.close_app_tabs_inner(b: Browser, app: App) -> u64 needs { BrowserIo } fails { BrowserError } {
+    let turn = b.operate()?
+    defer b.done(turn)
+    if b.port_taken() { return 0 }
+    let closed: u64 = 0
+    for id in app_tab_ids(b.tabs()?, app) { if (try b.close_tab(id)).is_ok() { closed += 1 } }
+    closed
+}
+
+fn Browser.close_tab(b: Browser, id: str) needs { BrowserIo } fails { BrowserError } {
+    if b.bidi is .Some(bidi) { bidi.close_tab(id)? } else { b.open_devtools()?.close_tab(id)? }
+}
+
+pub fn Browser.login_window(b: Browser) needs { BrowserIo } fails { BrowserError } {
+    // The window starts on the plain host, behind MCAS the sign-in redirects to the proxy
+    // by itself. So a user who is not behind MCAS anymore gets the plain origin back.
+    b.open_window(start_urls(b.apps, false), true)?
+}
+
+/// Brings the open sign-in window forward: selects its Teams tab and answers the
+/// browser's PID, so the app can raise that program. `None` when no window is open.
+pub fn Browser.show_login_window(b: Browser) -> Option<u32> needs { BrowserIo } {
+    if !b.has_idle_login_window() { return .None }
+    b.select_sign_in_tab()
+    b.browser_process()
+}
+
+/// True when our visible sign-in browser runs and no restart is under way.
+fn Browser.has_idle_login_window(b: Browser) -> bool needs { BrowserIo } { !b.is_busy() && b.is_visible_managed() && b.is_running() && !b.port_taken() }
+
+/// Selects the pending sign-in page, or else the Teams tab.
+fn Browser.select_sign_in_tab(b: Browser) needs { BrowserIo } {
+    let found: Option<str> = try { with_timeout(b.timeouts.probe) { b.sign_in_tab_id() } } catch { std.tasks.Timeout {} => .None }
+    let .Some(id) = found else {
+        std.Log.debug("browser: no sign-in tab found to select")
+        return
+    }
+    if (try b.select_tab(id)).is_err() { std.Log.debug("browser: could not select the tab of the sign-in window") }
+}
+
+fn Browser.select_tab(b: Browser, id: str) needs { BrowserIo } fails { BrowserError } {
+    // Firefox and Zen, over WebDriver BiDi; Chromium, over the DevTools protocol.
+    if b.bidi is .Some(bidi) { return bidi.activate_within(id, b.timeouts.probe)? }
+    let _ = b.open_devtools()?.page_call(id, "Page.bringToFront", json_value("{}"), b.timeouts.probe)?
+}
+
+/// The sign-in page (Microsoft's or the organization's own), else the Teams tab.
+fn Browser.sign_in_tab_id(b: Browser) -> Option<str> needs { BrowserIo } {
+    let tabs = (try b.tabs()).ok()?
+    for tab in tabs { if tab.login { return .Some(tab.id.clone()) } }
+    if sign_in_page(tabs, b.apps, b.from_teams(tabs)) is .Some(page) { return .Some(page.id.clone()) }
+    let tab = app_tab(tabs, b.primary_app())?
+    .Some(tab.id.clone())
+}
+
+/// The PID of the browser, known from its port or looked up.
+fn Browser.browser_process(b: Browser) -> Option<u32> needs { BrowserIo } {
+    let known = b.known_process()
+    if known.is_some() { known } else { Launcher.window_pid(b.config.port) }
+}
+
+/// The visible window, opened on `urls` unless it is already showing.
+/// A guest sign-in passes that tenant's Teams URL.
+pub fn Browser.login_window_at(b: Browser, urls: Vec<str>) needs { BrowserIo } fails { BrowserError } { b.open_window(urls, false)? }
+
+fn Browser.open_window(b: Browser, urls: Vec<str>, home: bool) needs { BrowserIo } fails { BrowserError } {
+    let turn = b.operate()?
+    defer b.done(turn)
+    // A showing window can be in the middle of a sign-in, leave its storage alone.
+    if b.is_visible_managed() && b.is_running() && !b.port_taken() { return }
+    if home && b.primary_app() is .Teams && !b.port_taken() {
+        let answer = b.teams_page_value(teams.session.forget_sign_in_script(.Blank))
+        if answer is .Some(value) && value.as_bool() == .Some(true) { std.Log.info("browser: Teams asked to sign in again: removed its old login") }
+    }
+    if home { b.clear_stale_teams_auth_locked() }
+    let since_ms = if home { unix_millis() } else { 0 }
+    b.change { mut s =>
+        s.sign_in_since_ms = since_ms
+        s.wanted = true
+        s.asleep = false
+    }
+    b.stop_locked(false)?
+    b.launch_with_urls_locked(false, urls)?
+}
+
+/// Clears stale MSAL and `tmp.auth.v1.*` entries from the Teams tab's `localStorage` before
+/// reopening the visible sign-in window, so Teams performs a top-level OAuth navigation
+/// instead of showing cached chats with no login form. No-op when a fresh IC3 token exists.
+fn Browser.clear_stale_teams_auth_locked(b: Browser) needs { BrowserIo } {
+    if !(b.primary_app() is .Teams) || b.port_taken() { return }
+    let .Some(tabs) = (try b.tabs()).ok() else { return }
+    let .Some(tab) = app_tab(tabs, .Teams) else { return }
+    // The health of the cache: every valid token counts, also one from before the last
+    // sign-in window. The cutoff is only for when the current sign-in is done.
+    if b.page_tokens_of(tab, 0) is .Ic3 { return }
+    let removed: u64 = 0
+    if b.page_value(tab.id, CLEAR_STALE_AUTH_EXPRESSION) is .Some(value) { removed = value.as_u64() ?? 0 }
+    if removed > 0 { std.Log.info("browser: cleared $removed stale Teams auth entries before opening the sign-in window") }
+}
+
+pub fn Browser.headless(b: Browser) needs { BrowserIo } fails { BrowserError } { b.headless_on(start_urls(b.apps, b.behind_mcas()))? }
+
+/// Headless on the park page, so sign-in does not reload the Teams web app.
+pub fn Browser.headless_parked(b: Browser) needs { BrowserIo } fails { BrowserError } { b.headless_on(park_urls(b.apps, b.behind_mcas()))? }
+
+/// Headless again, with Teams opened in `tenant_id` so the shared tab stays in the guest org
+/// after its sign-in window hides. A plain load (`teams.cloud.microsoft/` without `tenantId`)
+/// is the home org.
+pub fn Browser.headless_on_tenant(b: Browser, tenant_id: str) needs { BrowserIo } fails { BrowserError } {
+    b.headless_on(start_urls_for_tenant(b.behind_mcas(), tenant_id))?
+}
+
+fn Browser.headless_on(b: Browser, urls: Vec<str>) needs { BrowserIo } fails { BrowserError } {
+    let turn = b.operate()?
+    defer b.done(turn)
+    if file_exists(b.config.mode_file) && b.mode() is .Headless && b.is_running() && !b.port_taken() { return }
+    b.change { mut s =>
+        s.wanted = true
+        s.asleep = false
+    }
+    b.stop_locked(false)?
+    b.launch_with_urls_locked(true, urls)?
+}
+
+/// Every cookie the running browser holds, in the CDP `Storage.getCookies` shape.
+pub fn Browser.cookies(b: Browser) -> std.json.Value needs { BrowserIo } fails { BrowserError } {
+    if b.bidi is .Some(bidi) { return all_cookies(bidi)? }
+    b.open_devtools()?.browser_call("Storage.getCookies", json_value("{}"), CDP_TIMEOUT)?
+}
+
+/// Writes cookies from `Browser.cookies` or `Storage.setCookies` parameters.
+pub fn Browser.set_cookies(b: Browser, params: std.json.Value) needs { BrowserIo } fails { BrowserError } {
+    if b.bidi is .Some(bidi) { return write_cookies(bidi, params)? }
+    let _ = b.open_devtools()?.browser_call("Storage.setCookies", params, CDP_TIMEOUT)?
+}
+
+pub fn Browser.stop(b: Browser) needs { BrowserIo } fails { BrowserError } {
+    let turn = b.operate()?
+    defer b.done(turn)
+    b.change { mut s => s.wanted = false }
+    b.stop_locked(false)?
+}
+
+/// Stops the idle headless browser. The watchdog leaves it down until `Browser.wake_from_sleep`.
+/// `stop` keeps the MSAL cache-key cookie, so the next start can still read the token cache.
+pub fn Browser.fall_asleep(b: Browser) needs { BrowserIo } fails { BrowserError } { b.fall_asleep_if({ => true }, false)? }
+
+/// Like `Browser.fall_asleep`, but only if `still_idle` still holds once it is this call's turn.
+/// Rechecks the sign-in window, login state and, for Chromium, that the Teams tab is parked.
+pub fn Browser.fall_asleep_if_idle(b: Browser, still_idle: || -> bool) needs { BrowserIo } fails { BrowserError } { b.fall_asleep_if(still_idle, true)? }
+
+fn Browser.fall_asleep_if(b: Browser, still_idle: || -> bool, recheck: bool) needs { BrowserIo } fails { BrowserError } {
+    let turn = b.operate()?
+    defer b.done(turn)
+    // Same turn as wake and stop, so a wake cannot reclaim the process and then lose it.
+    if recheck && !b.sleep_still_allowed(still_idle) { return }
+    b.change { mut s =>
+        s.wanted = false
+        s.asleep = true
+    }
+    let stopped: Result<(), BrowserError> = try b.stop_locked(false)
+    if stopped is .Err(error) {
+        b.change { mut s =>
+            s.wanted = true
+            s.asleep = false
+        }
+        fail error.clone()
+    }
+    std.Log.info("browser: managed browser asleep")
+}
+
+fn Browser.sleep_still_allowed(b: Browser, still_idle: || -> bool) -> bool needs { BrowserIo } {
+    if !still_idle() || b.is_visible_managed() || b.is_asleep() { return false }
+    let .Some(status) = (try b.status()).ok() else { return false }
+    if !status.running || status.login_state is .Required || b.behind_mcas() { return false }
+    b.bidi.is_some() || status.tabs.any({ tab => tab.app == .Some(App.Teams) && tab.parked })
+}
+
+pub fn Browser.is_asleep(b: Browser) -> bool needs { State } { b.reads { s => s.asleep } }
+
+/// Starts the sleeping browser headless: parked for a token lookup, or on the Teams start URL to renew.
+pub fn Browser.wake_from_sleep(b: Browser, parked: bool) needs { BrowserIo } fails { BrowserError } {
+    let turn = b.operate()?
+    defer b.done(turn)
+    let running = b.is_running()
+    if !b.is_asleep() && running { return }
+    b.change { mut s => s.wanted = true }
+    if running {
+        // Sleep keeps its turn until the process is gone. A live process here was not asleep.
+        b.change { mut s => s.asleep = false }
+        return
+    }
+    let mcas = b.behind_mcas()
+    let on_park_page = parked && !mcas
+    b.launch_with_urls_locked(true, if on_park_page { park_urls(b.apps, mcas) } else { start_urls(b.apps, mcas) })?
+    b.change { mut s => s.asleep = false }
+    std.Log.info("browser: managed browser awake on ${if on_park_page { "the park page" } else { "Teams" }}")
+}
+
+/// Like `Browser.stop`, but kills the listener when it does not close in time.
+/// Succeeds only when nothing listens on the port any more.
+pub fn Browser.stop_or_kill(b: Browser) needs { BrowserIo } fails { BrowserError } {
+    let turn = b.operate()?
+    defer b.done(turn)
+    b.change { mut s =>
+        s.wanted = false
+        s.asleep = false
+    }
+    b.stop_locked(true)?
+}
+
+fn Browser.is_wanted(b: Browser) -> bool needs { State } { b.reads { s => s.wanted } }
+
+fn Browser.set_wanted(b: Browser, wanted: bool) needs { State } { b.change { mut s => s.wanted = wanted } }
+
+pub fn Browser.is_busy(b: Browser) -> bool needs { State } { b.reads { s => !s.operations.is_empty() } }
+
+fn Browser.mode(b: Browser) -> Mode needs { BrowserFiles } {
+    let .Some(content) = BrowserFiles.read(b.config.mode_file) else { return .Visible }
+    Mode.from_mode_file(content)
+}
+
+fn Browser.ensure_tabs_locked(b: Browser) needs { BrowserIo } fails { BrowserError } {
+    let tabs = b.tabs()?
+    if sign_in_pending(tabs, b.apps, b.from_teams(tabs)) { return }
+    for app in b.apps { if app_tab(tabs, app) is .None { b.open_tab(app)? } }
+}
+
+fn Browser.dedupe_app_tabs(b: Browser) needs { BrowserIo } fails { BrowserError } {
+    let tabs = b.tabs()?
+    let attached: Set<str> = Set.new<str>()
+    if b.bidi is .None { attached = attached_target_ids(b.open_devtools()?.browser_call("Target.getTargets", json_value("{}"), CDP_TIMEOUT)?) }
+    for id in closable_tab_ids(tabs, b.apps, attached) { b.close_tab(id)? }
+}
+
+fn Browser.open_tab(b: Browser, app: App) needs { BrowserIo } fails { BrowserError } { b.open_url(app.start_url(b.behind_mcas()))? }
+
+fn Browser.open_url(b: Browser, url: str) needs { BrowserIo } fails { BrowserError } {
+    let .Some(bidi) = b.bidi else { return b.open_devtools()?.open_url(url, OPEN_TAB_TIMEOUT)? }
+    try { with_timeout(OPEN_TAB_TIMEOUT) { bidi.open_tab(url)? } } catch {
+        std.tasks.Timeout {} => fail .Cdp("opening the app tab timed out")
+        _ => ?,
+    }
+}
+
+fn Browser.launch_locked(b: Browser, headless: bool) needs { BrowserIo } fails { BrowserError } { b.launch_with_urls_locked(headless, start_urls(b.apps, b.behind_mcas()))? }
+
+fn Browser.launch_with_urls_locked(b: Browser, headless: bool, urls: Vec<str>) needs { BrowserIo } fails { BrowserError } {
+    let config = b.config
+    std.sys.Clock.sleep(jitter_between(b.timeouts.jitter_min, b.timeouts.jitter_max, random_u64()))
+    if b.is_running() {
+        if b.port_taken() { fail .PortTaken(config.port) }
+        fail .PortBusy(config.port)
+    }
+    let hint: Option<str> = .None
+    b.change { mut s => hint = s.login_hint.clone() }
+    let request = LaunchRequest { headless, start_urls: with_login_hint(urls, hint) }
+    b.forget_owner()
+    if config.uses_pipe() && b.alive() {
+        // The previous browser of this app outlived its pipe: a new one would only hand its
+        // start over to it through the profile lock.
+        b.set_pipe(.None)
+        let _ = (try Launcher.kill_listener(config.port)).ok()
+    }
+    if config.uses_pipe() || config.engine is .Firefox { Launcher.stop_profile_holder()? }
+    let pipe = Launcher.spawn(request)?
+    if config.uses_pipe() && pipe is .None { fail .Launch("the browser was started without its debugging pipe") }
+    b.set_pipe(pipe)
+    let mode: Mode = if headless { .Headless } else { .Visible }
+    try { BrowserFiles.write(config.mode_file, mode.file_content())? } catch { std.sys.IoError { kind, path } => fail .Launch(io_reason(kind, path)) }
+    b.wait_until_running()?
+    if b.bidi is .Some(bidi) && request.start_urls.all({ url => is_app_url(url) }) {
+        let noted: Result<(), BrowserError> = try bidi.note_launched()
+        if noted is .Err(error) { std.Log.warn("browser: could not note the launched tabs: $error") }
+    }
+    // Best effort: the browser is already up; `ensure_tabs` and the watchdog open a missing app tab later.
+    let opened: Result<(), BrowserError> = try b.open_ignored_start_urls(request.start_urls)
+    if opened is .Err(error) { std.Log.warn("browser: could not check the browser's start tabs: $error") }
+}
+
+/// Opens the start URLs as tabs when the browser showed its own startup page instead.
+fn Browser.open_ignored_start_urls(b: Browser, urls: Vec<str>) needs { BrowserIo } fails { BrowserError } {
+    let deadline = std.sys.Clock.now() + START_TAB_WAIT_NS
+    let poll = b.timeouts.poll
+    let tabs = b.tabs()?
+    while !start_tabs_settled(tabs) && std.sys.Clock.now() < deadline && !teams.net.cancelled() {
+        std.sys.Clock.sleep(poll)
+        tabs = b.tabs()?
+    }
+    if !start_urls_ignored(tabs) { return }
+    // A browser may list its own page a moment before the command-line tabs: look again.
+    std.sys.Clock.sleep(std.time.Duration { ns: poll.ns * 2 })
+    if !start_urls_ignored(b.tabs()?) { return }
+    std.Log.info("browser: the browser ignored its start URLs: opening them as tabs")
+    for url in urls {
+        let opened: Result<(), BrowserError> = try b.open_url(url)
+        if opened is .Err(error) { std.Log.warn("browser: could not open a start URL as a tab: $error") }
+    }
+}
+
+fn Browser.wait_until_stopped(b: Browser) -> bool needs { BrowserIo } {
+    let deadline = std.sys.Clock.now() + b.timeouts.stop.ns.to_u64()
+    while std.sys.Clock.now() < deadline && b.alive() {
+        if teams.net.cancelled() { break }
+        std.sys.Clock.sleep(b.timeouts.poll)
+    }
+    !b.alive()
+}
+
+fn Browser.wait_until_running(b: Browser) needs { BrowserIo } fails { BrowserError } {
+    let deadline = std.sys.Clock.now() + b.timeouts.start.ns.to_u64()
+    let seconds = (b.timeouts.start.ns / 1_000_000_000).to_u64()
+    while std.sys.Clock.now() < deadline {
+        // The owner is told only once the port answers; checked before, a listener that
+        // binds in between would pass.
+        if b.answers() {
+            if b.port_taken() { fail .PortTaken(b.config.port) }
+            return
+        }
+        if teams.net.cancelled() { fail .Cdp("cancelled") }
+        std.sys.Clock.sleep(b.timeouts.poll)
+    }
+    if b.config.uses_pipe() {
+        // A browser that never answered on its pipe (one that dropped descriptors 3 and 4)
+        // must not stay behind: close the pipe and stop the process.
+        b.set_pipe(.None)
+        let _ = (try Launcher.kill_listener(b.config.port)).ok()
+        fail .PipeTimeout(seconds)
+    }
+    fail .StartTimeout { port: b.config.port, seconds }
+}
+
+/// A Firefox that still holds the session of an earlier, crashed app run cannot be driven;
+/// restart it so this process gets the session.
+fn Browser.adopt_session_locked(b: Browser) needs { BrowserIo } fails { BrowserError } {
+    let .Some(bidi) = b.bidi else { return }
+    try { bidi.connect()? } catch {
+        BrowserError.SessionTaken(_) => {
+            b.stop_locked(true)?
+            b.launch_locked(true)?
+        }
+        _ => ?,
+    }
+}
+
+/// Asks the browser to quit: Chromium over CDP, Firefox through its BiDi session and then
+/// SIGTERM, which also stops a Firefox whose session another process holds.
+fn Browser.close_gracefully(b: Browser) needs { BrowserIo } {
+    let budget = b.timeouts.msal_key
+    if b.bidi is .Some(bidi) { return b.quit_firefox(bidi) }
+    let .Some(devtools) = b.devtools() else { return }
+    if !devtools.answers() { return }
+    try { with_timeout(budget) { keep_chromium_msal_cache_key(devtools)? } } catch {
+        std.tasks.Timeout {} => std.Log.warn("browser: MSAL cache key not kept within the ${budget.ns / 1_000_000} ms stop budget")
+        error => std.Log.warn("browser: MSAL cache key not kept across the restart: $error")
+    }
+    devtools.close_browser()
+}
+
+fn Browser.quit_firefox(b: Browser, bidi: Bidi) needs { BrowserIo } {
+    // The window that just signed in is stopped to go headless: keep its MSAL key first.
+    let budget = b.timeouts.msal_key
+    try { with_timeout(budget) { keep_msal_cache_key(bidi)? } } catch {
+        std.tasks.Timeout {} => std.Log.warn("browser: MSAL cache key not kept within the ${budget.ns / 1_000_000} ms stop budget")
+        error => std.Log.warn("browser: MSAL cache key not kept across the restart: $error")
+    }
+    let port = b.config.port
+    let pid = Launcher.browser_pid(port)
+    let asked_at = std.sys.Clock.now()
+    // https://w3c.github.io/webdriver-bidi/#command-browser-close closes the connections in parallel
+    // with the answer, so a dropped connection still means a quit.
+    let asked = try { with_timeout(QUIT_ANSWER) { quit(bidi)? }; true } catch {
+        std.tasks.Timeout {} => { std.Log.warn("browser: browser.close got no answer in time"); true }
+        BrowserError.SessionTaken(_) => false
+        BrowserError.NoBrowser(_) => false
+        error => { std.Log.info("browser: browser.close: $error"); true }
+    }
+    let term_at = if asked { asked_at + QUIT_GRACE_NS } else { asked_at }
+    if pid is .Some(process) {
+        let _ = (try Launcher.stop_pid(process, term_at, asked_at + EXIT_WAIT.ns.to_u64())).ok()
+        return
+    }
+    std.sys.Clock.sleep(std.time.millis(milliseconds_until(term_at).to_i64()))
+    let _ = (try Launcher.terminate_listener(port)).ok()
+}
+
+/// True when another program answers on the port: it is never driven, adopted, closed or
+/// killed. A listener whose owner cannot be told is taken as this profile's browser.
+pub fn Browser.port_taken(b: Browser) -> bool needs { State, DebugPort, Launcher } {
+    // No port: only the process that started the browser holds its pipe.
+    if b.config.uses_pipe() { return false }
+    let port = b.config.port
+    if !DebugPort.answers(port) {
+        b.forget_owner()
+        return false
+    }
+    match b.owner() {
+        .Some(.Other) => return true,
+        // While this browser runs it holds the port, so no other program can listen on it.
+        .Some(.This(pid)) => if Launcher.alive(pid) { return false },
+        .None => {}
+    }
+    let owner = Launcher.runs_own_profile(port)
+    b.change { mut s => s.owner = owner }
+    owner == .Some(Owner.Other)
+}
+
+fn Browser.owner(b: Browser) -> Option<Owner> needs { State } {
+    let owner: Option<Owner> = .None
+    State.with { mut d => if d.browsers.get_view(b.id) is .Some(s) { owner = s.owner } }
+    owner
+}
+
+fn Browser.forget_owner(b: Browser) needs { State } { State.with { mut d => let _ = d.browsers.modify(b.id, { mut s => s.owner = .None }) } }
+
+fn Browser.stop_locked(b: Browser, kill_fallback: bool) needs { BrowserIo } fails { BrowserError } {
+    let config = b.config
+    b.forget_owner()
+    if !b.alive() || b.port_taken() {
+        if config.uses_pipe() || config.engine is .Firefox {
+            // No debugging channel of this process answers, but another browser may still
+            // hold the profile: one an earlier app version left on a port, or a Firefox
+            // that closed its port and hung.
+            b.set_pipe(.None)
+            Launcher.stop_profile_holder()?
+        }
+        return
+    }
+    let pid = b.known_process()
+    b.forget_owner()
+    b.close_gracefully()
+    if !b.wait_until_stopped() {
+        if b.port_taken() { fail .PortTaken(config.port) }
+        if b.pipe() is .Some(pipe) {
+            // Chromium quits once its command stream ends.
+            pipe.shutdown()
+            let _ = b.wait_until_stopped()
+        }
+        if kill_fallback && b.alive() {
+            let _ = (try Launcher.kill_listener(config.port)).ok()
+            let _ = b.wait_until_stopped()
+        }
+    }
+    let alive = b.alive()
+    if config.uses_pipe() && !alive { b.set_pipe(.None) }
+    b.forget_owner()
+    if alive { fail .StopTimeout { port: config.port, seconds: (b.timeouts.stop.ns / 1_000_000_000).to_u64() } }
+    // The port can close while the process still holds the profile (Zen).
+    if config.engine is .Firefox { Launcher.stop_profile_holder()? }
+    b.wait_until_profile_released(pid)
+}
+
+/// The browser still writes its profile after the debugging port closed, and Chromium drops its
+/// profile lock even before that, so only the end of process `pid` tells that the profile is
+/// free. Without a known process the whole time is waited.
+fn Browser.wait_until_profile_released(b: Browser, pid: Option<u32>) needs { BrowserIo } {
+    let limit = b.timeouts.profile_release
+    let .Some(process) = pid else { return std.sys.Clock.sleep(limit) }
+    let deadline = std.sys.Clock.now() + limit.ns.to_u64()
+    while Launcher.alive(process) && std.sys.Clock.now() < deadline && !teams.net.cancelled() { std.sys.Clock.sleep(EXIT_POLL) }
+}
+
+/// The process of this profile's browser, when its end can be told.
+fn Browser.known_process(b: Browser) -> Option<u32> needs { State, Launcher } {
+    if b.owner() is .Some(owner) && owner is .This(pid) && Launcher.alive(pid) { .Some(pid) } else { .None }
+}
+
+priv fn unix_seconds() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
+
+priv fn unix_millis() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+/// Gives MSAL's session-cookie cache key an expiry so the next start can still read the token
+/// cache. Best effort: a failure only means one more sign-in, so it is logged and the stop goes on.
+priv fn keep_chromium_msal_cache_key(devtools: Devtools) needs { DevtoolsIo } fails { BrowserError } {
+    let cookies = devtools.browser_call("Storage.getCookies", json_value("{}"), CDP_TIMEOUT)?
+    let .Some(params) = teams.session.msal_key.persisted_key_cookies(cookies, unix_seconds()) else { return }
+    let _ = devtools.browser_call("Storage.setCookies", params, CDP_TIMEOUT)?
+}

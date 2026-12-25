@@ -1,0 +1,137 @@
+/// One new meeting in every calendar that is chosen for it. `create_meeting` is here too.
+namespace teams.state
+
+/// Whether create must mint a Teams join URL before per-target inserts.
+pub fn needs_join_first(accounts: teams.store.CalendarAccounts) -> bool { create_targets(accounts).any({ target => target.provider != .Outlook }) }
+
+/// Write targets used for New meeting (home + extras, de-duplicated).
+pub fn create_targets(accounts: teams.store.CalendarAccounts) -> Vec<teams.store.CalendarRef> { accounts.resolved_write_targets() }
+
+/// What making a meeting may use. It runs in a job.
+pub bundle CreateIo = {
+    Calls, teams.net.Http, teams.chatsvc.DavTransport, teams.state.calendar_sync.Keyring, teams.store.Native, teams.base.Native, teams.base.Locale,
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.Log,
+}
+
+/// Which calendars get the meeting. `google_client` counts when the user saved none.
+pub struct CreateTargets {
+    pub store: teams.store.Store
+    pub account: teams.store.account.Account
+    pub accounts: teams.store.CalendarAccounts
+    pub google_client: Option<teams.chatsvc.GoogleOAuth>
+    pub os_time_zone: Option<str>
+}
+
+fn unexpected_answer() -> EngineError { EngineError { reason: "unexpected answer" } }
+
+/// Answers `CreatedMeeting`.
+pub fn create_across_targets(draft: MeetingDraft, move to: CreateTargets) -> Answer needs { CreateIo } fails { EngineError } {
+    if !needs_join_first(to.accounts) {
+        let .CreatedMeeting { event, .. } = Calls.ask(.CreateMeeting { draft: draft.clone() })? else { fail unexpected_answer() }
+        return .CreatedMeeting { event, warning: .None }
+    }
+    let .NewEvent { event } = Calls.ask(.ResolveNewEvent { draft: draft.clone() })? else { fail unexpected_answer() }
+    let .Text { text: join_url } = Calls.ask(.CreateMeetNow { subject: event.subject.clone() })? else { fail unexpected_answer() }
+    let targets = create_targets(to.accounts)
+    let outlook_invites = targets.any({ target => target.provider == .Outlook })
+    let failed: Vec<str> = []
+    let first_id = ""
+    let done = WrittenTarget { id: "", invited: false, caldav_save_only: false }
+    let outlook_written = false
+    for target in targets {
+        match (try write_target(mut to, target, event, join_url, outlook_invites)) {
+            .Ok { value: written } => {
+                if first_id.is_empty() { first_id = written.id.clone() }
+                outlook_written = outlook_written || target.provider == .Outlook
+                done.invited = done.invited || written.invited
+                done.caldav_save_only = done.caldav_save_only || written.caldav_save_only
+            }
+            .Err { error } => failed.push("${target.key()} (${error.reason})"),
+        }
+    }
+    let _ = try teams.store.save_calendar_accounts(to.store, to.accounts)
+    if !failed.is_empty() {
+        teams.base.diagnostics.record("meeting creation: one or more calendar targets failed")
+        if first_id.is_empty() { fail EngineError { reason: partial_create_notice(join_url, failed) } }
+    }
+    let warning = create_warning(join_url, event.attendees.len() + event.rooms.len(), done.invited, done.caldav_save_only)
+    if warning.is_none() { warning = rooms_warning(join_url, event.rooms.len(), outlook_written) }
+    if warning.is_some() { teams.base.diagnostics.record("meeting created without sending invitations") }
+    .CreatedMeeting { event: teams.chatsvc.CreatedEvent { id: if first_id.is_empty() { join_url.clone() } else { first_id }, join_url: .Some(join_url) }, warning }
+}
+
+struct WrittenTarget { id: str, invited: bool, caldav_save_only: bool }
+
+fn write_target(mut to: CreateTargets, target: teams.store.CalendarRef, event: teams.chatsvc.NewEvent, join_url: str, outlook_invites: bool) -> WrittenTarget needs { CreateIo } fails { EngineError } {
+    match target.provider {
+        .Outlook => {
+            let .CreatedMeeting { event: created, .. } = Calls.ask(.CreateMeetingWithJoin { event: event.clone(), join_url: join_url.clone() })? else { fail unexpected_answer() }
+            WrittenTarget { id: created.id.clone(), invited: true, caldav_save_only: false }
+        }
+        .Google => {
+            let calendar_id = if target.calendar_id.is_empty() { "primary" } else { target.calendar_id.clone() }
+            let draft = teams.chatsvc.GoogleEventDraft.from(event, to.os_time_zone)
+            // The Outlook copy books the rooms. A second invitation for the same time
+            // would be declined by them.
+            if outlook_invites { draft.attendees = event.attendees.clone() }
+            draft.join_url = .Some(join_url.clone())
+            let client = teams.state.calendar_sync.saved_google_client(to.account, to.store)
+            if client.is_none() { client = to.google_client.clone() }
+            let sent = try teams.state.calendar_sync.insert_google_event(client, mut to.accounts, target.account_id, calendar_id, draft)
+            if sent is .Err { error } { fail EngineError { reason: teams.state.calendar_sync.localize_error(error.message) } }
+            WrittenTarget { id: "google:${target.account_id}:$calendar_id", invited: true, caldav_save_only: false }
+        }
+        .CalDav => {
+            let attendees: Vec<str> = []
+            for attendee in event.attendees { attendees.push(attendee.address.clone()) }
+            for room in event.rooms { attendees.push(room.address.clone()) }
+            // The CalDAV writer has no ORGANIZER property. Its PUT only stores the event.
+            let caldav_save_only = !outlook_invites && !attendees.is_empty()
+            if outlook_invites { attendees = [] }
+            let sent = try insert_in_caldav(to.accounts, target, event, join_url, attendees)
+            if sent is .Err { error } { fail EngineError { reason: error.message.clone() } }
+            WrittenTarget { id: "caldav:${target.account_id}:${target.calendar_id}", invited: false, caldav_save_only }
+        }
+    }
+}
+
+fn insert_in_caldav(accounts: teams.store.CalendarAccounts, target: teams.store.CalendarRef, event: teams.chatsvc.NewEvent, join_url: str, attendees: Vec<str>) needs { CreateIo } fails {
+    teams.state.calendar_sync.CalendarError,
+} {
+    let draft = teams.state.calendar_sync.draft_from_meeting(event.subject, event.start, event.end, .Some(join_url.clone()), attendees, event.repeat)?
+    draft.location = event.location_line()
+    draft.transparent = event.show_as == .Free
+    teams.state.calendar_sync.insert_caldav_event(accounts, target.account_id, target.calendar_id, draft)?
+}
+
+/// The job of [[AppState.create_meeting]].
+fn run_create_meeting(draft: MeetingDraft, move to: CreateTargets) -> Answer needs { Background } {
+    provide { teams.chatsvc.DavTransport.Live, teams.state.calendar_sync.Keyring.Live } {
+        try { create_across_targets(draft, to)? } catch { EngineError { reason, .. } => .Failed { reason: reason.clone() } }
+    }
+}
+
+/// The answer is `Done` or a failure.
+pub fn AppState.create_meeting(mut s: AppState, draft: MeetingDraft, mut cx: Cx) -> RequestId needs { teams.base.Locale } {
+    if s.mode.demo {
+        s.demo_meetings.push(demo_event(draft, s.demo_meetings.len() + 1))
+        s.refresh_calendar(mut cx)
+        return s.answer_dialog(.Done, mut cx)
+    }
+    if s.mode.read_only { return s.refuse_dialog("calls.meeting.err_read_only", mut cx) }
+    if !s.calls_ready { return s.refuse_dialog("calls.notice.not_connected", mut cx) }
+    s.request_count += 1
+    let id = RequestId { raw: s.request_count }
+    cx.start(.CreateMeeting { draft: draft.clone(), store: s.store, account: s.account.clone(), google_client: s.google_client.clone(), os_time_zone: s.os_time_zone.clone(), id })
+    id
+}
+
+fn AppState.finish_create_meeting(mut s: AppState, id: RequestId, answer: Answer, mut cx: Cx) needs { Ui } {
+    if answer is .CreatedMeeting { warning, .. } {
+        s.refresh_calendar(mut cx)
+        if warning is .Some(text) { s.raise_notice(text, .None, mut cx) }
+        cx.answers.push(ScreenAnswer { id, answer: .Done })
+    } else {
+        cx.answers.push(ScreenAnswer { id, answer: .Failed { reason: if answer is .Cancelled { tr("calls.meeting.err_cancelled") } else { answer.failure() ?? "" } } })
+    }
+}

@@ -1,0 +1,213 @@
+namespace teams.chatsvc
+
+const AMS_BASE: str = "https://de-prod.asyncgw.teams.microsoft.com/"
+const AMS_FULL_SIZE_VIEW: str = "/views/imgpsh_fullsize"
+const GROUP_PICTURE_VIEW: str = "/views/avatar_fullsize"
+/// An image goes up in one request, so a slow uplink needs time beyond the evaluate timeout.
+const SLOW_UPLINK_BYTES_PER_SECOND: u64 = 128 * 1024
+const UNAUTHORIZED: u32 = 401
+fn upload_allowance(bytes: Vec<u8>) -> std.time.Duration { std.time.seconds((bytes.len() / SLOW_UPLINK_BYTES_PER_SECOND).to_i64()) }
+
+@derive(Show, Eq) pub struct AmsImage {
+    pub object_id: str
+    pub url: str
+}
+
+pub fn full_size_url(object_id: str) -> str {
+    full_size_url_on(AMS_BASE, object_id)
+}
+
+fn full_size_url_on(base: str, object_id: str) -> str {
+    "${base}v1/objects/${object_id}${AMS_FULL_SIZE_VIEW}"
+}
+
+/// The view a group chat's `picture` thread property points at.
+pub fn group_picture_url(object_id: str) -> str {
+    group_picture_url_on(AMS_BASE, object_id)
+}
+
+fn group_picture_url_on(base: str, object_id: str) -> str {
+    "${base}v1/objects/${object_id}${GROUP_PICTURE_VIEW}"
+}
+
+fn uploaded_object_id(body: std.json.Value) -> str fails { Error } {
+    let object_id = full_text_at(body, "id") ?? fail Error.UnexpectedAnswer("ams upload has no object id")
+    for i in 0..object_id.len() {
+        if !std.text.is_ascii_alnum(object_id.byte(i)) && object_id.byte(i) != '-' { fail Error.UnexpectedAnswer("ams upload has no object id") }
+    }
+    object_id
+}
+
+fn uploaded_image_on(base: str, body: std.json.Value) -> AmsImage fails { Error } {
+    let object_id = uploaded_object_id(body)?
+    AmsImage { url: full_size_url_on(base, object_id), object_id: object_id.clone() }
+}
+
+fn uploaded_group_picture_on(base: str, body: std.json.Value) -> AmsImage fails { Error } {
+    let object_id = uploaded_object_id(body)?
+    AmsImage { url: group_picture_url_on(base, object_id), object_id: object_id.clone() }
+}
+
+fn ams_uploaded_image(body: std.json.Value) -> AmsImage fails { Error } {
+    uploaded_image_on(AMS_BASE, body)?
+}
+
+fn uploaded_group_picture(body: std.json.Value) -> AmsImage fails { Error } {
+    uploaded_group_picture_on(AMS_BASE, body)?
+}
+
+@derive(Copy)
+pub struct Ams { priv unit: () = () }
+
+pub fn Ams.new() -> Ams { Ams {} }
+
+/// The image is readable by members of `conversation_id` only.
+pub fn Ams.upload_image(
+    me: Ams,
+    conversation_id: str,
+    bytes: Vec<u8>,
+    filename: str,
+) -> AmsImage needs { SessionApi, std.sys.Clock, SessionCache } fails { Error } {
+    let endpoints = endpoints_resolve()
+    let base = endpoints.ams_base()
+    if SessionApi.is_native() && endpoints.authz_urls() is .Some(authz_urls) {
+        let object_id = me.upload_native(base, authz_urls, json_object([
+            ("type", json_text("pish/image")),
+            ("permissions", json_object([(conversation_id.clone(), js(r#"["read"]"#))])),
+            ("sharingMode", json_text("Inline")),
+            ("filename", jv(filename)),
+        ]), "imgpsh", bytes)?
+        return uploaded_image_on(base, json_object([("id", jv(object_id))]))?
+    }
+    let arguments = json_object([
+        ("base", jv(base)),
+        ("conversationId", jv(conversation_id)),
+        ("filename", jv(filename)),
+        ("base64", jv(base64_of(bytes))),
+    ])
+    // A large upload can take minutes; on the shared queue it would hold up sync and token refreshes.
+    let script = "${SKYPE_TOKEN_JS}${AMS_UPLOAD_JS}"
+    let answer = skype_fetch_answer(SessionApi.run_with_token_allowing(.Teams, csa_scope(), script, arguments, upload_allowance(bytes), true)?)
+    // The script dropped the refused skype token, so one more attempt runs with a fresh one.
+    if answer.status == UNAUTHORIZED {
+        answer = skype_fetch_answer(SessionApi.run_with_token_allowing(.Teams, csa_scope(), script, arguments, upload_allowance(bytes), true)?)
+    }
+    ensure_success(answer)?
+    uploaded_image_on(base, answer.body)?
+}
+
+/// Teams' group chat picture: one `avatar/group` object readable by the chat's members, the picture
+/// uploaded as its `avatar` content; AMS makes the views from it (`avatar_fullsize` and
+/// `avatar_fullsize_transparent`; those two take no upload). Answers the `avatar_fullsize` view the
+/// chat's `picture` property is set to.
+pub fn Ams.upload_group_picture(
+    me: Ams,
+    thread_id: str,
+    jpeg: Vec<u8>,
+) -> AmsImage needs { SessionApi, std.sys.Clock, SessionCache } fails { Error } {
+    let endpoints = endpoints_resolve()
+    let base = endpoints.ams_base()
+    if SessionApi.is_native() && endpoints.authz_urls() is .Some(authz_urls) {
+        let object_id = me.upload_native(base, authz_urls, json_object([
+            ("type", json_text("avatar/group")),
+            ("permissions", json_object([(thread_id.clone(), js(r#"["read"]"#))])),
+        ]), "avatar", jpeg)?
+        return uploaded_group_picture_on(base, json_object([("id", jv(object_id))]))?
+    }
+    let arguments = json_object([("base", jv(base)), ("conversationId", jv(thread_id)), ("jpeg", jv(base64_of(jpeg)))])
+    let answer = SessionApi.run_with_token(.Teams, csa_scope(), group_picture_script(), arguments, false, true)?
+    let answer = skype_fetch_answer(answer)
+    ensure_success(answer)?
+    uploaded_group_picture_on(base, answer.body)?
+}
+
+/// Reads an AMS image view such as `.../v1/objects/{id}/views/imgo` with the Skype token.
+pub fn Ams.download_image(me: Ams, url: str) -> LinkImage needs { SessionApi, std.sys.Clock, SessionCache } fails { Error } {
+    let trusted = trusted_ams_image_url(url) ?? fail Error.UnexpectedAnswer("not an AMS image url: ${url}")
+    let address = trusted.href()
+    if SessionApi.is_native() && endpoints_resolve().authz_urls() is .Some(authz_urls) {
+        return fetch_image_view(address, { => me.download_native(address, authz_urls)? })?
+    }
+    let args = json_object([("url", json_text(address))])
+    let script = "${SKYPE_TOKEN_JS}${AMS_DOWNLOAD_JS}"
+    fetch_image_view(address, { => skype_fetch_answer(SessionApi.run_with_token(.Teams, csa_scope(), script, args, false, false)?) })?
+}
+
+const AMS_CLIENT_VERSION: str = "1415/1.0.0.2018090100"
+
+fn skype_token_headers(token: str) -> Vec<(str, str)> {
+    [("Authorization", "skype_token ${token}"), ("x-ms-client-version", AMS_CLIENT_VERSION)]
+}
+
+fn Ams.download_native(me: Ams, url: str, authz_urls: Vec<str>) -> teams.session.ApiResponse needs { SessionApi, std.sys.Clock, SessionCache } fails { Error } {
+    // Keep the same CSA sign-in gate as the page path (hits NativeHttp's RAM cache while signed in).
+    let _ = SessionApi.access_token(.Teams, csa_scope(), false)?
+    let refused = false
+    loop {
+        let (token, _) = skype_token(authz_urls)?
+        let answer = session_one(teams.session.Request.anonymous_binary_get(url, skype_token_headers(token)), csa_scope())?
+        if answer.status != UNAUTHORIZED { return answer }
+        authz_invalidate(token)
+        if refused { return answer }
+        refused = true
+    }
+}
+
+fn Ams.upload_native(
+    me: Ams,
+    base: str,
+    authz_urls: Vec<str>,
+    create_body: std.json.Value,
+    content_slot: str,
+    bytes: Vec<u8>,
+) -> str needs { SessionApi, std.sys.Clock, SessionCache } fails { Error } {
+    // Keep the same CSA sign-in gate as the page path (hits NativeHttp's RAM cache while signed in).
+    let _ = SessionApi.access_token(.Teams, csa_scope(), false)?
+    let objects = "${base}v1/objects/"
+    let (token, created) = me.create_object(objects, authz_urls, create_body)?
+    ensure_success(created)?
+    let object_id = uploaded_object_id(created.body)?
+    let put_url = "${objects}${object_id}/content/${content_slot}"
+    let encoded = base64_of(bytes)
+    // Reuse the credential that created the object. A second authz lookup can fail after
+    // AMS already accepted the object, and a token with no reusable expiry would force that lookup.
+    let stored = put_content(put_url, token, bytes.len(), encoded)?
+    if stored.status == UNAUTHORIZED {
+        authz_invalidate(token)
+        // The page path's image retry runs the CSA token lookup again before a new
+        // create. Reuse of the object is fine; a content PUT after 401 still needs
+        // that same sign-in gate, including after reconnect advanced the Skype cache.
+        let _ = SessionApi.access_token(.Teams, csa_scope(), false)?
+        let (fresh, _) = skype_token(authz_urls)?
+        stored = put_content(put_url, fresh, bytes.len(), encoded)?
+        if stored.status == UNAUTHORIZED { authz_invalidate(fresh) }
+    }
+    ensure_success(stored)?
+    object_id
+}
+
+/// Creates the media object, once more with a fresh Skype token when the first one is refused.
+/// Answers with the token that was used.
+fn Ams.create_object(me: Ams, objects: str, authz_urls: Vec<str>, create_body: std.json.Value) -> (str, teams.session.ApiResponse) needs { SessionApi, std.sys.Clock, SessionCache } fails { Error } {
+    let refused = false
+    loop {
+        let (token, _) = skype_token(authz_urls)?
+        let headers = skype_token_headers(token)
+        headers.push(("Accept", "application/json"))
+        let request = teams.session.Request { headers, anonymous: true, ..teams.session.Request.with_body(.Post, objects, create_body) }
+        let answer = session_one(request, csa_scope())?
+        if answer.status != UNAUTHORIZED { return (token, answer) }
+        authz_invalidate(token)
+        if refused { return (token, answer) }
+        refused = true
+    }
+}
+
+fn put_content(url: str, token: str, size: u64, encoded: str) -> teams.session.ApiResponse needs { SessionApi } fails { Error } {
+    let headers = skype_token_headers(token)
+    headers.push(("Content-Type", "application/octet-stream"))
+    if size > 0 { headers.push(("Content-Range", "bytes 0-${size - 1}/${size}")) }
+    session_one(teams.session.Request.anonymous_bytes(.Put, url, headers, encoded), csa_scope())?
+}
+
+fn group_picture_script() -> str { "${SKYPE_TOKEN_JS}${AMS_GROUP_PICTURE_JS}" }

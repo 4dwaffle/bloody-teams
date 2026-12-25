@@ -1,0 +1,549 @@
+/// Decides when the web views load, park, sleep and show their windows. One task does this,
+/// `serve_webviews`. It talks to the window thread through `Windows`.
+namespace teams.webview
+
+const LOGIN_SHOW_DELAY_NS: u64 = 4_000_000_000
+/// How long a page of Teams that was ordered counts as on its way.
+const LOADING_NS: u64 = 30_000_000_000
+const PARK_DELAY_NS: u64 = 60_000_000_000
+const SLEEP_CHECK_NS: u64 = 60_000_000_000
+const BUSY_REPORT_EVERY: u64 = 10
+const LOGIN_PROMPT_INTERVAL_NS: u64 = 600_000_000_000
+
+/// A hidden window counts as occluded, so Chromium would otherwise throttle the Trouter keep-alive timers.
+const BROWSER_ARGUMENTS: str = "--disable-features=Translate,MediaRouter,OptimizationHints --disable-background-networking --disable-component-update --disable-default-apps --disable-breakpad --disable-client-side-phishing-detection --disable-gpu --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows"
+
+@derive(Eq)
+pub struct HostConfig {
+    pub user_data_folder: str
+    /// OS single sign-on for the sign-in webview. Off once a consumer token was refused, so the
+    /// account picker shows instead of the Windows account signing in again.
+    pub os_sso: bool
+    pub window_title: str
+    /// Work or personal surface(s) this host opens and parks.
+    pub apps: Vec<teams.session.App>
+    /// Full path of WebView2Loader.dll. Empty means the one beside the program.
+    pub loader: str = ""
+    /// The profile was signed in before: the views open at the park page, whose origin has the token cache too. It is there in a moment, and
+    /// Teams itself loads only when the cache gives no token.
+    pub known_account: bool = false
+    /// Nobody has signed in and the user is still asked who will: the browser starts at the park page, signs nobody in and waits for
+    /// `begin_sign_in`.
+    pub prepares: bool = false
+}
+
+/// What a program provides for the web views, next to `WebViewTransport(os_sso)`.
+pub bundle Live = { Windows.Live, Ui.Live, Sys }
+
+/// What `serve_webviews` needs.
+pub bundle HostIo = { Windows, Ui, teams.session.State, std.sys.Clock, std.tasks.Tasks, std.Log }
+
+/// Why the views are being built.
+@derive(Copy, Eq)
+priv enum Building { No, Load, Wake }
+
+/// A protocol call the browser has not answered yet.
+priv struct Running { id: u64, app: teams.session.App, bytes: u64, command: teams.session.TabCommand }
+
+priv struct Host {
+    config: HostConfig
+    building: Building = .No
+    /// The apps whose view exists.
+    open_views: Vec<teams.session.App> = []
+    tabs: Vec<(teams.session.App, teams.session.TabCommands)> = []
+    subscribers: Subscribers = Subscribers {}
+    park_gate: ParkGate = ParkGate {}
+    running: Vec<Running> = []
+    next_call: u64 = 1
+    /// Dialogs that are open, and requests that wait for the browser.
+    dialogs: Vec<u64> = []
+    waiting_dialogs: Vec<(u64, DialogSpec)> = []
+    last_login_prompt: Option<u64> = .None
+    /// An automatic `ShowLogin` already opened the window for this sign-in. Cleared on
+    /// `LoginSettled`, so a closed window stays closed until the banner asks again.
+    login_prompted: bool = false
+    /// The views were built for `prepares`, at the park page.
+    last_park_start: bool = false
+    /// `HostConfig.prepares` holds until the user has answered.
+    prepares: bool
+    /// Since when Teams loads in the view of an app.
+    teams_loads: Map<teams.session.App, u64> = Map.new()
+    /// Views that went to Microsoft's sign-in and did not come back yet.
+    signing_in: Vec<teams.session.App> = []
+    /// The sign-in of the open window is done but for the proof, a token.
+    closes_on_token: bool = false
+    sleep: Sleep<teams.session.TabCommand>
+    sleep_blocker: Option<str> = .None
+    calls: CallTally = CallTally {}
+    busy_checks: u64 = 0
+    login_timers: Map<teams.session.App, u64> = Map.new()
+    park_timers: Map<teams.session.App, u64> = Map.new()
+    sleep_timer: u64
+}
+
+/// Opens the web views and serves them until the scope is cancelled. A program forks this once at its
+/// root; `WebViewTransport` answers once the apps are loaded.
+pub fn serve_webviews(config: HostConfig) needs { HostIo } {
+    if config.apps.is_empty() {
+        publish { mut state => state.failure = .Some("window: no apps configured") }
+        return
+    }
+    if Windows.start(config.window_title, config.loader, config.apps.len().to_u32()) is .Some(reason) {
+        publish { mut state => state.failure = .Some("window: $reason") }
+        return
+    }
+    defer Windows.stop()
+    let now = std.sys.Clock.now()
+    let host = Host { config: config.clone(), prepares: config.prepares, sleep: Sleep.new(now), sleep_timer: now + SLEEP_CHECK_NS }
+    host.load()
+    let active = now
+    while !teams.net.cancelled() {
+        let seen = teams.session.State.generation()
+        let busy = host.turn()
+        let after = std.sys.Clock.now()
+        if busy { active = after } else { teams.session.State.wait(seen, .Some(host.idle_for(after, active))) }
+    }
+}
+
+/// How long nothing has to be looked at: the window thread can not wake this task, so its queue is read
+/// again after a sixteenth of the quiet time, between 1 and 20 ms, or 250 ms while no view exists.
+/// Requests and commands end the wait at once.
+priv fn Host.idle_for(host: Host, now: u64, active: u64) -> u64 needs { Windows } {
+    let step = if !Windows.polled() { std.u64.MAX }
+        else if host.open_views.is_empty() && host.building is .No { 250_000_000 }
+        else { std.num.clamp((now - active) / 16, 1_000_000u64, 20_000_000u64) }
+    let due = host.sleep_timer
+    host.login_timers.for_each({ _app, at => if at < due { due = at } })
+    host.park_timers.for_each({ _app, at => if at < due { due = at } })
+    if due > now { std.num.min(step, due - now) } else { 1 }
+}
+
+/// Handles everything that waits. True when there was something.
+priv fn Host.turn(mut host: Host) -> bool needs { HostIo } {
+    let busy = false
+    while Windows.next() is .Some(event) {
+        busy = true
+        host.on_event(event)
+    }
+    let requests: Vec<UiRequest> = []
+    Ui.with { mut ui => requests = std.mem.replace(mut ui.requests, []) }
+    for request in requests {
+        busy = true
+        host.on_request(request)
+    }
+    let open: Vec<(teams.session.App, teams.session.TabCommands)> = []
+    for (app, commands) in host.tabs.clone() {
+        while commands.try_recv() is .Some(command) {
+            busy = true
+            host.call(app, command.clone())
+        }
+        if commands.is_closed() { commands.close() } else { open.push((app, commands)) }
+    }
+    host.tabs = open
+    host.run_timers()
+    busy
+}
+
+priv fn Host.view_of(host: Host, app: teams.session.App) -> u64 {
+    for i in 0..host.config.apps.len() { if host.config.apps[i] == app { return i } }
+    0
+}
+
+/// The view of an app when it exists.
+priv fn Host.open_view(host: Host, app: teams.session.App) -> Option<u64> { if host.open_views.contains(app) { .Some(host.view_of(app)) } else { .None } }
+
+priv fn current_url(app: teams.session.App) -> str needs { Ui } { host_state().url(app) ?? "" }
+
+priv fn speaks_for_teams(url: str) -> bool { teams.session.App.Teams.is_app_url(url) || teams.session.App.Personal.is_app_url(url) }
+
+priv fn is_running_app(app: teams.session.App, url: str) -> bool { app.is_app_url(url) && !app.is_park_url(url) }
+
+priv fn Host.create_views(mut host: Host, building: Building, full: Option<teams.session.App>) needs { HostIo } {
+    host.building = building
+    host.open_views = []
+    let urls: Vec<str> = []
+    host.teams_loads.clear()
+    host.signing_in = []
+    let at_teams = building is .Load && !host.prepares && !host.config.known_account
+    for app in host.config.apps {
+        if at_teams || full == .Some(app) { host.teams_starts(app); urls.push(app.start_url(false)) } else { urls.push(app.park_url(false)) }
+    }
+    // As after a sleep: a call before the page is there would find no token cache.
+    if building is .Load && !at_teams { host.sleep.loading = host.config.apps.clone() }
+    host.last_park_start = building is .Load && host.prepares
+    let order = Order.Create { os_sso: host.config.os_sso, folder: host.config.user_data_folder.clone(), arguments: BROWSER_ARGUMENTS, urls }
+    if !Windows.order(order) { host.on_failed("the window thread stopped") }
+}
+
+priv fn Host.teams_starts(mut host: Host, app: teams.session.App) needs { std.sys.Clock } { host.teams_loads.insert(app, std.sys.Clock.now()) }
+
+/// Teams is on its way into the view: loading it again would only start over.
+priv fn Host.teams_is_loading(host: Host, app: teams.session.App) -> bool needs { std.sys.Clock } { host.teams_loads.get_cloned(app) is .Some(since) && std.sys.Clock.now() - since < LOADING_NS }
+
+priv fn Host.go_to_teams(mut host: Host, app: teams.session.App, url: str) needs { HostIo } {
+    host.teams_starts(app)
+    let _ = Windows.order(.Navigate { view: host.view_of(app), url: url.clone() })
+}
+
+priv fn Host.load(mut host: Host) needs { HostIo } { host.create_views(.Load, .None) }
+
+priv fn Host.on_ready(mut host: Host) needs { HostIo } {
+    host.building = .No
+    host.open_views = host.config.apps.clone()
+    // After a failed wake the views can fall asleep again (`maybe_sleep`); the next wake
+    // that works must mark them ready, or `open` keeps answering no tab until a restart.
+    publish { mut state => state.ready = true; state.failure = .None; state.settled += 1 }
+    for (id, spec) in std.mem.replace(mut host.waiting_dialogs, []) { host.open_dialog(id, spec) }
+    // The user answered while the browser started.
+    let app = host.config.apps[0]
+    if host.config.prepares && !host.prepares && host.last_park_start { host.go_to_teams(app, app.start_url(false)) }
+    host.last_park_start = false
+}
+
+priv fn Host.on_failed(mut host: Host, reason: str) needs { HostIo } {
+    if host.building is .Wake { std.Log.info("webview: wake failed: $reason") }
+    for command in host.sleep.reset() { command.clone().respond(.Err(.Cdp { reason: reason.clone() })) }
+    host.building = .No
+    host.open_views = []
+    for (id, _) in std.mem.replace(mut host.waiting_dialogs, []) { tell_dialog(id, .Closed) }
+    publish { mut state => state.ready = false; state.failure = .Some(reason.clone()); state.settled += 1 }
+}
+
+priv fn Host.on_event(mut host: Host, event: Happened) needs { HostIo } {
+    match event {
+        .Ready => host.on_ready(),
+        .Failed { place, reason } => {
+            let app = host.config.apps[std.num.min(host.open_views.len(), host.config.apps.len() - 1)]
+            host.on_failed(if place == "webview" { "$app webview: $reason" } else { "$place: $reason" })
+        }
+        .Source { view, url } => host.on_source_changed(host.config.apps[view], url),
+        .Loaded { view } => host.on_loaded(host.config.apps[view]),
+        .ProcessGone => if !host.sleep.asleep && host.building is .No { host.restart() },
+        .Answer { id, ok, json, reason } => host.on_answer(id, ok, json, reason),
+        .Protocol { view, method, params } => {
+            // A binding stays when the tab goes to another page, such as the sign-in of a company. Only Teams may speak through it.
+            if method == "Runtime.bindingCalled" && !speaks_for_teams(current_url(host.config.apps[view])) { return }
+            host.subscribers.publish(host.config.apps[view], teams.session.TabEvent { method: method.clone(), params: parse(params) })
+        }
+        .DialogMessage { id, text } => tell_dialog(id, .Message { text: text.clone() }),
+        .NewWindow { id, url } => {
+            let message = std.json.object()
+            message.push("kind", .Str { value: NEW_WINDOW_KIND })
+            message.push("url", .Str { value: url.clone() })
+            tell_dialog(id, .Message { text: message.finish().encode() })
+        }
+        .DialogClosed { id } => {
+            host.dialogs.retain({ open => open != id })
+            tell_dialog(id, .Closed)
+        }
+    }
+}
+
+priv fn tell_dialog(id: u64, event: DialogEvent) needs { Ui, teams.session.State } {
+    Ui.with { mut ui => let _ = ui.dialogs.modify(id, { mut events => events.push(event.clone()) }) }
+    teams.session.State.with { mut d => d.changed = true }
+}
+
+priv fn Host.on_source_changed(mut host: Host, app: teams.session.App, url: str) needs { HostIo } {
+    let is_login = teams.session.is_login_url(url)
+    let returned = !is_login && is_running_app(app, url) && host.signing_in.contains(app)
+    publish { mut state =>
+        state.set_url(app, url)
+        state.arrivals += 1
+        if returned { state.sign_ins += 1 }
+    }
+    if returned {
+        host.signing_in.retain({ other => other != app })
+        host.teams_starts(app)
+        host.closes_on_token = true
+    }
+    if is_login {
+        if !host.signing_in.contains(app) { host.signing_in.push(app) }
+        let _ = host.teams_loads.remove(app)
+        // Without single sign-on and without a session nothing can sign in silently: the user has to.
+        let silent = host.config.os_sso || host.config.known_account
+        host.login_timers.insert(app, std.sys.Clock.now() + if silent { LOGIN_SHOW_DELAY_NS } else { 0 })
+    } else if app.is_app_url(url) && !host.login_prompted {
+        let _ = host.login_timers.remove(app)
+        let _ = Windows.order(.Hide { view: host.view_of(app) })
+    }
+}
+
+priv fn Host.on_loaded(mut host: Host, app: teams.session.App) needs { HostIo } {
+    if !host.open_views.contains(app) { host.open_views.push(app) }
+    let url = current_url(app)
+    // The end of the page before Teams, which was left on the way, comes with its own address.
+    if !app.is_park_url(url) { let _ = host.teams_loads.remove(app) }
+    publish { mut state => state.arrivals += 1 }
+    for command in host.sleep.loaded(app) { host.call(app, command.clone()) }
+    let view = host.view_of(app)
+    if is_running_app(app, url) {
+        host.park_timers.insert(app, std.sys.Clock.now() + PARK_DELAY_NS)
+        if host.park_gate.held(app) { shrink(view) }
+    } else if app.is_park_url(url) {
+        // The park page stays same-site, so the renderer keeps the app heap until it is told to shrink.
+        let _ = Windows.order(.ReleaseMemory { view })
+    }
+}
+
+priv fn shrink(view: u64) needs { Windows } {
+    let _ = Windows.order(.MemoryLevel { view, low: true })
+    let _ = Windows.order(.ReleaseMemory { view })
+}
+
+priv fn Host.park(host: Host, app: teams.session.App) needs { HostIo } {
+    let url = current_url(app)
+    if host.open_view(app) is .Some(view) && is_running_app(app, url) {
+        let _ = Windows.order(.MemoryLevel { view, low: true })
+        let _ = Windows.order(.Navigate { view, url: app.park_url_like(url) })
+    }
+}
+
+/// A held tab stays loaded for the whole call, so its renderer is told to shrink instead of being parked.
+priv fn Host.hold(mut host: Host, app: teams.session.App, held: bool) needs { HostIo } {
+    if held { host.wake_views(.None) }
+    host.park_gate.hold(app, held)
+    if held && host.open_view(app) is .Some(view) && is_running_app(app, current_url(app)) { shrink(view) }
+}
+
+priv fn Host.on_request(mut host: Host, request: UiRequest) needs { HostIo } {
+    match request {
+        .Open { app, tab } => host.tabs.push((app, teams.session.TabCommands { tab })),
+        .Subscribe { app, tab } => host.subscribers.add(app, teams.session.EventSink { tab }),
+        .Wake { app } => host.wake(app),
+        .Hold { app, held } => host.hold(app, held),
+        // Views under way settle on their own.
+        .Retry => if !host_state().ready && host.building is .No { host.restart() },
+        .ShowLogin { force } => host.show_login(force),
+        .LoginSettled => { host.login_prompted = false; host.closes_on_token = false; host.settle_login_windows() }
+        .Begin => host.begin()
+        .TokenFound => if host.closes_on_token {
+            host.closes_on_token = false
+            host.login_prompted = false
+            host.settle_login_windows()
+        }
+        .OpenDialog { id, spec } => {
+            host.wake_views(.None)
+            if !(host.building is .No) { host.waiting_dialogs.push((id, spec.clone())) }
+            else if host.open_views.is_empty() { tell_dialog(id, .Closed) }
+            else { host.open_dialog(id, spec) }
+        }
+        .Dialog { id, command } => host.on_dialog(id, command),
+    }
+}
+
+priv fn Host.open_dialog(mut host: Host, id: u64, spec: DialogSpec) needs { HostIo } {
+    host.dialogs.push(id)
+    let _ = Windows.order(.OpenDialog {
+        id, hosted: spec.mode is .Hosted, title: spec.title.clone(), width: spec.width, height: spec.height, background: spec.background,
+        owner: spec.owner ?? 0, url: spec.page_url.clone(), html: spec.page_html.clone(),
+    })
+}
+
+priv fn Host.on_dialog(mut host: Host, id: u64, command: DialogCommand) needs { HostIo } {
+    let waits = host.waiting_dialogs.len()
+    if command is .Close { host.waiting_dialogs.retain({ entry => entry.0 != id }) }
+    if host.waiting_dialogs.len() < waits {
+        tell_dialog(id, .Closed)
+        return
+    }
+    let _ = Windows.order(match command {
+        .Post { json } => .PostDialog { id, json: json.clone() },
+        .Resize { width, height } => .ResizeDialog { id, width, height },
+        .Close => .CloseDialog { id },
+    })
+}
+
+priv fn Host.call(mut host: Host, app: teams.session.App, command: teams.session.TabCommand) needs { HostIo } {
+    host.sleep.last_use = std.sys.Clock.now()
+    host.calls.note("$app ${call_label(command.method, command.params)}")
+    host.wake_views(.None)
+    let .Some(ready) = host.sleep.admit(app, command.clone()) else { return }
+    let .Some(view) = host.open_view(app) else {
+        ready.clone().respond(.Err(.Cdp { reason: "webview is restarting" }))
+        return
+    }
+    if !ready.begin_dispatch() { return }
+    let params = ready.params.encode()
+    let id = host.next_call
+    host.next_call += 1
+    host.park_gate.command_started(app)
+    host.running.push(Running { id, app, bytes: params.len(), command: ready.clone() })
+    if !Windows.order(.Call { view, id, method: ready.method.clone(), params }) { host.on_answer(id, false, "", "the window thread stopped") }
+}
+
+priv fn Host.on_answer(mut host: Host, id: u64, ok: bool, json: str, reason: str) needs { HostIo } {
+    let at: Option<u64> = .None
+    for i in 0..host.running.len() { if host.running[i].id == id { at = .Some(i) } }
+    let .Some(index) = at else { return }
+    let .Some(done) = host.running.try_remove(index) else { return }
+    let outcome: Result<std.json.Value, teams.session.Error> = if ok { .Ok(parse(json)) } else {
+        let context = CallContext {
+            method: done.command.method.clone(), params_bytes: done.bytes, tab: tab_state(done.app, current_url(done.app)), in_flight: host.park_gate.running(done.app),
+        }
+        .Err(.Cdp { reason: failure_reason(context, reason, json) })
+    }
+    host.park_gate.command_finished(done.app)
+    done.command.clone().respond(move outcome)
+}
+
+priv fn Host.wake(mut host: Host, app: teams.session.App) needs { HostIo } {
+    if host.sleep.asleep {
+        host.wake_views(.Some(app))
+        return
+    }
+    let .Some(view) = host.open_view(app) else { return }
+    let url = current_url(app)
+    if teams.session.is_login_url(url) {
+        host.prompt_login(app)
+        return
+    }
+    if host.teams_is_loading(app) { return }
+    // A page that is neither Teams nor Microsoft's sign-in, in the window the user sees: the sign-in of the company. It is left alone.
+    if !app.is_app_url(url) && Windows.visible(view) { return }
+    let _ = Windows.order(.MemoryLevel { view, low: false })
+    if is_running_app(app, url) {
+        host.teams_starts(app)
+        let _ = Windows.order(.Reload { view })
+    } else { host.go_to_teams(app, app.start_url(false)) }
+}
+
+/// The user has said who signs in. The window shows at once, with the page of Teams that leads to the sign-in still on its way.
+priv fn Host.begin(mut host: Host) needs { HostIo } {
+    if !std.mem.replace(mut host.prepares, false) { return }
+    let app = host.config.apps[0]
+    if host.sleep.asleep { host.wake_views(.Some(app)) }
+    else if host.building is .No && host.open_view(app) is .None { host.restart() }
+    else if host.building is .No { host.go_to_teams(app, app.start_url(false)) }
+    let _ = Windows.order(.Show { view: host.view_of(app) })
+    host.login_prompted = true
+    host.closes_on_token = true
+}
+
+/// Shows the sign-in window when Teams asks to sign in again on the app URL, so the login-URL
+/// timer never fires. Sleeping views wake on the app page; a parked `robots.txt` view returns
+/// to Teams. An already loaded Teams page is left alone: the in-page sign-in hint lives there.
+priv fn Host.show_login(mut host: Host, force: bool) needs { HostIo } {
+    let app = host.config.apps[0]
+    if host.sleep.asleep || host.open_view(app) is .None {
+        host.wake_views(.Some(app))
+    } else {
+        let url = current_url(app)
+        if app.is_park_url(url) && !host.teams_is_loading(app) { host.go_to_teams(app, app.start_url_like(url)) }
+    }
+    if force { host.closes_on_token = false }
+    let visible = Windows.visible(host.view_of(app))
+    if !force && host.login_prompted && !visible { return }
+    if force || !visible { let _ = Windows.order(.Show { view: host.view_of(app) }) }
+    host.login_prompted = true
+}
+
+priv fn Host.prompt_login(mut host: Host, app: teams.session.App) needs { HostIo } {
+    let now = std.sys.Clock.now()
+    let recently = host.last_login_prompt is .Some(shown) && now - shown < LOGIN_PROMPT_INTERVAL_NS
+    if !recently && !Windows.visible(host.view_of(app)) {
+        host.last_login_prompt = .Some(now)
+        let _ = Windows.order(.Show { view: host.view_of(app) })
+    }
+}
+
+/// After the session is online again: drop a pending login-URL show, hide app windows, and
+/// re-arm park so a tab that stayed on Teams while the user signed in can go idle.
+priv fn Host.settle_login_windows(mut host: Host) needs { HostIo } {
+    for app in host.config.apps.clone() {
+        let _ = host.login_timers.remove(app)
+        let url = current_url(app)
+        if !teams.session.is_login_url(url) { let _ = Windows.order(.Hide { view: host.view_of(app) }) }
+        if is_running_app(app, url) { host.park_timers.insert(app, std.sys.Clock.now() + PARK_DELAY_NS) }
+    }
+}
+
+/// Fails every call that no view will answer anymore.
+priv fn Host.drop_running(mut host: Host) needs { HostIo } {
+    for lost in std.mem.replace(mut host.running, []) { lost.command.clone().respond(.Err(.Cdp { reason: "tab connection closed" })) }
+    host.park_gate.forget_commands()
+}
+
+priv fn Host.restart(mut host: Host) needs { HostIo } {
+    std.Log.info("webview: restarting")
+    // The old failure goes, so `check` waits for this restart's outcome.
+    publish { mut state => state.ready = false; state.failure = .None }
+    for command in host.sleep.reset() { command.clone().respond(.Err(.Cdp { reason: "webview is restarting" })) }
+    host.subscribers.clear()
+    host.drop_running()
+    let _ = Windows.order(.CloseViews)
+    host.load()
+}
+
+/// All apps parked and unused for a while: the web views close so the browser processes exit.
+priv fn Host.maybe_sleep(mut host: Host) needs { HostIo } {
+    let now = std.sys.Clock.now()
+    let activity = Activity {
+        restarting: !(host.building is .No), all_parked: true, dialogs_open: !host.dialogs.is_empty() || !host.waiting_dialogs.is_empty(),
+        subscribed: host.subscribers.has_live(),
+    }
+    for app in host.config.apps {
+        let url = current_url(app)
+        if !app.is_park_url(url) { activity.all_parked = false }
+        if teams.session.is_login_url(url) || Windows.visible(host.view_of(app)) { activity.login_pending = true }
+        if host.park_gate.held(app) { activity.held = true }
+        if host.park_gate.running(app) > 0 { activity.in_flight = true }
+    }
+    if !host.sleep.quiet(now) {
+        let checks = host.busy_checks + 1
+        host.busy_checks = checks % BUSY_REPORT_EVERY
+        if checks == BUSY_REPORT_EVERY && !host.sleep.asleep {
+            let summary = host.calls.summary()
+            std.Log.info("webview: busy, calls in the last $BUSY_REPORT_EVERY min: $summary")
+        }
+        return
+    }
+    host.busy_checks = 0
+    let blocked = blocker(activity)
+    if blocked != host.sleep_blocker && blocked is .Some(reason) { std.Log.info("webview: stays awake, $reason") }
+    host.sleep_blocker = blocked.clone()
+    if blocked is .Some(_) { return }
+    host.sleep.asleep = true
+    std.Log.info("webview: asleep")
+    host.open_views = []
+    let _ = Windows.order(.CloseViews)
+}
+
+/// Brings the web views back at the park page, or `full` at the running app when it was asked to reload.
+priv fn Host.wake_views(mut host: Host, full: Option<teams.session.App>) needs { HostIo } {
+    if !host.sleep.wake(host.config.apps) { return }
+    std.Log.info(if full is .Some(app) { "webview: awake, $app reloads" } else { "webview: awake" })
+    host.create_views(.Wake, full)
+}
+
+/// Runs a timer of `timers` that is due, once.
+priv fn is_due(mut timers: Map<teams.session.App, u64>, app: teams.session.App, now: u64) -> bool {
+    let .Some(at) = timers.get_cloned(app) else { return false }
+    if now < at { return false }
+    let _ = timers.remove(app)
+    true
+}
+
+priv fn Host.run_timers(mut host: Host) needs { HostIo } {
+    let now = std.sys.Clock.now()
+    for app in host.config.apps.clone() {
+        if is_due(mut host.login_timers, app, now) && teams.session.is_login_url(current_url(app)) && !Windows.visible(host.view_of(app)) {
+            let _ = Windows.order(.Show { view: host.view_of(app) })
+            host.last_login_prompt = .Some(now)
+        }
+        if is_due(mut host.park_timers, app, now) {
+            // A visible window is the re-sign-in page on the Teams URL. Parking would
+            // replace it with robots.txt; wait until the session is back or the user
+            // closes the window.
+            if Windows.visible(host.view_of(app)) || host.park_gate.decide(app) is .Wait {
+                host.park_timers.insert(app, now + PARK_DELAY_NS)
+            } else {
+                host.park(app)
+            }
+        }
+    }
+    if now >= host.sleep_timer {
+        host.sleep_timer = now + SLEEP_CHECK_NS
+        host.maybe_sleep()
+    }
+}

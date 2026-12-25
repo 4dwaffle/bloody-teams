@@ -1,0 +1,234 @@
+/// Tokens before somebody waits for them: those of the first sync at the same time, a new one while the old one still works, and what tells a
+/// token wait that the page may have one now. Tokens stay where they were: in the page and in the memory of this program.
+namespace teams.session
+
+/// How long before a held token stops being used the next one is fetched. Until then requests go out with the old one, so nobody
+/// waits for the page, which may be parked, or for a browser that sleeps. Much earlier would be more lookups in an hour.
+const RENEW_AHEAD: std.time.Duration = std.time.seconds(30)
+/// Only a token that was used so recently is renewed ahead: the loops ask at least every three minutes, so somebody would need it next.
+const RENEW_USED_WITHIN: std.time.Duration = std.time.seconds(4 * 60)
+const RENEW_LOOK_MAX: std.time.Duration = std.time.seconds(5 * 60)
+const RENEW_LOOK_MIN: std.time.Duration = std.time.seconds(10)
+/// Teams stores several tokens in a row when it signed in: they start one more try, not one each.
+const EARLY_GAP: std.time.Duration = std.time.millis(150)
+
+/// Resolves to true once the token cache of the page changed, and to false after `waitMs`. It tells nothing else about the cache. The keys
+/// are those of MSAL.js, which names the kind of a credential in them.
+const CREDENTIALS_CHANGE_SCRIPT: str = r###"(async (waitMs) => {
+  const credentials = () => Object.keys(localStorage).filter((key) => /accesstoken|refreshtoken/i.test(key)).sort()
+    .map((key) => key + '=' + localStorage.getItem(key)).join('\n');
+  const before = credentials();
+  const end = Date.now() + waitMs;
+  while (Date.now() < end) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    if (credentials() !== before) return true;
+  }
+  return false;
+})"###
+const ONLY_WAITS_SCRIPT: str = "(async (waitMs) => { await new Promise((resolve) => setTimeout(resolve, waitMs)); return false; })"
+
+// ---- a token wait that ends as soon as there is something to find ----
+
+/// Looks at the token cache of the page while a token wait pauses.
+priv struct CacheWatch { control: TabControl, call: u64 }
+
+/// What the pause between two tries of a token wait may end on. Without events of the transport it is the clock alone.
+struct EarlyEnd { arrivals: Option<u64> = .None, watch: Option<CacheWatch> = .None, asked_at: u64 = 0 }
+
+/// Begins to look, before the next try: what comes during the try ends the pause after it.
+fn EarlyEnd.begin(session: Session) -> EarlyEnd needs { Io } {
+    let arrivals = Transport.arrivals()
+    let early = EarlyEnd { arrivals, asked_at: std.sys.Clock.now() }
+    if arrivals is .None || session.config.apps.is_empty() { return early }
+    let opened: Result<Option<TabControl>, Error> = try open_control(session.config.apps[0])
+    if opened is .Ok(.Some(control)) {
+        let expression = "(${on_teams_or(CREDENTIALS_CHANGE_SCRIPT, ONLY_WAITS_SCRIPT)})(${millis_of(session.config.token_poll)})"
+        let params = object([("expression", text(expression)), ("awaitPromise", .Bool { value: true }), ("returnByValue", .Bool { value: true })])
+        match (try control.enqueue("Runtime.evaluate", params, false)) {
+            .Ok(call) => early.watch = .Some(CacheWatch { control, call })
+            .Err(_) => control.close()
+        }
+    }
+    early
+}
+
+fn EarlyEnd.close(mut e: EarlyEnd) needs { Io } {
+    if e.watch is .Some(watch) { watch.control.close() }
+    e.watch = .None
+}
+
+/// Whether the page has said that its token cache changed. A page that went away says nothing: another one arrives.
+priv fn EarlyEnd.cache_changed(mut e: EarlyEnd) -> bool needs { Io } {
+    let .Some(watch) = e.watch else { return false }
+    let answer: Option<Result<std.json.Value, Error>> = .None
+    State.with { mut d => if d.tabs.get_view(watch.control.tab) is .Some(tab) && tab.calls.get_view(watch.call) is .Some(call) { answer = call.answer.clone() } }
+    let .Some(said) = answer else { return false }
+    e.close()
+    said is .Ok(value) && at(at(value, "result"), "value").as_bool() == .Some(true)
+}
+
+/// How a pause of a token wait ended.
+@derive(Copy, Eq)
+enum PauseEnd { Early, Timed, Cancelled }
+
+/// Pauses until `timed_at`, or until a page arrived or the token cache changed.
+fn EarlyEnd.pause_until(mut e: EarlyEnd, timed_at: u64) -> PauseEnd needs { Io } {
+    loop {
+        let seen = State.generation()
+        if teams.net.cancelled() { return .Cancelled }
+        let now = std.sys.Clock.now()
+        if now >= timed_at { return .Timed }
+        if Transport.arrivals() != e.arrivals || e.cache_changed() {
+            let earliest = e.asked_at + EARLY_GAP.ns.to_u64()
+            return if now >= earliest || pause(std.time.nanos(earliest - now)) { .Early } else { .Cancelled }
+        }
+        State.wait(seen, .Some(timed_at - now))
+    }
+}
+
+/// Whether another try may help before the clock says so: the page has said nothing yet, or Teams renews the session itself. After an answer
+/// of Microsoft each try asks Microsoft again, so those keep their pace.
+fn page_may_heal(refresh_error: Option<str>) -> bool {
+    let .Some(reason) = refresh_error else { return true }
+    for known in [TEAMS_ASKS_TO_SIGN_IN, ALL_REFRESH_TOKENS_EXPIRED, TEAMS_RENEWS_ITSELF] { if reason.contains(known) { return true } }
+    false
+}
+
+// ---- what happened to the sign-in ----
+
+/// Counts what tells that the account is signed in now.
+@derive(Copy, Eq, Show)
+pub struct SignInNews {
+    /// The browser came back from Microsoft's sign-in to Teams.
+    pub returned: u64 = 0
+    /// A token was found after waiting for one.
+    pub found: u64 = 0
+}
+
+pub fn Session.sign_in_news(session: Session) -> SignInNews needs { Transport, State } {
+    let news = SignInNews { returned: Transport.sign_ins() ?? 0 }
+    State.with { mut d => if d.cells.get_view(session.cell) is .Some(cell) { news.found = cell.found } }
+    news
+}
+
+/// Waits until something happened after `seen`. `.None` when the scope was cancelled.
+pub fn Session.next_sign_in_news(session: Session, seen: SignInNews) -> Option<SignInNews> needs { Transport, State, std.tasks.Tasks } {
+    loop {
+        let generation = State.generation()
+        if teams.net.cancelled() { return .None }
+        let news = session.sign_in_news()
+        if news != seen { return .Some(news) }
+        State.wait(generation, .None)
+    }
+}
+
+/// A token wait ended with a token.
+fn Session.note_found(session: Session) needs { Transport, State } {
+    State.with { mut d => let _ = d.cells.modify(session.cell, { mut cell => cell.found += 1 }); d.changed = true }
+    Transport.token_found()
+}
+
+// ---- several tokens at once ----
+
+/// Looks up the tokens that are not held yet. The lists run at the same time, each over a connection of its own; the scopes of one list one after
+/// the other, because the first one brings a token that often covers the rest. Whoever needs one of them meanwhile waits for the same
+/// lookup. A page without a sign-in fails at once: nothing waits here and nothing reloads. How many are held afterwards.
+pub fn Session.warm_tokens(session: Session, lists: Vec<Vec<Scope>>) -> u64 needs { Io } {
+    if session.native() is .None || session.config.apps.is_empty() { return 0 }
+    let held: u64 = 0
+    scope {
+        let running: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.new_linear()
+        for i in 0..lists.len() { running.push_linear(fork { session.warm_list(lists[i]) }) }
+        std.Vec.drain_with(move running) { move task => held += std.tasks.Task.join_ok(move task) }
+    }
+    held
+}
+
+priv fn Session.warm_list(session: Session, scopes: Vec<Scope>) -> u64 needs { Io } {
+    let .Some(native) = session.native() else { return 0 }
+    let own = session.with_independent_page_queue()
+    let held: u64 = 0
+    for wanted in scopes {
+        if (try native.token_in(own, session.config.apps[0], wanted, false)) is .Err(_) { break }
+        held += 1
+    }
+    own.close_page_queue()
+    held
+}
+
+// ---- the next token while the old one still works ----
+
+priv struct Due { app: App, scope: Scope }
+
+/// The held tokens that end soon, by resource, and when the next one does.
+priv fn NativeHttp.due(native: NativeHttp) -> (Vec<Vec<Due>>, Option<u64>) needs { State, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let held: Vec<HeldToken> = []
+    native.change { mut n => held = [one.1.clone() for one in n.tokens.entries()] }
+    let lists: Vec<Vec<Due>> = []
+    let next: Option<u64> = .None
+    for one in held {
+        if one.renewal_tried || one.usable_until <= now { continue }
+        let at = std.u64.saturating_sub(one.usable_until, RENEW_AHEAD.ns.to_u64())
+        if at > now { if next is .None || at < (next ?? 0) { next = .Some(at) } }
+        else if now - one.used_at <= RENEW_USED_WITHIN.ns.to_u64() { add_due(mut lists, Due { app: one.app, scope: one.scope.clone() }) }
+    }
+    (lists, next)
+}
+
+priv fn add_due(mut lists: Vec<Vec<Due>>, one: Due) {
+    for i in 0..lists.len() {
+        if lists[i][0].scope.resource == one.scope.resource {
+            lists[i].push(one.clone())
+            return
+        }
+    }
+    lists.push([one.clone()])
+}
+
+/// Fetches the next token for each held one that is in use and ends soon, and says when to look again. A token that cannot be renewed yet
+/// stays in use until its end, and then the request that needs one finds out why, as ever.
+pub fn Session.renew_ahead(session: Session) -> std.time.Duration needs { Io } {
+    let .Some(native) = session.native() else { return RENEW_LOOK_MAX }
+    let (lists, _) = native.due()
+    scope {
+        let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for i in 0..lists.len() { running.push_linear(fork { session.renew_list(lists[i]) }) }
+        std.Vec.drain_with(move running) { move task => std.tasks.Task.join_ok(move task) }
+    }
+    let (_, next) = native.due()
+    let .Some(at) = next else { return RENEW_LOOK_MAX }
+    let now = std.sys.Clock.now()
+    std.num.clamp(std.time.nanos(std.u64.saturating_sub(at, now)), RENEW_LOOK_MIN, RENEW_LOOK_MAX)
+}
+
+priv fn Session.renew_list(session: Session, dues: Vec<Due>) needs { Io } {
+    // The page gives its cached token only when that one lasts longer than the held one is still used.
+    let margin = std.time.nanos((session.config.refresh_margin.ns + RENEW_AHEAD.ns + RENEW_LOOK_MIN.ns).to_u64())
+    let own = Session { config: SessionConfig { refresh_margin: margin, ..session.config.clone() }, ..session.with_independent_page_queue() }
+    for due in dues { session.renew_one(own, due) }
+    own.close_page_queue()
+}
+
+priv fn Session.renew_one(session: Session, own: Session, due: Due) needs { Io } {
+    let .Some(native) = session.native() else { return }
+    let looked: Result<str, Error> = try own.look_up(due.app, due.scope, false)
+    let now = std.sys.Clock.now()
+    let until = if looked is .Ok(token) { usable_until(token, session.config.refresh_margin) } else { Option<u64>.None }
+    let renewed = false
+    native.change { mut n =>
+        let _ = n.tokens.modify(token_key(due.scope), { mut held =>
+            // A tenant whose tokens live only minutes is asked no more often than before.
+            held.renewal_tried = true
+            if until is .Some(end) && end > held.usable_until && looked is .Ok(token) {
+                held.token = token.clone()
+                held.usable_until = end
+                held.fetched_at = now
+                held.forced = false
+                held.renewal_tried = end <= now + RENEW_AHEAD.ns.to_u64()
+                renewed = true
+            }
+        })
+    }
+    if !renewed { std.Log.debug("session: no newer token for ${due.scope} yet") }
+}

@@ -1,0 +1,1530 @@
+namespace teams.core
+
+/// The lookup of a thread.
+fn probe(id: str) -> str { "GET https://teams.cloud.microsoft/api/chatsvc/emea/v1/users/ME/conversations/${id.replace(":", "%3A").replace("@", "%40")}?view=msnp24Equivalent" }
+
+test "missing one on one retries and caches only under the provisioned id" { provide { World } {
+    let old = "19:user-ada_${ME}@unq.gbl.spaces"
+    let new = "19:${ME}_user-ada@unq.gbl.spaces"
+    let engine = engine_with(small_pages())?
+    assert engine.create_one_on_one("user-ada")? == old
+    let probes = [probe(old), probe(new)]
+    assert fake().calls == probes
+
+    FakeTeams.with { mut f => f.created_one_on_one_id = .Some(new.clone()) }
+    FakeTeams.with { mut f => f.next_post_error = .Some(missing_thread()) }
+    let events = engine.subscribe()
+    let sent = engine.send_message_with_rekey(old, "hello", .None, [], teams.graph.MessageExtras {})?
+
+    assert sent.record.conversation_id == new
+    assert engine.store.chat(old)?.is_none()
+    assert engine.open_conversation(new)?.len() == 1
+    assert fake().calls[2..] == ["chatsvc post ${old}", probes[0].clone(), probes[1].clone(), "POST ${teams.chatsvc.threads_url("emea")}", "chatsvc post ${new}"]
+    assert fake().chatsvc_posts[0].conversation_id == new
+    assert events.try_recv().get()? == CoreEvent.ChatRekeyed { old_id: old.clone(), new_id: new.clone(), kept_target_draft: false }
+} }
+
+test "first image upload only targets the provisioned one on one" { provide { World } {
+    let engine = engine_with(small_pages())?
+    let old = engine.create_one_on_one("user-ada")?
+    let new = "19:${ME}_user-ada@unq.gbl.spaces"
+    FakeTeams.with { mut f => f.created_one_on_one_id = .Some(new.clone()) }
+    let extras = teams.graph.MessageExtras { images: [teams.graph.HostedImage { content_type: "image/png", bytes: [9] }] }
+    let sent = engine.send_message_with_extras(old, "look", .None, [], extras)?
+    assert sent.conversation_id == new
+    let calls = fake().calls
+    let upload = "ams upload ${new} image.png 1"
+    assert calls.filter({ call => call.starts_with("ams upload") }) == [upload.clone()]
+    assert calls[calls.len() - 3..] == ["POST ${teams.chatsvc.threads_url("emea")}", upload.clone(), "chatsvc post ${new}"]
+
+    // The cached send confirms the thread even before a history sync.
+    let _ = engine.send_message_with_extras(new, "again", .None, [], extras)?
+    assert fake().calls[calls.len()..] == [upload, "chatsvc post ${new}"]
+} }
+
+test "unknown one on one sends and caches under the canonical id" { provide { World } {
+    let old = "19:${ME}_user-ada@unq.gbl.spaces"
+    let new = "19:user-ada_${ME}@unq.gbl.spaces"
+    FakeTeams.with { mut f => f.created_one_on_one_id = .Some(new.clone()) }
+    let engine = engine_with(small_pages())?
+    let events = engine.subscribe()
+    let sent = engine.send_message(old, "hello", .None)?
+    assert sent.conversation_id == new
+    let calls = fake().calls
+    assert calls[calls.len() - 2..] == ["POST ${teams.chatsvc.threads_url("emea")}", "chatsvc post ${new}"]
+    assert fake().chatsvc_posts[0].conversation_id == new
+    assert engine.open_conversation(new)?.len() == 1
+    assert events.try_recv().get()? == CoreEvent.ChatRekeyed { old_id: old.clone(), new_id: new.clone(), kept_target_draft: false }
+} }
+
+test "outbox retry uses the rekeyed id even after a failed send" { provide { World } {
+    let old = "19:user-ada_${ME}@unq.gbl.spaces"
+    let new = "19:${ME}_user-ada@unq.gbl.spaces"
+    FakeTeams.with { mut f => f.created_one_on_one_id = .Some(new.clone()) }
+    let engine = engine_with(small_pages())?
+    engine.store.put_outbox(teams.store.OutboxRecord {
+            id: "queued",
+            conversation_id: old.clone(),
+            target: teams.store.OutboxTarget.Flat,
+            thread_root_id: .None,
+            payload: "{}",
+            images: [],
+            state: teams.store.OutboxState.Sending,
+            last_error: .None,
+            created_at: at_minute(0),
+        })?
+
+    let error = err_of(try engine.fetch_newer(old))?
+    let chat = engine.recover_one_on_one(old, error)?
+    assert chat.conversation_id == new
+    let _ = engine.fetch_newer(new)?
+    FakeTeams.with { mut f => f.next_post_error = .Some(Error.Unsupported { what: "refused" }) }
+    assert err_of(try engine.send_message(new, "hello", .None))? == Error.Unsupported { what: "refused" }
+    let retry_id = engine.store.outbox_conversation("queued")?.get()?
+    assert retry_id == new
+    let _ = engine.send_message(retry_id, "hello", .None)?
+    assert fake().chatsvc_posts[0].conversation_id == new
+    assert fake().calls.filter({ call => call.starts_with("POST ") }).len() == 1
+} }
+
+test "an invalid message does not provision an unknown one on one" { provide { World } {
+    let engine = engine_with(small_pages())?
+    let id = "19:user-ada_${ME}@unq.gbl.spaces"
+    let result = (try engine.send_message_with_mentions(id, "@Squad", .None, [MentionInput.team("t", "Squad")]))
+
+    assert result is .Err(.Unsupported { .. })
+    assert fake().calls.is_empty()
+} }
+
+test "recovery never provisions a group self chat or unrelated pair" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    for id in [CHAT, "19:${ME}_${ME}@unq.gbl.spaces", "19:ann_bob@unq.gbl.spaces"] {
+        assert err_of(try engine.recover_one_on_one(id, .UnknownConversation { id: id.clone() }))? == Error.UnknownConversation { id: id.clone() }
+    }
+    assert !fake().calls.any({ call => call.starts_with("POST ") })
+} }
+
+test "messages are published while link previews are pending" { provide { BusyWorld } {
+    let engine = chat_engine(small_pages())?
+    hold("link page")
+    let preview = r#"[{"url":"https://example.com/","preview":{"title":"Example"},"previewenabled":true}]"#
+    FakeTeams.with { mut f =>
+        f.link_pages = [teams.chatsvc.MessageLinks { message_id: "m0001", links_json: preview.clone() }]
+        f.chat_messages = [fake_message(1, 1, "<p><a href=\"https://example.com/\">a link</a></p>")]
+    }
+    let events = engine.subscribe()
+    let fetched: Result<Delta, Error> = .Ok(Delta {})
+    scope {
+        let fetch = fork { engine.fetch_newer(CHAT)? }
+        wait_entered("link page")
+        assert fake().link_page_calls.len() == 1
+        assert events.try_recv() == .Some(CoreEvent.MessagesChanged { conversation_id: CHAT })
+        assert first_of(engine.open_conversation(CHAT) ?? []) is .Some(record) && record.message_id == "m0001"
+
+        release("link page")
+        fetched = std.tasks.Task.join(move fetch)
+    }
+    assert fetched?.added[0].links_json == preview
+    assert events.drain().contains(CoreEvent.MessagesChanged { conversation_id: CHAT })
+} }
+
+test "system messages are not cached" { provide { World } {
+    let system: teams.graph.Message = graph_message("{\"id\":\"sys\",\"messageType\":\"systemEventMessage\",\"createdDateTime\":${std.json.encode(minute_text(50))},\"body\":{\"contentType\":\"html\",\"content\":\"<systemEventMessage/>\"}}")
+    FakeTeams.with { mut f => f.chat_messages = [fake_message(1, 1, "<p>a</p>"), system.clone()] }
+    let engine = chat_engine(small_pages())?
+    let delta = engine.fetch_newer(CHAT)?
+    assert delta.added.len() == 1
+} }
+
+test "deleted and text messages are normalised" { provide { World } {
+    let deleted: teams.graph.Message = graph_message("{\"id\":\"gone\",\"messageType\":\"message\",\"createdDateTime\":${std.json.encode(minute_text(1))},\"deletedDateTime\":${std.json.encode(minute_text(2))},\"body\":{\"contentType\":\"html\",\"content\":\"<p>secret</p>\"}}")
+    let text: teams.graph.Message = graph_message("{\"id\":\"plain\",\"messageType\":\"message\",\"createdDateTime\":${std.json.encode(minute_text(3))},\"from\":{\"application\":{\"id\":\"bot\",\"displayName\":\"Build Bot\"}},\"body\":{\"contentType\":\"text\",\"content\":\" a < b\\nnext \"}}")
+    FakeTeams.with { mut f => f.chat_messages = [deleted.clone(), text.clone()] }
+    let engine = chat_engine(small_pages())?
+    let _ = engine.fetch_newer(CHAT)?
+    let cached = engine.open_conversation(CHAT)?
+    assert cached[0].deleted
+    assert cached[0].body_html == ""
+    assert cached[1].body_html == "a &lt; b<br>next"
+    assert cached[1].sender_name == .Some("Build Bot")
+    assert cached[1].sender_id.is_none()
+} }
+
+test "send message converts markdown and caches the answer" { provide { World } {
+    FakeTeams.with { mut f => f.chat_messages = numbered(3) }
+    let engine = chat_engine(small_pages())?
+    let _ = engine.fetch_newer(CHAT)?
+    let events = engine.subscribe()
+
+    let record = engine.send_message(CHAT, "hi **there** <x>", .None)?
+    assert fake().chatsvc_posts[0].html == "hi <b>there</b> &lt;x&gt;"
+    assert record.message_id == "1727203440000"
+    assert engine.store.message_count(CHAT)? == 4
+    assert events.try_recv().get()? == CoreEvent.MessagesChanged { conversation_id: CHAT }
+} }
+
+test "sending before a chat caught up keeps the missed messages" { provide { World } {
+    FakeTeams.with { mut f => f.chat_messages = numbered(3) }
+    let engine = chat_engine(small_pages())?
+    let _ = engine.fetch_newer(CHAT)?
+
+    FakeTeams.with { mut f => f.chat_messages = numbered(38) }
+    FakeTeams.with { mut f => f.sent_at = .Some(at_minute(1440)) }
+    let _ = engine.send_message(CHAT, "hi", .None)?
+    let _ = engine.fetch_newer(CHAT)?
+    while !engine.load_older(CHAT)?.is_empty() { continue }
+    assert engine.store.message_count(CHAT)? == 39
+} }
+
+test "unknown chat is fetched stored and resolves" { provide { World } {
+    let meeting_chat = "19:meeting_abc@thread.v2"
+    FakeTeams.with { mut f => f.fetchable_chats = [fake_chat(meeting_chat.clone(), .Some("Standup"), 5, 5, ME, false)] }
+    FakeTeams.with { mut f => f.chat_messages = [fake_message(1, 1, "<p>hello</p>")] }
+    let engine = engine_with(SyncConfig {})?
+    let delta = engine.fetch_newer(meeting_chat)?
+    assert delta.added.len() == 1
+    let _ = engine.fetch_newer(meeting_chat)?
+    assert fake().single_chat_calls == 1
+    let _ = engine.send_message(meeting_chat, "hi", .None)?
+} }
+
+test "unknown chat missing remotely stays an error" { provide { World } {
+    let engine = engine_with(SyncConfig {})?
+    assert (try engine.fetch_newer("19:meeting_gone@thread.v2")) is .Err(.UnknownConversation { .. })
+    assert (try engine.send_message("19:meeting_gone@thread.v2", "hi", .None)) is .Err(.UnknownConversation { .. })
+} }
+
+test "unknown conversation is an error" { provide { World } {
+    let engine = engine_with(SyncConfig {})?
+    assert (try engine.fetch_newer("nope")) is .Err(.UnknownConversation { .. })
+} }
+
+test "the notes chat takes every write without a graph chat lookup" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    let extras = teams.graph.MessageExtras { images: [teams.graph.HostedImage { content_type: "image/png", bytes: [9] }] }
+
+    let sent = engine.send_message_with_extras(NOTES_CHAT_ID, "note to self", .None, [], extras)?
+    let sent_note = fake_message(9000, 500, "<p>note to self</p>")
+    sent_note.id = sent.message_id.clone()
+    FakeTeams.with { mut f => f.chat_messages = [sent_note.clone()] }
+    let _ = engine.reply_to_with_extras(NOTES_CHAT_ID, sent.message_id, "again", [], teams.graph.MessageExtras {})?
+    engine.edit_message_html(NOTES_CHAT_ID, sent.message_id, "edited", [])?
+    engine.set_reaction(NOTES_CHAT_ID, sent.message_id, "\u{1f44d}")?
+    engine.unset_reaction(NOTES_CHAT_ID, sent.message_id, "\u{1f44d}")?
+    let _ = engine.upload_attachment(NOTES_CHAT_ID, "plan.txt", b"plan".to_vec(), { _ => () })?
+    engine.soft_delete_message(NOTES_CHAT_ID, sent.message_id)?
+
+    assert fake().single_chat_calls == 0
+    assert fake().chatsvc_posts[0].html.starts_with("note to self")
+    let calls = fake().calls
+    for expected in [
+        "chatsvc post 48:notes",
+        "set_reaction 1727203440000 \u{1f44d}",
+        "unset_reaction 1727203440000 \u{1f44d}",
+        "upload chat-files plan.txt 4",
+        "soft_delete user-me 1727203440000",
+    ] {
+        assert calls.any({ call => call == expected })
+    }
+    let edit = calls.find({ call => call.starts_with("edit 1727203440000 ") }).get()?
+    assert edit.contains("<blockquote")
+    assert edit.ends_with("edited")
+    assert calls.any({ call => call.starts_with("share ") && call.ends_with(" ") })
+} }
+
+test "refresh message upserts an edit older than the newest cached" { provide { World } {
+    FakeTeams.with { mut f => f.chat_messages = numbered(5) }
+    let engine = chat_engine(small_pages())?
+    let _ = engine.fetch_newer(CHAT)?
+    let events = engine.subscribe()
+
+    let changed = numbered(5)
+    changed[1] = fake_message(2, 2, "<p>old but edited</p>")
+    FakeTeams.with { mut f => f.chat_messages = changed.clone() }
+    let record = engine.refresh_message(CHAT, "m0002")?.get()?
+    assert record.body_html == "<p>old but edited</p>"
+    assert engine.open_conversation(CHAT)?[1].body_html == "<p>old but edited</p>"
+    assert events.try_recv().get()? == CoreEvent.MessagesChanged { conversation_id: CHAT }
+
+    assert (try engine.refresh_message(CHAT, "m0999")).is_err()
+} }
+
+test "refresh message marks a message it stores first as late" { provide { World } {
+    FakeTeams.with { mut f => f.chat_messages = numbered(3) }
+    let engine = chat_engine(small_pages())?
+    let _ = engine.fetch_newer(CHAT)?
+    let reacted = fake_message(4, 4, "<p>PR link</p>")
+    reacted.reactions = graph_message("{\"id\":\"x\",\"messageType\":\"message\",\"reactions\":[{\"reactionType\":\"like\",\"user\":{\"user\":{\"id\":\"$ME\"}}}]}").reactions.clone()
+    FakeTeams.with { mut f => f.chat_messages.push(reacted.clone()) }
+    let events = engine.subscribe()
+
+    let _ = engine.refresh_message(CHAT, "m0004")?
+    assert events.try_recv().get()? == CoreEvent.MessagesStoredLate { conversation_id: CHAT, message_ids: ["m0004"] }
+    assert events.try_recv().get()? == CoreEvent.MessagesChanged { conversation_id: CHAT }
+
+    let _ = engine.refresh_message(CHAT, "m0004")?
+    assert !events.drain().any({ event => event is .MessagesStoredLate { .. } })
+} }
+
+test "fetch until cached retries while graph lags behind the push" { provide { World } {
+    FakeTeams.with { mut f => f.chat_messages = numbered(3) }
+    let engine = chat_engine(small_pages())?
+    let _ = engine.fetch_newer(CHAT)?
+    let calls_before = fake().chat_calls
+    FakeTeams.with { mut f => f.lagging_message = .Some((calls_before + 2, fake_message(4, 4, "<p>neu</p>"))) }
+    let delays: Vec<std.time.Duration> = [std.time.seconds(0), std.time.seconds(0), std.time.seconds(0)]
+
+    assert engine.fetch_newer(CHAT)?.added.is_empty()
+    let delta = engine.fetch_until_cached(CHAT, "m0004", delays)?
+    assert delta.added.len() == 1
+    assert delta.added[0].message_id == "m0004"
+    assert fake().chat_calls == calls_before + 2
+
+    let delta = engine.fetch_until_cached(CHAT, "m0004", delays)?
+    assert delta.is_empty()
+    assert fake().chat_calls == calls_before + 2
+} }
+
+test "fetch until cached gives up after the last delay" { provide { World } {
+    FakeTeams.with { mut f => f.chat_messages = numbered(3) }
+    let engine = chat_engine(small_pages())?
+    let _ = engine.fetch_newer(CHAT)?
+    let calls_before = fake().chat_calls
+
+    let delta = engine.fetch_until_cached(CHAT, "m0099", [std.time.seconds(0), std.time.seconds(0), std.time.seconds(0)])?
+    assert delta.is_empty()
+    assert fake().chat_calls == calls_before + 3
+} }
+
+test "send typing addresses chats channels and threads" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    engine.send_typing(CHAT, .None, true)?
+    engine.send_typing(CHAT, .None, false)?
+    assert (try engine.send_typing("19:unknown@thread.v2", .None, true)).is_err()
+    assert fake().calls == ["typing ${CHAT} true", "typing ${CHAT} false"]
+
+    fresh_fake()
+    let channel = channel_engine()?
+    channel.send_typing(CHANNEL, .None, true)?
+    channel.send_typing(CHANNEL, .Some("m0042"), true)?
+    assert fake().calls == ["typing ${CHANNEL} true", "typing ${CHANNEL};messageid=m0042 true"]
+} }
+
+test "chat actions call the remote with the right ids" { provide { World } {
+    FakeTeams.with { mut f => f.chat_messages = numbered(3) }
+    let engine = chat_engine(small_pages())?
+    let _ = engine.fetch_newer(CHAT)?
+
+    engine.mark_read(CHAT)?
+    engine.set_reaction(CHAT, "m0001", "like")?
+    engine.unset_reaction(CHAT, "m0001", "like")?
+    engine.edit_message(CHAT, "m0002", "new **text**")?
+    engine.soft_delete_message(CHAT, "m0003")?
+    engine.undo_soft_delete_message(CHAT, "m0003")?
+    let calls = fake().calls
+    assert calls[0].starts_with("read horizon ${CHAT} ")
+    assert calls.contains("set_reaction m0001 like")
+    assert calls.contains("unset_reaction m0001 like")
+    assert calls.contains("edit m0002 new <b>text</b>")
+    assert calls.contains("soft_delete ${ME} m0003")
+    assert calls.contains("undo_soft_delete ${ME} m0003")
+    assert !engine.sidebar()?.chats[0].unread
+} }
+
+test "local search finds cached messages and titles" { provide { World } {
+    FakeTeams.with { mut f => f.chat_messages = [fake_message(1, 1, "<p>quarterly <b>budget</b> review</p>"), fake_message(2, 2, "<p>lunch?</p>")] }
+    let engine = chat_engine(small_pages())?
+    let _ = engine.fetch_newer(CHAT)?
+    let hits = engine.search_messages("budg", 10)?
+    assert hits.len() == 1
+    assert hits[0].conversation_id == CHAT && hits[0].message_id == "m0001"
+    assert hits[0].snippet.contains("\u{1}budget\u{2}")
+    assert engine.search_messages_in(CHAT, "lunch", 10)?.len() == 1
+    assert engine.search_messages_in("other", "lunch", 10)?.is_empty()
+    assert engine.search_conversations("plann", 10)?[0].conversation_id == CHAT
+} }
+
+test "editing a reply keeps its reference before and after sync" { provide { World } {
+    FakeTeams.with { mut f => f.chat_messages = numbered(2) }
+    let engine = chat_engine(small_pages())?
+    let _ = engine.fetch_newer(CHAT)?
+    let sent_reply = engine.reply_to(CHAT, "m0001", "answer")?
+    let reference = r#"{"messageId":"m0001","messagePreview":"n1","messageSender":{"user":{"id":"user-ada","displayName":"Ada Example"}}}"#
+    let synced = teams.graph.Message { attachments: [teams.graph.Attachment { id: .Some("m0001"), content_type: .Some("messageReference"), content: .Some(reference) }], ..fake_message(2, 2, "<attachment id=\"m0001\"></attachment>answer") }
+    let fresh = teams.graph.Message { id: sent_reply.message_id.clone(), ..fake_message(3, 3, sent_reply.body_html) }
+    FakeTeams.with { mut f => f.chat_messages = [synced.clone(), fresh.clone()] }
+    let _ = engine.refresh_message(CHAT, "m0002")?
+    for id in [sent_reply.message_id.clone(), "m0002"] {
+        engine.edit_message(CHAT, id, "changed")?
+        let kept = last_of(fake().extras_sent).get()?.kept
+        let body = ""
+        for call in fake().calls {
+            if body.is_empty() { body = cut_prefix(call, "edit $id ") ?? "" }
+        }
+        let (html, quoted_text) = chatsvc_kept_html(kept, body, { user => prefixed_mri(user, ORGID_PREFIX) })
+        assert std.text.count(html, "<blockquote") == 1
+        assert html.contains("itemprop=\"preview\">n1</p>")
+        assert !html.contains("<attachment")
+        assert html.ends_with("changed")
+        let quoted = json(quoted_text.get()?)
+        assert dig(quoted, "0/messageId") == json_str("m0001")
+        assert dig(quoted, "0/sender") == json_str("8:orgid:user-ada")
+    }
+} }
+
+test "chat reply quotes and channel reply uses the thread root" { provide { World } {
+    FakeTeams.with { mut f => f.chat_messages = numbered(2) }
+    let engine = chat_engine(small_pages())?
+    let _ = engine.fetch_newer(CHAT)?
+    let sent = engine.reply_to(CHAT, "m0001", "answer **bold**")?
+    assert sent.message_id == "1727203440000"
+    assert fake().calls.contains("chatsvc post ${CHAT}")
+    assert !fake().calls.any({ call => call.starts_with("quote_reply") })
+
+    assert (try engine.reply_to("unknown", "m1", "x")).is_err()
+
+    fresh_fake()
+    let channel = channel_engine()?
+    let _ = channel.fetch_newer(CHANNEL)?
+    let _ = channel.reply_to(CHANNEL, "m0030", "hi")?
+    assert fake().calls.contains("chatsvc post ${CHANNEL};messageid=m0030")
+} }
+
+test "can edit and delete need an own live chat message" { provide { World } {
+    let own = fake_message(1, 1, "<p>mine</p>")
+    own.r#from = own_note(1, 1, "").r#from.clone()
+    FakeTeams.with { mut f => f.chat_messages = [own.clone(), fake_message(2, 2, "<p>theirs</p>")] }
+    let engine = chat_engine(small_pages())?
+    let _ = engine.fetch_newer(CHAT)?
+    let records = engine.open_conversation(CHAT)?
+    assert engine.can_edit(records[0]) && engine.can_delete(records[0])
+    assert !engine.can_edit(records[1]) && !engine.can_delete(records[1])
+    let deleted = records[0].clone()
+    deleted.deleted = true
+    assert !engine.can_edit(deleted)
+    assert can_edit(records[0], ME)
+    assert !can_delete(deleted, ME)
+} }
+
+test "channel posts and replies can be reacted edited and deleted" { provide { World } {
+    let engine = channel_engine()?
+    let _ = engine.fetch_newer(CHANNEL)?
+    let reply_id = engine.open_conversation(CHANNEL)?.find({ record => record.reply_to_id.is_some() }).get()?.message_id
+
+    engine.set_reaction(CHANNEL, "m0030", "like")?
+    engine.unset_reaction(CHANNEL, reply_id, "like")?
+    engine.edit_message(CHANNEL, reply_id, "new **text**")?
+    engine.edit_message(CHANNEL, "m0030", "root")?
+    engine.soft_delete_message(CHANNEL, reply_id)?
+    engine.soft_delete_message(CHANNEL, "m0030")?
+
+    let calls = fake().calls
+    assert calls.contains("set_reaction channel:-:m0030 like")
+    assert calls.contains("unset_reaction channel:m0030:${reply_id} like")
+    assert calls.contains("edit channel:m0030:${reply_id} new <b>text</b>")
+    assert calls.contains("edit channel:-:m0030 root")
+    assert calls.contains("soft_delete ${ME} channel:m0030:${reply_id}")
+    assert calls.contains("soft_delete ${ME} channel:-:m0030")
+    assert (try engine.set_reaction("unknown", "m1", "like")).is_err()
+} }
+
+test "editing a post keeps or replaces its subject" { provide { World } {
+    let engine = channel_engine()?
+    let _ = engine.fetch_newer(CHANNEL)?
+    let root = engine.open_conversation(CHANNEL)?.find({ record => record.message_id == "m0030" }).get()?
+    root.subject = .Some("Release plan")
+    engine.store.upsert_messages([root.clone()])?
+
+    engine.edit_message(CHANNEL, "m0030", "body")?
+    engine.store.upsert_messages([root.clone()])?
+    engine.edit_post_html(CHANNEL, "m0030", "<p>body</p>", [], .Some(" New plan "))?
+    engine.store.upsert_messages([root.clone()])?
+    engine.edit_post_html(CHANNEL, "m0030", "<p>body</p>", [], .Some(""))?
+    let cleared = engine.store.messages_by_id(CHANNEL, ["m0030"])?.get_cloned_str("m0030").get()?
+    assert cleared.subject.is_none()
+    let reply_id = engine.open_conversation(CHANNEL)?.find({ record => record.reply_to_id.is_some() }).get()?.message_id
+    engine.edit_post_html(CHANNEL, reply_id, "<p>body</p>", [], .Some(""))?
+
+    assert fake().subjects_sent == [.Some("Release plan"), .Some("New plan"), .Some(""), .None]
+} }
+
+test "channel messages of mine are editable and deletable" { provide { World } {
+    let engine = channel_engine()?
+    let _ = engine.fetch_newer(CHANNEL)?
+    let record = engine.open_conversation(CHANNEL)?[0].clone()
+    assert !engine.can_edit(record)
+    record.sender_id = .Some(ME)
+    assert engine.can_edit(record) && engine.can_delete(record)
+} }
+
+test "chat mentions become at tags and a mentions array" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    let _ = engine.send_message_with_mentions(CHAT, "hi @Ada Example & co", .None, [MentionInput.user("user-ada", "Ada Example")])?
+    let posts = fake().chatsvc_posts
+    assert posts[0].html.contains("Ada Example</span>")
+    assert posts[0].html.ends_with(" &amp; co")
+    let mentions = json(text_field(posts[0].properties, "mentions") ?? "")
+    assert items_of(mentions).len() == 1
+    assert dig(mentions, "0/mri") == json_str("8:orgid:user-ada")
+    assert (try engine.send_message_with_mentions(CHAT, "@Squad", .None, [MentionInput.team("t", "Squad")])).is_err()
+} }
+
+test "channel mentions cover users channel and team on post reply and edit" { provide { World } {
+    let engine = channel_engine()?
+    let _ = engine.fetch_newer(CHANNEL)?
+    let everyone: Vec<MentionInput> = [MentionInput.user("user-ada", "Ada Example"), MentionInput.channel(CHANNEL, "General"), MentionInput.team("team-1", "Squad")]
+    let text = "@Ada Example @General @Squad"
+    let _ = engine.post_to_channel_with_mentions(CHANNEL, text, .None, everyone)?
+    let _ = engine.reply_to_with_mentions(CHANNEL, "m0030", text, everyone)?
+    engine.edit_message_with_mentions(CHANNEL, "m0030", text, everyone)?
+    for mentions in fake().mentions_sent {
+        assert mentions.len() == 3
+        assert mentions[0].id == 0 && mentions[1].id == 1 && mentions[2].id == 2
+        assert mentions[1].target is .Channel { .. }
+        assert mentions[2].target is .Team { .. }
+    }
+    assert fake().mentions_sent.len() == 3
+} }
+
+fn candidate_names(candidates: Vec<MentionCandidate>) -> Vec<str> { candidates.map({ candidate => candidate.display_name() }) }
+
+test "a bot of the chat is offered and sent as a bot mention" { provide { World } {
+    FakeTeams.with { mut f => f.apps = [chat_app("app-tabs", "Adam Tabs", []), chat_app("app-wiki", "My Ada Wiki", ["bot-1"])] }
+    let engine = chat_engine(small_pages())?
+    let all = engine.mention_candidates(CHAT, "", 10)?
+    assert candidate_names(all) == ["My Ada Wiki", "Ada Example", "Everyone"]
+    let better_match_first = engine.mention_candidates(CHAT, "ada", 10)?
+    assert candidate_names(better_match_first) == ["Ada Example", "My Ada Wiki"]
+    assert fake().app_calls == 1
+
+    let mention = all[0].to_mention()
+    let _ = engine.send_message_with_mentions(CHAT, "@My Ada Wiki hello", .None, [mention])?
+    let posts = fake().chatsvc_posts
+    let mentions = json(text_field(posts[0].properties, "mentions") ?? "")
+    assert dig(mentions, "0/mri") == json_str("28:bot-1")
+    assert dig(mentions, "0/appId") == json_str("app-wiki")
+    assert dig(mentions, "0/mentionType") == json_str("bot")
+} }
+
+test "the partner of a bot chat is offered once as a bot" { provide { World } {
+    FakeTeams.with { mut f => f.apps = [chat_app("app-wiki", "Wiki", ["bot-1"])] }
+    let engine = chat_engine(small_pages())?
+    let record = engine.store.chat(CHAT)?.get()?
+    record.kind = "oneOnOne"
+    record.members = [teams.store.MemberRecord { user_id: .Some("28:bot-1"), display_name: "Wiki" }]
+    engine.store.upsert_chats([record])?
+    let found = engine.mention_candidates(CHAT, "wiki", 10)?
+    assert found.len() == 1
+    assert found[0] is .Bot { .. }
+} }
+
+test "an edit sends the app id of a bot mention" { provide { World } {
+    FakeTeams.with { mut f => f.apps = [chat_app("app-wiki", "Wiki", ["bot-1"])] }
+    FakeTeams.with { mut f => f.chat_messages = [fake_message(1, 1, "<p>a</p>")] }
+    let engine = chat_engine(small_pages())?
+    let _ = engine.fetch_newer(CHAT)?
+    let stored_mention = MentionInput.bot("bot-1", .None, "Wiki")
+    engine.edit_message_with_mentions(CHAT, "m0001", "@Wiki hi", [stored_mention])?
+    assert fake().mentions_sent[0][0].target == teams.graph.MentionTarget.Bot { bot_id: "bot-1", app_id: .Some("app-wiki") }
+} }
+
+test "a slow or failed app lookup keeps people and the known bots" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    FakeTeams.with { mut f => f.apps = [chat_app("app-wiki", "Wiki", ["bot-1"])] }
+    FakeTeams.with { mut f => f.apps_fail = true }
+    for _ in 0..2 {
+        let people = engine.mention_candidates(CHAT, "", 10)?
+        assert candidate_names(people) == ["Ada Example", "Everyone"]
+        assert fake().app_calls == 1
+    }
+
+    FakeTeams.with { mut f => f.apps_fail = false }
+    std.sys.Clock.sleep(std.time.seconds(31))
+    let with_bot = ["Wiki", "Ada Example", "Everyone"]
+    let found = engine.mention_candidates(CHAT, "", 10)?
+    assert candidate_names(found) == with_bot
+
+    FakeTeams.with { mut f => f.apps_delay_ms = 60_000 }
+    std.sys.Clock.sleep(std.time.seconds(301))
+    let started = std.sys.Clock.now()
+    let found = engine.mention_candidates(CHAT, "", 10)?
+    assert candidate_names(found) == with_bot
+    assert std.sys.Clock.now() == started
+    assert fake().app_calls == 2
+
+    let _ = engine.refresh_chat_apps(CHAT)
+    assert fake().app_calls == 3
+    let found = engine.mention_candidates(CHAT, "", 10)?
+    assert candidate_names(found) == with_bot
+
+    FakeTeams.with { mut f => f.apps_delay_ms = 0 }
+    FakeTeams.with { mut f => f.apps.push(chat_app("app-notes", "Notes Agent", ["bot-2"])) }
+    let _ = engine.refresh_chat_apps(CHAT)
+    assert fake().app_calls == 3
+    std.sys.Clock.sleep(std.time.seconds(31))
+    let _ = engine.refresh_chat_apps(CHAT)
+    let found = engine.mention_candidates(CHAT, "notes", 10)?
+    assert candidate_names(found) == ["Notes Agent"]
+} }
+
+test "a slow app lookup in one chat does not hold up another" { provide { BusyWorld } {
+    let other = "19:other@thread.v2"
+    FakeTeams.with { mut f =>
+        f.chats = [fake_chat(CHAT, .Some("Planning"), 5, 5, ME, false), fake_chat(other, .Some("Other"), 5, 5, ME, false)]
+        f.apps = [chat_app("app-wiki", "Wiki", ["bot-1"])]
+        f.apps_delay_ms = 1500
+        f.apps_slow_chat = .Some(CHAT)
+    }
+    let engine = engine_with(small_pages())?
+    let _ = engine.refresh_sidebar()?
+    let found: Vec<MentionCandidate> = []
+    let waited_ns: u64 = 0
+    scope {
+        let slow = fork { engine.refresh_chat_apps(CHAT) }
+        std.sys.Clock.sleep(std.time.millis(50))
+        let started = std.sys.Clock.now()
+        found = engine.mention_candidates(other, "wiki", 10) ?? []
+        waited_ns = std.sys.Clock.now() - started
+        let _ = std.tasks.Task.join(move slow)
+    }
+    assert candidate_names(found) == ["Wiki"]
+    assert waited_ns < 1_000_000_000
+} }
+
+test "a bot member missing from the chat apps is found among the user apps" { provide { World } {
+    FakeTeams.with { mut f => f.apps = [chat_app("app-wiki", "Wiki", ["bot-1"])] }
+    FakeTeams.with { mut f => f.user_apps = [chat_app("app-helper", "Helper", ["bot-2"]), chat_app("app-unrelated", "Unrelated", ["bot-3"])] }
+    let engine = chat_engine(small_pages())?
+    let record = engine.store.chat(CHAT)?.get()?
+    record.members.push(teams.store.MemberRecord { user_id: .Some("28:bot-2"), display_name: "Helper" })
+    engine.store.upsert_chats([record])?
+    let found = engine.mention_candidates(CHAT, "", 10)?
+    let bots: Vec<str> = found.filter({ candidate => candidate is .Bot { .. } }).map({ candidate => candidate.display_name() })
+    assert bots == ["Wiki", "Helper"]
+} }
+
+fn add_bot_member(engine: SyncEngine, bot_id: str, name: str) needs { EngineIo, FakeTeams } fails { Error, teams.store.Error, std.NotFound } {
+    let record = engine.store.chat(CHAT)?.get()?
+    record.members.push(teams.store.MemberRecord { user_id: .Some(bot_id.clone()), display_name: name.clone() })
+    engine.store.upsert_chats([record])?
+}
+
+test "a bot member without a known app is still offered as a bot" { provide { World } {
+    FakeTeams.with { mut f => f.apps_fail = true }
+    let engine = chat_engine(small_pages())?
+    add_bot_member(engine, "28:bot-2", "Helper")?
+    let found = engine.mention_candidates(CHAT, "helper", 10)?
+    assert candidate_names(found) == ["Helper"]
+    assert found[0].to_mention().target == teams.graph.MentionTarget.Bot { bot_id: "bot-2", app_id: .None }
+
+    FakeTeams.with { mut f => f.apps_fail = false }
+    FakeTeams.with { mut f => f.apps = [chat_app("app-helper", "Helper App", ["bot-2"])] }
+    std.sys.Clock.sleep(std.time.seconds(31))
+    let _ = engine.send_message_with_mentions(CHAT, "@Helper hi", .None, [found[0].to_mention()])?
+    let posts = fake().chatsvc_posts
+    let mentions = json(text_field(posts[0].properties, "mentions") ?? "")
+    assert dig(mentions, "0/mri") == json_str("28:bot-2")
+    assert dig(mentions, "0/appId") == json_str("app-helper")
+} }
+
+test "a slow user apps lookup keeps the chat apps and tries again soon" { provide { World } {
+    FakeTeams.with { mut f => f.apps = [chat_app("app-wiki", "Wiki", ["bot-1"])] }
+    FakeTeams.with { mut f => f.user_apps = [chat_app("app-helper", "Helper", ["bot-2"])] }
+    FakeTeams.with { mut f => f.user_apps_delay_ms = 60_000 }
+    let engine = chat_engine(small_pages())?
+    add_bot_member(engine, "28:bot-2", "Helper")?
+    let found = engine.mention_candidates(CHAT, "wiki", 10)?
+    assert candidate_names(found) == ["Wiki"]
+
+    FakeTeams.with { mut f => f.user_apps_delay_ms = 0 }
+    std.sys.Clock.sleep(std.time.seconds(31))
+    assert engine.refresh_chat_apps(CHAT)
+    let found = engine.mention_candidates(CHAT, "helper", 10)?
+    assert candidate_names(found) == ["Helper"]
+} }
+
+test "a failed user apps lookup is tried again after thirty seconds" { provide { World } {
+    FakeTeams.with { mut f => f.apps = [chat_app("app-wiki", "Wiki", ["bot-1"])] }
+    FakeTeams.with { mut f => f.user_apps = [chat_app("app-helper", "Helper", ["bot-2"])] }
+    FakeTeams.with { mut f => f.user_apps_fail = true }
+    let engine = chat_engine(small_pages())?
+    add_bot_member(engine, "28:bot-2", "Helper")?
+    assert engine.refresh_chat_apps(CHAT)
+    FakeTeams.with { mut f => f.user_apps_fail = false }
+    std.sys.Clock.sleep(std.time.seconds(31))
+    assert engine.refresh_chat_apps(CHAT)
+    let found = engine.mention_candidates(CHAT, "helper", 10)?
+    assert candidate_names(found) == ["Helper"]
+} }
+
+test "a refresh says whether the chat apps changed" { provide { World } {
+    FakeTeams.with { mut f => f.apps = [chat_app("app-wiki", "Wiki", ["bot-1"])] }
+    let engine = chat_engine(small_pages())?
+    assert engine.refresh_chat_apps(CHAT)
+    assert !engine.refresh_chat_apps(CHAT)
+    std.sys.Clock.sleep(std.time.seconds(301))
+    assert !engine.refresh_chat_apps(CHAT)
+    FakeTeams.with { mut f => f.apps.push(chat_app("app-notes", "Notes", ["bot-2"])) }
+    std.sys.Clock.sleep(std.time.seconds(301))
+    assert engine.refresh_chat_apps(CHAT)
+} }
+
+fn directory_user(id: str, name: str) -> teams.graph.User { teams.graph.User { mail: .Some("$id@example.test"), ..fake_user(id, name) } }
+
+test "people candidates list members first then the directory without duplicates" { provide { World } {
+    FakeTeams.with { mut f => f.directory_users = [directory_user("user-me", "Me Myself"), directory_user("user-ada", "Ada Example"), directory_user("user-adam", "Adam Directory")] }
+    let engine = chat_engine(small_pages())?
+
+    let all = engine.mention_candidates(CHAT, "", 10)?
+    assert all.len() == 2
+    assert all[1] == MentionCandidate.Everyone { chat_id: CHAT }
+    assert all[1].to_mention() == MentionInput.everyone(CHAT, "Everyone")
+    assert all[0].display_name() == "Ada Example"
+    let cut = engine.mention_candidates(CHAT, "", 1)?
+    assert cut.len() == 1 && cut[0] is .Everyone { .. }
+    assert !fake().calls.any({ call => call.starts_with("search") })
+
+    let found = engine.mention_candidates(CHAT, "@ada", 10)?
+    let names: Vec<str> = found.map({ candidate => candidate.display_name() })
+    assert names == ["Ada Example", "Adam Directory"]
+    assert found[0] is .Person(first) && first.source == .Member
+    assert found[1] is .Person(second) && second.source == .Directory
+
+    let _ = engine.mention_candidates(CHAT, "ada", 10)?
+    let _ = engine.search_people("ADA")?
+    let searches = fake().calls.filter({ call => call.starts_with("search") }).len()
+    assert searches == 1
+
+    assert engine.mention_candidates(CHAT, "ada", 1)?.len() == 1
+    assert (try engine.mention_candidates("unknown", "a", 5)).is_err()
+
+    let everyone = engine.mention_candidates(CHAT, "every", 10)?
+    assert everyone.len() == 2 && everyone[0] is .Everyone { .. } && everyone[1] is .Person(_)
+} }
+
+test "directory accounts without an email address are not offered" { provide { World } {
+    let admin = teams.graph.User { user_principal_name: .Some("adm-adam@example.test"), ..fake_user("user-admin-1", "Adam Directory (Admin)") }
+    let blank = teams.graph.User { id: "user-admin-2", mail: .Some(" "), ..admin.clone() }
+    FakeTeams.with { mut f => f.directory_users = [admin.clone(), blank.clone(), directory_user("user-adam", "Adam Directory")] }
+    let engine = chat_engine(small_pages())?
+    let found = engine.mention_candidates(CHAT, "adam", 10)?
+    let names: Vec<str> = found.map({ candidate => candidate.display_name() })
+    assert names == ["Adam Directory"]
+
+    // The chat member holds no address locally and stays; a typed address keeps its hit.
+    let member = engine.mention_candidates(CHAT, "ada ex", 10)?
+    assert member[0].display_name() == "Ada Example"
+    let by_address = engine.mention_candidates(CHAT, "adm-adam@example.test", 10)?
+    assert by_address.any({ candidate => candidate.display_name() == "Adam Directory (Admin)" })
+} }
+
+fn confirm_team_thread(engine: SyncEngine) needs { teams.store.Native } fails { teams.store.Error } {
+    engine.store.replace_team_layout([teams.store.TeamLayoutRecord { channels: [listed_channel(CHANNEL, true, false, false)], ..bare_layout("team-1") }])?
+}
+
+test "channel mentions never infer the parent from a channel name" { provide { World } {
+    FakeTeams.with { mut f => f.missing_mention_scopes = true }
+    let engine = channel_engine()?
+    let channel = engine.store.channel(CHANNEL)?.get()?
+    channel.id = "standard"
+    channel.name = "Studio"
+    channel.membership_type = .Some("standard")
+    engine.store.upsert_channels([channel])?
+    let _ = engine.mention_candidates("standard", "", 8)?
+    let calls = fake().calls
+    assert calls.any({ call => call == "full roster standard" })
+    assert !calls.any({ call => call == "full roster ${CHANNEL}" || call.starts_with("cards ") })
+} }
+
+/// What follows `prefix` in the calls that start with it.
+fn after_prefix(calls: Vec<str>, prefix: str) -> Vec<str> {
+    let rests: Vec<str> = []
+    for call in calls {
+        if cut_prefix(call, prefix) is .Some(rest) { rests.push(rest.clone()) }
+    }
+    rests
+}
+
+test "channel mentions use team cards and the exact thread when graph needs login" { provide { World } {
+
+    FakeTeams.with { mut f => f.missing_mention_scopes = true }
+    let engine = channel_engine()?
+    confirm_team_thread(engine)?
+    let private = engine.store.channel(CHANNEL)?.get()?
+    private.id = "private"
+    private.name = "Studio"
+    private.membership_type = .Some("private")
+    engine.store.upsert_channels([private])?
+
+    let bare = engine.mention_candidates("private", "@", 8)?
+    assert bare[0].to_mention() == MentionInput.user("quiet", "Ada Artist")
+    assert !bare.any({ c => c is .Person(p) && p.user_id == ME })
+    let tags = engine.mention_candidates("private", "@artists", 8)?
+    assert tags[0] == MentionCandidate.Tag { tag_id: base64_of(b"tenant-1##team-1##short"), name: "Artists", member_count: .Some(3) }
+    let people = engine.mention_candidates("private", "ada", 8)?
+    assert people[0].to_mention() == MentionInput.user("quiet", "Ada Artist")
+    let calls = fake().calls
+    assert calls.contains("cards ${CHANNEL}")
+    let rosters = after_prefix(calls, "full roster ")
+    assert !rosters.is_empty()
+    assert rosters.all({ id => id == "private" })
+    assert !calls.any({ call => call.starts_with("search ") })
+} }
+
+test "channel mentions use the parent roster only for standard channels" { provide { World } {
+    FakeTeams.with { mut f => f.missing_mention_scopes = true }
+    let engine = channel_engine()?
+    confirm_team_thread(engine)?
+    for kind in ["standard", "shared", "private", "unknown"] {
+        let channel = engine.store.channel(CHANNEL)?.get()?
+        channel.id = kind.clone()
+        channel.membership_type = if kind == "unknown" { Option<str>.None } else { Option<str>.Some(kind.clone()) }
+        engine.store.upsert_channels([channel])?
+        let found = engine.mention_candidates(kind, "artist", 8)?
+        assert found.any({ entry => entry.to_mention() == MentionInput.user("quiet", "Ada Artist") })
+    }
+    let calls = fake().calls
+    let rosters = after_prefix(calls, "full roster ")
+    assert rosters == [CHANNEL, "shared", "private", "unknown"]
+} }
+
+test "channel mentions never restore recent authors after denial or missing names" { provide { World } {
+    for denied_roster in [true, false] {
+        fresh_fake()
+        FakeTeams.with { mut f =>
+            f.denied_roster = denied_roster
+            f.channel_roster = .Some([teams.graph.Member { user_id: .Some("unknown") }])
+        }
+        let engine = channel_engine()?
+        let _ = engine.fetch_newer(CHANNEL)?
+        let found = engine.mention_candidates(CHANNEL, "", 10)?
+        assert !found.any({ entry => entry is .Person(_) | .Tag { member_count: .Some(0), .. } })
+    }
+} }
+
+test "channel mentions restore known names only for confirmed member ids" { provide { World } {
+    let engine = channel_engine()?
+    let _ = engine.fetch_newer(CHANNEL)?
+    FakeTeams.with { mut f => f.channel_roster = .Some([
+        teams.graph.Member { user_id: .Some("user-ada") },
+        teams.graph.Member { user_id: .Some("quiet"), display_name: .Some("Other Member") },
+    ]) }
+    let found = engine.mention_candidates(CHANNEL, "ada", 8)?
+    assert found.len() == 1 && found[0] is .Person(p) && p.user_id == "user-ada"
+    assert !fake().calls.any({ call => call.starts_with("search ") })
+} }
+
+test "channel mentions match aliases only for confirmed members" { provide { World } {
+    let engine = channel_engine()?
+    FakeTeams.with { mut f => f.channel_roster = .Some([
+        teams.graph.Member { user_id: .Some("quiet"), display_name: .Some("Ada Artist"), email: .Some("ada@example.test") },
+    ]) }
+    FakeTeams.with { mut f => f.directory_users = [
+        teams.graph.User { id: "outside", display_name: .Some("Other"), user_principal_name: .Some("paint@example.test") },
+        teams.graph.User { id: "quiet", display_name: .Some("Directory Name"), user_principal_name: .Some("painter@example.test") },
+    ] }
+    let results = engine.mention_candidates(CHANNEL, "paint", 8)?
+    assert results.len() == 1
+    assert results[0].to_mention() == MentionInput.user("quiet", "Ada Artist")
+} }
+
+test "channel mentions search aliases when only a keyword matches" { provide { World } {
+    let engine = channel_engine()?
+    FakeTeams.with { mut f => f.channel_roster = .Some([
+        teams.graph.Member { user_id: .Some("quiet"), display_name: .Some("Ada Artist") },
+    ]) }
+    FakeTeams.with { mut f => f.directory_users = [
+        teams.graph.User { id: "quiet", display_name: .Some("Directory Name"), user_principal_name: .Some("teal@example.test") },
+    ] }
+    // `tea` finds the team only by its keyword, so the member's alias is still looked up.
+    let found = engine.mention_candidates(CHANNEL, "tea", 8)?
+    let found = found.map({ c => c.to_mention() })
+    assert found == [MentionInput.user("quiet", "Ada Artist"), MentionInput.team("team-1", "Squad")]
+} }
+
+test "channel mentions offer recent bots only once as bots" { provide { World } {
+    let engine = channel_engine()?
+    let _ = engine.fetch_newer(CHANNEL)?
+    let row = engine.open_conversation(CHANNEL)?[0].clone()
+    row.sender_id = .Some("28:bot-2")
+    row.sender_name = .Some("Helper")
+    let other = row.clone()
+    other.message_id = "other-bot-message"
+    engine.store.upsert_messages([row, other])?
+    let found = engine.mention_candidates(CHANNEL, "help", 8)?
+    assert found.len() == 1 && found[0] is .Bot { bot_id, app_id, .. } && bot_id == "bot-2" && app_id.is_empty()
+} }
+
+test "channel mentions find tags and quiet members before searching aliases" { provide { World } {
+    let engine = channel_engine()?
+    let _ = engine.fetch_newer(CHANNEL)?
+    FakeTeams.with { mut f => f.channel_roster = .Some([
+        teams.graph.Member { user_id: .Some("quiet"), display_name: .Some("Design Studio") },
+        member_of(ME, "Design Lead", .None),
+    ]) }
+    FakeTeams.with { mut f => f.directory_users = [
+        teams.graph.User { id: "outside", display_name: .Some("Design External"), mail: .Some("outside@example.test") },
+    ] }
+    let (prefix_found, full) = all { try engine.mention_candidates(CHANNEL, "@des", 1), try engine.mention_candidates(CHANNEL, "@designers", 10) }
+    let tag = MentionInput.tag("tag-design", "Designers")
+    let studio = MentionInput.user("quiet", "Design Studio")
+    // The people's limit leaves the tag its own room, below them.
+    let prefix = prefix_found?.map({ c => c.to_mention() })
+    assert prefix == [studio.clone(), tag.clone()]
+    assert full?[0].to_mention() == tag
+    let results = engine.mention_candidates(CHANNEL, "design", 10)?.map({ c => c.to_mention() })
+    assert results == [studio, tag]
+    assert engine.mention_candidates(CHANNEL, "ada", 10)?.is_empty()
+    let calls = fake().calls
+    assert calls.filter({ call => call.starts_with("search ") }) == ["search ada"]
+} }
+
+test "channel candidates list people then the team the channel and tags" { provide { World } {
+    let engine = channel_engine()?
+    let _ = engine.fetch_newer(CHANNEL)?
+    // `@` alone lists people only.
+    let all_found = engine.mention_candidates(CHANNEL, "", 10)?
+    assert all_found.len() == 1 && all_found[0] is .Person(person) && person.user_id == "user-ada"
+    let ada = MentionInput.user("user-ada", "Ada Example")
+    let team = MentionInput.team("team-1", "Squad")
+    let general = MentionInput.channel(CHANNEL, "General")
+    let designers = MentionInput.tag("tag-design", "Designers")
+    let found = engine.mention_candidates(CHANNEL, "a", 10)?
+    assert found.map({ c => c.to_mention() }) == [ada.clone(), team.clone(), general.clone()]
+    let found = engine.mention_candidates(CHANNEL, "desi", 10)?
+    assert found.map({ c => c.to_mention() }) == [designers.clone()]
+    let found = engine.mention_candidates(CHANNEL, "squ", 10)?
+    assert found.map({ c => c.to_mention() }) == [team.clone()]
+    // The keywords find the channel and the team whatever their names.
+    let keywords: Vec<(str, MentionInput)> = [("channel", general.clone()), ("@chan", general), ("team", team.clone()), ("Te", team)]
+    for (query, expected) in keywords {
+        let found = engine.mention_candidates(CHANNEL, query, 10)?
+        assert found.map({ c => c.to_mention() }) == [expected.clone()]
+    }
+    let tag_loads = fake().calls.filter({ call => call.starts_with("tags") }).len()
+    assert tag_loads == 1
+    assert !fake().calls.any({ call => call.starts_with("search ") })
+} }
+
+test "channel candidates keep the team and the channel below a full list of people" { provide { World } {
+    let engine = channel_engine()?
+    FakeTeams.with { mut f =>
+        let members: Vec<teams.graph.Member> = []
+        for index in 1..10 { members.push(member_of("user-$index", "Alex $index", .None)) }
+        f.channel_roster = .Some(members)
+    }
+    let all = engine.mention_candidates(CHANNEL, "", 8)?
+    assert all.len() == 8
+    assert all.all({ candidate => candidate is .Person(_) })
+    let found = engine.mention_candidates(CHANNEL, "a", 8)?
+    assert found.len() == 10
+    assert std.slice.all(found[..8], { candidate => candidate is .Person(_) })
+    assert found[8] is .Team { .. }
+    assert found[9] is .Channel { .. }
+} }
+
+test "channel candidates offer the team only in a standard channel" { provide { World } {
+    let engine = channel_engine()?
+    let kinds: Vec<(Option<str>, bool)> = [(.Some("standard"), true), (.None, true), (.Some("unknown"), true), (.Some("Private"), false), (.Some("private"), false), (.Some("shared"), false)]
+    for (kind, offered) in kinds {
+        let channel = engine.store.channel(CHANNEL)?.get()?
+        channel.membership_type = kind.clone()
+        engine.store.upsert_channels([channel])?
+        let found = engine.mention_candidates(CHANNEL, "team", 8)?
+        let team = found.any({ candidate => candidate is .Team { .. } })
+        assert team == offered
+        let found = engine.mention_candidates(CHANNEL, "channel", 8)?
+        assert found.len() == 1 && found[0] is .Channel { .. }
+    }
+} }
+
+test "schedule message recovers unknown and missing one on ones" { provide { World } {
+    let old = "19:user-ada_${ME}@unq.gbl.spaces"
+    let new = "19:${ME}_user-ada@unq.gbl.spaces"
+    let send_at = at_minute(1440)
+    for opened in [false, true] {
+        fresh_fake()
+        let engine = engine_with(small_pages())?
+        FakeTeams.with { mut f => f.created_one_on_one_id = .Some(new.clone()) }
+        if opened {
+            assert engine.create_one_on_one("user-ada")? == old
+            FakeTeams.with { mut f => f.next_schedule_error = .Some(missing_thread()) }
+        }
+        let draft = engine.schedule_message(old, .None, "later", send_at)?
+        assert draft.inner_thread_id == new
+        let created = fake().scheduled
+        let ids = created.map { call => call.thread_id.clone() }
+        let expected: Vec<str> = if opened { [old.clone(), new.clone()] } else { [new.clone()] }
+        assert ids == expected
+        assert draft.send_at == send_at
+        assert draft.html == "later"
+    }
+} }
+
+test "schedule message resolves the inner thread id" { provide { World } {
+    FakeTeams.with { mut f => f.teams = [squad()] }
+    FakeTeams.with { mut f => f.chats = [fake_chat(CHAT, .Some("Planning"), 5, 5, ME, false)] }
+    let engine = engine_with(small_pages())?
+    let _ = engine.refresh_sidebar()?
+    let send_at = at_minute(1440)
+
+    let draft = engine.schedule_message(CHAT, .None, "<p>a</p>", send_at)?
+    assert draft.id == "d1"
+    let _ = engine.schedule_message(CHANNEL, .None, "<p>b</p>", send_at)?
+    let _ = engine.schedule_message(CHANNEL, .Some("m0030"), "<p>c</p>", send_at)?
+
+    let created = fake().scheduled
+    let thread_ids: Vec<str> = created.map({ entry => entry.thread_id.clone() })
+    assert thread_ids == [CHAT, CHANNEL, "19:channel@thread.tacv2;messageid=m0030"]
+    assert created[0].display_name == "Me Myself"
+} }
+
+test "schedule message rejects notes and chat threads" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    let send_at = at_minute(0)
+    assert (try engine.schedule_message(NOTES_CHAT_ID, .None, "<p>a</p>", send_at)) is .Err(.Unsupported { .. })
+    assert (try engine.schedule_message(CHAT, .Some("m1"), "<p>a</p>", send_at)) is .Err(.Unsupported { .. })
+    assert fake().scheduled.is_empty()
+} }
+
+test "forward converts the comment and fetches the target" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    FakeTeams.with { mut f => f.chat_messages = [fake_message(1, 1, "<p>one</p>")] }
+    let ids: Vec<str> = ["m0001", "m0002"]
+    let result = engine.forward_messages("19:source@thread.v2", CHAT, ids, "**fyi**")?
+    assert result.message_id == "99"
+    assert last_of(fake().calls).get()? == "forward 19:source@thread.v2 ${CHAT} m0001,m0002 ${markdown_to_html("**fyi**")}"
+    assert engine.open_conversation(CHAT)?.len() == 1
+    let _ = engine.forward_messages("19:source@thread.v2", CHAT, ids, "")?
+    assert last_of(fake().calls).get()? == "forward 19:source@thread.v2 ${CHAT} m0001,m0002 "
+} }
+
+test "save uses the message id as root in chats" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    engine.set_saved(CHAT, "5", .None, true)?
+    assert last_of(fake().calls).get()? == "save ${CHAT} 5 5 true"
+    engine.set_saved(CHANNEL, "7", .Some("3"), false)?
+    assert last_of(fake().calls).get()? == "save ${CHANNEL} 3 7 false"
+} }
+
+test "post follow writes as the signed in user" { provide { World } {
+    let engine = channel_engine()?
+    let _ = engine.set_post_followed(CHANNEL, "3", false)?
+    assert last_of(fake().calls).get()? == "follow ${ME} ${CHANNEL} 3 false"
+} }
+
+test "pinning announces in chats" { provide { World } {
+    let engine = channel_engine()?
+    FakeTeams.with { mut f => f.chats = [fake_chat(CHAT, .Some("Planning"), 5, 5, ME, false)] }
+    let _ = engine.refresh_sidebar()?
+    let events = engine.subscribe()
+    engine.pin_message(CHAT, "5")?
+    assert events.try_recv().get()? == CoreEvent.PinsChanged { conversation_id: CHAT }
+    engine.unpin_message(CHAT, "5", .Some("folder-1"))?
+    assert last_of(fake().calls).get()? == "unpin ${CHAT} 5 Some(\"folder-1\")"
+} }
+
+test "channel pins use the post pin routes of the team thread" { provide { World } {
+    let engine = channel_engine()?
+    let _ = engine.fetch_newer(CHANNEL)?
+    let pins = engine.chat_pins(CHANNEL)?
+    assert pins[0].message_id == "30"
+    assert last_of(fake().calls).get()? == "channel pins ${CHANNEL} ${CHANNEL}"
+    let events = engine.subscribe()
+    engine.pin_message(CHANNEL, "30")?
+    assert last_of(fake().calls).get()? == "post pin ${CHANNEL} ${CHANNEL} 30 true"
+    assert events.try_recv().get()? == CoreEvent.PinsChanged { conversation_id: CHANNEL }
+    engine.unpin_message(CHANNEL, "30", .None)?
+    assert last_of(fake().calls).get()? == "post pin ${CHANNEL} ${CHANNEL} 30 false"
+} }
+
+fn mention_activity(id: str, subtype: str, at_ms: i64) -> teams.chatsvc.ActivityItem {
+    let item = teams.chatsvc.ActivityItem.default()
+    item.message_id = id.clone()
+    item.activity_id = id.clone()
+    item.activity_type = "mention"
+    item.activity_subtype = subtype.clone()
+    item.source_thread_id = CHANNEL
+    item.timestamp_ms = at_ms
+    item.version_ms = at_ms
+    item
+}
+
+test "channel mentions follow the activity feed and mark all as read" { provide { World } {
+    let newer_activity = millis_of(std.sys.Clock.wall()) + 60_000
+    let read = blank_state().read
+    read.consumed_until_ms = 5
+    read.last_message_ms = newer_activity
+    read.last_message_from = .Some("8:orgid:user-ada")
+    FakeTeams.with { mut f =>
+        f.read_states.push((CHANNEL, read.clone()))
+        f.activity_feed.items = [mention_activity("1", "person", 8), mention_activity("2", "team", newer_activity)]
+    }
+    let engine = channel_engine()?
+    let _ = engine.refresh_sidebar()?
+    let mentions = engine.store.sidebar()?.teams[0].channel_mentions(CHANNEL)
+    assert (mentions.personal, mentions.team) == (1, 1)
+
+    engine.mark_all_channels_read()?
+
+    assert last_of(fake().calls).get()? == "mark all channels read"
+    assert engine.store.channel(CHANNEL)?.get()?.unread
+    let mentions = engine.store.sidebar()?.teams[0].channel_mentions(CHANNEL)
+    assert (mentions.personal, mentions.team) == (0, 1)
+    let _ = engine.refresh_sidebar()?
+    assert engine.store.channel(CHANNEL)?.get()?.unread
+    let mentions = engine.store.sidebar()?.teams[0].channel_mentions(CHANNEL)
+    assert (mentions.personal, mentions.team) == (0, 1)
+} }
+
+test "activity feed is stored and marked read like teams" { provide { World } {
+    let engine = channel_engine()?
+    let events = engine.subscribe()
+    let reaction = teams.chatsvc.ActivityItem { message_id: "1791368000001", activity_id: "", activity_type: "reactionInChat", activity_subtype: "", source_thread_id: CHAT, ..mention_activity("", "", 20) }
+    FakeTeams.with { mut f => f.activity_feed = teams.chatsvc.ActivitySnapshot { items: [reaction.clone()], horizons: teams.chatsvc.ActivityHorizons { seen_ms: 10, bookmark_ms: 5 } } }
+    let _ = engine.refresh_sidebar()?
+    assert events.drain().contains(CoreEvent.ActivityChanged)
+    let stored = stored_activity_feed(engine.store).get()?
+    assert stored.counts_for_bell(stored.items[0])
+
+    engine.mark_activity_read("1791368000001")?
+    assert last_of(fake().calls).get()? == "activity read 1791368000001"
+    let stored = stored_activity_feed(engine.store).get()?
+    assert stored.is_read(stored.items[0])
+    let _ = engine.refresh_sidebar()?
+    let stored = stored_activity_feed(engine.store).get()?
+    assert stored.is_read(stored.items[0])
+
+    stored_feed_unread(engine)?
+    engine.mark_all_activity_read()?
+    assert last_of(fake().calls).get()? == "activity all read"
+    let stored = stored_activity_feed(engine.store).get()?
+    assert stored.is_read(stored.items[0])
+} }
+
+fn stored_feed_unread(engine: SyncEngine) needs { EngineIo, FakeTeams } fails { Error, teams.store.Error, std.NotFound } {
+    FakeTeams.with { mut f => f.activity_feed.items[0].read_flag = true }
+    let _ = engine.refresh_sidebar()?
+    FakeTeams.with { mut f => f.activity_feed.items[0].read_flag = false }
+    let _ = engine.refresh_sidebar()?
+    let stored = stored_activity_feed(engine.store).get()?
+    assert !stored.is_read(stored.items[0])
+}
+
+test "pin events become core events" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    let events = engine.subscribe()
+    let event = read_event(.Some(CHAT))
+    engine.handle_pin_event(event)
+    assert events.try_recv().is_none()
+    event.kind = teams.chatsvc.EventKind.PinsChanged
+    engine.handle_pin_event(event)
+    assert events.try_recv().get()? == CoreEvent.PinsChanged { conversation_id: CHAT }
+} }
+
+test "message links resolve chat notes and channel" { provide { World } {
+    let engine = channel_engine()?
+    FakeTeams.with { mut f => f.chats = [fake_chat(CHAT, .Some("Planning"), 5, 5, ME, false)] }
+    let _ = engine.refresh_sidebar()?
+    assert engine.message_link(CHAT, "5")? == chat_message_link(CHAT, "5", .None)
+    let _ = engine.fetch_newer(CHANNEL)?
+    let root = engine.open_conversation(CHANNEL)?[0].clone()
+    assert engine.message_link(CHANNEL, root.message_id)? == channel_message_link(ChannelLinkInput {
+            tenant_id: "tenant-1",
+            group_id: "team-1",
+            channel_id: CHANNEL,
+            team_name: "Squad",
+            channel_name: "General",
+            root_id: root.message_id.clone(),
+            message_id: root.message_id.clone(),
+            created_ms: millis_of(root.created_at),
+        })
+} }
+
+test "chat translation goes out in batches of thirty" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    FakeTeams.with { mut f => f.chat_messages = [fake_message(1, 1, "<p>eins</p>")] }
+    let _ = engine.fetch_newer(CHAT)?
+    let ids: Vec<str> = ["m${padded(index)}" for index in 0u64..31]
+    let translations = engine.translate_messages(CHAT, ids, "en", .OnDemand)?
+    assert translations.len() == 31
+    assert fake().translate_calls == ["chat ${CHAT} en 30", "chat ${CHAT} en 1"]
+} }
+
+test "channel translation groups messages by thread root" { provide { World } {
+    let engine = channel_engine()?
+    let _ = engine.fetch_newer(CHANNEL)?
+    let root_id = engine.open_conversation(CHANNEL)?[0].message_id.clone()
+    let translations = engine.translate_messages(CHANNEL, [root_id.clone()], "fr", .OnDemand)?
+    assert translations.len() == 1
+    // The service names the team by its thread id, the General channel's id, not the group id.
+    assert fake().translate_calls == ["channel ${CHANNEL} ${CHANNEL} ${root_id} fr 1"]
+} }
+
+const OTHER_CHANNEL: str = "19:other@thread.tacv2"
+
+test "channel translation names the team by its general channel" { provide { World } {
+    let engine = channel_engine()?
+    engine.store.upsert_channels([teams.store.ChannelRecord { id: OTHER_CHANNEL, team_id: "team-1", name: "Design", membership_type: .Some("standard"), last_message_at: .None, unread: false }])?
+    let message = message_record(OTHER_CHANNEL, thread(30, 30, 1)).get()?
+    let message_id = message.message_id.clone()
+    engine.store.upsert_messages([message])?
+
+    let _ = engine.translate_messages(OTHER_CHANNEL, [message_id.clone()], "fr", .OnDemand)?
+    assert fake().translate_calls == ["channel ${CHANNEL} ${OTHER_CHANNEL} ${message_id} fr 1"]
+} }
+
+test "translating in an unknown conversation fails" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    let outcome = (try engine.translate_messages("19:nope@thread.v2", ["m1"], "en", .OnDemand))
+
+    assert outcome is .Err(.UnknownConversation { .. })
+} }
+
+fn forwarded_message(id: str, minute: i64) -> teams.graph.Message {
+    let content = json("{\"originalMessageId\":\"orig-1\",\"originalMessageContent\":\"<p>original words</p>\",\"originalConversationId\":\"19:origin@thread.v2\",\"originalSentDateTime\":${std.json.encode(std.time.format_rfc3339(at_minute(0)))},\"originalMessageSender\":{\"user\":{\"id\":\"user-cleo\",\"displayName\":null}}}")
+    graph_message("{\"id\":${std.json.encode(id)},\"messageType\":\"message\",\"createdDateTime\":${std.json.encode(minute_text(minute))},\"from\":{\"user\":{\"id\":${std.json.encode(ME)},\"displayName\":null}},\"body\":{\"contentType\":\"html\",\"content\":\"<attachment id=\\\"orig-1\\\"></attachment>\"},\"attachments\":[{\"id\":\"orig-1\",\"contentType\":\"forwardedMessageReference\",\"content\":${std.json.encode(content.encode())}}]}")
+}
+
+test "a forward cached without its content is read again once" { provide { World } {
+    FakeTeams.with { mut f => f.chats = [fake_chat(CHAT, .Some("Planning"), 5, 5, ME, false)] }
+    let store = teams.store.Store.open_in_memory()?
+    let engine = SyncEngine.new(Connection {}, store, small_pages())
+    let _ = engine.refresh_sidebar()?
+    let messages = numbered(11)
+    messages.push(forwarded_message("m0000", 0))
+    FakeTeams.with { mut f => f.chat_messages = messages.clone() }
+    let stale = message_record(CHAT, forwarded_message("m0000", 0)).get()?
+    stale.attachments_json = r#"[{"content_type":"forwardedMessageReference","name":null,"url":null,"text":null,"size":null,"quote":null,"id":"orig-1","content":null}]"#
+    store.upsert_messages([stale])?
+
+    let _ = engine.fetch_newer(CHAT)?
+
+    let healed = store.messages_by_id(CHAT, ["m0000"])?.get_cloned_str("m0000").get()?
+    assert forwarded_texts(healed) == ["original words"]
+    assert fake().calls.filter({ call => call == "chat_message m0000" }).len() == 1
+    let _ = engine.fetch_newer(CHAT)?
+    assert fake().calls.filter({ call => call == "chat_message m0000" }).len() == 1
+} }
+
+test "server search is anchored to my user and tenant" { provide { World } {
+    let engine = chat_engine(SyncConfig {})?
+    let search_session = teams.chatsvc.SearchSession { correlation_id: "c-1" }
+    let _ = engine.server_suggestions(search_session, "ada")?
+    let _ = engine.server_suggestions(search_session, "adam")?
+    let identities = fake().search_identities
+    let expected = teams.chatsvc.SearchIdentity { user_id: ME, tenant_id: "tenant-1" }
+    assert identities == [expected.clone(), expected]
+} }
+const STALE_FORWARD: str = r#"[{"content_type":"forwardedMessageReference","name":null,"url":null,"text":null,"size":null,"quote":null,"id":"orig-1","content":null}]"#
+
+fn stale_forward(conversation_id: str, message_id: str, minute: i64) -> teams.store.MessageRecord needs { LocalTime } fails { Error, teams.store.Error, std.NotFound } {
+    let stale =
+        message_record(conversation_id, forwarded_message(message_id, minute)).get()?
+    stale.attachments_json = STALE_FORWARD
+    stale
+}
+
+fn forwarded_message_without_original(id: str, minute: i64) -> teams.graph.Message {
+    let message = forwarded_message(id, minute)
+    message.attachments[0].content = .None
+    message
+}
+
+fn forward_state(store: teams.store.Store, conversation_id: str, message_id: str) -> ForwardState needs { EngineIo, FakeTeams } fails { Error, teams.store.Error, std.NotFound } {
+    let record = store.messages_by_id(conversation_id, [message_id.clone()])?.get_cloned_str(message_id).get()?
+    forwards(record)[0].state
+}
+
+test "a forward graph returns without its original is not read again" { provide { World } {
+    FakeTeams.with { mut f => f.chats = [fake_chat(CHAT, .Some("Planning"), 5, 5, ME, false)] }
+    let store = teams.store.Store.open_in_memory()?
+    let engine = SyncEngine.new(Connection {}, store, small_pages())
+    let _ = engine.refresh_sidebar()?
+    let messages = numbered(11)
+    messages.push(forwarded_message_without_original("m0000", 0))
+    FakeTeams.with { mut f => f.chat_messages = messages.clone() }
+    store.upsert_messages([stale_forward(CHAT, "m0000", 0)?])?
+    assert forward_state(store, CHAT, "m0000")? == ForwardState.Loading
+
+    let _ = engine.fetch_newer(CHAT)?
+
+    assert forward_state(store, CHAT, "m0000")? == ForwardState.Unavailable
+    let next_session = SyncEngine.new(Connection {}, store, small_pages())
+    let _ = next_session.fetch_newer(CHAT)?
+    let reads = fake().calls.filter({ call => call == "chat_message m0000" }).len()
+    assert reads == 1
+} }
+
+const OLDER: str = "19:older@thread.v2"
+
+const HEALTHY: str = "19:healthy@thread.v2"
+
+test "the background heal reads the newest chat first and skips healthy chats" { provide { World } {
+    FakeTeams.with { mut f => f.chats = [fake_chat(OLDER, .Some("Older"), 2, 2, ME, false), fake_chat(CHAT, .Some("Newer"), 9, 9, ME, false), fake_chat(HEALTHY, .Some("Healthy"), 12, 12, ME, false)] }
+    let store = teams.store.Store.open_in_memory()?
+    let engine = SyncEngine.new(Connection {}, store, small_pages())
+    let _ = engine.refresh_sidebar()?
+    FakeTeams.with { mut f => f.chat_messages = [forwarded_message("f-older", 1), forwarded_message("f-newer", 8)] }
+    let healthy = message_record(HEALTHY, forwarded_message("f-healthy", 11)).get()?
+    store.upsert_messages([stale_forward(OLDER, "f-older", 1)?, stale_forward(CHAT, "f-newer", 8)?, healthy])?
+    let events = engine.subscribe()
+
+    engine.heal_all_forwards(std.time.seconds(0))
+
+    let reads: Vec<str> = fake().calls.filter({ call => call.starts_with("chat_message ") })
+    assert reads == ["chat_message f-newer", "chat_message f-older"]
+    assert forward_state(store, OLDER, "f-older")? == ForwardState.Ready
+    let changed: Vec<str> = []
+    for event in events.drain() {
+        if event is .MessagesChanged { conversation_id } { changed.push(conversation_id.clone()) }
+    }
+    assert changed == [CHAT, OLDER]
+} }
+
+test "the notes chat comes from chatsvc with its newest message sorted by time" { provide { World } {
+    FakeTeams.with { mut f => f.chats = [fake_chat("19:old@thread.v2", .Some("Old"), 5, 5, "user-ada", false), fake_chat("19:new@thread.v2", .Some("New"), 50, 50, "user-ada", false)] }
+    list_notes_chat(20)
+    FakeTeams.with { mut f => f.chat_messages = [own_note(1, 10, "<p>first</p>"), own_note(2, 20, "<p>plan</p>")] }
+    let engine = engine_with(small_pages())?
+
+    let _ = engine.refresh_sidebar()?
+
+    let sidebar = engine.sidebar()?
+    let order: Vec<str> = sidebar.chats.map({ chat => chat.id.clone() })
+    assert order == ["19:new@thread.v2", NOTES_CHAT_ID, "19:old@thread.v2"]
+    let notes = sidebar.chats[1].clone()
+    assert notes.title == "Me Myself (You)"
+    assert notes.kind == "oneOnOne"
+    assert notes.last_message_preview == .Some("plan")
+    assert notes.last_message_sender_id == .Some(ME)
+    assert !notes.unread
+    assert notes.members.len() == 1
+    assert notes.members[0].user_id == .Some(ME)
+    assert engine.open_conversation(NOTES_CHAT_ID)?.len() == 2
+    assert fake().single_chat_calls == 0
+
+    let message_reads = fake().chat_calls
+    let _ = engine.refresh_sidebar_full()?
+    let notes = engine.store.chat(NOTES_CHAT_ID)?.get()?
+    assert notes.last_message_preview == .Some("plan")
+    assert fake().chat_calls == message_reads
+} }
+
+test "a new note refreshes the line and an unlisted notes chat leaves the sidebar" { provide { World } {
+    FakeTeams.with { mut f => f.notes_placeholder = true }
+    list_notes_chat(20)
+    FakeTeams.with { mut f => f.chat_messages = [own_note(1, 20, "<p>plan</p>")] }
+    let engine = engine_with(small_pages())?
+    let _ = engine.refresh_sidebar()?
+
+    list_notes_chat(30)
+    FakeTeams.with { mut f => f.chat_messages = [own_note(1, 20, "<p>plan</p>"), own_note(2, 30, "<p>later</p>")] }
+    let _ = engine.refresh_sidebar()?
+    let notes = engine.store.chat(NOTES_CHAT_ID)?.get()?
+    assert notes.last_message_preview == .Some("later")
+
+    FakeTeams.with { mut f => f.read_states.clear() }
+    let _ = engine.refresh_sidebar()?
+    let placeholder = engine.store.chat(NOTES_CHAT_ID)?.get()?
+    assert placeholder.title == "Me Myself (You)"
+    assert placeholder.last_message_at.is_none()
+    assert placeholder.last_message_preview.is_none()
+
+    FakeTeams.with { mut f => f.hidden_states.push((NOTES_CHAT_ID, true)) }
+    let _ = engine.refresh_sidebar()?
+    assert engine.store.chat(NOTES_CHAT_ID)?.is_none()
+} }
+
+test "marking an own note unread sets the chatsvc bookmark and reading clears it" { provide { World } {
+    FakeTeams.with { mut f => f.chats = [fake_chat(CHAT, .Some("Planning"), 5, 5, ME, false)] }
+    list_notes_chat(20)
+    FakeTeams.with { mut f => f.chat_messages = [own_note(1, 20, "<p>plan</p>")] }
+    let engine = engine_with(small_pages())?
+    let _ = engine.refresh_sidebar()?
+
+    engine.mark_unread(NOTES_CHAT_ID)?
+    engine.mark_read(NOTES_CHAT_ID)?
+
+    let arrived_ms = millis_of(at_minute(20))
+    let calls = fake().calls
+    let bookmarks: Vec<str> = calls.filter({ call => call.starts_with("read bookmark ") })
+    assert bookmarks.len() == 2
+    let marked = cut_prefix(bookmarks[0], "read bookmark 48:notes ").get()?
+    let fields: Vec<str> = marked.split(";")
+    assert fields[0] == "${arrived_ms - 1}"
+    assert fields[2] == "m0001"
+    let cleared = cut_prefix(bookmarks[1], "read bookmark 48:notes ").get()?
+    assert cleared.starts_with("0;") && cleared.ends_with(";0")
+    assert !calls.any({ call => call.starts_with("mark_unread") })
+} }
+
+test "marking the notes chat read writes its read horizon" { provide { World } {
+    FakeTeams.with { mut f => f.chats = [fake_chat(CHAT, .Some("Planning"), 5, 5, ME, false)] }
+    list_notes_chat(20)
+    FakeTeams.with { mut f => f.chat_messages = [own_note(1, 20, "<p>plan</p>")] }
+    let engine = engine_with(small_pages())?
+    let _ = engine.refresh_sidebar()?
+
+    engine.mark_read(NOTES_CHAT_ID)?
+
+    let calls = fake().calls
+    assert calls.any({ call => call.starts_with("read horizon ${NOTES_CHAT_ID} ") })
+} }
+
+test "a quoted chat reply is written through chatsvc in the teams shape" { provide { World } {
+    FakeTeams.with { mut f => f.chat_messages = numbered(2) }
+    let engine = chat_engine(small_pages())?
+    let _ = engine.fetch_newer(CHAT)?
+    let extras = teams.graph.MessageExtras { importance: .Some("high") }
+    let sent = engine.reply_to_with_extras(CHAT, "m0001", "<p>thanks @Ada Example</p>", [MentionInput.user("user-ada", "Ada Example")], extras)?
+    let post = last_of(fake().chatsvc_posts).get()?
+    assert post.conversation_id == CHAT
+    assert post.display_name == "Me Myself"
+    let time = millis_of(at_minute(1))
+    let quote = "<blockquote itemscope=\"\" itemtype=\"http://schema.skype.com/Reply\" itemid=\"m0001\"><strong itemprop=\"mri\" itemid=\"8:orgid:user-ada\">Ada Example</strong><span itemprop=\"time\" itemid=\"${time}\"></span><p itemprop=\"preview\">n1</p></blockquote>"
+    assert post.html == "${quote}<p>thanks <span itemscope=\"\" itemtype=\"http://schema.skype.com/Mention\" itemid=\"0\">Ada Example</span></p>"
+    let mentions = json(r#"[{"@type":"http://schema.skype.com/Mention","itemid":"0","mri":"8:orgid:user-ada","mentionType":"person","displayName":"Ada Example"}]"#)
+    let quoted = json("[{\"messageId\":\"m0001\",\"sender\":\"8:orgid:user-ada\",\"time\":${std.json.encode(time)}}]")
+    assert post.properties == json("{\"importance\":\"high\",\"links\":\"[]\",\"mentions\":${std.json.encode(mentions.encode())},\"onbehalfof\":null,\"files\":\"[]\",\"qtdMsgs\":${std.json.encode(quoted.encode())},\"formatVariant\":\"TEAMS\"}")
+    assert sent.message_id == "1727203440000"
+    assert sent.reply_to_id.is_none()
+    assert sent.importance == teams.store.MessageImportance.High
+    assert sent.body_html.starts_with(quote)
+    assert !fake().calls.any({ call => call.starts_with("quote_reply") })
+} }
+
+test "a reply to an image only message keeps its quote" { provide { World } {
+    FakeTeams.with { mut f => f.chat_messages = [fake_message(1, 1, "<p><img src=\"https://graph.microsoft.com/v1.0/chats/x/messages/1/hostedContents/aWQ9/$$value\" alt=\"image\"></p>")] }
+    let engine = chat_engine(small_pages())?
+    let _ = engine.fetch_newer(CHAT)?
+    let _ = engine.reply_to_with_extras(CHAT, "m0001", "<p>^</p>", [], teams.graph.MessageExtras {})?
+    let post = last_of(fake().chatsvc_posts).get()?
+    assert post.html.contains("<p itemprop=\"preview\">\u{1F4F7}</p></blockquote><p>^</p>")
+    assert (text_field(post.properties, "qtdMsgs") ?? "").contains("m0001")
+} }
+
+test "a quoted chat reply with an image goes through chatsvc" { provide { World } {
+    FakeTeams.with { mut f => f.chat_messages = numbered(2) }
+    let engine = chat_engine(small_pages())?
+    let _ = engine.fetch_newer(CHAT)?
+    let extras = teams.graph.MessageExtras { images: [teams.graph.HostedImage { content_type: "image/png", bytes: [9] }] }
+    let _ = engine.reply_to_with_extras(CHAT, "m0001", "look", [], extras)?
+    let posts = fake().chatsvc_posts
+    assert posts[0].html.starts_with("<blockquote")
+    assert posts[0].html.contains("0-ams")
+} }
+
+test "a reply to an unknown message is sent without a quote" { provide { World } {
+    FakeTeams.with { mut f => f.chat_messages = numbered(2) }
+    let engine = chat_engine(small_pages())?
+    let _ = engine.fetch_newer(CHAT)?
+    let _ = engine.reply_to(CHAT, "m7777", "hi")?
+    assert fake().chatsvc_posts[0].html == "hi"
+} }
+
+test "a quoted channel reply is written through chatsvc in the teams quote shape" { provide { World } {
+    let engine = channel_engine()?
+    let _ = engine.fetch_newer(CHANNEL)?
+    let sent = engine.reply_to_with_mentions(CHANNEL, "m0030", "answer", [])?
+    assert !fake().calls.contains("reply to m0030")
+    let post = last_of(fake().chatsvc_posts).get()?
+    assert post.conversation_id == "${CHANNEL};messageid=m0030"
+    assert post.display_name == "Me Myself"
+    let time = millis_of(at_minute(30))
+    let quote = "<blockquote itemscope=\"\" itemtype=\"http://schema.skype.com/Reply\" itemid=\"m0030\"><strong itemprop=\"mri\" itemid=\"8:orgid:user-ada\">Ada Example</strong><span itemprop=\"time\" itemid=\"${time}\"></span><p itemprop=\"preview\">root</p></blockquote>"
+    assert post.html == "${quote}answer"
+    let quoted = json(text_field(post.properties, "qtdMsgs") ?? "")
+    assert quoted == json("[{\"messageId\":\"m0030\",\"sender\":\"8:orgid:user-ada\",\"time\":${std.json.encode(time)}}]")
+    assert sent.message_id == "1727203440000"
+    assert sent.reply_to_id == .Some("m0030")
+    assert sent.body_html.starts_with(quote)
+} }
+
+test "a sent message is cached with its link preview at once" { provide { World } {
+    FakeTeams.with { mut f => f.chat_messages = numbered(2) }
+    let engine = chat_engine(small_pages())?
+    let _ = engine.fetch_newer(CHAT)?
+    let preview = LinkPreview { url: "https://example.com", title: .Some("Example"), description: .Some("An example page"), image_url: .None, image_width: .None, image_height: .None }
+    let links_json = preview.links_json()
+    let extras = teams.graph.MessageExtras { links_json: .Some(links_json.clone()) }
+    let sent = engine.send_message_with_extras(CHAT, "<p><a href=\"https://example.com\">https://example.com</a></p>", .None, [], extras)?
+    let cached = engine.store.messages_by_id(CHAT, [sent.message_id.clone()])?.get_cloned_str(sent.message_id).get()?
+    assert cached.links_json == links_json
+    assert link_preview(cached).is_some()
+} }
+
+test "a notes chat without a thread on the server is an empty history" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    FakeTeams.with { mut f => f.chat_thread_missing = true }
+
+    assert engine.load_older(NOTES_CHAT_ID)?.is_empty()
+    let state = engine.store.sync_state(NOTES_CHAT_ID)?.get()?
+    assert !state.has_more
+    // Any other chat still reports the failed read.
+    assert (try engine.load_older(CHAT)).is_err()
+} }
+
+test "a notes chat with stored history keeps it open when the thread is not located" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    FakeTeams.with { mut f => f.chat_messages = numbered(25) }
+    let _ = engine.fetch_newer(NOTES_CHAT_ID)?
+    let before = engine.store.sync_state(NOTES_CHAT_ID)?.get()?
+    assert before.has_more
+    FakeTeams.with { mut f => f.chat_thread_missing = true }
+    FakeTeams.with { mut f => f.refused_chat_links = .Some(404) }
+
+    // The stored link is refused and dropped, then the walk from the newest page fails too.
+    let _ = (try engine.load_older(NOTES_CHAT_ID))
+    assert (try engine.load_older(NOTES_CHAT_ID)).is_err()
+    let after = engine.store.sync_state(NOTES_CHAT_ID)?.get()?
+    assert after.has_more
+} }
+
+test "a cached sent note keeps a failed first history read retryable" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    engine.store.upsert_messages([teams.store.MessageRecord { conversation_id: NOTES_CHAT_ID, message_id: "sent-note", body_html: "<p>Saved note</p>", created_at: at_minute(0) }])?
+    assert engine.store.sync_state(NOTES_CHAT_ID)?.is_none()
+    FakeTeams.with { mut f => f.chat_thread_missing = true }
+    assert (try engine.load_older(NOTES_CHAT_ID)).is_err()
+} }
+
+/// Loads messages until the reactions are asked for: how many the store has by then, and whether the app was told of them.
+fn before_reactions(engine: SyncEngine, conversation_id: str, older: bool) -> (u64, bool) needs { EngineIo, FakeTeams } fails { Error, teams.store.Error } {
+    let known: Result<u64, teams.store.Error> = .Ok(0)
+    let told = false
+    let events = engine.subscribe()
+    hold("emotions")
+    let fetched: Result<(), Error> = .Ok(())
+    scope {
+        let run = fork { if older { let _ = engine.load_older(conversation_id)? } else { let _ = engine.fetch_newer(conversation_id)? } }
+        wait_entered("emotions")
+        known = try engine.store.message_count(conversation_id)
+        told = events.drain().contains(.MessagesChanged { conversation_id: conversation_id.clone() })
+        release("emotions")
+        fetched = std.tasks.Task.join(move run)
+    }
+    fetched?
+    (known?, told)
+}
+
+test "messages are stored and told before their reactions are asked for" { provide { BusyWorld } {
+    let engine = chat_engine(small_pages())?
+    FakeTeams.with { mut f => f.chat_messages = numbered(25) }
+    assert before_reactions(engine, CHAT, false)? == (10, true)
+    assert before_reactions(engine, CHAT, true)? == (20, true)
+    let team = channel_engine()?
+    FakeTeams.with { mut f => f.channel_pages = [[thread(30, 30, 1), thread(20, 20, 1)], [thread(10, 10, 1)]] }
+    assert before_reactions(team, CHANNEL, false)? == (4, true)
+    assert before_reactions(team, CHANNEL, true)? == (6, true)
+} }
+
+test "a known message keeps its reactions while they are asked for again" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    let liked = teams.store.MessageRecord { conversation_id: CHAT, message_id: "m0001", reactions_json: "[1]" }
+    engine.store.upsert_messages([liked.clone()])?
+    let listed = teams.store.MessageRecord { body_html: "<p>edited</p>", reactions_json: "[]", ..liked.clone() }
+    let fresh = teams.store.MessageRecord { message_id: "m0002", reactions_json: "[2]", ..liked }
+    let ready = engine.with_known_reactions(CHAT, [listed, fresh])
+    assert ready[0].reactions_json == "[1]" && ready[0].body_html == "<p>edited</p>" && ready[1].reactions_json == "[2]"
+} }

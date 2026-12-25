@@ -1,0 +1,185 @@
+/// Tests of `geometry`, `cdp_failure`, `park`, `sleep`, `fanout` and `call_shadow`.
+namespace teams.webview
+
+priv fn at(x: i32, y: i32, width: i32, height: i32) -> EmbedBounds { EmbedBounds { x, y, width, height } }
+
+test "geometry: logical bounds scale to physical pixels" {
+    assert EmbedBounds.from_logical(10.0, 20.5, 100.0, 50.0, 1.5) == at(15, 31, 150, 75)
+    assert EmbedBounds.from_logical(10.0, 20.0, 100.0, 50.0, 1.0) == at(10, 20, 100, 50)
+    assert EmbedBounds.from_logical(-0.5, -10.5, 0.4, 0.5, 1.0) == at(-1, -11, 0, 1)
+}
+
+test "geometry: a cutout inside the content becomes content relative" {
+    assert local_cutouts(at(100, 50, 800, 600), [at(500, 400, 200, 100)]) == [at(400, 350, 200, 100)]
+}
+
+test "geometry: a cutout sticking out is clipped to the content" {
+    assert local_cutouts(at(100, 50, 800, 600), [at(850, 600, 200, 200)]) == [at(750, 550, 50, 50)]
+    assert local_cutouts(at(100, 50, 800, 600), [at(0, 0, 150, 100)]) == [at(0, 0, 50, 50)]
+}
+
+test "geometry: cutouts outside or empty are dropped" {
+    for cutout in [at(0, 0, 50, 50), at(100, 650, 100, 20), at(200, 200, 0, 40)] { assert local_cutouts(at(100, 50, 800, 600), [cutout]).is_empty() }
+}
+
+test "geometry: scaled cutouts line up with scaled content" {
+    let content = EmbedBounds.from_logical(240.0, 80.0, 600.0, 400.0, 1.25)
+    assert local_cutouts(content, [EmbedBounds.from_logical(660.0, 380.0, 180.0, 100.0, 1.25)]) == [at(525, 375, 225, 125)]
+}
+
+test "geometry: has area needs both sides" {
+    assert at(0, 0, 1, 1).has_area() && !at(0, 0, 0, 10).has_area() && !at(0, 0, 10, 0).has_area()
+}
+
+const HRESULT: str = "The parameter is incorrect. (0x80070057)"
+
+priv fn context() -> CallContext { CallContext { method: "Runtime.evaluate", params_bytes: 48213, tab: "parked", in_flight: 2 } }
+
+test "failure: the protocol message leads the reason" {
+    assert failure_reason(context(), HRESULT, r#"{"code":-32000,"message":"Execution context was destroyed."}"#)
+        == "Execution context was destroyed. [Runtime.evaluate code -32000, params 48213 bytes, tab parked, 2 call(s) in flight]"
+}
+
+test "failure: a nested protocol error is read too" {
+    assert failure_reason(context(), HRESULT, r#"{"error":{"code":-32601,"message":"'Foo.bar' wasn't found"}}"#)
+        .starts_with("'Foo.bar' wasn't found [Runtime.evaluate code -32601,")
+}
+
+test "failure: without a protocol error the hresult and the call are named" {
+    assert failure_reason(context(), HRESULT, "") == "$HRESULT [Runtime.evaluate params 48213 bytes, tab parked, 2 call(s) in flight]"
+}
+
+test "failure: the tab state never carries the url" {
+    for (url, state) in [
+        ("https://teams.cloud.microsoft/robots.txt", "parked"), ("https://teams.cloud.microsoft/v2/?ctx=chat", "app"), ("about:blank", "about"),
+        ("chrome-error://chromewebdata/", "error page"), ("", "no document"), ("https://example.com/private/path", "other"),
+    ] { assert tab_state(.Teams, url) == state }
+}
+
+test "park: an idle tab parks" {
+    let gate = ParkGate {}
+    assert gate.decide(.Teams) == .Park
+}
+
+test "park: a running command delays the park until it answers" {
+    let gate = ParkGate {}
+    gate.command_started(.Teams)
+    assert gate.decide(.Teams) == .Wait
+    gate.command_finished(.Teams)
+    assert gate.decide(.Teams) == .Park
+}
+
+test "park: a command that never answers stops blocking after a few waits" {
+    let gate = ParkGate {}
+    gate.command_started(.Teams)
+    for _ in 0..MAX_COMMAND_WAITS { assert gate.decide(.Teams) == .Wait }
+    assert gate.decide(.Teams) == .Park
+}
+
+test "park: a held tab waits for every hold to end" {
+    let gate = ParkGate {}
+    gate.hold(.Teams, true)
+    gate.hold(.Teams, true)
+    gate.hold(.Teams, false)
+    assert gate.decide(.Teams) == .Wait
+    gate.hold(.Teams, false)
+    assert gate.decide(.Teams) == .Park
+}
+
+test "park: extra releases do not underflow" {
+    let gate = ParkGate {}
+    gate.hold(.Teams, false)
+    gate.command_finished(.Teams)
+    gate.hold(.Teams, true)
+    assert gate.decide(.Teams) == .Wait
+}
+
+test "park: a restart forgets unanswered commands but keeps holds" {
+    let gate = ParkGate {}
+    gate.command_started(.Teams)
+    gate.forget_commands()
+    assert gate.decide(.Teams) == .Park
+    gate.hold(.Teams, true)
+    gate.forget_commands()
+    assert gate.decide(.Teams) == .Wait
+}
+
+priv fn should_sleep(sleep: Sleep<u32>, activity: Activity, now: u64) -> bool { sleep.quiet(now) && blocker(activity) is .None }
+
+test "sleep: parked idle views sleep after the quiet period" {
+    let sleep: Sleep<u32> = Sleep.new(5)
+    let idle = Activity { all_parked: true }
+    assert !should_sleep(sleep, idle, 5 + SLEEP_AFTER_NS - 1_000_000_000)
+    assert should_sleep(sleep, idle, 5 + SLEEP_AFTER_NS)
+}
+
+test "sleep: a running app, a login or any user keeps them awake" {
+    let sleep: Sleep<u32> = Sleep.new(0)
+    let idle = Activity { all_parked: true }
+    for blocked in [
+        Activity {}, Activity { login_pending: true, ..idle }, Activity { held: true, ..idle }, Activity { in_flight: true, ..idle },
+        Activity { dialogs_open: true, ..idle }, Activity { subscribed: true, ..idle }, Activity { restarting: true, ..idle },
+    ] { assert !should_sleep(sleep, blocked, SLEEP_AFTER_NS) }
+}
+
+priv fn label(expression: str) -> str {
+    let params = std.json.object()
+    params.push("expression", .Str { value: expression.clone() })
+    call_label("Runtime.evaluate", params.finish())
+}
+
+test "sleep: calls are named by what they fetch" {
+    assert label(r#"(async () => {})({"requests":[{"method":"GET","url":"https://teams.cloud.microsoft/api/csa/emea/api/v1/x?y=1"}]})"#) == "teams.cloud.microsoft/api/csa"
+    assert label("x; return token;") == "token lookup"
+    assert label(r#"(async ({resource, scope}) => { return token; })({"forceRefresh":false,"resource":"https://ic3.teams.office.com","scope":"Teams.AccessAsUser.All"})"#)
+        == "token lookup ic3.teams.office.com/Teams.AccessAsUser.All"
+    assert label(r#"return token;})({"forceRefresh":true,"resource":"https://graph.microsoft.com","scope":"User.Read"})"#) == "token lookup graph.microsoft.com/User.Read forced"
+    assert label("1 + 1") == "script"
+    assert call_label("Page.reload", .Null) == "Page.reload"
+    let tally = CallTally {}
+    for name in ["b", "a", "a"] { tally.note(name) }
+    assert tally.summary() == "a x2, b x1"
+    assert tally.summary() == ""
+}
+
+test "sleep: the first blocker is named" {
+    assert blocker(Activity { all_parked: true }) is .None
+    assert blocker(Activity { all_parked: true, held: true, dialogs_open: true }) == .Some("an app is held")
+}
+
+test "sleep: calls wait for the page after waking and run in order" {
+    let sleep: Sleep<u32> = Sleep.new(0)
+    sleep.asleep = true
+    assert sleep.wake([teams.session.App.Teams]) && !sleep.wake([teams.session.App.Teams])
+    assert sleep.admit(.Teams, 1) is .None && sleep.admit(.Teams, 2) is .None
+    assert !should_sleep(sleep, Activity { all_parked: true }, SLEEP_AFTER_NS)
+    assert sleep.loaded(.Teams) == [1, 2]
+    assert sleep.admit(.Teams, 4) == .Some(4)
+    sleep.asleep = true
+    assert sleep.wake([teams.session.App.Teams]) && sleep.admit(.Teams, 3) is .None
+    assert sleep.reset() == [3]
+    assert sleep.admit(.Teams, 5) == .Some(5)
+}
+
+test "fanout: publishes to the app and drops closed sinks" {
+    provide { teams.session.State.Live } {
+        let subscribers = Subscribers {}
+        let event = teams.session.TabEvent { method: "Page.frameNavigated", params: .Null }
+        let teams_tab = teams.session.TabChannel.new(true)
+        let closed_tab = teams.session.TabChannel.new(true)
+        subscribers.add(.Teams, teams.session.EventSink { tab: teams_tab.control.tab })
+        subscribers.add(.Teams, teams.session.EventSink { tab: closed_tab.control.tab })
+        // Nobody listens to the second one anymore.
+        teams.session.State.with { mut d => let _ = d.tabs.modify(closed_tab.control.tab, { mut tab => tab.events_open = false }) }
+        subscribers.publish(.Teams, event)
+        subscribers.publish(.Personal, event)
+        assert subscribers.sinks.len() == 1 && subscribers.has_live()
+        let waiting: u64 = 0
+        teams.session.State.with { mut d => if d.tabs.get_view(teams_tab.control.tab) is .Some(tab) { waiting = tab.events.len() } }
+        assert waiting == 1
+        subscribers.clear()
+        let open = true
+        teams.session.State.with { mut d => if d.tabs.get_view(teams_tab.control.tab) is .Some(tab) { open = tab.sink_open } }
+        assert !open && !subscribers.has_live()
+    }
+}

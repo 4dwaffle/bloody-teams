@@ -1,0 +1,115 @@
+/// The HTTP endpoints of a browser's debugging port on this computer. Nothing else is reachable through this.
+namespace teams.browser
+
+pub struct HttpResponse { pub status: u16, pub body: Vec<u8> }
+
+/// The debugging port of a browser on this computer.
+pub shareable service DebugPort {
+    fn request(port: u16, method: str, path: str, timeout: std.time.Duration) -> HttpResponse fails { BrowserError }
+    /// Whether something answers on the loopback `port`.
+    fn answers(port: u16) -> bool
+}
+
+pub layer DebugPort.Live: DebugPort needs { std.sys.Clock, std.sys.Net } {
+    fn request(port: u16, method: str, path: str, timeout: std.time.Duration) -> HttpResponse fails { BrowserError } { http_request(port, method, path, timeout)? }
+    fn answers(port: u16) -> bool { listening(port) }
+}
+
+/// The largest answer that is read: the target list of a browser with thousands of tabs stays far below.
+priv const MAX_RESPONSE: u64 = 67_108_864
+priv const HTTP_POLL_MS: i64 = 5
+
+priv fn http_request(port: u16, method: str, path: str, timeout: std.time.Duration) -> HttpResponse needs { std.sys.Clock, std.sys.Net } fails { BrowserError } {
+    let deadline = std.sys.Clock.now() + timeout.ns.to_u64()
+    let seconds = timeout.ns / 1_000_000_000
+    let probe = std.os.Timespec { sec: seconds, nsec: timeout.ns % 1_000_000_000 }
+    let socket = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(probe))? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } => fail .Http("$method timed out after ${seconds}s"),
+        std.sys.IoError { kind, path: at } => fail .NoBrowser("127.0.0.1:$port: ${io_reason(kind, at)}"),
+    }
+    defer std.sys.Net.close_quiet(move socket)
+    let raw = std.bytes.Bytes.new()
+    try {
+        std.sys.Net.send(socket, "$method $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+        std.sys.Net.set_nonblocking(socket, true)?
+        while !is_complete(raw) && raw.len() < MAX_RESPONSE {
+            let count = try { std.sys.Net.recv_upto(socket, mut raw, 65_536)? } catch {
+                std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => {
+                    if std.sys.Clock.now() >= deadline { fail BrowserError.Http("$method timed out after ${seconds}s") }
+                    std.sys.Clock.sleep(std.time.millis(HTTP_POLL_MS))
+                    continue
+                }
+                _ => ?,
+            }
+            if count == 0 { break }
+        }
+    } catch {
+        std.sys.IoError { kind, path: at } => fail .Http(io_reason(kind, at)),
+        _ => ?,
+    }
+    parse_response(raw)?
+}
+
+/// Where the body starts.
+priv fn body_start(raw: [u8]) -> Option<u64> {
+    let at = std.bytes.find(raw, 0, raw.len(), "\r\n\r\n")
+    if at < raw.len() { .Some(at + 4) } else { .None }
+}
+
+/// The value of header `name` in lower case, without the space around it.
+priv fn header_of(head: str, name: str) -> Option<str> {
+    let lines = head.lines()
+    for i in 1..std.num.max(lines.len(), 1) {
+        let .Some(pair) = (try lines[i].split_once(":")).ok() else { continue }
+        if std.text.eq_ignore_ascii_case(pair.before, name) { return .Some(std.text.ascii_lower_str(pair.after.trim())) }
+    }
+    .None
+}
+
+priv fn is_chunked(head: str) -> bool { header_of(head, "transfer-encoding") is .Some(value) && value.contains("chunked") }
+
+priv fn is_complete(raw: [u8]) -> bool {
+    let .Some(start) = body_start(raw) else { return false }
+    let head = std.text.from_utf8_lossy(raw[..start])
+    let body = raw[start..]
+    if is_chunked(head) { return body.len() >= 5 && std.slice.eq(body[body.len() - 5..], "0\r\n\r\n") }
+    let .Some(length) = (try std.num.parse_u64(header_of(head, "content-length") ?? "")).ok() else { return false }
+    body.len() >= length
+}
+
+priv fn parse_response(raw: [u8]) -> HttpResponse fails { BrowserError } {
+    let .Some(start) = body_start(raw) else { fail .Http("response without header end") }
+    let head = std.text.from_utf8_lossy(raw[..start])
+    let words = std.text.split_whitespace(head)
+    let status = if words.len() > 1 { std.num.parse_u64(words[1]) ?? 0 } else { 0 }
+    if status == 0 || status > 999 { fail .Http("bad status line") }
+    let body = if is_chunked(head) { dechunk(raw[start..])? } else { raw[start..].to_vec() }
+    HttpResponse { status: status.to_u16(), body }
+}
+
+priv fn dechunk(data: [u8]) -> Vec<u8> fails { BrowserError } {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    loop {
+        let line_end = std.bytes.find(data, at, data.len(), "\r\n")
+        if line_end >= data.len() { fail .Http("bad chunked body") }
+        let line = std.text.from_utf8_lossy(data[at..line_end])
+        let size = parse_hex(line.split(";")[0].trim())?
+        at = line_end + 2
+        if size == 0 { return out }
+        if size > data.len() || data.len() - at < size + 2 { fail .Http("bad chunked body") }
+        out.push_bytes(data[at..at + size])
+        at += size + 2
+    }
+}
+
+priv fn parse_hex(text: str) -> u64 fails { BrowserError } {
+    if text.is_empty() || text.len() > 8 { fail .Http("bad chunked body") }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let c = std.text.ascii_lower(text.byte(i))
+        if !std.text.is_ascii_hexdigit(c) { fail .Http("bad chunked body") }
+        value = value * 16 + (if c <= '9' { c - '0' } else { c - 'a' + 10 }).to_u64()
+    }
+    value
+}

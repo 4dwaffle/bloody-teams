@@ -1,0 +1,356 @@
+/// Tables in the message: a line of the text stands for each, its cells are boxes of their own.
+/// The marks of rules, code headers and the org's emoji get their tokens here too.
+namespace teams.composer
+
+@derive(Copy, Eq, Show) pub enum TableLineMenu { Insert, Remove }
+
+/// Teams' order: "Insert column or row" and "Delete column, row, or table".
+pub fn TableLineMenu.edits(m: TableLineMenu) -> Vec<teams.core.TableEdit> {
+    if m == .Insert { [.InsertColumnRight, .InsertColumnLeft, .InsertRowAbove, .InsertRowBelow] } else { [.DeleteColumn, .DeleteRow, .DeleteTable] }
+}
+@derive(Copy, Eq, Show) pub struct TableMenu { pub kind: TableLineMenu, pub highlighted: u64 = 0 }
+@derive(Copy, Eq, Show) pub enum TableKey { Next, Previous, Up, Down }
+
+/// The locale key of an edit.
+pub fn edit_label(edit: teams.core.TableEdit) -> str {
+    match edit {
+        .InsertRowAbove => "composer.table_edit.insert_row_above"
+        .InsertRowBelow => "composer.table_edit.insert_row_below"
+        .InsertColumnLeft => "composer.table_edit.insert_column_left"
+        .InsertColumnRight => "composer.table_edit.insert_column_right"
+        .DeleteRow => "composer.table_edit.delete_row"
+        .DeleteColumn => "composer.table_edit.delete_column"
+        .DeleteTable => "composer.table_edit.delete_table"
+    }
+}
+
+fn TableLine.includes(l: TableLine, cell: teams.core.Cell) -> bool { match l { .Row { row } => row == cell.row, .Column { column } => column == cell.column } }
+
+/// The box of a cell with its emoji.
+fn cell_tokens(table: teams.core.Table, cell: teams.core.Cell) -> Vec<teams.composer.box.Token> {
+    let out: Vec<teams.composer.box.Token> = []
+    for m in table.cell_marks(cell) {
+        if m.kind is .CustomEmoji(key) { out.push(emoji_token(m.range, key)) }
+    }
+    // Marks stand in the order they were made.
+    out.sort_by { a, b => a.start.cmp(b.start) }
+    out
+}
+fn emoji_token(range: teams.core.Range, key: str) -> teams.composer.box.Token {
+    teams.composer.box.Token { start: range.start, end: range.end, id: "$EMOJI_TOKEN_PREFIX$key", text: teams.core.CUSTOM_EMOJI_MARK }
+}
+
+fn State.table_at(s: State, id: str) -> Option<u64> { s.tables.find_index({ t => t.id == id }) }
+
+/// The line of the text a table stands on.
+fn State.table_line(s: State, id: str) -> Option<u64> {
+    for t in s.input.tokens {
+        if t.id != id || t.start > s.draft.text().len() { continue }
+        let line = s.draft.line_at(t.start)
+        return if s.draft.table(line).is_some() { .Some(line) } else { .None }
+    }
+    .None
+}
+
+/// Every mark of the draft gets its token, and every table its cells, which follow the draft.
+fn State.sync_tables(mut s: State) {
+    if !s.in_step() { return }
+    let ranges = s.draft.line_ranges()
+    for ix in 0..ranges.len() {
+        let line = ranges[ix]
+        let prefix = if s.draft.lines()[ix].is_table() { TABLE_TOKEN_PREFIX } else if s.draft.lines()[ix] is .Rule { RULE_TOKEN_PREFIX } else { "" }
+        if !prefix.is_empty() { s.need_token(line.start, line.end, prefix, .Row) }
+    }
+    for at in teams.core.matches_of(s.draft.text(), teams.core.CODE_HEADER_MARK) { s.need_token(at, at + teams.core.CODE_HEADER_MARK.len(), CODE_TOKEN_PREFIX, .Row) }
+    for (range, key) in s.draft.custom_emojis() {
+        let token = emoji_token(range, key)
+        if s.input.tokens.any({ t => t.start == range.start && t.id == token.id }) { continue }
+        s.input.tokens = s.input.tokens.filter({ t => t.end <= range.start || t.start >= range.end })
+        s.input.add_token(token)
+    }
+    // Tables that left the text.
+    s.tables = s.tables.filter({ v => s.input.tokens.any({ t => t.id == v.id }) })
+    if s.table_selection.clone() is .Some((id, _)) && s.table_at(id).is_none() { s.table_selection = .None }
+    let tokens = s.input.tokens.clone()
+    for t in tokens {
+        if !t.id.starts_with(TABLE_TOKEN_PREFIX) { continue }
+        if s.draft.table(s.draft.line_at(t.start)) is .Some(table) { s.sync_table_view(t.id, table) }
+    }
+}
+priv fn State.need_token(mut s: State, start: u64, end: u64, prefix: str, kind: teams.composer.box.TokenKind) {
+    if s.input.tokens.any({ t => t.start == start && t.end == end && t.id.starts_with(prefix) }) { return }
+    s.input.tokens = s.input.tokens.filter({ t => t.end <= start || t.start >= end })
+    let id = "$prefix${s.next_id()}"
+    s.input.add_token(teams.composer.box.Token { start, end, id, text: s.input.text[start..end].clone(), kind })
+}
+
+fn State.sync_table_view(mut s: State, id: str, table: teams.core.Table) {
+    let rows = table.row_count()
+    let columns = table.column_count()
+    let at = s.table_at(id) ?? s.tables.len()
+    let fresh = at == s.tables.len() || s.tables[at].cells.len() != rows || s.tables[at].cells[0].len() != columns
+    if fresh {
+        if s.table_selection.clone() is .Some((selected, _)) && selected == id { s.table_selection = .None }
+        let cells: Vec<Vec<teams.composer.box.TextBox>> = []
+        for _ in 0..rows { cells.push([teams.composer.box.TextBox.new() for _ in 0..columns]) }
+        let view = TableView { id: id.clone(), cells, header_rows: 0 }
+        if at == s.tables.len() { s.tables.push(view) } else { s.tables[at] = view }
+    }
+    s.tables[at].header_rows = table.header_rows()
+    for r in 0..rows {
+        for c in 0..columns {
+            let cell = teams.core.Cell.new(r, c)
+            let text = cell_text(table, cell)
+            let tokens = cell_tokens(table, cell)
+            let now = s.tables[at].cells[r][c].clone()
+            // An undo can bring another emoji behind the same mark.
+            if now.text == text && now.tokens == tokens { continue }
+            let keeps = now.text == text
+            let (anchor, caret, focused) = (now.anchor, now.caret, now.focused)
+            s.tables[at].cells[r][c].set(text, tokens)
+            s.tables[at].cells[r][c].focused = focused
+            if keeps {
+                s.tables[at].cells[r][c].anchor = anchor
+                s.tables[at].cells[r][c].caret = caret
+            }
+        }
+    }
+}
+
+// ---- the cell with the keyboard ----
+
+fn State.cell_input(s: State, at: CellAt) -> Option<teams.composer.box.TextBox> {
+    let t = s.table_at(at.table)?
+    if at.cell.row < s.tables[t].cells.len() && at.cell.column < s.tables[t].cells[at.cell.row].len() { .Some(s.tables[t].cells[at.cell.row][at.cell.column].clone()) } else { .None }
+}
+fn State.set_cell_input(mut s: State, at: CellAt, input: teams.composer.box.TextBox) { if s.table_at(at.table) is .Some(t) && s.cell_input(at).is_some() { s.tables[t].cells[at.cell.row][at.cell.column] = input.clone() } }
+
+fn State.focused_cell(s: State) -> Option<CellAt> { if s.focus is .Cell { at } && s.cell_input(at).is_some() { .Some(at.clone()) } else { .None } }
+pub fn State.in_table(s: State) -> bool { s.focused_cell().is_some() }
+
+fn State.focus_cell(mut s: State, id: str, cell: teams.core.Cell) {
+    let at = CellAt { table: id.clone(), cell }
+    let .Some(input) = s.cell_input(at) else { return }
+    if s.active_cell != .Some(at.clone()) { s.table_selection = .None }
+    input.select(input.text.len(), input.text.len())
+    s.set_cell_input(at, input)
+    s.active_cell = .Some(at.clone())
+    s.table_picker = .None
+    s.focus_on(.Cell { at })
+}
+priv fn State.token_at_line(s: State, line: u64) -> Option<str> {
+    let range = s.draft.line_ranges()[line]
+    for t in s.input.tokens { if t.start == range.start && t.id.starts_with(TABLE_TOKEN_PREFIX) { return .Some(t.id.clone()) } }
+    .None
+}
+fn State.focus_table_line(mut s: State, line: u64, last: bool) {
+    let .Some(id) = s.token_at_line(line) else { return }
+    let .Some(table) = s.draft.table(line) else { return }
+    s.focus_cell(id, if last { table.last_cell() } else { teams.core.Cell.new(0, 0) })
+}
+
+struct CellFormat { draft: teams.core.Draft, selection: teams.core.Range, pending: Option<teams.core.TypingStyle> }
+fn State.cell_format(s: State) -> Option<CellFormat> {
+    let at = s.focused_cell()?
+    let table = s.draft.table(s.table_line(at.table)?)?
+    let (a, b) = s.cell_input(at)?.selection()
+    let pending: Option<teams.core.TypingStyle> = if s.cell_style is .Some((where, style)) && where == at { .Some(style.clone()) } else { .None }
+    .Some(CellFormat { draft: table.cell_draft(at.cell), selection: teams.core.Range { start: a, end: b }, pending })
+}
+
+/// Puts a changed cell into the draft.
+fn State.put_cell(mut s: State, at: CellAt, draft: teams.core.Draft) {
+    let .Some(line) = s.table_line(at.table) else { return }
+    let .Some(table) = s.draft.table(line) else { return }
+    table.set_cell_draft(at.cell, draft)
+    s.draft.set_table(line, table)
+}
+
+/// The text of a cell changed; the draft follows.
+fn State.cell_changed(mut s: State, at: CellAt) {
+    let .Some(line) = s.table_line(at.table) else { return }
+    let .Some(input) = s.cell_input(at) else { return }
+    let .Some(table) = s.draft.table(line) else { return }
+    if input.composing.is_some() || table.cell(at.cell) == .Some(input.text.clone()) { return }
+    s.table_selection = .None
+    let typing: Option<teams.core.TypingStyle> = .None
+    if std.mem.replace(mut s.cell_style, .None) is .Some((where, style)) && where == at { typing = .Some(style.clone()) }
+    let draft = table.cell_draft(at.cell)
+    draft.apply_inline_edit(input.text, input.caret, typing)
+    s.put_cell(at, draft)
+    let number = teams.core.parse_whole(teams.core.cut_prefix(at.table, TABLE_TOKEN_PREFIX) ?? "") ?? 0
+    s.record(.CellTyping { table: number, row: at.cell.row, column: at.cell.column })
+    s.schedule_draft_save()
+}
+
+fn State.insert_table(mut s: State, rows: u64, columns: u64) {
+    s.table_picker = .None
+    let cursor = s.selection().end
+    if s.focused_cell() is .Some(at) && s.table_line(at.table) is .Some(line) { cursor = s.draft.line_ranges()[line].end }
+    let line = s.draft.insert_table(cursor, teams.core.Table.new(rows, columns))
+    s.commit(.Some(s.draft.line_ranges()[line].end))
+    s.focus_table_line(line, false)
+}
+
+fn State.leave_table(mut s: State, id: str, below: bool) {
+    let .Some(line) = s.table_line(id) else { return }
+    let cursor = s.draft.line_beside_table(line, below)
+    s.active_cell = .None
+    s.table_selection = .None
+    s.focus_text()
+    s.commit(.Some(cursor))
+}
+
+/// Tab, Shift+Tab, Up and Down in a cell. False leaves the key to the cell.
+fn State.table_key(mut s: State, key: TableKey) -> bool {
+    let .Some(at) = s.focused_cell() else { return false }
+    let .Some(line) = s.table_line(at.table) else { return false }
+    let .Some(table) = s.draft.table(line) else { return false }
+    let .Some(input) = s.cell_input(at) else { return false }
+    s.table_selection = .None
+    let cell = at.cell
+    if key == .Down && input.text[input.caret..input.text.len()].contains("\n") || key == .Up && input.text[0..input.caret].contains("\n") { return false }
+    if key == .Down && cell.row + 1 == table.row_count() || key == .Up && cell.row == 0 {
+        s.leave_table(at.table, key == .Down)
+        return true
+    }
+    let target = match key {
+        .Next => {
+            let (next, added_row) = table.next_cell(cell)
+            if added_row {
+                s.draft.set_table(line, table)
+                s.record(.Other)
+                s.sync_tables()
+                s.schedule_draft_save()
+            }
+            next
+        }
+        .Previous => table.previous_cell(cell)
+        .Down => teams.core.Cell.new(cell.row + 1, cell.column)
+        .Up => teams.core.Cell.new(cell.row - 1, cell.column)
+    }
+    s.focus_cell(at.table, target)
+    true
+}
+
+pub fn State.edit_table(mut s: State, edit: teams.core.TableEdit) {
+    let focused = s.focused_cell()
+    let .Some(at) = (if focused.is_some() { focused } else { s.active_cell.clone() }) else { return }
+    let .Some(line) = s.table_line(at.table) else { return }
+    let .Some(table) = s.draft.table(line) else { return }
+    s.table_selection = .None
+    match table.apply(edit, at.cell) {
+        .Some(target) => {
+            s.cell_style = .None
+            s.draft.set_table(line, table)
+            s.record(.Other)
+            s.sync_tables()
+            s.schedule_draft_save()
+            s.focus_cell(at.table, target)
+        }
+        .None => {
+            let cursor = s.draft.remove_table(line)
+            s.active_cell = .None
+            s.focus_text()
+            s.commit(.Some(cursor))
+        }
+    }
+}
+
+/// The caret never rests on a table's line: coming from above it enters the first cell, from below the first cell of
+/// the last row. Only a move without an edit counts, so a paste that passes the table does not enter it.
+fn State.redirect_caret_from_table(mut s: State) {
+    let (a, b) = s.input.selection()
+    if s.input.text != s.caret_text {
+        s.caret_text = s.input.text.clone()
+        s.caret_before_table = a
+        return
+    }
+    if s.focus != .Text || a != b || !s.in_step() { return }
+    let .Some(line) = s.draft.table_at(a) else {
+        s.caret_before_table = a
+        return
+    }
+    let ranges = s.draft.line_ranges()
+    let from_below = s.caret_before_table > ranges[line].end
+    let resting = if from_below { if line + 1 < ranges.len() { ranges[line + 1].start } else { ranges[line].end } } else if ranges[line].start > 0 { ranges[line].start - 1 } else { 0 }
+    s.input.select(resting, resting)
+    s.caret_before_table = resting
+    let .Some(id) = s.token_at_line(line) else { return }
+    let rows: u64 = if s.draft.table(line) is .Some(table) { table.row_count() } else { 1 }
+    s.focus_cell(id, teams.core.Cell.new(if from_below { rows - 1 } else { 0 }, 0))
+}
+
+/// Backspace right after a table or Delete right before one goes into it instead of joining the line with it.
+fn State.enter_table_beside(mut s: State, after: bool) -> bool {
+    let .Some(at) = s.lone_caret() else { return false }
+    if !s.in_step() { return false }
+    let .Some(line) = (if after { s.draft.table_before(at) } else { s.draft.table_after(at) }) else { return false }
+    s.focus_table_line(line, after)
+    true
+}
+
+/// Ctrl+Alt+= and Ctrl+Alt+- or the buttons of the format bar; only inside a table, like Teams.
+fn State.open_table_menu(mut s: State, kind: TableLineMenu) -> bool {
+    if !s.in_table() { return false }
+    s.table_picker = .None
+    s.table_menu = .Some(TableMenu { kind })
+    if !s.format_bar_open() { s.set_format_bar(true) }
+    true
+}
+fn State.accept_table_menu(mut s: State, edit: Option<teams.core.TableEdit>) {
+    let .Some(menu) = std.mem.replace(mut s.table_menu, .None) else { return }
+    s.edit_table(edit ?? menu.kind.edits()[menu.highlighted])
+}
+
+// ---- a marked row or column ----
+
+pub fn State.select_table_line(mut s: State, at: CellAt, line: TableLine) {
+    if s.cell_input(at).is_none() { return }
+    s.focus_cell(at.table, at.cell)
+    s.table_selection = .Some((at.table.clone(), line))
+}
+
+/// The marked row or column, while the caret still rests at the end of the cell it was marked from.
+fn State.selected_table_line(s: State) -> Option<(CellAt, TableLine)> {
+    let (id, line) = s.table_selection?
+    let at = s.focused_cell()?
+    let input = s.cell_input(at)?
+    let end = input.text.len()
+    if id == at.table && line.includes(at.cell) && input.selection() == (end, end) { .Some((at, line)) } else { .None }
+}
+priv fn line_cells(line: TableLine, table: teams.core.Table) -> Vec<Vec<teams.core.Cell>> {
+    match line {
+        .Row { row } => [[teams.core.Cell.new(row, c) for c in 0..table.column_count()]]
+        .Column { column } => [[teams.core.Cell.new(r, column)] for r in 0..table.row_count()]
+    }
+}
+
+fn cell_text(table: teams.core.Table, cell: teams.core.Cell) -> str { if table.cell(cell) is .Some(t) { "$t" } else { "" } }
+fn State.copy_table_line(mut s: State) -> bool {
+    let .Some((at, line)) = s.selected_table_line() else { return false }
+    let .Some(ix) = s.table_line(at.table) else { return false }
+    let .Some(table) = s.draft.table(ix) else { return false }
+    let rows: Vec<Vec<teams.core.RichCell>> = []
+    let headers: u64 = 0
+    for cells in line_cells(line, table) {
+        if cells[0].row < table.header_rows() { headers += 1 }
+        rows.push([teams.core.RichCell { text: cell_text(table, c), marks: table.cell_marks(c) } for c in cells])
+    }
+    let copy = teams.core.Table.from_rich_rows(rows).with_header_rows(headers)
+    s.put_copied([teams.core.DraftLine { kind: .Table(copy), number: .None, content: teams.core.TABLE_MARK, marks: [] }])
+    true
+}
+fn State.clear_table_line(mut s: State) -> bool {
+    let .Some((at, line)) = s.selected_table_line() else { return false }
+    let .Some(ix) = s.table_line(at.table) else { return false }
+    let .Some(table) = s.draft.table(ix) else { return false }
+    for cells in line_cells(line, table) { for c in cells { table.set_cell_draft(c, teams.core.Draft.plain("")) } }
+    s.cell_style = .None
+    s.draft.set_table(ix, table)
+    s.record(.Other)
+    s.sync_tables()
+    s.schedule_draft_save()
+    s.focus_cell(at.table, at.cell)
+    true
+}

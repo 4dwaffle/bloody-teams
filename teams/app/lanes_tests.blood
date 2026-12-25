@@ -1,0 +1,103 @@
+/// The workers beside the window: what takes long, and what is asked for while it does.
+namespace teams.app
+
+fn picture_load(name: str) -> Job { .Load { key: name.clone() } }
+
+fn place_job(state: u64) -> Job { .ChoosePlace { state: teams.state.StateId { raw: state }, key: teams.base.downloads.DownloadKey.new("c", "m", "u"), directory: "", name: "a" } }
+
+fn engine_job(move call: teams.state.EngineCall) -> Job { .State { state: teams.state.StateId { raw: 1 }, job: .Engine { engine: teams.state.EngineId { raw: 1 }, call, then: .Nothing } } }
+
+fn quiet_job() -> Job { engine_job(.RecordingPolicy) }
+
+test "every kind of work has its lane" {
+    assert lane_of(engine_job(.FetchNewer { conversation_id: "c" })) == .Reading
+    assert lane_of(engine_job(.RefreshPresence { user_ids: [] })) == .Picture
+    assert lane_of(engine_job(.FetchImage { image: teams.core.ImageRef { id: "i", url: "u", width: .None, height: .None, alt: .None } })) == .Newest
+    assert lane_of(engine_job(.WarmChats { chat_ids: [] })) == .Quiet && lane_of(quiet_job()) == .Quiet
+    assert lane_of(engine_job(.UploadAttachment { conversation_id: "c", file_name: "f", bytes: [], progress: 1 })) == .Long
+    assert lane_of(.Pane { at: PaneAt.Shown, job: .Composer { job: .CancelUpload { id: 1 } } }) == .Here
+    assert lane_of(place_job(1)) == .Person && lane_of(picture_load("a")) == .Drawn
+}
+
+test "the quiet work waits for the list, and not for ever" {
+    let gate = Gate {}
+    gate.look(false, 1000)
+    let first = gate.pass([quiet_job(), picture_load("a")])
+    assert first.len() == 1 && lane_of(first[0]) == .Drawn
+    assert gate.pass([quiet_job()]).is_empty()
+    gate.look(false, 1000 + GATE_LIMIT_MS - 1)
+    assert gate.pass([]).is_empty()
+    gate.look(false, 1000 + GATE_LIMIT_MS)
+    assert gate.pass([]).len() == 2 && gate.pass([quiet_job()]).len() == 1
+}
+
+test "the server of the agents waits for the list too" {
+    let gate = Gate {}
+    assert gate.pass_agents([.Serve { generation: 1, port: 1, token: "" }]).is_empty()
+    gate.look(true, 1)
+    assert gate.pass_agents([]).len() == 1
+}
+
+const SLOW_MS: i64 = 1500
+
+/// A user who thinks about it.
+layer SlowDialog: teams.file_dialog.FileDialog needs { std.sys.Clock } {
+    fn save(directory: str, name: str) -> Option<str> fails { teams.file_dialog.DialogError } {
+        std.sys.Clock.sleep(std.time.millis(SLOW_MS))
+        .None
+    }
+    fn choose(wanted: teams.file_dialog.FilesWanted) -> Vec<str> fails { teams.file_dialog.DialogError } { [] }
+}
+
+/// When the short jobs and the dialogs were done, in milliseconds.
+fn play_lanes(store: teams.store.Store) -> (i64, i64, Vec<u64>) needs { WorkerIo } {
+    let work = std.sync.Channel.unbounded<Waiting>()
+    let waited = std.sync.Channel.unbounded<Waited>()
+    let done = std.sync.Channel.unbounded<Msg>()
+    let longest: Vec<u64> = []
+    let start = wall_ms()
+    let (short, long) = (0i64, 0i64)
+    scope {
+        let workers = fork { serve_lanes(work, done, waited, store) }
+        for _ in 0..4 { send_work(work, place_job(1)) }
+        std.sys.Clock.sleep(std.time.millis(50))
+        send_work(work, picture_load("no-such-picture"))
+        send_work(work, .WhoAmI { n: 1, engine: .None })
+        let left: u64 = 6
+        while left > 0 {
+            let _ = done.recv_timeout(10_000_000_000)
+            left -= 1
+            if left == 4 { short = wall_ms() - start }
+        }
+        long = wall_ms() - start
+        for _ in LANES { longest.push(0) }
+        while waited.try_recv() is .Ok(one) { longest[one.lane.index()] = std.num.max(longest[one.lane.index()], one.ms) }
+        work.close()
+        let _ = workers.join_ok()
+    }
+    work.release()
+    waited.release()
+    done.release()
+    (short, long, longest)
+}
+
+test "four dialogs that wait for the user hold up no picture and no click" { provide { Machine, NoEngine, NoCalendar, teams.state.calendar_sync.FakeKeyring([]) } { provide { teams.file_dialog.FileDialog = SlowDialog, std.sys.Env = std.sys.Env.Snapshot } {
+    let (short, long, longest) = play_lanes(teams.store.Store.open_in_memory()?)
+    assert long >= SLOW_MS
+    assert short < SLOW_MS / 2
+    assert longest[Lane.Click.index()] < 250 && longest[Lane.Drawn.index()] < 250
+} } }
+
+test "the picture asked for last is fetched first" {
+    let jobs = std.sync.Shared.new_mutex(Vec.new<Waiting>())
+    let ready = std.sync.Channel.unbounded<()>()
+    for name in ["old", "middle", "new"] { put_last(jobs, ready, Waiting { job: picture_load(name), since: 1 }) }
+    let order: Vec<str> = []
+    for _ in 0..3 { if take_last(jobs, ready) is .Some(one) && one.job is .Load { key } { order.push(key.clone()) } }
+    assert order == ["new", "middle", "old"]
+    put_last(jobs, ready, Waiting { job: picture_load("late"), since: 1 })
+    end_last(jobs, ready)
+    assert take_last(jobs, ready) is .None
+    std.sync.Shared.release_mutex(move jobs)
+    ready.release()
+}

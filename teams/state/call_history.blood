@@ -1,0 +1,196 @@
+/// The list of past calls and the people on the speed dial.
+namespace teams.state
+
+const REFRESH_DELAY_AFTER_CALL: std.time.Duration = std.time.seconds(4)
+const CALLS_MAX_AGE_NS: i64 = 60_000_000_000
+
+@derive(Eq, Show)
+pub struct CallRow {
+    pub key: str
+    pub title: str
+    pub subline: str
+    pub time_label: str
+    pub missed: bool
+    pub meeting: bool
+    pub user_id: Option<str>
+    pub thread_id: Option<str>
+}
+
+fn call_subline(entry: teams.chatsvc.CallLogEntry) -> str needs { teams.base.Locale } {
+    if entry.missed() { return tr("calls.model.log_missed") }
+    let kind = "calls.model.log_outgoing"
+    if entry.is_meeting { kind = "calls.model.meeting" }
+    else if entry.direction == .Incoming {
+        if entry.outcome == .Declined { return tr("calls.model.log_declined") }
+        kind = "calls.model.log_incoming"
+    }
+    if entry.duration_seconds is .Some(seconds) { "${tr(kind)} \u{b7} ${duration_label(seconds)}" } else { tr(kind) }
+}
+
+fn name_in_chats(chats: Vec<teams.store.ChatRecord>, user_id: str) -> Option<str> {
+    let found: Option<str> = .None
+    // The last chat counts.
+    for chat in chats { for member in chat.members { if member.user_id == .Some(user_id.clone()) && !member.display_name.is_empty() { found = .Some(member.display_name.clone()) } } }
+    found
+}
+
+pub fn call_rows(entries: Vec<teams.chatsvc.CallLogEntry>, chats: Vec<teams.store.ChatRecord>, now: std.time.Timestamp, zone: teams.base.format.Zone) -> Vec<CallRow> needs { teams.base.Locale, std.sys.Clock } {
+    let today = zone.at(now).date
+    let rows: Vec<CallRow> = []
+    for entry in entries {
+        let user_id: Option<str> = if !entry.is_meeting && entry.peer_id is .Some(mri) { orgid_of(mri) } else { .None }
+        let title = tr(if entry.is_meeting { "calls.model.meeting" } else { "calls.model.unknown" })
+        if entry.is_meeting {
+            if entry.thread_id is .Some(thread) && chats.find({ chat => chat.id == thread }) is .Some(chat) { title = chat_title(chat) }
+        } else if entry.peer_name is .Some(name) { title = name.clone() }
+        else if user_id is .Some(id) && name_in_chats(chats, id) is .Some(name) { title = name.clone() }
+        rows.push(CallRow {
+            key: entry.call_id.clone(), title, subline: call_subline(entry), time_label: teams.base.format.list_time_label(entry.started_at, today, zone),
+            missed: entry.missed(), meeting: entry.is_meeting, user_id, thread_id: if entry.is_meeting { entry.thread_id.clone() } else { .None },
+        })
+    }
+    rows
+}
+
+fn demo_log_entry(id: u64, minutes_ago: i64, incoming: bool, seconds: i64, peer: (str, str), thread_id: str, now: std.time.Timestamp) -> teams.chatsvc.CallLogEntry {
+    teams.chatsvc.CallLogEntry {
+        call_id: "demo-call-$id", started_at: std.time.Timestamp { ns: now.ns - minutes_ago * 60_000_000_000 },
+        duration_seconds: if seconds == 0 { .None } else { .Some(seconds) },
+        direction: if incoming { .Incoming } else { .Outgoing }, outcome: if seconds == 0 { .Missed } else { .Accepted }, is_meeting: !thread_id.is_empty(),
+        peer_id: if peer.0.is_empty() { .None } else { .Some("$ORGID_PREFIX${peer.0}") }, peer_name: if peer.0.is_empty() { .None } else { .Some(peer.1.clone()) },
+        thread_id: if thread_id.is_empty() { .None } else { .Some(thread_id.clone()) },
+    }
+}
+
+pub fn demo_call_log(now: std.time.Timestamp) -> Vec<teams.chatsvc.CallLogEntry> {
+    let mara = ("demo-mara", "Mara Lindqvist")
+    let jonas = ("demo-jonas", "Jonas Ortega")
+    [
+        demo_log_entry(1, 35, true, 0, mara, "", now),
+        demo_log_entry(2, 190, false, 252, jonas, "", now),
+        demo_log_entry(3, 1500, true, 720, ("demo-priya", "Priya Nair"), "", now),
+        demo_log_entry(4, 1620, true, 2280, ("", ""), "demo-chat-meeting-standup", now),
+        demo_log_entry(5, 4400, true, 0, jonas, "", now),
+        demo_log_entry(6, 8200, false, 95, mara, "", now),
+        demo_log_entry(7, 11000, true, 3900, ("", ""), "demo-chat-meeting-retro", now),
+    ]
+}
+
+pub fn HistoryFilter.admits(f: HistoryFilter, entry: teams.chatsvc.CallLogEntry) -> bool {
+    match f {
+        .All => true,
+        .Missed => entry.missed(),
+        .Incoming => entry.direction == .Incoming && !entry.missed(),
+        .Outgoing => entry.direction == .Outgoing,
+    }
+}
+
+@derive(Eq, Show) pub enum ListEntry { Call { row: CallRow }, Empty { text: str } }
+
+pub fn ListEntry.height(e: ListEntry) -> f32 { if e is .Call { .. } { CALL_ROW_HEIGHT } else { EMPTY_HEIGHT } }
+
+/// The rows of the calls page. They are made again when something changed, on a new day and once a minute.
+pub struct CallsList {
+    entries: Vec<ListEntry> = []
+    ends: RowEnds
+    built_day: i64 = 0
+    built_at: Option<std.time.Timestamp> = .None
+    invalidated: bool = false
+    shown: HistoryFilter = .All
+}
+
+pub fn CallsList.new() -> CallsList { CallsList { ends: RowEnds.new([]) } }
+
+pub fn CallsList.invalidate(mut l: CallsList) { l.invalidated = true }
+
+pub fn CallsList.filter(l: CallsList) -> HistoryFilter { l.shown }
+
+pub fn CallsList.set_filter(mut l: CallsList, filter: HistoryFilter) {
+    if l.shown == filter { return }
+    l.shown = filter
+    l.invalidated = true
+}
+
+fn day_of(now: std.time.Timestamp, zone: teams.base.format.Zone) -> i64 needs { std.sys.Clock } { std.time.days_from_civil(zone.at(now).date) }
+
+pub fn CallsList.needs_rebuild(l: CallsList, now: std.time.Timestamp, zone: teams.base.format.Zone) -> bool needs { std.sys.Clock } {
+    let .Some(built) = l.built_at else { return true }
+    l.invalidated || l.built_day != day_of(now, zone) || now.ns - built.ns >= CALLS_MAX_AGE_NS
+}
+
+pub fn CallsList.entries(l: CallsList) -> Vec<ListEntry> { l.entries.clone() }
+
+pub fn CallsList.rebuild(mut l: CallsList, history: Vec<teams.chatsvc.CallLogEntry>, chats: Vec<teams.store.ChatRecord>, now: std.time.Timestamp, zone: teams.base.format.Zone) needs { teams.base.Locale, std.sys.Clock } {
+    let filter = l.shown
+    let entries: Vec<ListEntry> = [.Call { row: row.clone() } for row in call_rows([entry.clone() for entry in history if filter.admits(entry)], chats, now, zone)]
+    if entries.is_empty() { entries.push(.Empty { text: filter.empty_text() }) }
+    l.ends = RowEnds.new([entry.height() for entry in entries])
+    l.entries = entries
+    l.built_day = day_of(now, zone)
+    l.built_at = .Some(now)
+    l.invalidated = false
+}
+
+pub fn CallsList.total_height(l: CallsList) -> f32 { l.ends.total_height() }
+
+pub fn CallsList.window(l: CallsList, top: f32, bottom: f32) -> VisibleWindow { l.ends.window(top, bottom) }
+
+pub fn AppState.refresh_call_history(mut s: AppState, mut cx: Cx) needs { std.sys.Clock } {
+    if s.mode.demo {
+        s.take_call_history(demo_call_log(now_utc()), mut cx)
+        return
+    }
+    if s.engine is .Some(engine) { cx.call(engine, .ListCallLogs, .Calls { then: .CallHistory }) }
+}
+
+fn AppState.take_call_history(mut s: AppState, entries: Vec<teams.chatsvc.CallLogEntry>, mut cx: Cx) {
+    s.call_history = entries.clone()
+    s.calls_list.invalidate()
+    cx.emit(.CallHistory)
+    cx.notify()
+}
+
+fn AppState.finish_call_history(mut s: AppState, answer: Answer, mut cx: Cx) needs { Ui } {
+    if answer is .CallLogs { entries } { s.take_call_history(entries, mut cx) }
+    else if answer.failure() is .Some(reason) { teams.base.diagnostics.record("calls: history not loaded: $reason") }
+}
+
+fn AppState.refresh_call_history_after_call(s: AppState, mut cx: Cx) { cx.after(REFRESH_DELAY_AFTER_CALL, .Call { timer: .RefreshHistory }) }
+
+pub fn AppState.one_on_one_chat_with(s: AppState, user_id: str) -> Option<str> {
+    if s.sidebar.chats.find({ chat => is_one_on_one(chat) && chat.members.any({ member => member.user_id == .Some(user_id.clone()) }) }) is .Some(chat) { .Some(chat.id.clone()) } else { .None }
+}
+
+fn AppState.chat_of_call_row(s: AppState, row: CallRow) -> Option<str> {
+    if row.thread_id is .Some(thread_id) { return if s.sidebar.chats.any({ chat => chat.id == thread_id }) { .Some(thread_id.clone()) } else { .None } }
+    if row.user_id is .Some(user_id) { s.one_on_one_chat_with(user_id) } else { .None }
+}
+
+pub fn AppState.call_back_from_history(mut s: AppState, row: CallRow, mut cx: Cx) needs { Ui } {
+    let .Some(user_id) = row.user_id else { return }
+    if s.one_on_one_chat_with(user_id) is .Some(chat_id) { s.start_chat_call(chat_id, mut cx) } else { s.raise_notice(tr("calls.notice.no_chat"), .None, mut cx) }
+}
+
+pub fn AppState.open_chat_of_call_row(mut s: AppState, row: CallRow, mut cx: Cx) needs { Ui } {
+    if s.chat_of_call_row(row) is .Some(chat_id) { s.select(.Chat { id: chat_id.clone() }, mut cx) }
+    else { s.raise_notice(tr(if row.meeting { "calls.notice.no_meeting_chat" } else { "calls.notice.no_chat" }), .None, mut cx) }
+}
+
+pub fn AppState.activate_call_row(mut s: AppState, row: CallRow, mut cx: Cx) needs { Ui } { if row.meeting { s.open_chat_of_call_row(row, mut cx) } else { s.call_back_from_history(row, mut cx) } }
+
+pub fn AppState.can_open_chat_of_call_row(s: AppState, row: CallRow) -> bool { s.chat_of_call_row(row).is_some() }
+
+pub fn AppState.on_speed_dial(s: AppState, user_id: str) -> bool { s.speed_dial.any({ entry => entry.user_id == user_id }) }
+
+pub fn AppState.add_to_speed_dial(mut s: AppState, user_id: str, name: str, mut cx: Cx) needs { teams.store.Native } {
+    let .Some(next) = with_added(s.speed_dial, SpeedDialEntry { user_id: user_id.clone(), name: name.clone() }) else { return }
+    save_meta(s.store, SPEED_DIAL_META_KEY, serialize_speed_dial(next))
+    s.speed_dial = next
+    s.changed(mut cx)
+}
+
+pub fn AppState.remove_from_speed_dial(mut s: AppState, user_id: str, mut cx: Cx) needs { teams.store.Native } {
+    s.speed_dial.retain({ entry => entry.user_id != user_id })
+    save_meta(s.store, SPEED_DIAL_META_KEY, serialize_speed_dial(s.speed_dial))
+    s.changed(mut cx)
+}

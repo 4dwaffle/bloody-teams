@@ -1,0 +1,395 @@
+namespace teams.session
+
+fn failure<T>(outcome: Result<T, Error>) -> Error { match outcome { .Ok(_) => Error.Cdp { reason: "no error" }, .Err(error) => error.clone() } }
+
+priv fn ic3() -> Scope { Scope.new(IC3, "Teams.AccessAsUser.All") }
+
+priv fn native_config() -> SessionConfig { SessionConfig { native_http: true } }
+
+priv fn forced_in(expression: str) -> bool { expression.contains("\"forceRefresh\":true") }
+
+/// Lets the other tasks run until each waits on the tab or on the lookup ahead.
+priv fn settle() needs { std.sys.Clock } { std.time.sleep(std.time.millis(1)) }
+
+fn token_expiring_in(seconds: u64) -> str needs { std.sys.Clock } {
+    "e30.${std.enc.base64_str("{\"exp\":${unix_seconds() + seconds}}", .UrlNoPad)}.sig"
+}
+
+test "the fetch script uses the shared sign in check" {
+    assert FETCH_SCRIPT().contains(ASKS_FOR_SIGN_IN_SCRIPT)
+    assert !FETCH_SCRIPT().contains("__ASKS_FOR_SIGN_IN__") && !FETCH_SCRIPT().contains("__UNSEAL__")
+}
+
+priv fn send_mail(session: Session) -> Error needs { Io } {
+    failure(try session.request(.Post, "https://graph.microsoft.com/v1.0/me/sendMail", Scope.graph("Mail.Send"), .Some(object([]))))
+}
+
+test "only a dispatched page write can be interrupted" {
+    provide { ScriptedTab(true), Script.Live(ScriptData { fail_open: true }), Quiet } {
+        assert send_mail(Session.connect()?) is .Cdp { .. }
+    }
+    provide { ScriptedTab(true), Script.Live(ScriptData {}), Quiet } {
+        assert send_mail(Session.connect()?) is .WriteInterrupted { .. }
+        assert expressions().len() == 1
+    }
+}
+
+test "a browser on the sign in asks a sign in not a tab" {
+    for on_sign_in in [true, false] {
+        provide { ScriptedTab(false), Script.Live(ScriptData { on_sign_in }), Quiet } {
+            let error = failure(try Session.connect()?.subscribe(.Teams))
+            assert (error is .LoginRequired { .. }) == on_sign_in
+            assert (error is .NoAppTab) == !on_sign_in
+        }
+    }
+}
+
+test "credentials never leave for a foreign host" {
+    provide { ScriptedTab(false), Script.Live(ScriptData {}), Quiet } {
+        let answers = Session.connect()?.batch([Request.binary_get(r#"https://evil.com\.asyncgw.teams.microsoft.com/x"#)], Scope.graph("x"))?
+        assert answers[0].status == 0
+    }
+}
+
+test "an anonymous request with a body token is refused" {
+    provide { ScriptedTab(false), Script.Live(ScriptData {}), Quiet } {
+        let request = Request.with_body(.Post, "https://upload.example.com/session", json(r#"{"data": "{{token}}"}"#))
+            .with_body_token("https://graph.microsoft.com", "Files.ReadWrite", "{{token}}")
+        request.anonymous = true
+        assert Session.connect()?.batch([request], Scope.graph("Files.ReadWrite"))?[0].status == 0
+    }
+}
+
+test "an anonymous request with auth headers is refused for foreign hosts" {
+    provide { ScriptedTab(false), Script.Live(ScriptData {}), Quiet } {
+        let url = "https://evil.example/v1/objects/1/views/imgo"
+        let answers = Session.connect()?.batch([
+            Request.anonymous_binary_get(url, [("Authorization", "skype_token secret")]),
+            Request.anonymous_binary_get(url, [("x-skypetoken", "secret")]),
+        ], Scope.graph("x"))?
+        assert answers[0].status == 0 && answers[1].status == 0
+    }
+}
+
+test "session cache id tracks session and tenant boundaries" {
+    provide { ScriptedTab(false), Script.Live(ScriptData {}), Quiet } {
+        let first = Session.connect_with(native_config())?
+        let second = Session.connect_with(native_config())?
+        assert first.is_native()
+        assert first.cache_key() == first.clone().cache_key()
+        assert first.cache_key() == first.with_independent_page_queue().cache_key()
+        assert first.cache_key() != second.cache_key()
+        assert first.cache_key() != first.in_tenant("guest-tenant").cache_key()
+        let before = first.cache_key()
+        first.end_token_cooldowns()
+        assert before != first.cache_key()
+        let before_close = first.cache_key()
+        first.close()
+        assert before_close != first.cache_key()
+
+        let guest = first.in_tenant("guest-tenant")
+        let lifetime = guest.lifetime()
+        assert !lifetime.ended()
+        guest.release()
+        assert lifetime.ended() && !first.lifetime().ended()
+        assert !Session.connect_with(SessionConfig.for_personal())?.is_native()
+    }
+}
+
+test "a body token placeholder copied into the data is refused" {
+    provide { ScriptedTab(false), Script.Live(ScriptData {}), Quiet } {
+        // A bot's card can carry the placeholder in its own data; the page would fill that copy too.
+        let body = json(r#"{"value": {"action": {"data": {"x": "@@t@@"}}}, "userAadToken": "@@t@@"}"#)
+        let request = Request.with_body(.Post, "https://teams.cloud.microsoft/api/chatsvc/emea/v1/agents/28%3Abot/invoke", body)
+            .with_body_token("https://api.spaces.skype.com", "user_impersonation", "@@t@@")
+        let answers = Session.connect()?.batch([request], Scope.graph("x"))?
+        assert answers[0] == ApiResponse.unsent(AMBIGUOUS_PLACEHOLDER)
+    }
+}
+
+test "tab hold releases the tab when given back" {
+    provide { ScriptedTab(true), Script.Live(ScriptData {}), Quiet } {
+        let session = Session.connect()?
+        let hold = session.hold_tab(.Teams)
+        let forgot: Result<bool, Error> = try session.forget_dead_sign_in()
+        let holds: Vec<(App, bool)> = []
+        Script.with { mut s => holds = s.holds.clone() }
+        assert holds == [(App.Teams, true)]
+        hold.release()
+        assert forgot is .Ok(false)
+        Script.with { mut s => holds = s.holds.clone() }
+        assert holds == [(App.Teams, true), (App.Teams, false)]
+    }
+}
+
+test "a personal account taken by os sso ends the token wait as a refusal" {
+    provide { PersonalTermsPage, Script.Live(ScriptData {}), Quiet } {
+        let session = Session.connect()?
+        // The second request finds the page already there and does not reload it.
+        for _ in 0..2 {
+            let error = failure(try session.request(.Get, "https://graph.microsoft.com/v1.0/me", Scope.graph("User.Read"), .None))
+            assert error is .LoginRequired { detail } && is_consumer_token_refused(detail)
+        }
+        assert count({ s => s.wakes }) == 1
+        assert std.sys.Clock.now() < session.config.login_page_wait.ns.to_u64()
+    }
+}
+
+test "a tenant session asks the page for that tenant only" {
+    provide { ScriptedTab(false), Script.Live(ScriptData {}), Quiet } {
+        let home = Session.connect()?
+        let guest = home.in_tenant("AAAA-Guest")
+        let request = Request.get("https://graph.microsoft.com/v1.0/me")
+        assert at(json(home.payload([request.clone()], Scope.graph("User.Read"))), "tenant").is_null()
+        assert text_at(json(guest.payload([request], Scope.graph("User.Read"))), "tenant") == .Some("aaaa-guest")
+        assert home.tenant() is .None
+    }
+}
+
+priv fn three_tokens(session: Session) -> Vec<Result<str, Error>> needs { Io } {
+    let (a, b, c) = all {
+        try session.access_token(.Teams, ic3(), false),
+        try session.access_token(.Teams, ic3(), false),
+        try session.access_token(.Teams, ic3(), false),
+    }
+    [a, b, c]
+}
+
+test "token lookups for one scope are shared and held" {
+    provide { ScriptedTab(true), Script.Live(ScriptData {}), Quiet } {
+        let session = Session.connect_with(native_config())?
+        let token = token_expiring_in(3600)
+        let (tokens, waiting) = all { three_tokens(session), { settle(); let n = expressions().len(); push_answer("\"$token\""); n } }
+        // The others wait for the first lookup.
+        assert waiting == 1
+        for got in tokens { assert got is .Ok(found) && found == token }
+        assert session.access_token(.Teams, ic3(), false)? == token
+        assert expressions().len() == 1
+        push_answer("\"${token_expiring_in(3000)}\"")
+        // A forced call does not take the held token.
+        assert session.access_token(.Teams, ic3(), true)? != token
+        assert expressions().len() == 2 && forced_in(expressions()[1])
+    }
+}
+
+test "callers queued behind a failed lookup share its failure" {
+    provide { ScriptedTab(true), Script.Live(ScriptData {}), Quiet } {
+        let session = Session.connect_with(native_config())?
+        let (tokens, _) = all { three_tokens(session), { settle(); push_answer(r#"{"noToken": true, "refreshError": "timeout"}"#) } }
+        for got in tokens { assert failure(got) is .NoFreshToken { .. } }
+        assert expressions().len() == 1
+        let token = token_expiring_in(3600)
+        push_answer("\"$token\"")
+        settle()
+        // A later caller tries again.
+        assert session.access_token(.Teams, ic3(), false)? == token
+        assert expressions().len() == 2
+    }
+}
+
+test "callers queued behind a refused lookup keep the refusal reason" {
+    provide { ScriptedTab(true), Script.Live(ScriptData {}), Quiet } {
+        let session = Session.connect_with(native_config())?
+        let (tokens, _) = all { three_tokens(session), { settle(); push_answer(r#"{"noToken": true, "refreshError": "interaction_required: Teams web asks to sign in again"}"#) } }
+        for got in tokens { assert failure(got).refresh_refused() && failure(got).teams_session_expired() }
+        assert expressions().len() == 1
+    }
+}
+
+test "access token queued behind a refused native send keeps the refusal reason" {
+    provide { ScriptedTab(true), Script.Live(ScriptData {}), Quiet } {
+        let session = Session.connect_with(native_config())?
+        let error = scope {
+            let sender = fork { let _ = failure(try session.send(Request.get("https://ic3.teams.office.com/v1/test"), ic3())) }
+            settle()
+            let waiter = fork { failure(try session.access_token(.Teams, ic3(), false)) }
+            settle()
+            push_answer(r#"{"noToken": true, "refreshError": "interaction_required: Teams web asks to sign in again"}"#)
+            let error = std.tasks.Task.join_ok(move waiter)
+            // The sender goes on to the page, where nothing answers.
+            std.tasks.Task.cancel(move sender)
+            error
+        }
+        assert error.refresh_refused() && error.teams_session_expired()
+    }
+}
+
+test "callers queued behind login required keep login required" {
+    provide { ScriptedTab(true), Script.Live(ScriptData {}), Quiet } {
+        let session = Session.connect_with(native_config())?
+        let (tokens, _) = all { three_tokens(session), { settle(); push_answer(r#"{"noToken": true, "refreshError": "the app is not granted Teams.AccessAsUser.All"}"#) } }
+        for got in tokens { assert failure(got) is .LoginRequired { detail } && detail.contains("Teams.AccessAsUser.All") }
+        assert expressions().len() == 1
+    }
+}
+
+test "one batch ending keeps the forced refresh another batch still needs" {
+    provide { ScriptedTab(true), Script.Live(ScriptData {}), Quiet } {
+        let session = Session.connect()?
+        let first = ForcedRefresh { cell: session.cell }
+        let second = ForcedRefresh { cell: session.cell }
+        first.arm()
+        first.arm()
+        second.arm()
+        first.release()
+        assert session.payload([], ic3()).contains("\"forceRefresh\":true")
+        first.release()
+        second.release()
+        assert session.payload([], ic3()).contains("\"forceRefresh\":false")
+    }
+}
+
+priv fn me() -> Vec<Request> { [Request.get("https://graph.microsoft.com/v1.0/me")] }
+
+/// True when the batch did not end within `ms`.
+priv fn abandoned(session: Session, ms: i64, trace: Option<RequestTrace>) -> bool needs { Io } {
+    try {
+        with_timeout(std.time.millis(ms)) {
+            if trace is .Some(kept) { session.batch_traced(me(), Scope.graph("User.Read"), kept)?; false } else { session.batch(me(), Scope.graph("User.Read"))?; false }
+        }
+    } catch {
+        std.tasks.Timeout {} => true
+        error => { let _: Error = error; false }
+    }
+}
+
+test "an abandoned unauthorized retry does not force later refreshes" {
+    provide { ScriptedTab(true), Script.Live(script_of([page_result(401, .None)])), Quiet } {
+        let session = Session.connect_with(SessionConfig { unauthorized_reload_wait: std.time.seconds(30) })?
+        // The 401 path waits for the reload.
+        assert abandoned(session, 100, .None)
+        push_answer(page_result(200, .None))
+        let _ = session.batch(me(), Scope.graph("User.Read"))?
+        assert expressions().len() == 2 && !forced_in(expressions()[1])
+    }
+}
+
+test "a presence 401 gets a new token without reloading the tabs" {
+    provide { ScriptedTab(true), Script.Live(script_of([page_result(401, .None), page_result(200, .None)])), Quiet } {
+        let session = Session.connect_with(SessionConfig { unauthorized_reload_wait: std.time.seconds(30) })?
+        let request = Request.get("https://teams.cloud.microsoft/ups/emea/v1/presence/getpresence/")
+        let answers = session.batch([request], Scope.new(PRESENCE, "user_impersonation"))?
+        assert answers[0].status == 200
+        // the reload path waits 30 s, so it would not be done in 10
+        assert std.sys.Clock.now() < 10_000_000_000 && count({ s => s.wakes }) == 0
+        assert expressions().len() == 2 && forced_in(expressions()[1])
+    }
+}
+
+test "only presence skips the reload" {
+    for (resource, reloads) in [
+        (PRESENCE, false), ("https://noam.presence.teams.microsoft.com", false), ("https://presence.gcc.teams.microsoft.com", false),
+        ("https://presence.gov.teams.microsoft.us", false), ("https://presence.dod.teams.microsoft.us", false),
+        ("https://presence.teams.microsoft.com.evil.example", true), (GRAPH, true), (SPACES, true),
+    ] { assert reload_helps(Scope.new(resource, "user_impersonation")) == reloads }
+}
+
+/// The lines with the label in front.
+fn lines_of(trace: RequestTrace) -> Vec<str> needs { State } { ["${trace.label()} ${line.detail}" for line in trace.take_lines()] }
+
+test "a traced batch records each attempt and every wait" {
+    provide { ScriptedTab(true), Script.Live(script_of([page_result(401, .None), page_result(429, .Some("3")), page_result(201, .None)])), Quiet } {
+        let session = Session.connect()?
+        let trace = RequestTrace.new("POST epconv")
+        assert session.batch_traced(me(), Scope.graph("User.Read"), trace)?[0].status == 201
+        assert lines_of(trace) == [
+            "POST epconv attempt 1 HTTP 401 in 0 ms, token and request in page",
+            "POST epconv 401: reload + 5 s",
+            "POST epconv retry wait 2 s",
+            "POST epconv attempt 2 HTTP 429 in 0 ms, token and request in page",
+            "POST epconv 429: wait 3 s",
+            "POST epconv attempt 3 HTTP 201 in 0 ms, token and request in page",
+        ]
+        assert forced_in(expressions()[1]) && !forced_in(expressions()[2])
+    }
+}
+
+test "a traced batch waiting for a token says it reloads" {
+    provide { ScriptedTab(true), Script.Live(script_of(["{}"])), Quiet } {
+        let session = Session.connect()?
+        let trace = RequestTrace.new("POST epconv")
+        assert abandoned(session, 4500, .Some(trace.clone()))
+        assert lines_of(trace) == [
+            "POST epconv attempt 1 pending 2000 ms, reloading pages for a token",
+            "POST epconv attempt 1 pending 4000 ms, reloading pages for a token",
+            "POST epconv attempt 1 cancelled after 4500 ms, reloading pages for a token",
+        ]
+    }
+}
+
+test "a dropped traced batch says how long it waited" {
+    provide { ScriptedTab(true), Script.Live(ScriptData {}), Quiet } {
+        let session = Session.connect()?
+        let trace = RequestTrace.new("POST epconv")
+        assert abandoned(session, 4500, .Some(trace.clone()))
+        assert lines_of(trace) == [
+            "POST epconv attempt 1 pending 2000 ms, in page",
+            "POST epconv attempt 1 pending 4000 ms, in page",
+            "POST epconv attempt 1 cancelled after 4500 ms, in page",
+        ]
+    }
+}
+
+test "a refusal replaces an earlier refresh error and nothing else does" {
+    let kept: Option<str> = .None
+    keep_refresh_error(mut kept, "teams: HTTP 0")
+    keep_refresh_error(mut kept, "outlook: timeout")
+    assert kept == .Some("teams: HTTP 0")
+    keep_refresh_error(mut kept, "outlook: invalid_grant: AADSTS50076")
+    keep_refresh_error(mut kept, "teams: HTTP 0")
+    assert kept == .Some("outlook: invalid_grant: AADSTS50076")
+}
+
+test "retry after seconds parse" {
+    let default = std.time.seconds(2)
+    assert retry_wait(.Some("7"), default) == std.time.seconds(7)
+    assert retry_wait(.Some(" 1.5 "), default) == std.time.millis(1500)
+}
+
+test "retry after falls back" {
+    let default = std.time.seconds(2)
+    for header in ["Wed, 21 Oct 2026 07:28:00 GMT", "-3", "1e20", "nan", "inf", ""] { assert retry_wait(.Some(header.clone()), default) == default }
+    assert retry_wait(.None, default) == default
+}
+
+test "personal session does not panic on teams lookups or persist msal key" {
+    provide { ScriptedTab(false), Script.Live(ScriptData {}), Quiet } {
+        let session = Session.connect_with(SessionConfig.for_personal())?
+        assert !session.persist_msal_key()?
+        assert session.cdp_in(.Teams, "Storage.getCookies", object([]))? is .None
+        assert session.evaluate_in_allowing(.Teams, "1", std.time.nanos(0), false)? is .None
+        session.drop_connection(.Teams)
+        assert failure(try session.run_with_token(.Teams, Scope.graph("User.Read"), "return token;", object([]), false, false)) is .NoAppTab
+    }
+}
+
+test "a write after sleep reopens the tab instead of using the dead connection" {
+    provide { ScriptedTab(true), Script.Live(script_of(["1", "2"])), Quiet } {
+        let session = Session.connect()?
+        let _ = session.evaluate_in_allowing(.Teams, "1", std.time.nanos(0), true)?
+        assert count({ s => s.opens }) == 1
+        Script.with { mut s => s.resting = true }
+        assert session.evaluate_in_allowing(.Teams, "2", std.time.nanos(0), true)? == .Some(json("2"))
+        assert count({ s => s.opens }) == 2
+    }
+}
+
+test "a failed page write is not sent again" {
+    provide { ScriptedTab(true), Script.Live(ScriptData {}), Quiet } {
+        let session = Session.connect_with(SessionConfig { evaluate_timeout: std.time.millis(50) })?
+        assert (try session.evaluate_in_allowing(.Teams, "write", std.time.nanos(0), true)).is_err()
+        assert expressions() == ["write"]
+    }
+}
+
+test "a revoked read does not retry on a new tab" {
+    provide { ScriptedTab(true), Script.Live(ScriptData { released: false, failures: ["tab closed"] }), Quiet } {
+        let session = Session.connect()?
+        let (outcome, _) = all {
+            try session.evaluate_in_allowing(.Teams, "read", std.time.nanos(0), false),
+            { settle(); session.revoke(); Script.with { mut s => s.released = true }; touch() },
+        }
+        assert failure(outcome) == Error.LoginRequired { detail: PERSONAL_SESSION_WITHDRAWN }
+        assert expressions().len() == 1 && count({ s => s.opens }) == 1
+    }
+}

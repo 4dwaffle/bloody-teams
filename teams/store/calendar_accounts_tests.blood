@@ -1,0 +1,490 @@
+namespace teams.store
+
+fn unexpected<T>(what: str) -> T requires what.is_empty() { unexpected(what) }
+
+/// Hangs when the caller holds the token cache while it calls into the keyring.
+fn side_is_free(store: Store) -> bool needs { Native } { (try store.cached_tokens()).is_ok() }
+
+test "a new outlook list keeps the check boxes the user set" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("teams-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = Store.open(std.path.join(dir.path(), "cache.sqlite3"))?
+        defer store.close()
+        let first = merge_outlook_calendars(
+            store,
+            Option.Some([
+                OutlookCalendarInfo.new("h", "Holidays in Italy", false),
+                OutlookCalendarInfo.new("b", "Birthdays", false),
+            ]),
+            Option.Some([OutlookCalendarInfo.new("g", "Team vacation", true)]),
+        )?
+        let selected: Vec<bool> = first.outlook_calendars.map { c => c.selected.clone() }
+        assert selected == [true, true, false]
+        let accounts = load_calendar_accounts(store)
+        accounts.outlook_calendars[0].selected = false
+        accounts.outlook_calendars[2].selected = true
+        save_calendar_accounts(store, accounts)?
+        // Birthdays is gone; the groups request failed this time.
+        let second = merge_outlook_calendars(
+            store,
+            Option.Some([OutlookCalendarInfo.new(
+                "h",
+                "Holidays in Italy",
+                false,
+            )]),
+            .None,
+        )?
+        let kept: Vec<(str, bool)> = second.outlook_calendars.map { calendar => (calendar.id.clone(), calendar.selected) }
+        assert kept == [("h", false), ("g", true)]
+        assert load_calendar_accounts(store) == second
+        set_outlook_calendar_access(store, [("g", true, true)])?
+        let marked = load_calendar_accounts(store)
+        assert marked.outlook_calendars[1].no_access
+        assert marked.outlook_calendars[1].selected
+        // A new list keeps the mark until the calendar loads again.
+        let relisted = merge_outlook_calendars(
+            store,
+            .None,
+            Option.Some([OutlookCalendarInfo.new("g", "Team vacation", true)]),
+        )?
+        assert relisted.outlook_calendars[1].no_access
+    }
+}
+
+test "defaults to outlook home" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let accounts = CalendarAccounts {}
+        assert accounts.home.provider == CalendarProvider.Outlook
+        assert accounts.write_targets.is_empty()
+        assert !accounts.has_google()
+        assert !accounts.has_caldav()
+    }
+}
+
+test "roundtrips through store meta" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let directory = std.r#test.TempDir.with_prefix("teams-store")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let store = Store.open(std.path.join(directory.path(), "db.sqlite"))?
+        defer store.close()
+        let accounts = CalendarAccounts {}
+        accounts.google_accounts.push(GoogleAccount {
+            id: "g1",
+            email: "joe@example.com",
+            calendars: [GoogleCalendarInfo {
+                id: "primary",
+                summary: "Joe",
+                selected: true,
+                primary: true,
+            }],
+            tokens: GoogleTokenSet {
+                access_token: "access",
+                refresh_token: "refresh",
+                expires_at: 1,
+            },
+        })
+        accounts.caldav_accounts.push(CalDavAccount {
+            id: "c1",
+            url: "https://cloud.example/remote.php/dav/",
+            username: "joe",
+            display_name: "Nextcloud",
+            calendars: [CalDavCalendarInfo {
+                id: "/calendars/joe/personal/",
+                summary: "Personal",
+                selected: true,
+                writable: true,
+                color: .None,
+            }],
+            user_addresses: ["mailto:joe@example.com"],
+            schedule_outbox: .None,
+        })
+        accounts.home = CalendarRef.caldav("c1", "/calendars/joe/personal/")
+        accounts.write_targets.push(CalendarRef.outlook())
+        save_with_credentials(
+            store,
+            accounts,
+            { id, token =>
+                assert id == "g1" && token == "refresh"
+                assert side_is_free(store)
+                Result.Ok(())
+            },
+            { _ => unexpected("nothing removed") },
+        )?
+        let loaded = load_calendar_accounts(store)
+        assert loaded == accounts
+        assert !some(store.meta(CALENDAR_ACCOUNTS_KEY)?).contains("tokens")
+        let restarted = Store.open(std.path.join(directory.path(), "db.sqlite"))?
+        defer restarted.close()
+        let restored = load_with_credentials(
+            restarted,
+            { id =>
+                assert id == "g1"
+                Result.Ok(Option.Some("refresh"))
+            },
+            { _, _ => unexpected("already saved") },
+        )
+        assert restored.google_accounts[0].tokens.access_token.is_empty()
+        assert restored.google_accounts[0].tokens.refresh_token == "refresh"
+        assert loaded.home == accounts.home
+        assert loaded.google_accounts[0].email == "joe@example.com"
+        assert loaded.caldav_accounts[0].username == "joe"
+        assert loaded.resolved_write_targets().len() == 2
+    }
+}
+
+const LEGACY_ACCOUNTS: str = r#"{"google_accounts":[{"id":"legacy","tokens":{"access_token":"old-access","refresh_token":"old-refresh","expires_at":42}}]}"#
+test "legacy migration preserves failed writes and retries after restart" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        for available in [true, false] {
+            let directory = std.r#test.TempDir.with_prefix("teams-store")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+            let path = std.path.join(directory.path(), "db.sqlite")
+            let store = Store.open(path)?
+            defer store.close()
+            let secure_delete: i64 = store.pragma("PRAGMA secure_delete")?
+            store.set_meta(CALENDAR_ACCOUNTS_KEY, LEGACY_ACCOUNTS)?
+            let loaded = load_with_credentials(
+                store,
+                { _ => unexpected("legacy token exists") },
+                { id, token =>
+                    assert id == "legacy" && token == "old-refresh"
+                    assert side_is_free(store)
+                    if available { Result.Ok(()) } else { Result.Err(()) }
+                },
+            )
+            assert loaded.google_accounts[0].tokens.refresh_token == "old-refresh"
+            let metadata = some(store.meta(CALENDAR_ACCOUNTS_KEY)?)
+            assert metadata.contains("old-refresh") == !available
+            let restored_setting: i64 = store.pragma("PRAGMA secure_delete")?
+            assert restored_setting == secure_delete
+            if available {
+                assert store.meta(TOKEN_CLEANUP_KEY)? == Option.Some("vacuum")
+                finish_google_token_cleanup(store)?
+                assert store.meta(TOKEN_CLEANUP_KEY)? == Option.Some("")
+                assert !std.text.from_utf8_lossy(std.sys.Fs.read(path)?).contains("old-refresh")
+            }
+            let loaded_again = load_with_credentials(
+                store,
+                { _ => unexpected("cached") },
+                { _, _ => unexpected("cached until restart") },
+            )
+            assert loaded_again == loaded
+            store.close()
+            let restarted = Store.open(path)?
+            defer restarted.close()
+            let restored = load_with_credentials(
+                restarted,
+                { _ => Result.Ok(Option.Some("old-refresh")) },
+                { _, token =>
+                    assert !available
+                    assert token == "old-refresh"
+                    Result.Ok(())
+                },
+            )
+            assert restored.google_accounts[0].tokens.refresh_token == "old-refresh"
+            assert !some(restarted.meta(CALENDAR_ACCOUNTS_KEY)?).contains("tokens")
+            assert !restored.to_json().contains("old-refresh")
+        }
+    }
+}
+
+test "a busy migration checkpoint is retained and retried" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let directory = std.r#test.TempDir.with_prefix("teams-store")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let path = std.path.join(directory.path(), "db.sqlite")
+        let store = Store.open(path)?
+        defer store.close()
+        store.set_busy_timeout(0)?
+        store.set_meta(CALENDAR_ACCOUNTS_KEY, LEGACY_ACCOUNTS)?
+        let reader = raw_open(path)?
+        defer reader.close()
+        {
+            let held = reader.lock("reader")?
+            defer Conn.unlock(move held)
+            held.execute_batch("BEGIN; SELECT value FROM meta;")?
+            load_with_credentials(store, { _ => unexpected("legacy") }, { _, _ => Result.Ok(()) })
+            assert store.meta(TOKEN_CLEANUP_KEY)? == Option.Some("vacuum")
+            assert (try finish_google_token_cleanup(store)).is_err()
+            assert store.meta(TOKEN_CLEANUP_KEY)? == Option.Some("checkpoint")
+            assert (try finish_google_token_cleanup(store)).is_err()
+            held.execute_batch("ROLLBACK;")?
+        }
+        finish_google_token_cleanup(store)?
+        assert store.meta(TOKEN_CLEANUP_KEY)? == Option.Some("")
+    }
+}
+
+test "failed reads remain retryable even after saving a setting" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let store = Store.open_in_memory()?
+        defer store.close()
+        store.set_meta(
+                CALENDAR_ACCOUNTS_KEY,
+                r#"{"google_accounts":[{"id":"g1"}]}"#,
+            )?
+        let accounts = load_with_credentials(
+            store,
+            { _ =>
+                assert side_is_free(store)
+                Result.Err(())
+            },
+            { _, _ => unexpected("no token to save") },
+        )
+        assert store.cached_tokens()?.is_empty()
+        accounts.outlook_selected = false
+        save_with_credentials(
+            store,
+            accounts,
+            { _, _ => unexpected("unchanged") },
+            { _ => unexpected("nothing removed") },
+        )?
+        assert store.cached_tokens()?.is_empty()
+        load_with_credentials(
+            store,
+            { _ => unexpected("render must respect backoff") },
+            { _, _ => unexpected("no token") },
+        )
+        store.note_read_failure("g1", .Some(Native.now_ms().to_i64() - GOOGLE_KEYRING_READ_BACKOFF_MS))?
+        let loaded = load_with_credentials(
+            store,
+            { _ => Result.Ok(Option.Some("recovered")) },
+            { _, _ => unexpected("already saved") },
+        )
+        assert loaded.google_accounts[0].tokens.refresh_token == "recovered"
+        assert !loaded.outlook_selected
+    }
+}
+
+test "an unpersisted token does not block settings or disconnect" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let store = Store.open_in_memory()?
+        defer store.close()
+        store.set_meta(CALENDAR_ACCOUNTS_KEY, LEGACY_ACCOUNTS)?
+        let accounts = load_with_credentials(store, { _ => unexpected("legacy") }, { _, _ => Result.Err(()) })
+        accounts.outlook_selected = false
+        save_with_credentials(
+            store,
+            accounts,
+            { _, _ => unexpected("unchanged token") },
+            { _ => unexpected("nothing removed") },
+        )?
+        assert !load_with_credentials(store, { _ => unexpected("cached") }, { _, _ => unexpected("cached") }).outlook_selected
+        assert some(store.meta(CALENDAR_ACCOUNTS_KEY)?).contains("old-refresh")
+        accounts.disconnect_google("legacy")
+        save_with_credentials(
+            store,
+            accounts,
+            { _, _ => unexpected("nothing to save") },
+            { _ => unexpected("unpersisted token must not be deleted") },
+        )?
+        assert !load_calendar_accounts(store).has_google()
+        assert !some(store.meta(CALENDAR_ACCOUNTS_KEY)?).contains("old-refresh")
+    }
+}
+
+test "new or changed tokens require keyring storage but delete is best effort" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let store = Store.open_in_memory()?
+        defer store.close()
+        let accounts = CalendarAccounts.from_json(LEGACY_ACCOUNTS)?
+        assert (try save_with_credentials(
+                store,
+                accounts,
+                { _, _ => Result.Err(()) },
+                { _ => unexpected("nothing removed") }
+            )).is_err()
+        assert store.meta(CALENDAR_ACCOUNTS_KEY)?.is_none()
+        assert store.cached_tokens()?.is_empty()
+        save_with_credentials(
+            store,
+            accounts,
+            { _, _ =>
+                assert side_is_free(store)
+                Result.Ok(())
+            },
+            { _ => unexpected("nothing removed") },
+        )?
+        let original = store.meta(CALENDAR_ACCOUNTS_KEY)?
+        accounts.google_accounts[0].tokens.refresh_token = "rotated"
+        assert (try save_with_credentials(
+                store,
+                accounts,
+                { _, _ => Result.Err(()) },
+                { _ => unexpected("nothing removed") }
+            )).is_err()
+        assert store.meta(CALENDAR_ACCOUNTS_KEY)? == original
+        assert load_calendar_accounts(store).google_accounts[0].tokens.refresh_token == "old-refresh"
+        accounts.disconnect_google("legacy")
+        let deleted = false
+        save_with_credentials(
+            store,
+            accounts,
+            { _, _ => unexpected("nothing to save") },
+            { id =>
+                assert side_is_free(store)
+                assert id == "legacy"
+                deleted = true
+                Result.Err(())
+            },
+        )?
+        assert deleted
+        assert !load_calendar_accounts(store).has_google()
+    }
+}
+
+test "disconnect deletes an uncached account after a failed keyring read" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let store = Store.open_in_memory()?
+        defer store.close()
+        store.set_meta(
+                CALENDAR_ACCOUNTS_KEY,
+                r#"{"google_accounts":[{"id":"unread"}]}"#,
+            )?
+        let accounts =
+            load_with_credentials(store, { _ => Result.Err(()) }, { _, _ => unexpected("nothing to save") })
+        assert store.cached_tokens()?.is_empty()
+        accounts.disconnect_google("unread")
+        let deleted = false
+        save_with_credentials(
+            store,
+            accounts,
+            { _, _ => unexpected("nothing to save") },
+            { id =>
+                assert id == "unread"
+                deleted = true
+                Result.Err(())
+            },
+        )?
+        assert deleted
+        assert !load_calendar_accounts(store).has_google()
+    }
+}
+
+test "an empty fetch snapshot does not erase a recovered refresh token" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let store = Store.open_in_memory()?
+        defer store.close()
+        store.set_meta(
+                CALENDAR_ACCOUNTS_KEY,
+                r#"{"google_accounts":[{"id":"g1"}]}"#,
+            )?
+        let fetched = load_with_credentials(store, { _ => Result.Err(()) }, { _, _ => unexpected("nothing to save") })
+        store.note_read_failure("g1", .Some(Native.now_ms().to_i64() - GOOGLE_KEYRING_READ_BACKOFF_MS))?
+        let recovered = load_with_credentials(
+            store,
+            { _ => Result.Ok(Option.Some("recovered")) },
+            { _, _ => unexpected("already saved") },
+        )
+        merge_google_tokens(store, fetched)?
+        assert load_calendar_accounts(store) == recovered
+        assert recovered.google_accounts[0].tokens.refresh_token == "recovered"
+    }
+}
+
+test "disconnect clears home and write targets" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let accounts = CalendarAccounts {
+            home: CalendarRef.google("g1", "primary"),
+            write_targets: [CalendarRef.google("g1", "work")],
+            outlook_selected: true,
+            outlook_calendars: [],
+            google_accounts: [GoogleAccount {
+                id: "g1",
+                email: "a@b.c",
+                calendars: [],
+                tokens: (GoogleTokenSet {}),
+            }],
+            caldav_accounts: [],
+            ics_subscriptions: [],
+        }
+        accounts.disconnect_google("g1")
+        assert !accounts.has_google()
+        assert accounts.home.provider == CalendarProvider.Outlook
+        assert accounts.write_targets.is_empty()
+    }
+}
+
+test "connect google replaces the same email and keeps the id" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let accounts = CalendarAccounts {
+            google_accounts: [GoogleAccount {
+                id: "g1",
+                email: "A@B.C",
+                calendars: [],
+                tokens: (GoogleTokenSet {}),
+            }],
+        }
+        accounts.connect_google(GoogleAccount {
+            id: "fresh",
+            email: "a@b.c",
+            calendars: [],
+            tokens: GoogleTokenSet {
+                access_token: "new",
+            },
+        })
+        assert accounts.google_accounts.len() == 1
+        assert accounts.google_accounts[0].id == "g1"
+        assert accounts.google_accounts[0].tokens.access_token == "new"
+    }
+}
+
+test "disconnect caldav clears refs" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let accounts = CalendarAccounts {
+            home: CalendarRef.caldav("c1", "/cal/"),
+            write_targets: [CalendarRef.caldav("c1", "/cal/")],
+            outlook_selected: true,
+            outlook_calendars: [],
+            google_accounts: [],
+            caldav_accounts: [CalDavAccount {
+                id: "c1",
+                url: "https://example/dav/",
+                username: "u",
+                display_name: "",
+                calendars: [],
+                user_addresses: [],
+                schedule_outbox: .None,
+            }],
+            ics_subscriptions: [],
+        }
+        accounts.disconnect_caldav("c1")
+        assert !accounts.has_caldav()
+        assert accounts.home.provider == CalendarProvider.Outlook
+        assert accounts.write_targets.is_empty()
+    }
+}
+
+test "token merge keeps a toggle made during the fetch" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let directory = std.r#test.TempDir.with_prefix("teams-store")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let store = Store.open(std.path.join(directory.path(), "db.sqlite"))?
+        defer store.close()
+        let stored = CalendarAccounts {}
+        stored.google_accounts.push(GoogleAccount {
+            id: "g1",
+            email: "me@example.com",
+            calendars: [GoogleCalendarInfo {
+                id: "work",
+                summary: "Work",
+                selected: true,
+                primary: false,
+            }],
+            tokens: (GoogleTokenSet {}),
+        })
+        save_calendar_accounts(store, stored)?
+        let fetched =
+            load_with_credentials(store, { _ => Result.Ok(.None) }, { _, _ => unexpected("no token to save") })
+        fetched.google_accounts[0].tokens.access_token = "fresh"
+        stored.google_accounts[0].calendars[0].selected = false
+        stored.outlook_selected = false
+        save_calendar_accounts(store, stored)?
+        merge_google_tokens(store, fetched)?
+        let merged = load_calendar_accounts(store)
+        assert !merged.outlook_selected
+        assert !merged.google_accounts[0].calendars[0].selected
+        assert merged.google_accounts[0].tokens.access_token == "fresh"
+    }
+}

@@ -1,0 +1,182 @@
+/// Lists the organizations of the account after sign-in and watches those that are not open.
+namespace teams.state
+
+const ORG_LIST_MAX_RETRY: std.time.Duration = std.time.seconds(300)
+
+struct WatchedOrg { org: teams.base.orgs.Org, user_id: Option<str> }
+
+/// Runs until the home organization stops.
+fn org_list(id: BackendId, home: teams.session.Session, native: bool) needs { BackendNeeds } {
+    let retry = CONNECT_RETRY
+    loop {
+        let listed_before = has_list(id)
+        let listed = provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(home.clone(), home.clone()) } { try teams.chatsvc.list_tenants() }
+        match listed {
+            .Ok(tenants) => {
+                let ambiguous = teams.chatsvc.home_is_ambiguous(tenants)
+                let settled = teams.chatsvc.settle_home(tenants, if ambiguous { own_object_id(home) } else { .None })
+                if !ambiguous || settled.any({ tenant => tenant.home }) {
+                    watch_orgs(id, home, settled, native)
+                    return
+                }
+            }
+            .Err(error) => teams.base.diagnostics.record("orgs: tenant list not loaded: $error"),
+        }
+        match pause_or_listed(id, retry, listed_before) {
+            .Stopped => return
+            // The user has signed in meanwhile, so the pause that grew before says nothing any more.
+            .Ready => retry = CONNECT_RETRY
+            _ => retry = std.num.min(std.time.Duration { ns: retry.ns * 2 }, ORG_LIST_MAX_RETRY)
+        }
+    }
+}
+
+fn has_list(id: BackendId) -> bool needs { Backends } {
+    let listed = false
+    Backends.look(id) { mut s => listed = s.marks.listed }
+    listed
+}
+
+/// Waits for `limit`, or until the list of chats comes when it was not there before: then the account is signed in, however long that took the user.
+fn pause_or_listed(id: BackendId, limit: std.time.Duration, listed_before: bool) -> WaitEnd needs { Backends, std.sys.Clock, std.tasks.Tasks } {
+    let deadline = instant_after(instant_now(), limit)
+    loop {
+        match id.wait_until(std.time.since(instant_now(), deadline), { mut s => !listed_before && s.marks.listed }) {
+            .Resumed => {}
+            ended => return ended
+        }
+    }
+}
+
+/// Another tenant than the home one is a guest org, also when the account is a member of it.
+fn org_of(tenant: teams.chatsvc.Tenant) -> teams.base.orgs.Org { teams.base.orgs.Org { id: tenant.id.clone(), name: tenant.name.clone(), guest: !tenant.home, member: !tenant.home && !tenant.guest } }
+
+fn watch_orgs(id: BackendId, home: teams.session.Session, tenants: Vec<teams.chatsvc.Tenant>, native: bool) needs { BackendNeeds } {
+    let ids = own_ids(home, tenants)
+    id.send(.Orgs { list: [org_of(tenant) for tenant in tenants] })
+    let others = [WatchedOrg { org: org_of(tenant), user_id: tenant.user_id.clone() } for tenant in tenants if !tenant.home]
+    // A watch registers this computer in the other organization.
+    if others.is_empty() || is_read_only(id) { return }
+    let _ = std.tasks.run_workers(others.len()) { i => if id.wait_turn(.Watch { ix: i }, { s => s.opened_orgs.contains(others[i].org.id) }) { watch_org(id, home, others[i], ids, native) } }
+}
+
+/// My user id in every org of the account. A chat that a guest org lists can carry what I wrote
+/// under my home id, so a watch needs more than my id in its own org.
+fn own_ids(home: teams.session.Session, tenants: Vec<teams.chatsvc.Tenant>) -> Vec<str> needs { BackendNeeds } {
+    let ids: Vec<str> = []
+    for tenant in tenants { if tenant.user_id is .Some(id) { ids.push(id.clone()) } }
+    if !tenants.any({ tenant => tenant.home && tenant.user_id.is_some() }) && own_object_id(home) is .Some(id) { ids.push(id.clone()) }
+    ids
+}
+
+fn own_object_id(session: teams.session.Session) -> Option<str> needs { BackendNeeds } {
+    let graph = teams.graph.Graph.new(session)
+    let me = try graph.me()
+    graph.close()
+    match me {
+        .Ok(user) => .Some(std.text.ascii_lower_str(user.id)),
+        .Err(error) => {
+            teams.base.diagnostics.record("orgs: own id in another org not read: $error")
+            .None
+        }
+    }
+}
+
+/// Keeps an org that is not open in the window live for notifications, until it is opened.
+fn watch_org(id: BackendId, home: teams.session.Session, watched: WatchedOrg, own_elsewhere: Vec<str>, native: bool) needs { BackendNeeds } {
+    // A queue of its own for page calls, as in `run_guest`.
+    let session = home.in_tenant(watched.org.id).with_independent_page_queue()
+    let me = watched.user_id.clone()
+    if me.is_none() { me = own_object_id(session) }
+    let watch = OrgWatch.new(id, watched.org, known_ids(me, own_elsewhere))
+    provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(session.clone(), session.clone()), teams.chatsvc.RealtimeTab = teams.chatsvc.RealtimeTab.Of(session.clone()) } {
+        provide { teams.chatsvc.MessageTransport = teams.chatsvc.SessionMessageTransport(teams.chatsvc.messages_scope()) } { watch.run(native) }
+    }
+    session.release()
+}
+
+struct OrgWatch {
+    id: BackendId
+    org: teams.base.orgs.Org
+    own_ids: Vec<str>
+    muted: std.BTreeMap<str, bool>
+    failures: Failures
+    /// Whether the app was told this org needs sign-in; failures of another kind in between
+    /// must not leave the sign on.
+    told_sign_in: bool
+    /// The same for the sign that the proxy blocks this org.
+    told_blocked: bool
+}
+
+fn OrgWatch.new(id: BackendId, org: teams.base.orgs.Org, own_ids: Vec<str>) -> OrgWatch { OrgWatch { id, org: org.clone(), own_ids: own_ids.clone(), muted: std.BTreeMap.new(), failures: std.Default.default(), told_sign_in: false, told_blocked: false } }
+
+fn OrgWatch.run(mut w: OrgWatch, native: bool) needs { LiveNeeds, teams.chatsvc.MessageTransport } {
+    let id = w.id
+    let opened: Option<str> = .Some(w.org.id.clone())
+    loop {
+        let LiveStart { outcome, woke } = start_live(id, teams.chatsvc.RealtimeConfig { native, ..teams.chatsvc.RealtimeConfig.default() }, opened)
+        match outcome {
+            .None => return,
+            .Some(.Ok(realtime)) => {
+                w.started()
+                scope {
+                    let running = fork { realtime.run() }
+                    let ending = fork {
+                        wait_for_end(id, opened)
+                        if !std.tasks.scope_cancelled() { realtime.stop() }
+                    }
+                    while realtime.recv() is .Some(event) { if event is .Message { value } { w.take_message(value) } }
+                    std.tasks.Task.join_ok(move running)
+                    std.tasks.Task.cancel(move ending)
+                }
+            }
+            .Some(.Err(error)) => {
+                if woke { w.failures = std.Default.default() }
+                if !w.start_failed(error) { return }
+            }
+        }
+        match id.wait_until(jittered_now(w.failures.wait()), { mut s => is_opened(s, opened) }) {
+            .Stopped | .Ready => return,
+            .Resumed => w.failures.resumed(),
+            .TimedOut => {}
+        }
+    }
+}
+
+/// Live updates of the org work.
+fn OrgWatch.started(mut w: OrgWatch) needs { Backends, Diagnostics } {
+    if std.mem.replace(mut w.told_blocked, false) { w.id.send(.OrgLiveBlocked { org_id: w.org.id.clone(), blocked: false }) }
+    if std.mem.replace(mut w.told_sign_in, false) { w.id.send(.OrgSignIn { org_id: w.org.id.clone(), needed: false }) }
+    if w.failures.recovered() is .Some(tries) { teams.base.diagnostics.record("orgs: live updates for another org work again after $tries failed tries") }
+}
+
+/// False when the org is gone and needs no watch any more.
+fn OrgWatch.start_failed(mut w: OrgWatch, error: teams.chatsvc.Error) -> bool needs { Backends, Diagnostics } {
+    if error is .Session { error: inner } && inner.account_removed() {
+        teams.base.diagnostics.record("orgs: the account is no longer in another org, stopped watching it: $error")
+        w.id.send(.OrgGone { org_id: w.org.id.clone() })
+        return false
+    }
+    let refused = live_start_refused(error)
+    let blocked = live_start_blocked_by_proxy(error)
+    if blocked != w.told_blocked { w.id.send(.OrgLiveBlocked { org_id: w.org.id.clone(), blocked }) }
+    w.told_blocked = blocked
+    if refused && !std.mem.replace(mut w.told_sign_in, true) { w.id.send(.OrgSignIn { org_id: w.org.id.clone(), needed: true }) }
+    // The proxy does not let it through soon either, so it waits as long as a refusal.
+    if w.failures.failed(refused || blocked) is .Some(tries) { teams.base.diagnostics.record("orgs: live updates for another org failed (try $tries, next in ${whole_seconds(w.failures.wait())} s): $error") }
+    true
+}
+
+/// Tells the window about a new chat message, unless the chat is muted.
+fn OrgWatch.take_message(mut w: OrgWatch, event: teams.chatsvc.MessageEvent) needs { Backends, teams.chatsvc.MessageTransport } {
+    if event.kind != .NewMessage { return }
+    let conversation_id = event.conversation_id.clone() ?? return
+    let message_id = event.message_id.clone() ?? return
+    if !is_chat(conversation_id) { return }
+    if !w.muted.contains(conversation_id) && (try teams.chatsvc.Conversations.new().conversation_states()) is .Ok(states) { for state in states { w.muted.insert(state.id.clone(), state.muted) } }
+    if w.muted.get_cloned(conversation_id) == .Some(true) { return }
+    let listing = teams.chatsvc.ChatListing.new()
+    let .Ok(message) = try listing.message(conversation_id, message_id) else { return }
+    let conversation: Option<std.json.Value> = if (try listing.conversation(conversation_id)) is .Ok(found) { .Some(found.clone()) } else { .None }
+    if org_message(w.org, w.own_ids, conversation_id, message_id, message, conversation) is .Some(parsed) { w.id.send(.OrgMessage { message: parsed.clone() }) }
+}

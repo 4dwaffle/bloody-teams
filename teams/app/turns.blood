@@ -1,0 +1,178 @@
+/// How long the turns of the window's loop take, how long jobs wait for a worker, and how far the start got: for the diagnostics log. The lines name
+/// kinds of messages and jobs, and count; they have nothing of a chat.
+namespace teams.app
+
+/// A turn that takes longer is told.
+const SLOW_TURN_MS: i64 = 50
+/// A job that waited longer is told.
+const SLOW_JOB_MS: u64 = 1000
+/// At most one line in this time: a busy minute must not fill the log.
+const BETWEEN_LINES_MS: i64 = 1000
+
+pub struct Turns {
+    ended: u64 = 0
+    messages_ns: u64 = 0
+    messages: u64 = 0
+    worst_ns: u64 = 0
+    worst: str = ""
+    told_at: i64 = 0
+    jobs_told_at: i64 = 0
+    late: Vec<LateJob> = []
+    untold: u64 = 0
+    pub longest_ms: i64 = 0
+    pub longest: str = ""
+    pub slow: u64 = 0
+    window: bool = false
+    ready: bool = false
+    chats: u64 = 0
+    teams: bool = false
+    photos: bool = false
+}
+
+/// A job that waited long for a worker.
+@derive(Eq, Show)
+struct LateJob { kind: str, waited_ms: u64 }
+
+/// `on`, and how long it took.
+fn timed_on(mut s: State, move msg: Msg, width: f32, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { OnUi } {
+    let kind = message_kind(msg)
+    let from = std.sys.Clock.now()
+    on(mut s, move msg, width, mut fx)
+    let now = std.sys.Clock.now()
+    s.turns.messages += 1
+    s.turns.messages_ns += now - from
+    if now - from > s.turns.worst_ns { s.turns.worst_ns = now - from; s.turns.worst = kind }
+}
+
+/// What the workers told since the last look: the longest wait of each lane, and the jobs to tell of.
+fn State.note_waits(mut s: State, waited: std.sync.Channel<Waited>) {
+    while s.longest_waits.len() < LANES.len() { s.longest_waits.push(0) }
+    while waited.try_recv() is .Ok(one) {
+        let ix = one.lane.index()
+        s.longest_waits[ix] = std.num.max(s.longest_waits[ix], one.ms)
+        if one.ms > SLOW_JOB_MS { s.turns.late.push(LateJob { kind: one.kind.clone(), waited_ms: one.ms }) }
+    }
+}
+
+/// Tells the jobs that waited long, at most one line in a second: many wait at once, and each for the same reason.
+fn State.tell_late_jobs(mut s: State) needs { teams.base.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let now = (std.sys.Clock.now() / 1_000_000).to_i64()
+    if s.turns.late.is_empty() || s.turns.jobs_told_at > 0 && now - s.turns.jobs_told_at < BETWEEN_LINES_MS { return }
+    s.turns.jobs_told_at = now
+    teams.base.diagnostics.record(late_line(std.mem.replace(mut s.turns.late, [])))
+}
+
+fn late_line(jobs: Vec<LateJob>) -> str {
+    let kinds: Vec<(str, u64)> = []
+    let longest: u64 = 0
+    for ix in 0..jobs.len() {
+        if jobs[ix].waited_ms > jobs[longest].waited_ms { longest = ix }
+        let at = kinds.find_index({ known => known.0 == jobs[ix].kind }) ?? kinds.len()
+        if at == kinds.len() { kinds.push((jobs[ix].kind.clone(), 0)) }
+        kinds[at].1 += 1
+    }
+    let longest_ms = jobs[longest].waited_ms
+    "slow jobs: ${jobs.len()} waited for a worker, up to $longest_ms ms (${std.text.join([("${kind.1} ${kind.0}") for kind in kinds], ", ")})"
+}
+
+/// The end of a turn. `rest_from` is when the messages were handled and the window was drawn, `waited` how long the loop waited for something to do.
+fn State.end_turn(mut s: State, rest_from: u64, waited: u64) needs { teams.base.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let now = std.sys.Clock.now()
+    let whole = if s.turns.ended == 0 { 0u64 } else { now - s.turns.ended }
+    let rest = now - rest_from
+    // Not every clock starts to wait at the same nanosecond.
+    let busy = if whole > waited { whole - waited } else { 0u64 }
+    let known = s.turns.messages_ns + rest
+    let drawing = if busy > known { busy - known } else { 0u64 }
+    let ms = (busy / 1_000_000).to_i64()
+    if ms > s.turns.longest_ms || ms > SLOW_TURN_MS {
+        let what = if drawing >= s.turns.worst_ns && drawing >= rest { "drawing" } else if s.turns.worst_ns >= rest { "message ${s.turns.worst}" } else { "the rest of the loop" }
+        let most = std.num.max(drawing, std.num.max(s.turns.worst_ns, rest)) / 1_000_000
+        if ms > s.turns.longest_ms { s.turns.longest_ms = ms; s.turns.longest = what.clone() }
+        if ms > SLOW_TURN_MS { s.turns.slow += 1; s.tell_slow_turn("slow turn: $ms ms, $most of them $what, ${s.turns.messages} messages${s.turn.parts()}") }
+    }
+    s.turns.ended = now
+    s.turns.messages = 0
+    s.turns.messages_ns = 0
+    s.turns.worst_ns = 0
+    s.follow_start()
+}
+
+priv fn State.tell_slow_turn(mut s: State, line: str) needs { teams.base.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let now = (std.sys.Clock.now() / 1_000_000).to_i64()
+    if s.turns.told_at > 0 && now - s.turns.told_at < BETWEEN_LINES_MS { s.turns.untold += 1; return }
+    let more = if s.turns.untold > 0 { ", and ${s.turns.untold} more slow turns since the last line" } else { "" }
+    s.turns.told_at = now
+    s.turns.untold = 0
+    teams.base.diagnostics.record("$line$more")
+}
+
+/// The steps of the start that the user sees.
+priv fn State.follow_start(mut s: State) needs { teams.base.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if !s.turns.window {
+        s.turns.window = true
+        teams.base.start_log.step("the window is there, ${s.app.sidebar.chats.len()} chats from the cache")
+    }
+    if s.splash.is_up() { return }
+    if !s.turns.ready {
+        s.turns.ready = true
+        teams.base.start_log.step("the splash is gone")
+    }
+    let chats = s.app.sidebar.chats.len()
+    // More rows come in steps; a new chat of a later day is no step of the start.
+    if chats > s.turns.chats && (s.turns.chats == 0 || chats - s.turns.chats > 5) { teams.base.start_log.step("$chats chats on screen") }
+    s.turns.chats = std.num.max(s.turns.chats, chats)
+    if !s.turns.teams && !s.app.sidebar.teams.is_empty() {
+        s.turns.teams = true
+        teams.base.start_log.step("${s.app.sidebar.teams.len()} teams on screen")
+    }
+    if !s.turns.photos {
+        let photos: u64 = 0
+        s.app.directory.avatars.for_each { _id, one => if one is .Ready { .. } { photos += 1 } }
+        if photos > 0 {
+            s.turns.photos = true
+            teams.base.start_log.step("$photos photos of people are there")
+        }
+    }
+}
+
+/// The kind of a message, without anything that is in it.
+fn message_kind(msg: Msg) -> str {
+    match msg {
+        .State { body, .. } => match body {
+            .Done { done } => "answer ${state_job_kind(done.job)}",
+            .Backend { event } => "event ${event.kind()}",
+            .Timer { .. } => "timer",
+        },
+        .Start => "start", .Tick => "tick", .Waiting => "what waited", .Pump => "news", .Started => "started", .Sidebar { .. } => "sidebar", .Status { .. } => "status menu", .Card { .. } => "profile card",
+        .Switcher { .. } => "search", .Pane { .. } => "conversation", .PaneAnswers { .. } => "conversation answers", .Quick { .. } => "quick view", .Settings { .. } => "settings",
+        .Agents { .. } | .AgentsFound { .. } => "agents", .Calendar { .. } => "calendar", .Activity { .. } => "activity", .Notes { .. } => "notifications", .Calls { .. } | .CallsLeft => "calls",
+        .Viewer { .. } | .ViewerAnswer { .. } => "viewer", .Rail { .. } => "rail", .Shortcut { .. } => "shortcut", .Loaded { .. } => "picture", .Finished => "finished job",
+        .Active { .. } | .UserActive { .. } | .Focus { .. } => "focus", .SystemLook { .. } | .ThemeFiles { .. } => "appearance", .LeaveOrg => "leave organization",
+        _ => "other",
+    }
+}
+
+/// The kind of a job, without anything that is in it.
+fn job_kind(job: Job) -> str {
+    match job {
+        .State { job, .. } => state_job_kind(job),
+        .Load { .. } | .Decode { .. } | .Cached { .. } | .Turned { .. } | .PagePicture { .. } => "picture", .Pane { .. } => "conversation", .Viewer { .. } => "viewer", .CallChat { .. } => "call chat",
+        .Settings { .. } => "settings", .Agents { .. } => "agents", .Calendar { .. } => "calendar", .Sound { .. } => "sound", .SaveLook { .. } => "appearance", .LookUp { .. } => "account lookup",
+        .ChoosePlace { .. } | .ChooseBackground { .. } => "file dialog", .OpenUrl { .. } | .OpenWithSystem { .. } => "open outside",
+        _ => "other",
+    }
+}
+
+priv fn state_job_kind(job: teams.state.Job) -> str {
+    match job {
+        .Engine { call, .. } => match call {
+            .FetchAvatars { .. } => "photos", .FetchNewer { .. } | .FetchNewerRecovering { .. } => "messages of a chat", .WarmChats { .. } => "warm chats", .FetchImage { .. } | .FetchPublicImage { .. } => "message picture",
+            .SendMessage { .. } => "send", .ChatPins { .. } => "pins", .LanguageSettings { .. } => "language settings", .ChatApps { .. } | .UserApps => "apps", .ListCallLogs => "call list", .ListSaved => "saved list",
+            _ => "engine call",
+        },
+        .LoadSidebar { .. } => "chat list", .CachedAvatars { .. } | .FetchedAvatars { .. } => "cached photos", .Download { .. } => "download", .ReadOutbox { .. } | .Resend { .. } => "outbox",
+        .LoadSpeller { .. } | .DownloadDictionary { .. } | .SpellSuggestions { .. } => "spelling", .Calls { .. } => "calls", .BackgroundImage { .. } | .BackgroundCatalog { .. } => "background pictures",
+        .CreateMeeting { .. } => "new meeting",
+    }
+}

@@ -1,0 +1,300 @@
+/// Files and pictures on their way into the message, and pasting.
+namespace teams.composer
+
+fn State.destination(s: State, app: App) -> Destination {
+    if (s.conversation_id ?? "").is_empty() { return .NewChat }
+    if app.chat.channel { return .Channel }
+    if app.chat.external { .ExternalChat } else { .Chat }
+}
+
+fn State.discard_uploaded(mut s: State, files: Vec<teams.graph.UploadedFile>) { if !files.is_empty() { s.out.jobs.push(.Discard { files: files.clone() }) } }
+fn State.cancel_uploads(mut s: State) {
+    for item in s.tray.items { if item.kind is .File { upload, .. } && upload is .Uploading { .. } | .Sharing { .. } { s.out.jobs.push(.CancelUpload { id: item.id }) } }
+}
+
+/// Pictures without a place in the text any more leave no mark behind.
+fn State.remove_orphan_image_tokens(mut s: State, app: App) {
+    let edits: Vec<teams.core.Edit> = []
+    for t in s.input.tokens { if image_id(t.id) is .Some(id) && !s.tray.has_image(id) { edits.push(teams.core.Edit { range: teams.core.Range { start: t.start, end: t.end }, text: "" }) } }
+    if edits.is_empty() { return }
+    s.input.apply(edits)
+    s.changed(app)
+}
+fn State.remove_image_token(mut s: State, id: u64, app: App) {
+    for t in s.input.tokens.clone() {
+        if image_id(t.id) != .Some(id.clone()) { continue }
+        s.input.replace(t.start, t.end, "")
+        s.changed(app)
+        return
+    }
+}
+
+/// Puts a picture into the text: where it was pasted, moved along with what was typed since.
+fn State.insert_image_token(mut s: State, id: u64, app: App) {
+    let (from, to) = s.input.selection()
+    let at = to
+    for (key, anchor) in s.pending_anchors { if key == id { at = anchor } }
+    s.pending_anchors = s.pending_anchors.filter({ a => a.0 != id })
+    at = s.input.boundary(at, true)
+    if s.in_step() && s.draft.in_code(at) { at = s.input.text.len() }
+    // Not into the middle of a name.
+    for t in s.input.tokens { if t.start < at && at < t.end { at = t.end } }
+    let length = teams.core.OBJECT_MARK.len()
+    s.input.apply([teams.core.Edit { range: teams.core.Range { start: at, end: at }, text: teams.core.OBJECT_MARK }])
+    s.input.add_token(image_token(id, at))
+    let (a, b) = (if from >= at { from + length } else { from }, if to >= at { to + length } else { to })
+    s.input.select(a, b)
+    for x in mut s.pending_anchors { if x.1 > at || x.1 == at && x.0 > id { x.1 += length } }
+    let previous = s.pending_anchors.clone()
+    s.changed(app)
+    s.pending_anchors = previous
+    s.input.select(a, b)
+}
+
+/// Images that no longer sit in the text give way to new attachments.
+fn State.make_room(mut s: State, needed: u64) {
+    if s.tray.items.len() + needed <= MAX_ATTACHMENTS { return }
+    let kept: Vec<u64> = []
+    for t in s.input.tokens { if image_id(t.id) is .Some(id) { kept.push(id) } }
+    s.tray.discard_images_except(kept)
+}
+fn State.add_pending(mut s: State, names: Vec<str>) -> Vec<u64> needs { teams.base.Locale } {
+    s.make_room(names.len())
+    let ids = s.tray.add_pending(names)
+    let anchor = s.selection().end
+    for id in ids { s.pending_anchors.push((id, anchor)) }
+    ids
+}
+/// Files dropped on the box, picked or pasted.
+pub fn State.add_paths(mut s: State, paths: Vec<str>) needs { teams.base.Locale } {
+    if s.editing.is_some() || paths.is_empty() { return }
+    let ids = s.add_pending([display_name(p) for p in paths])
+    let files: Vec<(u64, str)> = []
+    for i in 0..ids.len() { files.push((ids[i], paths[i].clone())) }
+    if !files.is_empty() { s.out.jobs.push(.ReadFiles { files }) }
+}
+fn State.add_pasted_image(mut s: State, png: Vec<u8>, app: App) needs { teams.base.Locale } {
+    let ids = s.add_pending([pasted_image_name()])
+    if !ids.is_empty() { s.out.jobs.push(.PreparePicture { id: ids[0], png: png.clone(), destination: s.destination(app) }) }
+}
+/// A GIF or sticker goes to the caret.
+pub fn State.insert_remote_image(mut s: State, image: teams.state.RemoteImage, app: App) needs { teams.base.Locale } {
+    s.make_room(1)
+    if s.tray.add_remote(image) is .Some(id) { s.insert_image_token(id, app) }
+    s.focus_text()
+}
+/// A file that is in the cloud already.
+pub fn State.add_cloud_file(mut s: State, name: str, size: u64, reference: teams.graph.FileReference, app: App) needs { teams.base.Locale } {
+    if app.chat.external {
+        s.tray.notice = .Some(teams.base.ui_locale.tr(FILES_EXTERNAL))
+        return
+    }
+    s.make_room(1)
+    let _ = s.tray.add_cloud_file(name, size, reference)
+}
+
+pub fn State.finish_reading(mut s: State, id: u64, loaded: Result<LoadedFile, str>, app: App) needs { teams.base.Locale } {
+    let forget = false
+    match loaded {
+        .Ok(file) => {
+            let job = s.tray.finish_reading(id, file, s.destination(app))
+            if !s.tray.has_image(id) { forget = true } else if s.editing.is_none() { s.insert_image_token(id, app) }
+            if job is .Some(upload) { s.start_upload(upload) }
+        }
+        .Err(message) => {
+            forget = true
+            s.tray.fail_reading(id, message)
+        }
+    }
+    if forget { s.pending_anchors = s.pending_anchors.filter({ a => a.0 != id }) }
+}
+fn State.start_upload(mut s: State, upload: UploadJob) needs { teams.base.Locale } {
+    let id: str = s.conversation_id.clone() ?? ""
+    if id.is_empty() {
+        let _ = s.tray.finish_upload(upload.id, .Failed)
+        return
+    }
+    s.out.jobs.push(.Upload { conversation_id: id, upload: upload.clone() })
+}
+
+pub fn State.remove_attachment(mut s: State, id: u64) {
+    s.out.jobs.push(.CancelUpload { id })
+    if s.tray.remove(id) is .Some(file) { s.discard_uploaded([file.clone()]) }
+    s.schedule_draft_save()
+}
+pub fn State.retry_attachment(mut s: State, id: u64, app: App) needs { teams.base.Locale } {
+    if app.chat.external {
+        s.remove_attachment(id)
+        s.tray.notice = .Some(teams.base.ui_locale.tr(FILES_EXTERNAL))
+    } else if s.tray.retry(id) is .Some(upload) { s.start_upload(upload) }
+}
+/// A chat that people from another organization are in takes no files. True when some had to go.
+fn State.drop_refused_files(mut s: State) -> bool needs { teams.base.Locale } {
+    let (ids, uploaded) = s.tray.take_files()
+    if ids.is_empty() { return false }
+    for id in ids { s.out.jobs.push(.CancelUpload { id }) }
+    s.discard_uploaded(uploaded)
+    s.tray.notice = .Some(teams.base.ui_locale.tr(FILES_EXTERNAL))
+    s.schedule_draft_save()
+    true
+}
+/// The members of the chat may have changed: the pickers and chips of files go once someone from outside is in it.
+pub fn State.follow_files_refusal(mut s: State, app: App) needs { teams.base.Locale } {
+    if !app.chat.external { return }
+    let _ = s.close_attach_menu()
+    if s.cloud.is_some() {
+        s.cloud = .None
+        s.focus_text()
+    }
+    let _ = s.drop_refused_files()
+}
+
+// ---- the clipboard ----
+
+/// Without the characters that stand for objects in a draft.
+fn without_marks(text: str) -> str {
+    let out = text.clone()
+    for mark in [teams.core.OBJECT_MARK, teams.core.TABLE_MARK, teams.core.CUSTOM_EMOJI_MARK] { out = teams.ui_kit.own(out.replace(mark, "")) }
+    out
+}
+
+/// Puts `lines` on the clipboard as text, and keeps them for a paste into this box.
+fn State.put_copied(mut s: State, lines: Vec<teams.core.DraftLine>) {
+    let text = teams.core.Draft.from_lines(lines).plain_text()
+    s.out.clip = .Some(teams.ui_kit.clipboard.Clip.of_text(text))
+    s.copied = .Some((text, lines.clone()))
+}
+
+/// Copies what is marked. False when nothing is.
+fn State.copy_selection(mut s: State) -> bool {
+    let range = s.selection()
+    if range.is_empty() { return false }
+    let .Some(selected) = teams.core.part_of(s.draft.text(), range) else { return false }
+    let lines = if selected.contains(teams.core.OBJECT_MARK) { s.draft.slice_without_objects(range) } else { s.draft.slice(range) }
+    let special = selected.contains(teams.core.TABLE_MARK) || selected.contains(teams.core.CUSTOM_EMOJI_MARK)
+    let text = if special { teams.core.Draft.from_lines(lines).plain_text() } else { teams.ui_kit.own(teams.ui_kit.own(selected.replace(teams.core.OBJECT_MARK, "")).replace(teams.core.CODE_HEADER_MARK, "")) }
+    if text.is_empty() { return true }
+    s.out.clip = .Some(teams.ui_kit.clipboard.Clip.of_text(text))
+    s.copied = .Some((text, lines))
+    true
+}
+
+fn State.copy_or_cut(mut s: State, cut: bool, app: App) {
+    if s.link_editor.is_some() { return }
+    if s.copy_table_line() {
+        if cut { let _ = s.clear_table_line() }
+        return
+    }
+    if s.focused_cell() is .Some(at) {
+        let .Some(cell) = s.cell_format() else { return }
+        let .Some(input) = s.cell_input(at) else { return }
+        if cell.selection.is_empty() { return }
+        s.put_copied(cell.draft.slice(cell.selection))
+        if cut {
+            input.replace(cell.selection.start, cell.selection.end, "")
+            s.set_cell_input(at, input)
+            s.cell_changed(at)
+        }
+        return
+    }
+    if s.copy_selection() && cut {
+        let (a, b) = s.input.selection()
+        s.input.replace(a, b, "")
+        s.changed(app)
+    }
+}
+
+/// Puts text where the keyboard is: into a cell or in place of what is marked.
+fn State.insert_text(mut s: State, text: str, app: App) {
+    if s.focused_cell() is .Some(at) && s.cell_input(at) is .Some(found) {
+        let input = found.clone()
+        let (a, b) = input.selection()
+        input.replace(a, b, text)
+        s.set_cell_input(at, input)
+        s.cell_changed(at)
+        return
+    }
+    let (a, b) = s.input.selection()
+    s.input.replace(a, b, text)
+    s.changed(app)
+}
+
+/// Ctrl+Shift+V.
+/// What the user pastes is their own from then on.
+fn State.now_own_links(mut s: State, clip: teams.ui_kit.clipboard.Clip) { s.loaded_links.retain({ url => !clip.text.contains(url) && !clip.html.contains(url) }) }
+
+pub fn State.paste_plain(mut s: State, clip: teams.ui_kit.clipboard.Clip, app: App) {
+    s.now_own_links(clip)
+    if clip.text.is_empty() { return }
+    s.pasted_markdown = .None
+    s.insert_text(without_marks(clip.text), app)
+}
+
+/// Files, a picture, formatted text of a page, or text that may be Markdown.
+pub fn State.paste(mut s: State, clip: teams.ui_kit.clipboard.Clip, app: App) needs { teams.core.LocalTime, teams.base.Locale } {
+    s.now_own_links(clip)
+    let picture = false
+    if s.editing.is_none() {
+        match paste_action(clip) {
+            .Files => {
+                s.add_paths(clip.files)
+                return
+            }
+            .Image => {
+                if clip.text.is_empty() {
+                    s.add_pasted_image(clip.png, app)
+                    return
+                }
+                picture = true
+            }
+            .Text => ()
+        }
+    }
+    if clip.text.is_empty() && clip.html.is_empty() { return }
+    let cleaned = without_marks(clip.text)
+    if cleaned != clip.text || s.draft.in_code(s.input.selection().0) && !s.in_table() {
+        s.insert_text(cleaned, app)
+        return
+    }
+    if s.copied is .Some((text, lines)) && text == clip.text && !s.in_table() {
+        let cursor = s.draft.paste_lines(s.selection(), lines)
+        s.commit(.Some(cursor))
+        return
+    }
+    if s.in_table() || app.markdown_mode && !picture {
+        s.insert_text(cleaned, app)
+        return
+    }
+    s.paste_rich(cleaned, if picture { .Some(clip.png.clone()) } else { .None }, clip.html, app)
+}
+
+/// HTML with text or a table wins over its picture; for a copied picture its bytes win over the address.
+fn State.paste_rich(mut s: State, text: str, picture: Option<Vec<u8>>, html: str, app: App) needs { teams.core.LocalTime, teams.base.Locale } {
+    if !html.is_empty() && !app.markdown_mode && teams.core.Draft.from_pasted_html(html) is .Some(pasted) {
+        if s.editing.is_none() && picture.is_none() || pasted.has_text() {
+            let (cursor, images) = s.draft.insert_pasted(s.selection(), pasted)
+            s.commit(.Some(cursor))
+            if !images.is_empty() { s.paste_step = .Some(s.history_index) }
+            s.add_pasted_sources(images, app)
+            return
+        }
+    }
+    if s.editing.is_none() && picture is .Some(png) {
+        s.add_pasted_image(png, app)
+        return
+    }
+    s.pasted_markdown = if !app.markdown_mode && teams.core.has_markdown(text) { .Some(text.clone()) } else { .None }
+    s.insert_text(text, app)
+}
+
+/// Each picture of a rich paste goes in at its place once fetched, then uploads like a pasted screenshot, as Teams web
+/// uploads every pasted picture it does not host itself.
+fn State.add_pasted_sources(mut s: State, images: Vec<(u64, str)>, app: App) needs { teams.base.Locale } {
+    if s.editing.is_some() || images.is_empty() { return }
+    s.make_room(images.len())
+    let ids = s.tray.add_pending([pasted_image_name() for _ in images])
+    for i in 0..ids.len() {
+        s.pending_anchors.push((ids[i], images[i].0))
+        s.out.jobs.push(.FetchPicture { id: ids[i], source: images[i].1.clone(), destination: s.destination(app) })
+    }
+}

@@ -1,0 +1,711 @@
+namespace teams.session
+
+pub const DEFAULT_ENDPOINT: str = "http://127.0.0.1:9222"
+/// Detail of the `LoginRequired` a revoked personal session returns.
+pub const PERSONAL_SESSION_WITHDRAWN: str = "the personal session no longer matches the expected account"
+const NOT_GRANTED_PREFIX: str = "the app is not granted"
+const MAX_DOWNLOAD_BYTES: u64 = 62_914_560
+const DEFAULT_CONCURRENCY: u64 = 6
+
+/// `FETCH_TEMPLATE` with its parts filled in.
+fn FETCH_SCRIPT() -> str { FETCH_TEMPLATE.replace("__UNSEAL__", UNSEAL_SCRIPT).replace("__ASKS_FOR_SIGN_IN__", ASKS_FOR_SIGN_IN_SCRIPT) }
+
+@derive(Eq)
+pub struct SessionConfig {
+    pub refresh_margin: std.time.Duration = std.time.seconds(120)
+    pub token_wait: std.time.Duration = std.time.seconds(60)
+    /// After a wait for a scope's token times out, further requests for it fail without waiting for this long.
+    pub token_cooldown: std.time.Duration = std.time.seconds(180)
+    pub token_poll: std.time.Duration = std.time.seconds(3)
+    /// How long the reloaded tab must stay on the Microsoft sign-in page before a token wait gives
+    /// up early. A silent sign-in passes through that page too, e.g. WebView2 signing in with the
+    /// Windows account under device-based Conditional Access.
+    pub login_page_wait: std.time.Duration = std.time.seconds(15)
+    pub evaluate_timeout: std.time.Duration = std.time.seconds(60)
+    pub max_throttle_retries: u64 = 3
+    pub max_retry_wait: std.time.Duration = std.time.seconds(30)
+    pub default_retry_wait: std.time.Duration = std.time.seconds(2)
+    pub unauthorized_reload_wait: std.time.Duration = std.time.seconds(5)
+    pub native_http: bool = false
+    /// Sends nothing that changes something at a server (`read_only.blood`).
+    pub read_only: bool = false
+    /// Which Teams surfaces this session attaches to.
+    pub apps: Vec<App> = [App.Teams]
+}
+
+/// Work path: requests go out from this program unless TEAMS_PAGE_FETCH is set.
+pub fn SessionConfig.for_app() -> SessionConfig needs { std.sys.Env } {
+    SessionConfig { native_http: std.sys.Env.var("TEAMS_PAGE_FETCH") is .None }
+}
+
+/// Personal Teams Free: page-fetch only, `teams.live.com` tab.
+pub fn SessionConfig.for_personal() -> SessionConfig { SessionConfig { apps: [App.Personal] } }
+
+priv struct TokenSearch { refresh_error: Option<str> = .None, pages: Vec<str> = [], ungranted: Vec<App> = [] }
+
+/// Tells whether a session was released, so a cache can drop what it holds for it.
+@derive(Copy, Eq)
+pub struct SessionLifetime { cell: u64 }
+
+pub fn SessionLifetime.ended(lifetime: SessionLifetime) -> bool needs { State } {
+    let live = false
+    State.with { mut d => live = d.cells.contains(lifetime.cell) }
+    !live
+}
+
+/// A plain value: clones share what lives in `State`, and `release` ends
+/// the session.
+@derive(Eq)
+pub struct Session {
+    config: SessionConfig
+    /// Names the connections this session's page calls go through, one per app.
+    pages: u64
+    /// Tokens, cooldowns and epoch: `Cell`.
+    cell: u64
+    /// Revocation and holds: `Root`.
+    root: u64
+    tenant: Option<str> = .None
+}
+
+/// Connects with the default configuration. Which browser that is decides the `Transport` layer around
+/// the call, `CdpTransport(endpoint)` for a debug port.
+pub fn Session.connect() -> Session needs { Io } fails { Error } { Session.connect_with(SessionConfig {})? }
+
+/// Connects with `config`.
+pub fn Session.connect_with(config: SessionConfig) -> Session needs { Io } fails { Error } {
+    if config.native_http { teams.net.Http.warm_up() }
+    Transport.check()?
+    let session = Session { config: config.clone(), pages: 0, cell: 0, root: 0 }
+    State.with { mut d =>
+        session.pages = d.id()
+        session.cell = d.id()
+        session.root = d.id()
+        d.cells.insert(session.cell, Cell {})
+        d.roots.insert(session.root, Root {})
+    }
+    session
+}
+
+/// Stops further page work through this session and its clones after a personal account mismatch.
+pub fn Session.revoke(session: Session) needs { State } { State.with { mut d => let _ = d.roots.modify(session.root, { mut root => root.revoked = true }) } }
+
+pub fn Session.is_revoked(session: Session) -> bool needs { State } {
+    let revoked = false
+    State.with { mut d => revoked = d.roots.get_view(session.root) is .Some(root) && root.revoked }
+    revoked
+}
+
+fn Session.ensure_live(session: Session) needs { State } fails { Error } {
+    if session.is_revoked() { fail .LoginRequired { detail: PERSONAL_SESSION_WITHDRAWN } }
+}
+
+/// Opens independent command connections to the same signed-in pages, on first use.
+/// Clones of the returned session share its queue and still serialize with each other.
+/// End it with `close_page_queue`, or its connections stay.
+pub fn Session.with_independent_page_queue(session: Session) -> Session needs { State } {
+    let pages: u64 = 0
+    State.with { mut d => pages = d.id() }
+    Session { pages, ..session.clone() }
+}
+
+/// Closes the connections of this session's page queue and keeps the tokens, which the session it came
+/// from still uses. Waits for a call that runs in the queue. A later call opens a connection again.
+pub fn Session.close_page_queue(session: Session) needs { Io } { session.drop_all() }
+
+/// The same browser session with tokens for `tenant_id`, e.g. a tenant the account is a guest in.
+/// Tokens are held apart from the home tenant's, so both can run side by side.
+pub fn Session.in_tenant(session: Session, tenant_id: str) -> Session needs { State } {
+    let cell: u64 = 0
+    State.with { mut d => cell = d.id(); d.cells.insert(cell, Cell {}) }
+    Session { cell, tenant: .Some(std.text.ascii_lower_str(tenant_id)), ..session.clone() }
+}
+
+/// The tenant set with `Session.in_tenant`; `.None` is the account's home tenant.
+pub fn Session.tenant(session: Session) -> Option<str> { session.tenant.clone() }
+
+/// Whether this session sends eligible work requests itself (`SessionConfig.native_http`).
+pub fn Session.is_native(session: Session) -> bool { session.config.native_http }
+
+fn Session.native(session: Session) -> Option<NativeHttp> {
+    if !session.config.native_http { return .None }
+    .Some(NativeHttp { cell: session.cell, timeout: session.config.evaluate_timeout, max_bytes: MAX_DOWNLOAD_BYTES })
+}
+
+priv fn Session.change(session: Session, change: |mut Cell| -> ()) needs { State } {
+    State.with { mut d => let _ = d.cells.modify(session.cell, change) }
+}
+
+/// Key shared by clones of the same session/tenant, distinct across `Session.connect_with`
+/// and `Session.in_tenant`, and bumped on `Session.end_token_cooldowns` / `Session.close`.
+pub fn Session.cache_key(session: Session) -> (u64, u64) needs { State } {
+    let epoch: u64 = 0
+    session.change { mut cell => epoch = cell.epoch }
+    (session.cell, epoch)
+}
+
+/// Ends with `release` of this session, so a cache can drop what it holds for it.
+pub fn Session.lifetime(session: Session) -> SessionLifetime { SessionLifetime { cell: session.cell } }
+
+/// Forgets the tokens and state of this session and its clones, and closes its connections. The
+/// sessions of other tenants live on.
+pub fn Session.release(session: Session) needs { Io } {
+    session.drop_all()
+    State.with { mut d => let _ = d.cells.remove(session.cell) }
+}
+
+pub fn Session.request(session: Session, method: Method, url: str, scope: Scope, body: Option<std.json.Value>) -> ApiResponse needs { Io } fails { Error } {
+    session.send(Request { method, url: url.clone(), body: body.clone() }, scope)?
+}
+
+pub fn Session.send(session: Session, request: Request, scope: Scope) -> ApiResponse needs { Io } fails { Error } {
+    let answers = session.batch([request.clone()], scope)?
+    let .Some(response) = answers.try_remove(0) else { fail .Cdp { reason: "no answer" } }
+    if !response.is_success() { fail Error.api(response.status, request.url, response.body) }
+    response
+}
+
+/// Requests with credentials to a host outside `trusted_url.MICROSOFT_HOSTS` answer status 0 and are never sent.
+/// An anonymous request that carries a body token is refused the same way: the host check is
+/// skipped for anonymous requests, and the page inserts each body token whatever the host is.
+/// So is a request whose token placeholder does not occur exactly once
+/// (`Request.token_placeholders_unambiguous`).
+pub fn Session.batch(session: Session, requests: Vec<Request>, scope: Scope) -> Vec<ApiResponse> needs { Io } fails { Error } {
+    session.batch_with(requests, scope, .None)?
+}
+
+/// `Session.batch` that writes each attempt, token fetch, new connection and wait to `trace`.
+pub fn Session.batch_traced(session: Session, requests: Vec<Request>, scope: Scope, trace: RequestTrace) -> Vec<ApiResponse> needs { Io } fails { Error } {
+    session.batch_with(requests, scope, .Some(trace.clone()))?
+}
+
+/// The scope around the call was cancelled. The caller is gone, so nobody reads this.
+priv const CANCELLED: str = "cancelled"
+
+priv fn Session.batch_with(session: Session, requests: Vec<Request>, scope: Scope, trace: Option<RequestTrace>) -> Vec<ApiResponse> needs { Io } fails { Error } {
+    // A batch cancelled during the reload wait must not leave every later request refreshing its token.
+    let forced = ForcedRefresh { cell: session.cell }
+    let started = std.sys.Clock.now()
+    let outcome: Result<Vec<ApiResponse>, Error> = try session.batch_attempts(requests, scope, trace, mut forced)
+    note_answers(requests, started, outcome)
+    forced.release()
+    if trace is .Some(kept) && outcome is .Err(_) { kept.stopped(if teams.net.cancelled() { "cancelled" } else { "failed" }) }
+    outcome?
+}
+
+/// The answer to a request that must not go out, or `.None` for one that may.
+priv fn refusal(request: Request) -> Option<ApiResponse> {
+    // Anonymous skips the host check, so it may only stay anonymous while no token rides in the body or headers.
+    let has_auth_header = false
+    for (name, _) in request.headers { if is_credential_header(name) { has_auth_header = true } }
+    let allowed = if request.anonymous {
+        request.body_tokens.is_empty() && (!has_auth_header || trusted_url.may_carry_credentials(request.url))
+    } else {
+        trusted_url.may_carry_credentials(request.url)
+    }
+    if !request.token_placeholders_unambiguous() { return .Some(ApiResponse.unsent(AMBIGUOUS_PLACEHOLDER)) }
+    if !allowed { return .Some(ApiResponse.unsent("refused: credentials only go to Microsoft hosts over https")) }
+    .None
+}
+
+priv fn Session.batch_attempts(
+    session: Session, requests: Vec<Request>, scope: Scope, trace: Option<RequestTrace>, mut forced: ForcedRefresh
+) -> Vec<ApiResponse> needs { Io } fails { Error } {
+    let results: Vec<ApiResponse> = []
+    let pending: Vec<u64> = []
+    for i in 0..requests.len() {
+        let refused: Option<ApiResponse> = if refusal(requests[i]) is .Some(answer) { .Some(answer) } else { read_only_refusal(session.config, requests[i]) }
+        if refused is .None { pending.push(i) }
+        results.push(refused ?? ApiResponse.unsent(""))
+    }
+    for attempt in 0..=session.config.max_throttle_retries {
+        if pending.is_empty() { break }
+        let batch = [requests[i].clone() for i in pending]
+        for request in batch { note_request(request.url) }
+        if trace is .Some(kept) { kept.begin(attempt + 1) }
+        let (answers, path) = session.run_reporting(batch, scope, trace)?
+        if trace is .Some(kept) {
+            kept.finish([answer.status for answer in answers], path is .Page)
+            kept.set_phase(.RetryWait)
+        }
+        // Only non-anonymous 401s reflect a stale AAD bearer managed by Session;
+        // anonymous requests (such as AMS with skype_token) handle their own 401 retry.
+        let unauthorized_first_try = false
+        for i in 0..batch.len() { if attempt == 0 && !batch[i].anonymous && answers[i].status == 401 { unauthorized_first_try = true } }
+        if unauthorized_first_try {
+            let reload = reload_helps(scope)
+            let how = if path is .Page { "page" } else { "native" }
+            std.Log.info("session: 401 from ${unauthorized_places(batch, answers)} ($how), ${if reload { "reloading the tabs" } else { "new token only" }}")
+            // A CAE-revoked token stays unexpired in the app cache, so only a refresh-token grant replaces it.
+            forced.arm()
+            if reload {
+                if trace is .Some(kept) { kept.record("401: reload + ${seconds(session.config.unauthorized_reload_wait)} s") }
+                session.reload_all()
+                if !pause(session.config.unauthorized_reload_wait) { fail .Cdp { reason: CANCELLED } }
+                session.drop_all()
+            }
+        }
+        let retry: Vec<u64> = []
+        let throttled_any = false
+        // Moved, not copied: a page of chats is as slow to copy as to read.
+        let at: u64 = 0
+        for answer in move answers {
+            let index = pending[at]
+            let status = answer.status
+            if status == 429 { throttled_any = true }
+            results[index] = answer
+            if status == 429 || (attempt == 0 && !requests[index].anonymous && status == 401) { retry.push(index) }
+            at += 1
+        }
+        if !unauthorized_first_try { forced.release() }
+        if retry.is_empty() || attempt == session.config.max_throttle_retries { break }
+        let wait = std.time.nanos(0)
+        for index in retry {
+            let asked = retry_wait(results[index].retry_after, session.config.default_retry_wait)
+            if asked.ns > wait.ns { wait = asked }
+        }
+        if wait.ns > session.config.max_retry_wait.ns { wait = session.config.max_retry_wait }
+        if trace is .Some(kept) { kept.record("${if throttled_any { "429: wait" } else { "retry wait" }} ${seconds(wait)} s") }
+        if !pause(wait) { fail .Cdp { reason: CANCELLED } }
+        pending = retry
+    }
+    results
+}
+
+/// One attempt, with "pending" lines in the trace while it runs.
+priv fn Session.run_reporting(session: Session, requests: Vec<Request>, scope: Scope, trace: Option<RequestTrace>) -> (Vec<ApiResponse>, Path) needs { Io } fails { Error } {
+    let .Some(kept) = trace else { return session.run_with_fresh_token(requests, scope, trace)? }
+    let outcome: Result<(Vec<ApiResponse>, Path), Error> = scope {
+        let reporter = fork { kept.report_pending() }
+        let done: Result<(Vec<ApiResponse>, Path), Error> = try session.run_with_fresh_token(requests, scope, trace)
+        std.tasks.Task.cancel(move reporter)
+        done
+    }
+    outcome?
+}
+
+/// An access token for `scope` from `app`'s tab. With native requests on, it is held here
+/// until shortly before it expires, and callers that miss together share one lookup.
+pub fn Session.access_token(session: Session, app: App, scope: Scope, force_refresh: bool) -> str needs { Io } fails { Error } {
+    if session.native() is .Some(native) { return native.token_in(session, app, scope, force_refresh)? }
+    session.look_up(app, scope, force_refresh)?
+}
+
+/// Keeps the app tab where it is until the hold is released, e.g. for the length of a call.
+pub fn Session.hold_tab(session: Session, app: App) -> TabHold needs { Transport, State } {
+    State.with { mut d => let _ = d.roots.modify(session.root, { mut root => root.holds += 1 }) }
+    Transport.hold(app, true)
+    TabHold { app, root: session.root }
+}
+
+/// Closes this session's connections. The next call opens them again.
+pub fn Session.close(session: Session) needs { Io } {
+    session.change { mut cell => cell.epoch += 1 }
+    session.drop_all()
+}
+
+priv fn Session.run_with_fresh_token(session: Session, requests: Vec<Request>, scope: Scope, trace: Option<RequestTrace>) -> (Vec<ApiResponse>, Path) needs { Io } fails { Error } {
+    let results = session.find_token_and_run(requests, scope, trace)?
+    session.change { mut cell => let _ = cell.no_token_until.remove("$scope") }
+    results
+}
+
+/// Lets the next request for every scope wait for a token again, e.g. right after sign-in.
+pub fn Session.end_token_cooldowns(session: Session) needs { State } {
+    session.change { mut cell => cell.epoch += 1; cell.no_token_until.clear() }
+}
+
+priv fn Session.forces_refresh(session: Session) -> bool needs { State } {
+    let force = false
+    session.change { mut cell => force = cell.force_refresh > 0 }
+    force
+}
+
+/// The direct route. `.None` when the page has to do it all.
+priv fn Session.run_direct(session: Session, requests: Vec<Request>, scope: Scope, trace: Option<RequestTrace>) -> Option<(Vec<ApiResponse>, Path)> needs { Io } fails { Error } {
+    let .Some(native) = session.native() else { return .None }
+    for request in requests { if native.is_down(request.url) { return .None } }
+    let .Some(results) = native.run(session, requests, scope, session.forces_refresh(), trace) else { return .None }
+    let failed: Vec<u64> = []
+    for i in 0..results.len() { if page_may_retry(requests[i], results[i]) { failed.push(i) } }
+    if failed.is_empty() { return .Some((results, .Native)) }
+    // direct did not get trough (a page in a other network can, behind a proxy), so the page sends it again
+    let search = TokenSearch {}
+    let again: Result<Option<Vec<ApiResponse>>, Error> = try session.run_in_any_tab([requests[i].clone() for i in failed], scope, mut search)
+    match again {
+        .Ok(.Some(answers)) => {
+            for i in 0..failed.len() { results[failed[i]] = answers[i].clone() }
+            .Some((results, .Page))
+        }
+        .Ok(.None) => .Some((results, .Native)),
+        // the page may have sent the write before its tab was lost, the caller must know
+        .Err(error) => if error is .WriteInterrupted { .. } { fail error.clone() } else { .Some((results, .Native)) },
+    }
+}
+
+priv fn Session.find_token_and_run(session: Session, requests: Vec<Request>, scope: Scope, trace: Option<RequestTrace>) -> (Vec<ApiResponse>, Path) needs { Io } fails { Error } {
+    if session.run_direct(requests, scope, trace)? is .Some(done) { return done }
+    set_phase(trace, .Page)
+    let search = TokenSearch {}
+    if session.run_in_any_tab(requests, scope, mut search)? is .Some(results) { return (results, .Page) }
+    if search.ungranted.len() == session.config.apps.len() { fail .LoginRequired { detail: "the Teams web app is not granted $scope" } }
+    // A consumer account refusal is permanent. Reloading the tab would spin the sign-in page.
+    if search.refresh_error is .Some(reason) && is_consumer_token_refused(reason) {
+        fail .NoFreshToken { scope: "$scope", detail: " (token refresh failed in $reason)" }
+    }
+    check_os_sso_account()?
+    // A guest tenant's refusal does not heal by waiting, and a reload would reload the home org's tabs.
+    let refused_guest = session.tenant is .Some(_) && is_refusal(search.refresh_error ?? "")
+    if !refused_guest && session.wait_for_token(requests, scope, trace, mut search)? is .Some(results) { return (results, .Page) }
+    let diagnosis = Transport.diagnose(session.config.apps)?
+    if diagnosis.login_pending { fail .LoginRequired { detail: SIGN_IN_PENDING } }
+    if !diagnosis.app_tab_open { fail .NoAppTab }
+    let detail = if search.refresh_error is .Some(reason) { " (token refresh failed in $reason)" } else { "" }
+    if !search.pages.is_empty() { detail.push(" [${std.text.join(search.pages, "; ")}]") }
+    fail .NoFreshToken { scope: "$scope", detail }
+}
+
+/// One caller per scope reloads and waits; the rest queue here, then see its result or the cooldown.
+priv fn Session.wait_for_token(
+    session: Session, requests: Vec<Request>, scope: Scope, trace: Option<RequestTrace>, mut search: TokenSearch
+) -> Option<Vec<ApiResponse>> needs { Io } fails { Error } {
+    let gate = "token ${session.cell} $scope"
+    let turn: u64 = 0
+    if try_lock(gate) is .Some(own) {
+        turn = own
+    } else {
+        set_phase(trace, .TokenQueue)
+        let .Some(own) = lock(gate) else { fail .Cdp { reason: CANCELLED } }
+        turn = own
+        set_phase(trace, .Page)
+        // The caller ahead of us may have found the token.
+        let found: Result<Option<Vec<ApiResponse>>, Error> = try session.run_in_any_tab(requests, scope, mut search)
+        if !(found is .Ok(.None)) {
+            unlock(gate, turn)
+            return found?
+        }
+    }
+    defer unlock(gate, turn)
+    let now = std.sys.Clock.now()
+    let cooling_down = false
+    session.change { mut cell => cooling_down = cell.no_token_until.get_view("$scope") is .Some(until) && now < until }
+    if cooling_down { return .None }
+    set_phase(trace, .TokenReload)
+    session.reload_all()
+    if session.poll_for_token(requests, scope, mut search)? is .Some(results) {
+        session.note_found()
+        return .Some(results)
+    }
+    let until = std.sys.Clock.now() + session.config.token_cooldown.ns.to_u64()
+    session.change { mut cell => cell.no_token_until.insert("$scope", until) }
+    .None
+}
+
+/// Asks the reloaded pages until one has a token, the time is up or more waiting can not help.
+priv fn Session.poll_for_token(session: Session, requests: Vec<Request>, scope: Scope, mut search: TokenSearch) -> Option<Vec<ApiResponse>> needs { Io } fails { Error } {
+    let early = EarlyEnd.begin(session)
+    let outcome: Result<Option<Vec<ApiResponse>>, Error> = try session.poll_with(requests, scope, mut search, mut early)
+    early.close()
+    outcome?
+}
+
+/// Tries every `token_poll`, and in between when `early` says that the page may have a token now.
+priv fn Session.poll_with(
+    session: Session, requests: Vec<Request>, scope: Scope, mut search: TokenSearch, mut early: EarlyEnd
+) -> Option<Vec<ApiResponse>> needs { Io } fails { Error } {
+    let deadline = std.sys.Clock.now() + session.config.token_wait.ns.to_u64()
+    let refusals: u64 = 0
+    let on_login_page_since: Option<u64> = .None
+    let has_events = early.arrivals is .Some(_)
+    let last_error = search.refresh_error.clone()
+    let timed_at = std.sys.Clock.now() + session.config.token_poll.ns.to_u64()
+    while std.sys.Clock.now() < deadline {
+        let is_early = false
+        if has_events && page_may_heal(last_error) {
+            let ended = early.pause_until(timed_at)
+            if ended is .Cancelled { fail .Cdp { reason: CANCELLED } }
+            is_early = ended is .Early
+        } else if !pause(session.config.token_poll) { fail .Cdp { reason: CANCELLED } }
+        if has_events {
+            early.close()
+            early = EarlyEnd.begin(session)
+        }
+        if !is_early { timed_at = std.sys.Clock.now() + session.config.token_poll.ns.to_u64() }
+        session.drop_all()
+        let round = TokenSearch {}
+        if session.run_in_any_tab(requests, scope, mut round)? is .Some(results) { return .Some(results) }
+        check_os_sso_account()?
+        last_error = round.refresh_error.clone()
+        if round.refresh_error is .Some(reason) { keep_refresh_error(mut search.refresh_error, reason) }
+        // Each app keeps its latest line, as when a single search runs on.
+        for line in round.pages { keep_page(mut search.pages, line) }
+        // The reloaded page already tried its silent renewal: waiting out the rest of
+        // token_wait cannot help once it refuses twice in a row, a clear answer, or
+        // stays on the sign-in page for login_page_wait. A reload can pass through
+        // the sign-in page and come back signed in by itself, so that is timed.
+        // A try between two of the clock comes before the page had its time, so its refusal does not count.
+        let refused = is_refusal(round.refresh_error ?? "")
+        refusals = if !refused { 0 } else if is_early { refusals } else { refusals + 1 }
+        let diagnosis: Diagnosis = Transport.diagnose(session.config.apps) ?? Diagnosis {}
+        let now = std.sys.Clock.now()
+        on_login_page_since = if diagnosis.login_pending { .Some(on_login_page_since ?? now) } else { .None }
+        let stuck_on_login_page = on_login_page_since is .Some(since) && now - since >= session.config.login_page_wait.ns.to_u64()
+        if refusals >= 2 || stuck_on_login_page { break }
+    }
+    .None
+}
+
+/// Replaces the line of the same app, "teams: page hidden, …".
+priv fn keep_page(mut pages: Vec<str>, line: str) {
+    let end = try { line.find(":")? } catch { NotFound => line.len() }
+    let prefix = "${line[0..end]}:"
+    pages.retain({ seen => !seen.starts_with(prefix) })
+    pages.push(line.clone())
+}
+
+/// Waiting cannot turn the personal account the OS picked into the work account.
+priv fn check_os_sso_account() needs { Transport } fails { Error } {
+    if Transport.os_sso_took_personal_account() { fail .LoginRequired { detail: OS_SSO_TOOK_PERSONAL_ACCOUNT } }
+}
+
+priv fn Session.run_in_any_tab(session: Session, requests: Vec<Request>, scope: Scope, mut search: TokenSearch) -> Option<Vec<ApiResponse>> needs { Io } fails { Error } {
+    let expression = "(${on_teams_only(FETCH_SCRIPT())})(${session.payload(requests, scope)})"
+    let has_write = false
+    for request in requests { if !(request.method is .Get) { has_write = true } }
+    for app in session.config.apps {
+        let evaluated: Result<Option<std.json.Value>, Error> = try session.evaluate_request(app, expression, std.time.nanos(0), has_write)
+        let value: std.json.Value = match evaluated {
+            .Ok(.Some(answer)) => answer.clone(),
+            .Ok(.None) => continue,
+            .Err(error) => { if has_write || teams.net.cancelled() { fail error.clone() }; continue }
+        }
+        let outcome = try { Outcome.read(value)? } catch {
+            Unexpected { what } => {
+                let reason = "unexpected page answer: $what"
+                if has_write { fail .WriteInterrupted { reason } }
+                fail .Cdp { reason }
+            }
+        }
+        if outcome.results is .Some(results) { return .Some(results.clone()) }
+        if outcome.page is .Some(page) { keep_page(mut search.pages, "$app: $page") }
+        if outcome.refresh_error is .Some(reason) {
+            if reason.starts_with(NOT_GRANTED_PREFIX) && !search.ungranted.contains(app) { search.ungranted.push(app) }
+            keep_refresh_error(mut search.refresh_error, "$app: $reason")
+        }
+    }
+    .None
+}
+
+fn Session.payload(session: Session, requests: Vec<Request>, scope: Scope) -> str needs { State } {
+    object([
+        ("requests", list([request.wire() for request in requests])),
+        ("resource", text(scope.resource)),
+        ("scope", text(scope.name)),
+        ("nestedApp", scope.nested_app_json()),
+        ("marginMs", std.json.Value.from_u64(millis_of(session.config.refresh_margin))),
+        ("concurrency", std.json.Value.from_u64(DEFAULT_CONCURRENCY)),
+        ("maxBytes", std.json.Value.from_u64(MAX_DOWNLOAD_BYTES)),
+        ("forceRefresh", .Bool { value: session.forces_refresh() }),
+        ("tenant", text_or_null(session.tenant)),
+    ]).encode()
+}
+
+fn Session.slot(session: Session, app: App) -> str { "tab ${session.pages} $app" }
+
+/// The kept connection to the app's tab, if there is one.
+fn kept_control(slot: str) -> Option<TabControl> needs { State } {
+    let kept: Option<TabControl> = .None
+    State.with { mut d => kept = d.slots.get_cloned(slot) }
+    kept
+}
+
+priv fn keep_control(slot: str, control: TabControl) needs { State } { State.with { mut d => d.slots.insert(slot.clone(), control) } }
+
+priv fn drop_control(slot: str) needs { Io } {
+    let old: Option<TabControl> = .None
+    State.with { mut d => old = d.slots.remove(slot) }
+    if old is .Some(control) { control.close() }
+}
+
+/// A connection for commands only.
+priv fn open_control(app: App) -> Option<TabControl> needs { Transport } fails { Error } {
+    if Transport.open(app, false)? is .Some(opened) { .Some(opened.control) } else { .None }
+}
+
+/// Runs one CDP method in the app tab, opening the tab when needed.
+fn Session.cdp_in(session: Session, app: App, method: str, params: std.json.Value) -> Option<std.json.Value> needs { Io } fails { Error } {
+    if !session.config.apps.contains(app) { return .None }
+    let slot = session.slot(app)
+    let .Some(turn) = lock(slot) else { fail .Cdp { reason: CANCELLED } }
+    defer unlock(slot, turn)
+    if kept_control(slot) is .None {
+        let .Some(control) = open_control(app)? else { return .None }
+        keep_control(slot, control)
+    }
+    let .Some(control) = kept_control(slot) else { return .None }
+    try { .Some(control.call(method, params)?) } catch {
+        error => {
+            drop_control(slot)
+            // The tab died with a sleeping browser. Open again (which wakes it) and retry once.
+            let .Some(again) = open_control(app)? else { fail error }
+            errdefer again.close()
+            let answer = again.call(method, params)?
+            keep_control(slot, again)
+            .Some(answer)
+        }
+    }
+}
+
+/// Whether `Session.persist_msal_key` can run on this transport.
+pub fn Session.can_persist_msal_key(_session: Session) -> bool needs { Transport } { Transport.supports_cookie_storage() }
+
+/// Gives MSAL's session-cookie cache key an expiry so the next start can still read the token
+/// cache. Works over CDP for WebView2 and a managed Chrome session, and over BiDi for Firefox
+/// through the `storage` module.
+pub fn Session.persist_msal_key(session: Session) -> bool needs { Io } fails { Error } {
+    if !session.can_persist_msal_key() || Transport.resting() { return false }
+    let now = unix_seconds()
+    for app in session.config.apps {
+        let .Some(cookies) = session.cdp_in(app, "Storage.getCookies", object([]))? else { continue }
+        let .Some(params) = msal_key.persisted_key_cookies(cookies, now) else { continue }
+        if session.cdp_in(app, "Storage.setCookies", params)? is .Some(_) { return true }
+    }
+    false
+}
+
+/// Removes a login that Teams web says is dead and loads Teams again, so the page itself
+/// goes to the Microsoft sign-in. For a browser without a sign-in window of its own to open.
+pub fn Session.forget_dead_sign_in(session: Session) -> bool needs { Io } fails { Error } {
+    // the page goes away with it, and a call still needs it
+    let held = false
+    State.with { mut d => held = d.roots.get_view(session.root) is .Some(root) && root.holds > 0 }
+    if held { return false }
+    let answer = session.evaluate_in_allowing(.Teams, forget_sign_in_script(.Teams), std.time.nanos(0), true)?
+    answer is .Some(value) && value.as_bool() == .Some(true)
+}
+
+fn Session.evaluate_in_allowing(session: Session, app: App, expression: str, extra: std.time.Duration, has_write: bool) -> Option<std.json.Value> needs { Io } fails { Error } {
+    session.evaluate_request(app, expression, extra, has_write)?
+}
+
+priv fn Session.evaluate_request(session: Session, app: App, expression: str, extra: std.time.Duration, has_write: bool) -> Option<std.json.Value> needs { Io } fails { Error } {
+    if !session.config.apps.contains(app) { return .None }
+    let slot = session.slot(app)
+    let .Some(turn) = lock(slot) else { fail .Cdp { reason: CANCELLED } }
+    defer unlock(slot, turn)
+    // Recheck after the queue wait: a revoke can land while this call is blocked.
+    session.ensure_live()?
+    // Sleep stops the browser but leaves this connection. Drop it so the next call opens
+    // again, which wakes the browser, instead of writing into a dead tab.
+    if Transport.resting() { drop_control(slot) }
+    if kept_control(slot) is .None {
+        let opened = open_control(app)?
+        if opened is .Some(control) { keep_control(slot, control) }
+        // A revoke during open must stay LoginRequired, not look like a missing tab.
+        session.ensure_live()?
+        if opened is .None { return .None }
+    }
+    let .Some(control) = kept_control(slot) else { return .None }
+    let timeout = std.time.nanos((session.config.evaluate_timeout.ns + extra.ns).to_u64())
+    try { .Some(control.evaluate_request(expression, timeout, has_write)?) } catch {
+        error => {
+            drop_control(slot)
+            // A write that already left must not run twice. A read can reopen: after sleep the
+            // old tab connection is dead, and the reopen wakes the browser on the park page.
+            if has_write || teams.net.cancelled() { fail error }
+            // A revoke during the first read must stay LoginRequired, not retry on a new tab.
+            session.ensure_live()?
+            let reopened: Result<Option<TabControl>, Error> = try open_control(app)
+            session.ensure_live()?
+            let .Some(again) = reopened? else { fail error }
+            errdefer again.close()
+            let value = again.evaluate_request(expression, timeout, has_write)?
+            keep_control(slot, again)
+            .Some(value)
+        }
+    }
+}
+
+fn Session.drop_connection(session: Session, app: App) needs { Io } {
+    if !session.config.apps.contains(app) { return }
+    let slot = session.slot(app)
+    let .Some(turn) = lock(slot) else { return }
+    drop_control(slot)
+    unlock(slot, turn)
+}
+
+priv fn Session.drop_all(session: Session) needs { Io } { for app in session.config.apps { session.drop_connection(app) } }
+
+/// A tab that does not reload shows in the token wait that follows.
+priv fn Session.reload_all(session: Session) needs { Io } {
+    for app in session.config.apps {
+        let woken: Result<(), Error> = try Transport.wake(app)
+        if woken is .Err(error) { std.Log.debug("session: $app did not reload: $error") }
+    }
+}
+
+/// A 401 of presence says nothing about the teams page: its proxy refused even teams own
+/// token there. So a new token is enough, a reload of all tabs would only disturb the rest.
+fn reload_helps(scope: Scope) -> bool { !trusted_url.is_presence_host(scope.resource) }
+
+/// Host and first two path parts of the requests that got a 401, for the log. Not the
+/// rest: ids of chats and people stay out of the diagnostics.
+fn unauthorized_places(batch: Vec<Request>, answers: Vec<ApiResponse>) -> str {
+    let places: Vec<str> = []
+    for i in 0..batch.len() {
+        if answers[i].status != 401 { continue }
+        let url = batch[i].url.clone()
+        let start = try { url.find("://")? + 3 } catch { NotFound => 0 }
+        let end = start
+        while end < url.len() && url.byte(end) != '?' && url.byte(end) != '#' { end += 1 }
+        let route = url[start..end].clone()
+        let rest = route.split("/")
+        places.push(std.text.join(rest.slice(0, std.num.min(3u64, rest.len())), "/"))
+    }
+    places.sort()
+    places.dedup()
+    std.text.join(places, ", ")
+}
+
+/// Which way an attempt went out: directly or through the app page.
+@derive(Copy, Eq)
+priv enum Path { Native, Page }
+
+/// One batch's share of the session-wide forced token refresh for its 401 retry; given back on
+/// every exit. A count, so one batch ending does not lift another batch's refresh.
+struct ForcedRefresh { cell: u64, armed: bool = false }
+
+fn ForcedRefresh.arm(mut forced: ForcedRefresh) needs { State } {
+    if forced.armed { return }
+    State.with { mut d => let _ = d.cells.modify(forced.cell, { mut cell => cell.force_refresh += 1 }) }
+    forced.armed = true
+}
+
+fn ForcedRefresh.release(mut forced: ForcedRefresh) needs { State } {
+    if !forced.armed { return }
+    State.with { mut d => let _ = d.cells.modify(forced.cell, { mut cell => cell.force_refresh -= 1 }) }
+    forced.armed = false
+}
+
+/// Must be given back with `release`.
+pub linear struct TabHold { app: App, root: u64 }
+
+pub fn TabHold.release(move hold: TabHold) needs { Transport, State } {
+    let TabHold { app, root } = move hold
+    State.with { mut d => let _ = d.roots.modify(root, { mut kept => kept.holds -= 1 }) }
+    Transport.hold(app, false)
+}
+
+/// Keep in step with `ambiguousPlaceholder` in `FETCH_SCRIPT`, which refuses the same requests.
+const AMBIGUOUS_PLACEHOLDER: str = "refused: a token placeholder must occur exactly once"
+
+/// The first error, unless a later one is a refusal: that decides what the app does next.
+fn keep_refresh_error(mut kept: Option<str>, line: str) { if kept is .None || is_refusal(line) { kept = .Some(line.clone()) } }
+
+fn retry_wait(header: Option<str>, default: std.time.Duration) -> std.time.Duration {
+    let .Some(value) = header else { return default }
+    let seconds = try { std.num.parse_f64(value.trim())? } catch { _ => return default }
+    // Not a wait: negative, not finite or too long.
+    if !(seconds >= 0.0) || seconds > 1.8e19 { return default }
+    // Our nanoseconds end after 292 years; the caller caps the wait far below.
+    std.time.nanos(if seconds > 9.0e9 { 9_000_000_000_000_000_000u64 } else { (seconds * 1.0e9).to_u64() })
+}

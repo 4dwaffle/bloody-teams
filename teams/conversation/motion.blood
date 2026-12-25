@@ -1,0 +1,209 @@
+/// What moves in the timeline: new messages come in, a tick turns to "read", a message that was jumped to lights
+/// up. Times are milliseconds as in `Env.now_ms`.
+namespace teams.conversation
+
+pub const OWN_APPEAR: i64 = 320
+pub const INCOMING_APPEAR: i64 = 240
+pub const JUMP_HIGHLIGHT_PERIOD: i64 = 2400
+pub const RECEIPT_FADE: i64 = 600
+priv const OWN_RISE: f32 = 56.0
+priv const OWN_START_OPACITY: f32 = 0.5
+priv const OWN_FADE_SHARE: f32 = 0.4
+priv const HIGHLIGHT_FADE_IN: f32 = 0.1
+priv const HIGHLIGHT_FADE_OUT: f32 = 0.4
+priv const REPLACEMENT_GRACE: i64 = 15000
+priv const SETTLE_MARGIN: i64 = 150
+
+@derive(Copy, Eq, Show)
+pub enum AppearKind { Own, Incoming }
+
+pub fn AppearKind.duration(k: AppearKind) -> i64 { match k { .Own => OWN_APPEAR, .Incoming => INCOMING_APPEAR } }
+
+@derive(Copy, Eq, Show)
+pub struct AppearFrame { pub offset_x: f32 = 0.0, pub offset_y: f32 = 0.0, pub opacity: f32 = 1.0 }
+
+priv fn clamp01(x: f32) -> f32 { std.f32.max(0.0, std.f32.min(1.0, x)) }
+
+priv fn ease_out_cubic(progress: f32) -> f32 {
+    let r = 1.0 - clamp01(progress)
+    1.0 - r * r * r
+}
+
+priv fn ease_out_quart(progress: f32) -> f32 {
+    let r = 1.0 - clamp01(progress)
+    1.0 - r * r * r * r
+}
+
+priv fn ease_in_out(t: f32) -> f32 {
+    if t < 0.5 { return 2.0 * t * t }
+    let x = -2.0 * t + 2.0
+    1.0 - x * x / 2.0
+}
+
+pub fn appear_frame(kind: AppearKind, progress: f32) -> AppearFrame {
+    let at = clamp01(progress)
+    match kind {
+        .Own => AppearFrame { offset_y: (1.0 - ease_out_quart(at)) * OWN_RISE, opacity: OWN_START_OPACITY + (1.0 - OWN_START_OPACITY) * ease_out_cubic(at / OWN_FADE_SHARE) }
+        .Incoming => AppearFrame { opacity: ease_out_cubic(at) }
+    }
+}
+
+/// How strong the light on a message is, `delta` of its time in.
+pub fn light(delta: f32) -> f32 {
+    let fade_in = std.f32.min(delta / HIGHLIGHT_FADE_IN, 1.0)
+    let fade_out = std.f32.min((1.0 - delta) / HIGHLIGHT_FADE_OUT, 1.0)
+    ease_in_out(clamp01(std.f32.min(fade_in, fade_out)))
+}
+
+@derive(Copy, Eq, Show)
+pub enum Origin { Server, Sending, Scheduled }
+
+@derive(Eq, Show)
+pub struct Candidate { pub key: str, pub own: bool, pub origin: Origin }
+
+@derive(Eq, Show)
+priv struct Entering { key: str, kind: AppearKind, since: i64 }
+
+/// Marks messages that arrive while the chat is open, never the first paint, a sync, older history or the server
+/// copy of a sent message.
+@derive(std.Default)
+pub struct AppearTracker {
+    priv scope: str
+    priv was_live: bool
+    /// `row_id` of the rows there were: hashing them again is cheaper than keeping 5,000 texts.
+    priv known: Set<u64>
+    priv local: Vec<str>
+    priv unmatched_sending: Vec<str>
+    priv claimed: Set<str>
+    priv released_credits: Vec<i64>
+    priv entering: Vec<Entering>
+}
+
+pub fn AppearTracker.apply(mut t: AppearTracker, scope: str, live: bool, reset: bool, rows: Vec<Candidate>, now: i64) {
+    let animate = live && !reset && t.was_live && t.scope == scope
+    if t.scope != scope {
+        t.scope = scope.clone()
+        t.local.clear()
+        t.unmatched_sending.clear()
+        t.claimed.clear()
+        t.released_credits.clear()
+        t.entering.clear()
+    }
+    t.was_live = live
+    t.release_departed(rows, now)
+    if animate { t.mark_new(rows, now) }
+    t.known.clear()
+    t.local.clear()
+    for r in rows {
+        let _ = t.known.insert(row_id(r.key))
+        if !(r.origin is .Server) { t.local.push(r.key.clone()) }
+    }
+    t.entering.retain({ x => now - x.since < x.kind.duration() + SETTLE_MARGIN })
+}
+
+/// The messages that come in now, with their way of coming.
+pub fn AppearTracker.entering(t: AppearTracker, now: i64) -> Vec<(str, AppearKind)> {
+    [(x.key.clone(), x.kind) for x in t.entering if now - x.since < x.kind.duration() + SETTLE_MARGIN]
+}
+
+fn AppearTracker.frame(t: AppearTracker, key: str, now: i64) -> AppearFrame {
+    for x in t.entering { if x.key == key { return appear_frame(x.kind, (now - x.since).to_f32() / x.kind.duration().to_f32()) } }
+    AppearFrame {}
+}
+
+fn AppearTracker.is_moving(t: AppearTracker, now: i64) -> bool { t.entering.any({ x => now - x.since < x.kind.duration() }) }
+
+priv fn AppearTracker.release_departed(mut t: AppearTracker, rows: Vec<Candidate>, now: i64) {
+    let departed: Vec<str> = []
+    if !t.local.is_empty() {
+        let present = Set.new<u64>()
+        for r in rows { let _ = present.insert(row_id(r.key)) }
+        departed = [k.clone() for k in t.local if !present.contains(row_id(k))]
+    }
+    for key in departed {
+        t.unmatched_sending.retain({ k => k != key })
+        if !t.claimed.remove(key) { t.released_credits.push(now) }
+    }
+    t.released_credits.retain({ since => now - since < REPLACEMENT_GRACE })
+}
+
+priv fn AppearTracker.mark_new(mut t: AppearTracker, rows: Vec<Candidate>, now: i64) {
+    let first_new: u64 = 0
+    // New messages stand at the end, so the last known one is close to it.
+    let at = rows.len()
+    while at > 0 {
+        at = at - 1
+        if rows[at].origin is .Server && t.known.contains(row_id(rows[at].key)) { first_new = at + 1; break }
+    }
+    for ix in first_new..rows.len() {
+        let r = rows[ix]
+        if t.known.contains(row_id(r.key)) { continue }
+        match r.origin {
+            .Sending => t.unmatched_sending.push(r.key.clone())
+            .Server => if r.own { if t.take_replacement_credit() { continue } }
+            _ => ()
+        }
+        t.entering.push(Entering { key: r.key.clone(), kind: if r.own { .Own } else { .Incoming }, since: now })
+    }
+}
+
+priv fn AppearTracker.take_replacement_credit(mut t: AppearTracker) -> bool {
+    if !t.released_credits.is_empty() {
+        t.released_credits.truncate(t.released_credits.len() - 1)
+        return true
+    }
+    if t.unmatched_sending.is_empty() { return false }
+    let key = t.unmatched_sending[0].clone()
+    t.unmatched_sending.retain({ k => k != key })
+    let _ = t.claimed.insert(move key)
+    true
+}
+
+/// Marks a receipt that turned from sent to read while the chat was open, never one seen on the first paint.
+@derive(std.Default)
+pub struct ReceiptFade {
+    priv conversation_id: str
+    priv previous: Map<str, teams.state.Receipt>
+    priv fading: Vec<(str, i64)>
+}
+
+/// True when a new fade started. `receipts` are the own messages of the open chat; those that fade become
+/// `ReadLive`.
+pub fn ReceiptFade.apply(mut f: ReceiptFade, conversation_id: str, settled: bool, mut receipts: Vec<(str, teams.state.Receipt)>, now: i64) -> bool {
+    if f.conversation_id != conversation_id || !settled {
+        f.conversation_id = conversation_id.clone()
+        f.previous.clear()
+        f.fading.clear()
+        if !settled { return false }
+    }
+    let started = false
+    let baseline_known = !f.previous.is_empty()
+    for r in receipts {
+        if baseline_known && r.1 is .Read && f.previous.lookup(r.0) is .Some(.Sent) {
+            f.fading.push((r.0.clone(), now))
+            started = true
+        }
+    }
+    f.fading.retain({ x => now - x.1 < RECEIPT_FADE })
+    f.previous.clear()
+    for ix in 0..receipts.len() {
+        f.previous.insert(receipts[ix].0.clone(), receipts[ix].1)
+        if receipts[ix].1 is .Read && f.since(receipts[ix].0).is_some() { receipts[ix].1 = .ReadLive }
+    }
+    started
+}
+
+priv fn ReceiptFade.since(f: ReceiptFade, key: str) -> Option<i64> {
+    for x in f.fading { if x.0 == key { return .Some(x.1) } }
+    .None
+}
+
+/// How clear the tick of `key` is by now.
+fn ReceiptFade.opacity(f: ReceiptFade, key: str, now: i64) -> f32 {
+    let .Some(since) = f.since(key) else { return 1.0 }
+    0.25 + 0.75 * ease_in_out(clamp01((now - since).to_f32() / RECEIPT_FADE.to_f32()))
+}
+
+fn ReceiptFade.is_moving(f: ReceiptFade, now: i64) -> bool {
+    f.fading.any({ x => now - x.1 < RECEIPT_FADE })
+}

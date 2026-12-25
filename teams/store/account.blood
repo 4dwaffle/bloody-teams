@@ -1,0 +1,258 @@
+/// A named account runs as its own instance beside the default one: own data, own sign-in
+/// browser, own ports. Without an account every name, path and port stays the default.
+namespace teams.store.account
+
+pub const ACCOUNT_FLAG: str = "--account"
+const MAX_NAME_LENGTH: u64 = 32
+const PORT_SPAN: u32 = 1000
+const PORT_PROBES: u32 = 8
+
+/// Slot of the C shim that holds the selected account name. Once anything has read the account,
+/// selecting one would leave names already derived from the default behind, so `select` refuses.
+@derive(Copy)
+struct Selection { slot: u32 }
+
+const PROCESS_SELECTION: Selection = Selection { slot: 0 }
+
+/// The process account shares one resolved folder name, so it needs no id of its own.
+const PROCESS_ID: u32 = 0
+
+/// Why an account cannot be used, in words for the user.
+@derive(Eq, Show)
+pub struct AccountError { message: str }
+
+fn Selection.select(s: Selection, name: str) needs { teams.store.Native } fails { AccountError } {
+    validate(name)?
+    let code = teams.store.Native.selection_select(s.slot, name)
+    if code == 1 { fail AccountError { message: "the account was read before it was selected" } }
+    if code != 0 { fail AccountError { message: "the account is already set" } }
+}
+
+fn Selection.current(s: Selection) -> Option<str> needs { teams.store.Native } {
+    let buffer: Vec<u8> = Vec.filled(MAX_NAME_LENGTH, 0u8)
+    let len = teams.store.Native.selection_current(s.slot, mut buffer.items.slice_mut(0, MAX_NAME_LENGTH))
+    if len == 0 { .None } else { .Some(std.text.from_utf8_lossy(buffer.view_of()[0..len.to_u64()])) }
+}
+
+fn validate(name: str) fails { AccountError } {
+    if !is_valid_name(name) {
+        fail AccountError {
+            message: "invalid account name ${std.json.encode(name)}: use 1 to $MAX_NAME_LENGTH characters from a-z, 0-9, - and _",
+        }
+    }
+}
+
+/// The name ends up in paths, socket names and the window class.
+fn is_valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_NAME_LENGTH { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' || b == '_') { return false }
+    }
+    true
+}
+
+/// Set once at start, before anything resolves a path.
+pub fn select(name: str) needs { teams.store.Native } fails { AccountError } { PROCESS_SELECTION.select(name)? }
+
+/// The account this process was started for. Names that belong to the process (the single
+/// instance socket, the window class, the tray, autostart, logs) derive from it. A session uses
+/// its own [[Account]].
+pub fn process() -> Account needs { teams.store.Native } { Account { account: PROCESS_SELECTION.current(), id: PROCESS_ID } }
+
+/// The default account (no name) or a named one. Clones share the folder name, which is
+/// resolved on the first `dirs` and then kept, so it never changes under a running session.
+@derive(Show)
+pub struct Account {
+    priv account: Option<str>
+    priv id: u32
+    /// Stands for the folders of the user in a test, see `Account.below` in `account_tests.blood`. A program never has one.
+    priv root: Option<str> = .None
+}
+
+impl Eq for Account {
+    fn eq(a: Account, b: Account) -> bool { a.account == b.account && a.root == b.root }
+}
+
+pub fn Account.default() -> Account needs { teams.store.Native } { Account { account: .None, id: teams.store.Native.account_new() } }
+
+pub fn Account.named(name: str) -> Account needs { teams.store.Native } fails { AccountError } {
+    validate(name)?
+    Account { account: .Some(name.clone()), id: teams.store.Native.account_new() }
+}
+
+pub fn Account.name(a: Account) -> Option<str> { a.account.clone() }
+
+pub fn Account.dirs(a: Account) -> Option<ProjectDirs> needs { teams.store.Native, std.sys.Fs } {
+    let kept = teams.store.Native.account_base(a.id, 0)
+    if kept == 0 { kept = teams.store.Native.account_base(a.id, if base_name(a.account, a.root) == teams.store.LEGACY_DATA_DIR_NAME { 1 } else { 2 }) }
+    dirs_below(if kept == 1 { teams.store.LEGACY_DATA_DIR_NAME } else { teams.store.DATA_DIR_NAME }, a.account, a.root)
+}
+
+/// The account's local data folder: its caches, context, orgs and sign-out marker.
+pub fn Account.data_local_dir(a: Account) -> Option<str> needs { teams.store.Native, std.sys.Fs } {
+    let .Some(dirs) = a.dirs() else { return .None }
+    .Some(dirs.data_local_dir())
+}
+
+pub fn Account.scoped(a: Account, base: str) -> str { scoped_for(base, a.account) }
+
+/// The ports this account's sign-in browser may use, in the order to try them.
+pub fn Account.port_candidates(a: Account, base: u16) -> Vec<u16> { ports_for(base, a.account) }
+
+/// Ports the sign-in browser falls back to when another browser holds every candidate.
+pub fn Account.fallback_ports(a: Account, base: u16) -> Vec<u16> { fallback_ports_for(base, a.account) }
+
+/// The flags that start this same account again.
+pub fn Account.arguments(a: Account) -> Vec<str> { arguments_for(a.account) }
+
+/// Moves this account's folders from the old product name (`bloody-teams`) to
+/// `BloodyTeams`. Runs before anything resolves a path, and only while no other instance of
+/// the account runs. A folder that cannot move (another process holds a file in it) keeps
+/// the old name for this run; the next start tries again.
+pub fn Account.move_legacy_folders(a: Account) -> bool needs { teams.store.Native, std.sys.Fs } fails { AccountError } {
+    let .Some(legacy) = dirs_below(teams.store.LEGACY_DATA_DIR_NAME, a.account, a.root) else { return false }
+    let .Some(current) = dirs_below(teams.store.DATA_DIR_NAME, a.account, a.root) else { return false }
+    move_folders(folder_pairs(legacy, current, a.account))?
+}
+
+fn base_name(account: Option<str>, root: Option<str>) -> str needs { teams.store.Native, std.sys.Fs } {
+    if has_folders(teams.store.LEGACY_DATA_DIR_NAME, account, root) && !has_folders(teams.store.DATA_DIR_NAME, account, root) {
+        teams.store.LEGACY_DATA_DIR_NAME
+    } else {
+        teams.store.DATA_DIR_NAME
+    }
+}
+
+fn has_folders(base: str, account: Option<str>, root: Option<str>) -> bool needs { teams.store.Native, std.sys.Fs } {
+    let .Some(dirs) = dirs_below(base, account, root) else { return false }
+    teams.store.is_dir(dirs.data_local_dir()) || teams.store.is_dir(dirs.data_dir())
+}
+
+/// (old folder, new folder), the data folder first.
+fn folder_pairs(legacy: ProjectDirs, current: ProjectDirs, account: Option<str>) -> Vec<(str, str)> {
+    let legacy_name = scoped_for(teams.store.LEGACY_DATA_DIR_NAME, account)
+    let new_name = scoped_for(teams.store.DATA_DIR_NAME, account)
+    let olds: Vec<str> = [legacy.data_local_dir(), legacy.data_dir(), legacy.cache_dir()]
+    let news: Vec<str> = [current.data_local_dir(), current.data_dir(), current.cache_dir()]
+    let pairs: Vec<(str, str)> = []
+    for i in 0..olds.len() {
+        let .Some(old) = product_folder(olds[i], legacy_name) else { continue }
+        let .Some(new) = product_folder(news[i], new_name) else { continue }
+        if pairs.find_index({ pair => pair.0 == old }) is .Some(_) { continue }
+        pairs.push((old, new))
+    }
+    pairs
+}
+
+/// `path` or the nearest folder above it that is called `name`.
+fn product_folder(path: str, name: str) -> Option<str> {
+    let folder = path.clone()
+    loop {
+        if std.text.eq_ignore_ascii_case(teams.store.file_name(folder), name) { return .Some(folder) }
+        let above = teams.store.parent_path(folder)
+        if above.is_empty() || above.len() >= folder.len() { return .None }
+        folder = above
+    }
+}
+
+fn move_folders(pairs: [(str, str)]) -> bool needs { std.sys.Fs } fails { AccountError } {
+    let moved = false
+    let failures: Vec<str> = []
+    for index in 0..pairs.len() {
+        let old = pairs[index].0
+        let new = pairs[index].1
+        if !teams.store.is_dir(old) { continue }
+        let problem = if teams.store.exists(new) {
+            "$old left behind: $new teams.store.exists"
+        } else {
+            try {
+                std.sys.Fs.rename(old, new)?
+                moved = true
+                ""
+            } catch { std.sys.IoError { kind, .. } => "$old not moved: $kind" }
+        }
+        if problem.is_empty() { continue }
+        if index == 0 { fail AccountError { message: problem } }
+        failures.push(problem)
+    }
+    if !failures.is_empty() { fail AccountError { message: std.text.join(failures, "; ") } }
+    moved
+}
+
+fn arguments_for(account: Option<str>) -> Vec<str> {
+    match account {
+        .Some(name) => [ACCOUNT_FLAG.clone(), name.clone()],
+        .None => [],
+    }
+}
+
+/// The folders of one product name on Windows.
+@derive(Eq, Show)
+pub struct ProjectDirs { priv roaming: str, priv local: str }
+
+pub fn ProjectDirs.data_dir(d: ProjectDirs) -> str { "${d.roaming}\\data" }
+pub fn ProjectDirs.data_local_dir(d: ProjectDirs) -> str { "${d.local}\\data" }
+pub fn ProjectDirs.cache_dir(d: ProjectDirs) -> str { "${d.local}\\cache" }
+pub fn ProjectDirs.config_dir(d: ProjectDirs) -> str { "${d.roaming}\\config" }
+pub fn ProjectDirs.config_local_dir(d: ProjectDirs) -> str { "${d.local}\\config" }
+
+fn known_folder(which: i32) -> Option<str> needs { teams.store.Native } {
+    let buffer: Vec<u8> = Vec.filled(4096, 0u8)
+    let len = teams.store.Native.known_folder(which, mut buffer.items.slice_mut(0, 4096))
+    if len <= 0 { .None } else { .Some(std.text.from_utf8_lossy(buffer.view_of()[0..len.to_u64()])) }
+}
+
+fn dirs_below(base: str, account: Option<str>, root: Option<str>) -> Option<ProjectDirs> needs { teams.store.Native } {
+    let .Some(above) = root else { return named_dirs(base, account) }
+    let name = scoped_for(base, account)
+    .Some(ProjectDirs { roaming: "$above\\roaming\\$name", local: "$above\\local\\$name" })
+}
+
+fn named_dirs(base: str, account: Option<str>) -> Option<ProjectDirs> needs { teams.store.Native } {
+    let name = scoped_for(base, account)
+    let .Some(roaming) = known_folder(0) else { return .None }
+    let .Some(local) = known_folder(1) else { return .None }
+    .Some(ProjectDirs { roaming: "$roaming\\$name", local: "$local\\$name" })
+}
+
+pub fn scoped_for(base: str, account: Option<str>) -> str {
+    match account {
+        .Some(name) => "$base-$name",
+        .None => base.clone(),
+    }
+}
+
+/// Stable across runs and builds, so a restarted instance finds the browser it left running.
+/// An account never gets `base`, the port of the default account.
+fn ports_for(base: u16, account: Option<str>) -> Vec<u16> {
+    let .Some(name) = account else { return [base] }
+    let above = 65535 - base.to_u32()
+    let room = if above > PORT_PROBES - 1 { above - (PORT_PROBES - 1) } else { 0 }
+    let span = std.num.max(std.num.min(PORT_SPAN, room), 1)
+    let first = base.to_u32() + 1 + fnv1a(name) % span
+    let ports: Vec<u16> = []
+    for port in first..first + PORT_PROBES {
+        if port <= 65535 { ports.push(port.to_u16()) }
+    }
+    ports
+}
+
+/// The default account falls back to the seven ports just below `base`, so a browser of another
+/// profile on `base` (the user's Chrome with remote debugging on) does not block its sign-in.
+/// Accounts only use ports above `base` and need no fallback.
+fn fallback_ports_for(base: u16, account: Option<str>) -> Vec<u16> {
+    let ports: Vec<u16> = []
+    if account is .Some(_) { return ports }
+    for offset in 1..PORT_PROBES {
+        if base.to_u32() > offset { ports.push((base.to_u32() - offset).to_u16()) }
+    }
+    ports
+}
+
+@overflow(wrap)
+fn fnv1a(text: str) -> u32 {
+    let hash = 0x811c9dc5u32
+    for i in 0..text.len() { hash = (hash ^ text.byte(i).to_u32()) * 0x01000193u32 }
+    hash
+}

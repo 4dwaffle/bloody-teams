@@ -52,6 +52,9 @@ static inline uint32_t ui_inbox_evict_rank(HostEvent ev) {
         case UI_INBOX_EV_RESIZE:
         case UI_EV_REOPEN:
             return 0u;
+        // Only the hover phase of a file drag may go: a lost drop loses the files.
+        case UI_EV_FILES:
+            return ((ev.mods >> UI_BUTTON_SHIFT) & 3u) == UI_FILES_OVER ? 1u : 0u;
         case UI_EV_PREEDIT:
             return ev.mods == 0u ? 0u : 1u;
         case UI_INBOX_EV_TICK:

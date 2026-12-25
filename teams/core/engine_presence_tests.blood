@@ -1,0 +1,141 @@
+namespace teams.core
+
+test "avatars are fetched cached and not refetched inside seven days" { provide { World } {
+    FakeTeams.with { mut f => f.photos.insert("ada", [1, 2, 3]) }
+    let engine = engine_with(SyncConfig {})?
+    let events = engine.subscribe()
+    engine.fetch_avatars(["ada", "nobody", "ada"])?
+    assert fake().photo_requests == [["ada", "nobody"]]
+    let avatar = engine.avatar("ada").get()?
+    assert avatar.bytes == [1, 2, 3]
+    assert avatar.content_type == "image/jpeg"
+    assert engine.avatar("nobody").is_none()
+    assert events.try_recv().get()? == CoreEvent.AvatarsChanged { user_ids: ["ada"] }
+    engine.fetch_avatars(["ada", "nobody"])?
+    assert fake().photo_requests.len() == 1
+    assert events.try_recv().is_none()
+} }
+
+test "a group chat picture is fetched from its url into the avatar cache" { provide { World } {
+    let engine = engine_with(SyncConfig {})?
+    let events = engine.subscribe()
+    let picture = "https://eu-prod.asyncgw.teams.microsoft.com/v1/objects/0-a/views/avatar_fullsize"
+    let key = chat_picture_key(picture)
+    engine.fetch_avatars([key.clone()])?
+    assert fake().hosted_requests == [picture]
+    assert fake().photo_requests.is_empty()
+    assert engine.avatar(key).get()?.bytes[..4] == [0x89, 0x50, 0x4e, 0x47]
+    assert events.try_recv().get()? == CoreEvent.AvatarsChanged { user_ids: [key.clone()] }
+    engine.fetch_avatars([key])?
+    assert fake().hosted_requests.len() == 1
+
+    let broken = chat_picture_key(
+        "https://eu-prod.asyncgw.teams.microsoft.com/v1/objects/broken/views/avatar_fullsize",
+    )
+    assert (try engine.fetch_avatars([broken.clone()])).is_err()
+    assert engine.avatar(broken).is_none()
+    engine.fetch_avatars([broken])?
+    assert fake().hosted_requests.len() == 2
+
+    let elsewhere = chat_picture_key(
+        "https://eu-prod.asyncgw.teams.microsoft.com/urlp/v1/url/content?url=x",
+    )
+    assert (try engine.fetch_avatars([elsewhere])).is_err()
+    assert fake().hosted_requests.len() == 2
+} }
+
+test "an org bot icon on the chat service is fetched with the account" { provide { World } {
+    let icon = "https://us-prod.asyncgw.teams.microsoft.com/v1/objects/0-icon/views/imgpsh_fullsize"
+    FakeTeams.with { mut f => f.bot_profiles.push(teams.chatsvc.BotProfile { bot_id: "bot-notify", display_name: "Notify", image_url: .Some(icon.clone()) }) }
+    let engine = engine_with(SyncConfig {})?
+    engine.fetch_avatars(["28:bot-notify"])?
+    assert fake().external_requests.is_empty()
+    assert fake().hosted_requests == [icon]
+    assert engine.avatar("28:bot-notify").is_some()
+} }
+
+test "stale avatars are fetched again" { provide { World } {
+    FakeTeams.with { mut f => f.photos.insert("ada", [9]) }
+    let engine = engine_with(SyncConfig {})?
+    engine.store.upsert_avatar(teams.store.AvatarRecord { user_id: "ada", bytes: .None, content_type: "", fetched_at: std.time.Timestamp { ns: std.sys.Clock.wall().ns - 8 * 86_400_000_000_000 } })?
+    engine.fetch_avatars(["ada"])?
+    assert engine.avatar("ada").get()?.bytes == [9]
+} }
+
+test "presence maps availability and announces changes once" { provide { World } {
+    FakeTeams.with { mut f => f.presence_answers = [teams.graph.Presence { user_id: "ada", availability: "BusyIdle", activity: .None }, teams.graph.Presence { user_id: "bob", availability: "BeRightBack", activity: .None }, teams.graph.Presence { user_id: "cy", availability: "PresenceUnknown", activity: .None }, teams.graph.Presence { user_id: "di", availability: "DoNotDisturb", activity: .None }] }
+    let engine = engine_with(SyncConfig {})?
+    let events = engine.subscribe()
+    assert engine.presence("ada").is_none()
+    let wanted: Vec<str> = ["ada", "bob", "cy", "di"]
+    engine.refresh_presence(wanted)?
+    assert engine.presence("ada").get()?.availability == Availability.Busy
+    assert engine.presence("bob").get()?.availability == Availability.Away
+    assert engine.presence("cy").get()?.availability == Availability.Unknown
+    assert engine.presence("di").get()?.availability == Availability.DoNotDisturb
+    assert events.try_recv().get()? == CoreEvent.PresenceChanged
+    engine.refresh_presence(wanted)?
+    assert events.try_recv().is_none()
+} }
+
+test "setting own availability writes then reads back and announces" { provide { World } {
+    FakeTeams.with { mut f => f.own_status_answer = teams.chatsvc.PresenceStatus { availability: "Busy", ..blank_status() } }
+    let engine = engine_with(SyncConfig {})?
+    let events = engine.subscribe()
+    let forced = teams.chatsvc.ForcedAvailability { kind: teams.chatsvc.ForcedKind.Busy, expires_at: .None }
+    engine.set_own_availability(.Some(forced))?
+    assert fake().availability_puts == [.Some(forced)]
+    assert engine.presence(ME).get()?.availability == Availability.Busy
+    assert events.try_recv().get()? == CoreEvent.PresenceStatusChanged { status: teams.chatsvc.PresenceStatus { availability: "Busy", ..blank_status() } }
+    assert events.try_recv().get()? == CoreEvent.PresenceChanged
+} }
+
+test "setting the own note forwards the note" { provide { World } {
+    let engine = engine_with(SyncConfig {})?
+    engine.set_own_status_note(.None)?
+    assert fake().note_puts == [.None]
+} }
+
+fn trouter_endpoint(endpoint_id: str) -> teams.chatsvc.TrouterEndpoint {
+    teams.chatsvc.TrouterEndpoint {
+        endpoint_id: endpoint_id.clone(),
+        trouter_uri: "https://go-eu.trouter.teams.microsoft.com/v4/f/x/unifiedPresenceService",
+    }
+}
+
+test "presence subscribes watched users once the endpoint is known" { provide { World } {
+    let engine = engine_with(SyncConfig {})?
+    engine.watch_presence(["ada", "bob"])?
+    assert fake().presence_subscriptions.is_empty()
+    engine.presence_endpoint(trouter_endpoint("e1"))?
+    engine.watch_presence(["bob", "cy"])?
+    engine.watch_presence(["cy"])?
+    assert fake().presence_subscriptions == [("e1", ["ada", "bob"], true), ("e1", ["cy"], false)]
+    engine.presence_endpoint(trouter_endpoint("e1"))?
+    assert fake().presence_subscriptions.len() == 2
+    engine.resubscribe_presence()?
+    engine.presence_endpoint(trouter_endpoint("e2"))?
+    assert fake().presence_subscriptions[2..] == [("e1", ["ada", "bob", "cy"], true), ("e2", ["ada", "bob", "cy"], true)]
+} }
+
+test "a reconnect subscribes again and reads everyone once" { provide { World } {
+    let engine = engine_with(SyncConfig {})?
+    engine.watch_presence(["bob", "ada"])?
+    engine.presence_endpoint(trouter_endpoint("e1"))?
+    FakeTeams.with { mut f => f.presence_answers = [teams.graph.Presence { user_id: "ada", availability: "Offline", activity: .Some("OutOfOffice") }] }
+    engine.presence_reconnected()?
+    assert last_of(fake().presence_subscriptions) == .Some(("e1", ["ada", "bob"], true))
+    assert engine.presence("ada").get()?.availability == Availability.Offline
+} }
+
+test "pushed presence announces changes once" { provide { World } {
+    let engine = engine_with(SyncConfig {})?
+    let events = engine.subscribe()
+    let updates: Vec<teams.chatsvc.PresenceUpdate> = [teams.chatsvc.PresenceUpdate { user_id: "ada", availability: "Busy", activity: .None }, teams.chatsvc.PresenceUpdate { user_id: "bob", availability: "Away", activity: .None }]
+    engine.apply_presence(updates)
+    assert engine.presence("ada").get()?.availability == Availability.Busy
+    assert events.try_recv().get()? == CoreEvent.PresenceChanged
+    assert events.try_recv().is_none()
+    engine.apply_presence(updates)
+    assert events.try_recv().is_none()
+} }

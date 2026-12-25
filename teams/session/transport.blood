@@ -1,0 +1,248 @@
+namespace teams.session
+
+/// A tab connection and its events, if they were asked for. Close both when done.
+pub struct OpenedTab { pub control: TabControl, pub events: Option<TabEvents> }
+
+@derive(Copy, Eq, Show)
+pub struct Diagnosis { pub login_pending: bool = false, pub app_tab_open: bool = false }
+
+/// Where the signed-in Teams web app lives: a debug port or an embedded webview.
+pub shareable service Transport {
+    fn check() -> () fails { Error }
+
+    /// `None` when the app has no tab. Without `with_events` the tab's protocol events are dropped.
+    fn open(app: App, with_events: bool) -> Option<OpenedTab> fails { Error }
+
+    /// Reloads the app so it fetches tokens again.
+    fn wake(app: App) -> () fails { Error }
+
+    /// Reports whether a tab for the session's configured apps is available.
+    fn diagnose(apps: Vec<App>) -> Diagnosis fails { Error }
+
+    /// Moves the commands, answers and events of tab `tab` along: called by whoever waits for one, for
+    /// up to `wait_ms`. `seen` is the `State.generation()` from before the caller looked for its answer:
+    /// when `State` changed since, the answer may be there and this must return at once. It also returns
+    /// when something came. False when the transport does this in tasks of its own; the caller then waits
+    /// for `State` to change.
+    fn pump(_tab: u64, _seen: u64, _wait_ms: u64) -> bool { false }
+
+    /// Whether the OS signed the work tab in with a personal account and Microsoft holds that
+    /// sign-in up on its terms of use. No token and no refusal ever comes from there.
+    fn os_sso_took_personal_account() -> bool { false }
+
+    /// Whether the transport accepts raw CDP methods. WebDriver BiDi does not, so session-level
+    /// CDP work such as the MSAL cookie must stay off it.
+    fn supports_cdp() -> bool { true }
+
+    /// Whether `Storage.getCookies` and `Storage.setCookies` work on the tab channel. True for
+    /// CDP; BiDi lacks the methods but translates them to `storage.getCookies` and
+    /// `storage.setCookie`.
+    fn supports_cookie_storage() -> bool { Transport.supports_cdp() }
+
+    /// While held the host must not navigate the app on its own (no parking).
+    fn hold(_app: App, _held: bool) -> () {}
+
+    /// The host stopped the browser on purpose. Page calls must not start it again.
+    fn resting() -> bool { false }
+
+    /// Counts the pages that came into a tab, so a token wait looks again when there is something new. `.None` when the transport
+    /// does not hear of them; the wait then looks every `SessionConfig.token_poll`.
+    fn arrivals() -> Option<u64> { .None }
+
+    /// Counts how often a tab came back from Microsoft's sign-in to Teams. `.None` as for `arrivals`.
+    fn sign_ins() -> Option<u64> { .None }
+
+    /// A token wait found its token: a sign-in window that was open for it can go.
+    fn token_found() -> () {}
+
+    /// The app whose tab can name the personal account, for `personal_account`. `.None` when no tab
+    /// shows Teams Free.
+    fn personal_tab() -> Option<App> { .Some(.Personal) }
+}
+
+/// The account name the signed-in Personal page names, when that same account is ready.
+/// Opens the tab of `Transport.personal_tab` and evaluates the shared page probe.
+pub fn personal_account() -> Option<str> needs { Io } {
+    let app = Transport.personal_tab()?
+    let opened: Option<OpenedTab> = Transport.open(app, false) ?? .None
+    let OpenedTab { control, .. } = opened?
+    defer control.close()
+    let value = control.evaluate(PERSONAL_SIGN_IN_EXPRESSION) ?? .Null
+    ready_personal_account(parse_personal_sign_in(value))
+}
+
+/// One websocket to a tab of the debug port.
+priv struct Link {
+    socket: u64
+    /// Someone reads the socket right now; others wait for what it brings.
+    reading: bool = false
+    next_id: u64 = 1
+    pending: Map<u64, TabCommand> = Map.new()
+}
+
+fn list_targets(endpoint: str) -> Vec<Target> needs { teams.net.Http } fails { Error } {
+    let request = teams.net.Request { method: .Get, url: "$endpoint/json/list", headers: [], body: [], timeout_ms: 5000, redirect: .None }
+    let response = try { teams.net.Http.send(request)? } catch { error => fail .NoBrowser { endpoint: endpoint.clone(), reason: http_reason(error) } }
+    if response.status != 200 { fail .NoBrowser { endpoint: endpoint.clone(), reason: "unexpected answer: HTTP ${response.status}" } }
+    try { Target.parse_list(std.text.from_utf8_lossy(response.body))? } catch {
+        std.json.Bad { expected, .. } => fail .NoBrowser { endpoint: endpoint.clone(), reason: "expected $expected" }
+    }
+}
+
+/// A browser with an open debug port, e.g. `http://127.0.0.1:9222`.
+pub layer CdpTransport(move endpoint: str): Transport needs { State, teams.net.Http, teams.net.Ws, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    let base: str = trim_slashes(endpoint)
+
+    fn check() -> () fails { Error } { let _ = list_targets(base)? }
+
+    fn open(app: App, with_events: bool) -> Option<OpenedTab> fails { Error } {
+        let .Some(target) = find_app_tab(list_targets(base)?, app) else { return .None }
+        .Some(open_link(target.websocket_url ?? "", with_events)?)
+    }
+
+    fn wake(app: App) -> () fails { Error } {
+        let .Some(target) = find_app_tab(list_targets(base)?, app) else { return }
+        let OpenedTab { control, .. } = open_link(target.websocket_url ?? "", false)?
+        defer close_link(control)
+        if app.is_park_url(target.url) {
+            link_call(control, "Page.navigate", object([("url", text(app.start_url_like(target.url)))]))?
+        } else {
+            link_call(control, "Page.reload", object([("ignoreCache", .Bool { value: false })]))?
+        }
+    }
+
+    fn diagnose(apps: Vec<App>) -> Diagnosis fails { Error } {
+        let targets = list_targets(base)?
+        let open = false
+        for app in apps { if find_app_tab(targets, app) is .Some(_) { open = true } }
+        Diagnosis { login_pending: has_login_tab(targets), app_tab_open: open }
+    }
+
+    fn pump(tab: u64, seen: u64, wait_ms: u64) -> bool { pump_link(tab, seen, wait_ms); true }
+}
+
+priv fn trim_slashes(endpoint: str) -> str {
+    let end = endpoint.len()
+    while end > 0 && endpoint.byte(end - 1) == '/' { end -= 1 }
+    endpoint[0..end].clone()
+}
+
+fn open_link(websocket_url: str, with_events: bool) -> OpenedTab needs { State, teams.net.Ws } fails { Error } {
+    let socket = try { teams.net.Ws.open(websocket_url, [])? } catch { error => fail .Cdp { reason: "websocket connect failed: ${http_reason(error)}" } }
+    let channel = TabChannel.new(with_events)
+    State.with { mut d => d.links.insert(channel.control.tab, Link { socket }) }
+    OpenedTab { control: channel.control, events: channel.events }
+}
+
+/// `TabControl.call` from inside the layer, which can not need its own service.
+priv fn link_call(control: TabControl, method: str, params: std.json.Value) needs { State, teams.net.Ws, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let call = control.enqueue(method, params, false)?
+    loop {
+        pump_link(control.tab, State.generation(), 50)
+        let answer: Option<Result<std.json.Value, Error>> = .None
+        State.with { mut d =>
+            if d.tabs.get_view(control.tab) is .Some(tab) && tab.calls.get_view(call) is .Some(waiting) { answer = waiting.answer.clone() }
+        }
+        if move answer is .Some(outcome) { let _ = outcome?; return }
+        if teams.net.cancelled() { fail .Cdp { reason: "cancelled" } }
+    }
+}
+
+priv fn close_link(control: TabControl) needs { State, teams.net.Ws, std.sys.Clock, std.tasks.Tasks } {
+    on_tab(control.tab) { mut tab => tab.control_open = false }
+    pump_link(control.tab, State.generation(), 0)
+}
+
+/// Ends the connection. `reason` is what calls still waiting are told.
+priv fn end_link(tab: u64, reason: str) needs { State, teams.net.Ws } {
+    let ended: Option<Link> = .None
+    State.with { mut d => ended = d.links.remove(tab) }
+    if ended is .Some(link) { teams.net.Ws.close(link.socket) }
+    TabCommands { tab }.close_with(reason)
+    EventSink { tab }.close()
+}
+
+priv fn pump_link(tab: u64, seen: u64, wait_ms: u64) needs { State, teams.net.Ws, std.sys.Clock, std.tasks.Tasks } {
+    let commands = TabCommands { tab }
+    let socket: Option<u64> = .None
+    let wanted = false
+    State.with { mut d =>
+        if d.links.get_view(tab) is .Some(link) { socket = .Some(link.socket) }
+        if d.tabs.get_view(tab) is .Some(open) { wanted = open.events_open || open.control_open }
+    }
+    let .Some(id) = socket else { return }
+    if !wanted {
+        end_link(tab, "tab connection closed")
+        return
+    }
+    while commands.try_recv() is .Some(command) {
+        let number: u64 = 0
+        State.with { mut d => let _ = d.links.modify(tab, { mut link => number = link.next_id; link.next_id += 1 }) }
+        if !command.begin_dispatch() { continue }
+        // The answer can come before the send returns, so the call is noted first.
+        let frame = object([("id", std.json.Value.from_u64(number)), ("method", text(command.method)), ("params", command.params.clone())]).encode()
+        State.with { mut d => let _ = d.links.modify(tab, { mut link => link.pending.insert(number, command.clone()) }) }
+        if !send_frame(id, frame) {
+            command.clone().respond(.Err(.Cdp { reason: "websocket send failed" }))
+            end_link(tab, "websocket closed")
+            return
+        }
+    }
+    let leading = false
+    State.with { mut d => let _ = d.links.modify(tab, { mut link => if !link.reading { link.reading = true; leading = true } }) }
+    if !leading {
+        if wait_ms > 0 { State.wait(seen, .Some(wait_ms * 1_000_000)) }
+        return
+    }
+    // While we read nobody else does. What another reader brought before that shows in the generation.
+    let first = try { teams.net.Ws.recv(id, if State.generation() == seen { wait_ms } else { 0 })? } catch {
+        // Only this caller gave up; the connection is fine.
+        teams.net.Error.Cancelled => teams.net.Frame.Idle
+        _ => teams.net.Frame.Closed { code: 1006 }
+    }
+    match first {
+        .Text { text } => take_frame(tab, text),
+        .Closed { .. } => end_link(tab, "websocket closed"),
+        .Binary { .. } | .Idle => (),
+    }
+    // Only now: the next reader must not start before this frame reached its call, or it would wait for it.
+    State.with { mut d => let _ = d.links.modify(tab, { mut link => link.reading = false }); d.changed = true }
+}
+
+priv fn send_frame(socket: u64, frame: str) -> bool needs { teams.net.Ws } {
+    let sent: Result<(), teams.net.Error> = try teams.net.Ws.send(socket, .Text { text: frame.clone() })
+    sent.is_ok()
+}
+
+/// An answer goes to its call, an event to the listener.
+priv fn take_frame(tab: u64, raw: str) needs { State } {
+    let .Some(frame) = parse(raw) else { return }
+    if at(frame, "id").as_u64() is .Some(number) {
+        let command: Option<TabCommand> = .None
+        State.with { mut d => let _ = d.links.modify(tab, { mut link => command = link.pending.remove(number) }) }
+        if move command is .Some(waiting) { waiting.respond(answer_of(frame)) }
+        return
+    }
+    if text_at(frame, "method") is .Some(method) {
+        let _ = EventSink { tab }.send(TabEvent { method, params: at(frame, "params") })
+    }
+}
+
+priv fn answer_of(frame: std.json.Value) -> Result<std.json.Value, Error> {
+    if frame.get_view("error") is .Some(failure) { return .Err(.Cdp { reason: text_at(failure, "message") ?? "unknown" }) }
+    .Ok(at(frame, "result"))
+}
+
+/// Why a request failed, in words for a log line or an error.
+fn http_reason(error: teams.net.Error) -> str {
+    match error {
+        .BadUrl => "invalid URL",
+        .Dns => "the host name was not found",
+        .Connect => "connection refused or timed out",
+        .Tls => "no trusted TLS connection",
+        .Timeout => "timed out",
+        .Closed => "the connection was closed",
+        .Cancelled => "cancelled",
+        .Other { message } => message.clone(),
+    }
+}

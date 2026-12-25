@@ -1,0 +1,245 @@
+/// Runs the camera effects: brightness, soft focus, background and auto framing share one mask per frame.
+namespace teams.media.effects
+
+pub const SOFT_FOCUS_DEFAULT: u8 = 50u8
+const AVERAGE_WEIGHT: f64 = 0.1
+const FIRST_FRAME_GAP: f32 = 0.033f32
+const GAMMA_NEUTRAL: f32 = 1.0f32
+const GAMMA_VISIBLE: f32 = 0.01f32
+
+@derive(Copy, Eq, Show) pub struct CameraEffects {
+    pub mirror: bool = true
+    pub auto_framing: bool = false
+    pub adjust_brightness: bool = false
+    pub soft_focus: bool = false
+    pub soft_focus_strength: u8 = 50u8
+}
+
+pub fn CameraEffects.needs_mask(e: CameraEffects) -> bool { e.auto_framing || e.soft_focus }
+pub fn CameraEffects.alters_frame(e: CameraEffects) -> bool { e.auto_framing || e.adjust_brightness || e.soft_focus }
+
+priv fn digit(on: bool) -> str { if on { "1" } else { "0" } }
+pub fn CameraEffects.to_meta(e: CameraEffects) -> str {
+    "mirror=${digit(e.mirror)},framing=${digit(e.auto_framing)},brightness=${digit(e.adjust_brightness)},soft_focus=${digit(e.soft_focus)},strength=${e.soft_focus_strength}"
+}
+pub fn CameraEffects.from_meta(value: str) -> CameraEffects {
+    let out = CameraEffects {}
+    for part in value.split(",") {
+        let at = part.find("=") ?? continue
+        let key: view str = part[0..at]
+        let setting: view str = part[at + 1..part.len()]
+        let on = setting == "1"
+        if key == "mirror" { out.mirror = on }
+        if key == "framing" { out.auto_framing = on }
+        if key == "brightness" { out.adjust_brightness = on }
+        if key == "soft_focus" { out.soft_focus = on }
+        if key == "strength" {
+            // More than a byte holds is no strength at all, less than that is cut to 100.
+            let strength = std.num.parse_u64(setting) ?? 256
+            out.soft_focus_strength = if strength > 255 { SOFT_FOCUS_DEFAULT } else { std.num.min(strength, 100u64).to_u8() }
+        }
+    }
+    out
+}
+
+pub struct EffectsStage {
+    priv blur: teams.media.blur.BlurStage
+    pub masks: teams.media.blur.MaskSource
+    /// The mask on the current frame.
+    priv shown: teams.media.mask.Mask
+    priv outgoing_shown: Option<(teams.media.mask.Mask, f32)>
+    priv unavailable: bool
+    priv subject: Option<teams.media.framing.Subject>
+    priv planner: teams.media.framing.CropPlanner
+    priv gamma: f32
+    priv previous_frame: Option<u64>
+    priv processed: u64
+    priv average_ms: f64
+    priv gpu: teams.media.gpu_effects.GpuState = .Untried
+    priv gpu_timeouts: u32 = 0
+}
+
+/// Gives back the GPU. The stage composes on the CPU from then on.
+pub fn EffectsStage.close(mut s: EffectsStage) needs { teams.media.segmentation.Models } {
+    if s.gpu is .On { gpu } { gpu.close() }
+    s.gpu = .Off
+}
+
+pub fn EffectsStage.new(inbox: std.sync.Channel<teams.media.blur.MaskJob>, results: std.sync.Channel<teams.media.blur.MaskResult>) -> EffectsStage {
+    EffectsStage {
+        blur: teams.media.blur.BlurStage.new(), masks: teams.media.blur.MaskSource.new(inbox, results), shown: teams.media.mask.Mask.empty(), outgoing_shown: .None, unavailable: false, subject: .None
+        planner: teams.media.framing.CropPlanner.new(), gamma: GAMMA_NEUTRAL, previous_frame: .None, processed: 0, average_ms: 0.0
+    }
+}
+
+priv fn blend_mattes(outgoing: teams.media.matte.Matte, incoming: teams.media.matte.Matte, weight: f32) -> teams.media.matte.Matte {
+    let w = std.f32.clamp(weight, 0.0f32, 1.0f32)
+    let alpha: Vec<u8> = Vec.with_capacity(incoming.alpha.len())
+    for i in 0..incoming.alpha.len() { alpha.push((outgoing.alpha[i].to_f32() * (1.0f32 - w) + incoming.alpha[i].to_f32() * w + 0.5f32).to_u8()) }
+    teams.media.matte.Matte { width: incoming.width, height: incoming.height, alpha }
+}
+
+pub fn EffectsStage.apply_i420(mut s: EffectsStage, move frame: teams.media.webrtc.I420Buffer, settings: teams.media.blur.BlurSettings) -> teams.media.webrtc.I420Buffer needs { teams.media.segmentation.Models, std.sys.Clock, std.tasks.Tasks } {
+    let buffer = move frame
+    let effects = settings.effects()
+    let background = settings.background()
+    let blur = background != .Off
+    let standout = settings.standout()
+    let pending = background == .Pending
+    // Only the screen-share cutout can use camera pixels under the cover.
+    let needs_mask = standout || (!pending && (blur || effects.needs_mask()))
+    if !needs_mask && s.masks.started() {
+        s.masks.pause()
+        clear_shown(mut s)
+    }
+    if background != .Enabled { settings.set_composed_on_gpu(false) }
+    if pending && !standout {
+        s.previous_frame = .None
+        return s.blur.background_only(settings, buffer.width, buffer.height)
+    }
+    if !blur && !standout && !effects.alters_frame() {
+        s.previous_frame = .None
+        return buffer
+    }
+    let started = std.sys.Clock.now()
+    if background == .Enabled && !standout {
+        // Blurring pixels the mixer scales away anyway costs most of the frame time.
+        if teams.media.send_control.fit_max_fs(buffer.width, buffer.height, settings.send_max_fs()) is .Some((width, height)) {
+            buffer = teams.media.yuv.scale_i420(buffer, width, height)
+        }
+    }
+    let elapsed = match s.previous_frame { .Some(before) => ((started - before).to_f64() / 1000000000.0).to_f32(), .None => FIRST_FRAME_GAP }
+    s.previous_frame = .Some(started)
+    if effects.adjust_brightness { adjust_brightness(mut s, mut buffer, elapsed) }
+    let mask_time: u64 = 0
+    if needs_mask && !check_unavailable(mut s, settings) {
+        let mask_started = std.sys.Clock.now()
+        let fresh = refresh_mask(mut s, buffer, mask_started, effects.auto_framing && !pending)
+        let _ = check_unavailable(mut s, settings)
+        mask_time = std.sys.Clock.now() - mask_started
+        if effects.soft_focus && !s.shown.is_empty() {
+            teams.media.luma_effects.soften_luma(mut buffer.y, buffer.width.to_u64(), buffer.height.to_u64(), s.shown, effects.soft_focus_strength)
+        }
+        if standout && fresh { settings.set_cutout(teams.media.standout.Cutout.from_camera(buffer, s.shown)) }
+    }
+    if blur {
+        if pending || s.unavailable || s.shown.is_empty() {
+            // Segment the original frame above, but never deliver it while unprotected.
+            settings.set_composed_on_gpu(false)
+            return s.blur.background_only(settings, buffer.width, buffer.height)
+        }
+        compose_background(mut s, mut buffer, settings, mask_time)
+    }
+    if effects.auto_framing {
+        let crop = s.planner.advance(s.subject, elapsed)
+        if !teams.media.framing.is_full_frame(crop) { buffer = teams.media.framing.crop_and_scale(buffer, crop) }
+    } else {
+        s.planner.reset()
+        s.subject = .None
+    }
+    let total = std.sys.Clock.now() - started
+    s.masks.note_rest(std.u64.saturating_sub(total, mask_time))
+    let ms = total.to_f64() / 1000000.0
+    s.average_ms = if s.processed == 0 { ms } else { s.average_ms * (1.0 - AVERAGE_WEIGHT) + ms * AVERAGE_WEIGHT }
+    s.processed += 1
+    settings.set_average_ms(s.average_ms)
+    settings.set_model(s.masks.model)
+    settings.set_inference(s.masks.inference_ns)
+    buffer
+}
+
+priv fn clear_shown(mut s: EffectsStage) {
+    s.shown = teams.media.mask.Mask.empty()
+    s.outgoing_shown = .None
+    s.subject = .None
+}
+
+priv fn adjust_brightness(mut s: EffectsStage, mut buffer: teams.media.webrtc.I420Buffer, elapsed: f32) {
+    let target = teams.media.luma_effects.target_gamma(teams.media.luma_effects.mean_luma(buffer.y, buffer.width.to_u64(), buffer.height.to_u64()))
+    s.gamma = teams.media.luma_effects.smooth_gamma(s.gamma, target, elapsed)
+    if std.f32.abs(s.gamma - GAMMA_NEUTRAL) > GAMMA_VISIBLE { teams.media.luma_effects.apply_table(mut buffer.y, teams.media.luma_effects.gamma_table(s.gamma)) }
+}
+
+/// Tells the user once when no model could be loaded.
+priv fn check_unavailable(mut s: EffectsStage, settings: teams.media.blur.BlurSettings) -> bool {
+    if s.masks.failed && !s.unavailable {
+        s.unavailable = true
+        settings.mark_unavailable()
+    }
+    s.unavailable
+}
+
+priv fn refresh_mask(mut s: EffectsStage, buffer: teams.media.webrtc.I420Buffer, timestamp: u64, track_subject: bool) -> bool needs { std.sys.Clock } {
+    let fresh = s.masks.refresh_at(timestamp, buffer)
+    if s.masks.mask.is_empty() {
+        clear_shown(mut s)
+        return fresh
+    }
+    if s.masks.is_current() {
+        s.shown = s.masks.mask.clone()
+        s.outgoing_shown = s.masks.outgoing.clone()
+    } else {
+        let grid = teams.media.motion.LumaGrid.of(buffer)
+        s.shown = teams.media.motion.propagate(s.masks.mask, s.masks.reference, grid)
+        s.outgoing_shown = if s.masks.outgoing is .Some((outgoing, weight)) { .Some((teams.media.motion.propagate(outgoing, s.masks.reference, grid), weight)) } else { .None }
+    }
+    if track_subject && fresh { s.subject = teams.media.framing.find_subject(s.shown.values, s.shown.width, s.shown.height) }
+    fresh
+}
+
+priv fn compose_background(mut s: EffectsStage, mut buffer: teams.media.webrtc.I420Buffer, settings: teams.media.blur.BlurSettings, mask_time: u64) needs { teams.media.segmentation.Models, std.sys.Clock, std.tasks.Tasks } {
+    // Only shrink this frame's display copy, never the mask used for motion
+    // tracking or smoothing across frames.
+    teams.media.matte.tighten_edges(mut s.shown)
+    // Two masks that fade into each other are left to the CPU.
+    if s.outgoing_shown.is_none() && compose_on_gpu(mut s, mut buffer, settings) { return }
+    settings.set_composed_on_gpu(false)
+    let started = std.sys.Clock.now()
+    let matte = teams.media.matte.refine(s.shown, buffer)
+    if s.outgoing_shown is .Some((before, weight)) {
+        let outgoing = before.clone()
+        teams.media.matte.tighten_edges(mut outgoing)
+        matte = blend_mattes(teams.media.matte.refine(outgoing, buffer), matte, weight)
+    }
+    s.outgoing_shown = .None
+    let matte_time = std.sys.Clock.now() - started
+    s.blur.compose(settings, mut buffer, matte)
+    settings.note_steps(mask_time, matte_time, std.sys.Clock.now() - started - matte_time)
+}
+
+/// False leaves the frame to the CPU.
+priv fn compose_on_gpu(mut s: EffectsStage, mut buffer: teams.media.webrtc.I420Buffer, settings: teams.media.blur.BlurSettings) -> bool needs { teams.media.segmentation.Models } {
+    if s.gpu == .Untried { s.gpu = if teams.media.gpu_effects.GpuEffects.open() is .Some(gpu) { .On { gpu } } else { .Off } }
+    let .On { gpu } = s.gpu else { return false }
+    let answer = s.blur.compose_on_gpu(settings, gpu, mut buffer, s.shown)
+    match teams.media.gpu_effects.handle_gpu_compose_result(mut s.gpu_timeouts, answer) {
+        .Composed => {
+            settings.set_composed_on_gpu(true)
+            true
+        }
+        .CpuFallback => false
+        .Disable => {
+            if answer == .Timeout { gpu.mark_failed() }
+            s.close()
+            false
+        }
+    }
+}
+
+/// Runs the effects on every frame of `frames` until it closes, so capture never waits on them.
+/// A producer hands frames over with `teams.media.latest.put`, which replaces an unread one, and
+/// skips decoding while `teams.media.latest.skip_if_unread` says one is waiting.
+pub fn run_effects(frames: std.sync.Channel<teams.media.webrtc.I420Buffer>, settings: teams.media.blur.BlurSettings, ladder: Vec<teams.media.segmentation.Rung>, deliver: (teams.media.webrtc.I420Buffer) -> ()) needs { teams.media.segmentation.Models, std.sys.Clock, std.tasks.Tasks } {
+    let inbox = teams.media.latest.slot<teams.media.blur.MaskJob>()
+    let results = teams.media.latest.slot<teams.media.blur.MaskResult>()
+    scope {
+        let worker = fork { teams.media.blur.run_ladder_worker(inbox, results, ladder) }
+        let stage = EffectsStage.new(inbox, results)
+        while teams.media.latest.take(frames) is .Some(frame) { deliver(stage.apply_i420(frame.clone(), settings)) }
+        stage.close()
+        std.sync.Channel.close(inbox)
+        std.tasks.Task.join_ok(move worker)
+    }
+    std.sync.Channel.release(move inbox)
+    std.sync.Channel.release(move results)
+}

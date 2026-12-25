@@ -1,0 +1,226 @@
+/// What a sync engine keeps in memory, one entry for each organization.
+namespace teams.core
+
+priv const EVENT_CAPACITY: u64 = 64
+
+/// The events one subscriber has not read yet. Past the capacity the oldest are dropped.
+priv struct Subscriber { id: u64, waiting: Vec<CoreEvent> }
+
+/// The older-page links read since an older page last yielded a message, and the link stored when the
+/// load ended: a link back to one is a cycle, also when it spans several scrolls. Dropped on
+/// progress, and not used once another sync changed the stored link.
+struct OlderLinks { left_at: Option<str>, links: std.BTreeSet<str> }
+
+/// Everything one organization's engine knows. Another organization, or the same one signed in again,
+/// has its own.
+pub struct SyncState {
+    subscribers: Vec<Subscriber> = []
+    next_subscriber: u64 = 1
+    /// The names of the locks that are held; see `SyncEngine.enter`.
+    busy: std.BTreeSet<str> = std.BTreeSet.new()
+    /// See `steps.blood`.
+    steps: Vec<(u64, str)> = []
+    steps_ended: bool = false
+    my_user_id: Option<str> = .None
+    my_tenant_id: Option<str> = .None
+    /// Section, pin and collapse writes, so a folder read that overlapped one answers with older
+    /// sections and must not overwrite them.
+    folder_writes: UserWrites = UserWrites {}
+    /// Channel and team hides and channel notification changes, for the team layout read.
+    layout_writes: UserWrites = UserWrites {}
+    /// Skin tone and default reaction writes, for the chat list settings read.
+    settings_writes: UserWrites = UserWrites {}
+    /// The newest expand or collapse of each section, so an older one never stores over it.
+    folder_toggles: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    /// Per section, when its last expand or collapse started or finished, on `folder_toggle_seq`.
+    folder_toggles_touched: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    folder_toggle_seq: u64 = 0
+    presences: std.BTreeMap<str, Presence> = std.BTreeMap.new()
+    watched_presence: std.BTreeSet<str> = std.BTreeSet.new()
+    presence_endpoint: Option<teams.chatsvc.TrouterEndpoint> = .None
+    avatars_in_flight: std.BTreeSet<str> = std.BTreeSet.new()
+    /// Group pictures this app just set, by chat id: a chat listing fetched before the change landed
+    /// would otherwise put the old picture back.
+    set_pictures: std.BTreeMap<str, (str, u64)> = std.BTreeMap.new()
+    confirmed_reads: ConfirmedReads = ConfirmedReads {}
+    has_image_files: bool = false
+    /// Taken out while it is used, see `SyncEngine.borrow_image_files`.
+    image_files: Option<teams.store.ImageFileCache> = .None
+    images_in_flight: std.BTreeSet<str> = std.BTreeSet.new()
+    directory: std.BTreeMap<str, (u64, Vec<teams.graph.User>)> = std.BTreeMap.new()
+    tags: std.BTreeMap<str, (u64, Vec<teams.graph.Tag>)> = std.BTreeMap.new()
+    preview_changed: bool = false
+    receipts: std.BTreeMap<str, Option<ConversationReceipts>> = std.BTreeMap.new()
+    receipts_pending: std.BTreeSet<str> = std.BTreeSet.new()
+    receipts_from_store: std.BTreeSet<str> = std.BTreeSet.new()
+    channel_folders: std.BTreeMap<str, teams.graph.DriveFolder> = std.BTreeMap.new()
+    chat_apps: std.BTreeMap<str, Vec<teams.chatsvc.ChatApp>> = std.BTreeMap.new()
+    user_apps: Option<Vec<teams.chatsvc.ChatApp>> = .None
+    /// Per chat: when the `@` picker may read its apps again.
+    chat_apps_due: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    link_previews: std.BTreeMap<str, Option<LinkPreview>> = std.BTreeMap.new()
+    links_backfilled: std.BTreeSet<str> = std.BTreeSet.new()
+    forwards_healed: std.BTreeSet<str> = std.BTreeSet.new()
+    chat_states: std.BTreeMap<str, teams.chatsvc.ConversationState> = std.BTreeMap.new()
+    app_channel_horizon_ms: i64 = 0
+    activity: ActivityState = ActivityState {}
+    chat_paging: ChatPaging = ChatPaging {}
+    /// History read for missing folder chats alone never changes the scroll cursor.
+    folder_chat_paging: ChatPaging = ChatPaging {}
+    bot_partners: BotPartners = BotPartners {}
+    older_links_read: std.BTreeMap<str, OlderLinks> = std.BTreeMap.new()
+    /// Per chat, the older-page link last dropped as stale (until a stored link answers or a load
+    /// yields a message): the same link refused again is an error, not another drop and walk from
+    /// the newest page. A different link (from a later catch-up or walk) can be dropped again.
+    older_links_dropped: std.BTreeMap<str, str> = std.BTreeMap.new()
+    people: teams.core.native.PeopleCache = teams.core.native.PeopleCache {}
+    /// The account's properties as the last read of the section settings got them, for the team order.
+    account_properties: Option<std.json.Value> = .None
+    /// The group id of each team by its thread id, from the last team layout.
+    team_group_ids: std.BTreeMap<str, str> = std.BTreeMap.new()
+    /// Folder conversation ids that could not be fetched individually or from a fallback page.
+    folder_chat_misses: std.BTreeSet<str> = std.BTreeSet.new()
+    /// The reads of the sidebar that run, by their number: how far each is (`sync_steps.blood`).
+    reads: std.BTreeMap<u64, SidebarRead> = std.BTreeMap.new()
+    /// What each of them found for the channels; apart, because it is large.
+    read_marks: std.BTreeMap<u64, ChannelMarks> = std.BTreeMap.new()
+    next_read: u64 = 1
+    slots: RequestSlots = RequestSlots {}
+    /// Chats whose stored row has only what the list itself says; the names and members follow.
+    unfinished_chats: std.BTreeSet<str> = std.BTreeSet.new()
+}
+
+fn SyncState.publish(mut state: SyncState, event: CoreEvent) {
+    for i in 0..state.subscribers.len() {
+        if state.subscribers[i].waiting.len() >= EVENT_CAPACITY { let _ = state.subscribers[i].waiting.try_remove(0) }
+        state.subscribers[i].waiting.push(event.clone())
+    }
+}
+
+fn SyncState.add_subscriber(mut state: SyncState) -> u64 {
+    let id = state.next_subscriber
+    state.next_subscriber += 1
+    state.subscribers.push(Subscriber { id, waiting: [] })
+    id
+}
+
+fn SyncState.drop_subscriber(mut state: SyncState, id: u64) { state.subscribers.retain { known => known.id != id } }
+
+fn SyncState.has_event(state: SyncState, id: u64) -> bool { state.subscribers.any { known => known.id == id && !known.waiting.is_empty() } }
+
+fn SyncState.next_event(mut state: SyncState, id: u64) -> Option<CoreEvent> from {} {
+    for i in 0..state.subscribers.len() {
+        if state.subscribers[i].id == id && !state.subscribers[i].waiting.is_empty() { return state.subscribers[i].waiting.try_remove(0) }
+    }
+    .None
+}
+
+/// The engines that are open, by the id in their `SyncEngine`. Nothing reads across two of them.
+pub shareable service EngineState {
+    fn open(paging: ChatPaging) -> u64
+    /// Runs `body` alone on the state of one engine. It must not wait or call `EngineState` again.
+    /// After `close` it gets an empty state that is thrown away, so a late task changes nothing.
+    fn with(engine: u64, body: |mut SyncState| -> ()) -> ()
+    /// Like `with` for a look that changes nothing: whoever waits for a change sleeps on.
+    fn look(engine: u64, body: |SyncState| -> ()) -> ()
+    fn close(engine: u64) -> ()
+    fn is_open(engine: u64) -> bool
+    /// Counts the changes so far, for `wait`.
+    fn generation() -> u64
+    /// Waits until some state changed after `seen`, the scope is cancelled or the time is up.
+    fn wait(seen: u64, timeout: std.time.Duration) -> ()
+    /// Like `wait`, but a cancelled scope waits as well: for a lock that must be taken to clean up.
+    fn wait_through(seen: u64, timeout: std.time.Duration) -> ()
+}
+
+priv linear struct OpenEngines {
+    next_id: u64
+    engines: std.BTreeMap<u64, SyncState>
+    generation: u64
+    flag: std.sync.Shared<std.sync.WaitFlag>
+}
+
+priv fn close_engines(move cell: std.sync.Shared<std.sync.Mutex<OpenEngines>>) {
+    std.sync.Shared.release_mutex_with(move cell) { move last =>
+        let OpenEngines { flag, .. } = move last
+        std.sync.Shared.release(move flag)
+    }
+}
+
+priv fn OpenEngines.changed(mut open: OpenEngines) {
+    open.generation += 1
+    let old = std.mem.replace(mut open.flag, std.sync.Shared.new(std.sync.WaitFlag.new()))
+    std.sync.Shared.with(old, { flag => flag.notify_all() })
+    std.sync.Shared.release(move old)
+}
+
+pub layer EngineState.Live(): EngineState {
+    let cell: std.sync.Shared<std.sync.Mutex<OpenEngines>> = std.sync.Shared.new_mutex(
+        OpenEngines { next_id: 1, engines: std.BTreeMap.new(), generation: 0, flag: std.sync.Shared.new(std.sync.WaitFlag.new()) }
+    )
+    defer close_engines(move cell)
+
+    fn open(paging: ChatPaging) -> u64 {
+        std.sync.Shared.with_mutex(cell) { mut all =>
+            let id = all.next_id
+            all.next_id += 1
+            all.engines.insert(id, SyncState { chat_paging: paging.clone(), folder_chat_paging: paging.clone() })
+            id
+        }
+    }
+
+    fn with(engine: u64, body: |mut SyncState| -> ()) -> () {
+        std.sync.Shared.with_mutex(cell) { mut all =>
+            if move all.engines.remove(engine) is .Some(found) {
+                let state = move found
+                body(mut state)
+                all.engines.insert(engine, move state)
+                all.changed()
+            } else {
+                let gone = SyncState {}
+                body(mut gone)
+            }
+        }
+    }
+
+    fn look(engine: u64, body: |SyncState| -> ()) -> () {
+        std.sync.Shared.with_mutex(cell) { mut all =>
+            if move all.engines.remove(engine) is .Some(found) {
+                body(found)
+                all.engines.insert(engine, move found)
+            } else {
+                body(SyncState {})
+            }
+        }
+    }
+
+    fn close(engine: u64) -> () {
+        std.sync.Shared.with_mutex(cell) { mut all =>
+            let _ = all.engines.remove(engine)
+            all.changed()
+        }
+    }
+
+    fn is_open(engine: u64) -> bool { std.sync.Shared.with_mutex(cell, { mut all => all.engines.contains(engine) }) }
+
+    fn generation() -> u64 { std.sync.Shared.with_mutex(cell, { mut all => all.generation }) }
+
+    fn wait(seen: u64, timeout: std.time.Duration) -> () {
+        let flag: Option<std.sync.Shared<std.sync.WaitFlag>> = std.sync.Shared.with_mutex(cell, { mut all => if all.generation == seen { .Some(all.flag.share()) } else { .None } })
+        if move flag is .Some(held) {
+            std.sync.Shared.with(held, { flag => flag.wait_cancel(.Some(timeout.ns.to_u64())) })
+            std.sync.Shared.release(move held)
+        }
+    }
+
+    fn wait_through(seen: u64, timeout: std.time.Duration) -> () {
+        let flag: Option<std.sync.Shared<std.sync.WaitFlag>> = std.sync.Shared.with_mutex(cell, { mut all => if all.generation == seen { .Some(all.flag.share()) } else { .None } })
+        if move flag is .Some(held) {
+            std.sync.Shared.with(held, { flag => flag.wait_timeout(timeout.ns.to_u64()) })
+            std.sync.Shared.release(move held)
+        }
+    }
+}
+
+/// What the methods of `SyncEngine` need around them: `needs { EngineIo }`.
+pub bundle EngineIo = { Remote, FolderSource, EngineState, teams.store.Native, teams.image.Native, LocalTime, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }

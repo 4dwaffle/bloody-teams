@@ -1,0 +1,168 @@
+/// The whole life of an account in a temporary folder, against the scripted Teams of `teams.core` on 127.0.0.1: the question for
+/// the email, the sign-in, the first sync, the next start and the sign-out.
+namespace teams.app_session
+
+/// The network of the test ends at this computer: an address outside of it ends the test.
+layer OnlyHere: teams.net.Http needs { teams.net.Sys, std.sys.Clock, std.tasks.Tasks } {
+    fn send(req: teams.net.Request) -> teams.net.Response fails { teams.net.Error } {
+        assert req.url.starts_with("http://127.0.0.1:") || req.url == "outside of this computer"
+        provide { teams.net.Live } { teams.net.Http.send(req)? }
+    }
+}
+
+layer OnlySocketsHere: teams.net.Ws needs { teams.net.Sys, std.sys.Clock, std.tasks.Tasks } {
+    fn open(url: str, headers: Vec<teams.net.Header>) -> u64 fails { teams.net.Error } {
+        assert url.starts_with("ws://127.0.0.1:") || url == "outside of this computer"
+        provide { teams.net.Live } { teams.net.Ws.open(url, headers)? }
+    }
+    fn send(id: u64, frame: teams.net.Frame) -> () fails { teams.net.Error } { provide { teams.net.Live } { teams.net.Ws.send(id, frame)? } }
+    fn recv(id: u64, wait_ms: u64) -> teams.net.Frame fails { teams.net.Error } { provide { teams.net.Live } { teams.net.Ws.recv(id, wait_ms)? } }
+    fn close(id: u64) -> () { provide { teams.net.Live } { teams.net.Ws.close(id) } }
+}
+
+/// The credential store of the user stays out of the test.
+layer NoSecrets: teams.state.calendar_sync.Keyring {
+    fn get(service: str, user: str) -> Option<str> fails { teams.state.calendar_sync.CalendarError } { .None }
+    fn set(service: str, user: str, secret: str) -> () fails { teams.state.calendar_sync.CalendarError } { fail teams.state.calendar_sync.CalendarError { message: "not in a test" } }
+    fn delete(service: str, user: str) -> () fails { teams.state.calendar_sync.CalendarError } {}
+}
+
+bundle LifeNeeds = { teams.state.Ui, teams.state.Background, teams.state.Backends, teams.state.BackendNeeds, teams.webview.Ui, SignInWindow, teams.core.scripted.CloudState, std.sys.Env }
+
+/// Lets the page do the requests, so none of them leaves the scripted browser.
+fn through_the_page(account: teams.store.account.Account) -> teams.state.BackendOptions needs { teams.store.Native, std.sys.Fs } {
+    teams.state.BackendOptions { pictures: teams.state.image_directory(account), session: teams.session.SessionConfig { token_wait: std.time.millis(100), token_poll: std.time.millis(20), login_page_wait: std.time.millis(20), native_http: false, apps: [teams.session.App.Teams] }, native_live: false }
+}
+
+/// The loops of an organization hold more connections at once than `run_cloud` serves.
+fn serve_browser_page(listener: std.os.Fd) needs { teams.core.scripted.CloudState, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let (_, _, _, _) = all { teams.core.scripted.run_cloud(listener), teams.core.scripted.run_cloud(listener), teams.core.scripted.run_cloud(listener), teams.core.scripted.run_cloud(listener) }
+}
+
+fn state_of(s: AccountSession, with: SignInWith) -> teams.state.AppState needs { teams.state.Ui } fails { std.sys.IoError } {
+    let app = teams.state.AppState.new(s.store, s.mode, teams.ui_kit.emoticons.Catalog.parse(""))?
+    s.connect(mut app, with)
+    app
+}
+
+/// Does what the shell does until `ready` or for ten seconds: pumps, runs the jobs and hands their answers back. False when the time
+/// was up.
+fn pump_until(mut o: LoadedOrgs, ready: |teams.state.AppState| -> bool) -> bool needs { teams.state.Ui, teams.state.Backends, teams.state.Background, SignInWindow } {
+    for _i in 0..1000u64 {
+        let out = Outcome {}
+        o.pump(mut out)
+        for ix in 0..out.asked.len() {
+            let id = out.asked[ix].0
+            for job in move out.asked[ix].1.take_jobs() {
+                let later = Outcome {}
+                o.deliver(teams.state.Envelope { state: id, body: .Done { done: teams.state.run_job(move job) } }, mut later)
+            }
+        }
+        if ready(o.shown_app()) { return true }
+        std.time.sleep(std.time.millis(10))
+    }
+    false
+}
+
+/// Everything from the first start to the sign-out. Gives a line for each thing that went wrong.
+fn live_through(account: teams.store.account.Account, url: str, seen: std.sync.Channel<str>) -> Vec<str> needs { LifeNeeds } fails { std.sys.IoError, OpenError, teams.store.Error } {
+    let wrong: Vec<str> = []
+    let root = own_folder(account)?
+    // The first start knows nobody and opens no browser.
+    if finish_sign_out(root).is_some() { wrong.push("a sign-out was pending") }
+    let first = AccountSession.open(account, std.Default.default(), root)?
+    if !first.mode.needs_email_prompt || !(first.sign_in_with("Sign in", "") is .Nothing) { wrong.push("the first start did not ask for the email") }
+    let app = state_of(first, .Nothing)?
+    let cx = teams.state.Cx.new()
+    app.finish_cold_start_email("ada@example.com", .Work, mut cx)
+    if !cx.requests.any({ request => request is .Relaunch { .. } }) { wrong.push("the app did not start again") }
+    first.store.close()
+
+    // The second one signs in. The page has no sign-in yet, so the window opens until it has one.
+    let second = AccountSession.open(account, std.Default.default(), root)?
+    if second.mode.needs_email_prompt { wrong.push("the second start asked again") }
+    if !(second.sign_in_with("Sign in", "") is .WebView { .. }) { wrong.push("the second start opens no web view") }
+    let o = LoadedOrgs.new(second, state_of(second, .Endpoint { url: url.clone() })?, .None)
+    let home = teams.state.open_home(true)
+    o.orgs[0].backend = .Some(home)
+    let guests = std.sync.Channel.unbounded<GuestRun>()
+    scope {
+        let running = fork { serve_account(home, account, second.store, through_the_page(account), guests) }
+        if !pump_until(mut o, { app => app.connection is .LoginRequired }) { wrong.push("no sign-in was asked for: ${o.shown_app().connection}") }
+        if !(seen.try_recv() is .Ok(said) && said == "show false") { wrong.push("the sign-in window did not open") }
+        // The user signs in, and the page answers.
+        teams.core.scripted.CloudState.with { mut c => c.signed_out = false }
+        teams.state.retry_backend(home)
+        if !pump_until(mut o, { app => app.connection is .Online && !app.sidebar.chats.is_empty() }) { wrong.push("no chats after the sign-in: ${o.shown_app().connection}") }
+        if !o.shown_app().sidebar.chats.any({ chat => chat.title == "Planning" }) { wrong.push("the chat is not in the list") }
+        if o.shown_app().engine is .None { wrong.push("no engine") }
+        if !pump_until(mut o, { _app => seen.try_recv() is .Ok(_) }) { wrong.push("the sign-in window did not hear of the sign-in") }
+        // They are asked for again when the list comes.
+        if !pump_until(mut o, { app => !app.orgs.list.is_empty() }) { wrong.push("no organizations after the sign-in") }
+        o.stop()
+        guests.close()
+        std.tasks.Task.join_ok(move running)
+    }
+    guests.release()
+    if !teams.state.Backends.all().is_empty() { wrong.push("a sync still runs") }
+    second.store.close()
+
+    // The third start has the chats before anything connects.
+    let third = AccountSession.open(account, std.Default.default(), root)?
+    if second.known_account || !third.known_account { wrong.push("the start does not know whether somebody has signed in before") }
+    if third.mode.needs_email_prompt { wrong.push("a start after the sign-in asked for the email") }
+    if !third.store.sidebar()?.chats.any({ chat => chat.title == "Planning" }) { wrong.push("the chats were not kept") }
+    third.store.close()
+    for name in ["cache.sqlite3", "account-context.json", "orgs.json", "images"] { if !there(root, name) { wrong.push("$name is missing") } }
+    // The scripted browser stands for the web views, so their profile is laid down by hand.
+    put(root, "WebView2/Default/Cookies", "x")?
+    put(root, "diagnostics.log", "x")?
+
+    if begin_sign_out(root, { => .None }) is .Some(reason) { wrong.push("the sign-out did not begin: $reason") }
+    if finish_sign_out(root) is .Some(key) { wrong.push("the sign-out did not finish: $key") }
+    let left = [entry.name.clone() for entry in std.sys.Fs.list(root)?]
+    left.sort()
+    // The flag keeps the next start from taking an old profile for a sign-in.
+    if left != ["diagnostics.log", "switch-account-skip-profile-detection"] { wrong.push("left after the sign-out: ${std.text.join(left, ", ")}") }
+    let last = AccountSession.open(account, std.Default.default(), root)?
+    if !last.mode.needs_email_prompt || !last.store.sidebar()?.chats.is_empty() { wrong.push("the start after the sign-out knows the account") }
+    last.store.close()
+    wrong
+}
+
+/// `ServeServices` without its network, which `OnlyHere` stands for.
+bundle LifeServices = {
+    LoadedServices, NoSecrets, teams.state.CallService.Off, std.Log.Null, teams.net.Sys, teams.session.State.Live, teams.webview.Ui.Live, teams.chatsvc.SessionCache.Memory, teams.chatsvc.RealtimeHub.Memory, teams.chatsvc.KnownMris.Memory
+}
+
+test "an account signs in, syncs, starts again and signs out without a trace" {
+    let root = provide { std.sys.Host } { temp_root("life")? }
+    let seen = std.sync.Channel.unbounded<str>()
+    let start = teams.core.planning_cloud()
+    start.signed_out = true
+    let wrong: Vec<str> = []
+    provide { LifeServices } {
+        provide { teams.core.scripted.CloudState.Scripted(start.clone()) } {
+            let listener = teams.net.loopback.listen() catch { _ => assert false }
+            let url = teams.net.loopback.base(listener) catch { _ => "" }
+            provide { OnlyHere, OnlySocketsHere } {
+                provide { AccountTransport(.Endpoint { url: url.clone() }), Watched(seen), teams.core.Remote.Live, teams.core.FolderSource.Live } {
+                    scope {
+                        let server = fork { serve_browser_page(listener) }
+                        wrong = live_through(teams.store.account.Account.below(root), url, seen) catch {
+                            std.sys.IoError { kind, path } => ["$kind $path"]
+                            OpenError.ForeignFolder { path } => ["foreign folder $path"]
+                            OpenError.Store { path, reason } => ["$path $reason"]
+                            error => ["the store failed"]
+                        }
+                        std.tasks.Task.cancel(move server)
+                    }
+                }
+            }
+            std.sys.Net.close_quiet(move listener)
+        }
+    }
+    seen.release()
+    provide { std.sys.Host } { std.sys.Fs.remove_tree(root)? }
+    if !wrong.is_empty() { assert std.text.join(wrong, "; ") == "" }
+}

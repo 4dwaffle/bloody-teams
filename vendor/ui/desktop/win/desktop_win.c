@@ -293,6 +293,23 @@ typedef struct {
     bool ok;
 } desktop_com_scope_t;
 
+static BOOL CALLBACK desktop_is_owner(HWND window, LPARAM found) {
+    DWORD process = 0;
+    (void)GetWindowThreadProcessId(window, &process);
+    if (process != GetCurrentProcessId() || !IsWindowVisible(window) || !IsWindowEnabled(window)) return TRUE;
+    if (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return TRUE;
+    if (GetWindow(window, GW_OWNER) != NULL) return TRUE;
+    *(HWND *)found = window;
+    return FALSE;
+}
+
+// The topmost window of this program: a dialog without an owner opens behind it from a worker thread.
+static HWND desktop_owner_window(void) {
+    HWND owner = NULL;
+    (void)EnumWindows(desktop_is_owner, (LPARAM)&owner);
+    return owner;
+}
+
 static desktop_com_scope_t desktop_com_enter(void) {
     desktop_com_scope_t scope = { false, false };
     HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -892,7 +909,7 @@ int32_t blood_ui_desktop_open_files(
         if (FAILED(IFileOpenDialog_SetFileTypes(dlg, filters.count, filters.specs))) goto cleanup_com;
     }
 
-    hr = IFileOpenDialog_Show(dlg, NULL);
+    hr = IFileOpenDialog_Show(dlg, desktop_owner_window());
     if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
         status = BLOOD_DESKTOP_CANCELLED;
         goto cleanup_com;
@@ -1003,7 +1020,7 @@ int32_t blood_ui_desktop_save_file(
         }
     }
 
-    hr = IFileSaveDialog_Show(dlg, NULL);
+    hr = IFileSaveDialog_Show(dlg, desktop_owner_window());
     if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
         status = BLOOD_DESKTOP_CANCELLED;
         goto cleanup_com;

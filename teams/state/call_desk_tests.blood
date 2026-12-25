@@ -1,0 +1,238 @@
+/// How a call waits for the engine. `call_during` plays the starts and retries on a clock of its own.
+namespace teams.state.call_desk_tests
+
+const EXPIRED: teams.state.Refused = teams.state.Refused { expired: true, teams_asks: true }
+const REFUSED: teams.state.Refused = teams.state.Refused { expired: false, teams_asks: true }
+
+fn at(ms: i64) -> std.time.Instant { std.time.Instant { ns: (1_000_000 + ms).to_u64() * 1_000_000 } }
+
+fn starts() -> teams.state.StartState { std.Default.default() }
+
+/// How a call that comes `pause_ms` after the first start ends (`.None`: the engine started), and how long it waited.
+struct Waited { outcome: Option<teams.state.NotReady>, ms: i64 }
+
+/// Runs starts that end as `outcomes` says, one each 10 s, then start for good.
+fn call_during(outcomes: Vec<Option<teams.state.Refused>>, pause_ms: i64) -> Waited {
+    let s = starts()
+    let next_start: i64 = 0
+    let started = false
+    let place: u64 = 0
+    let begun: Option<u64> = .None
+    let now: i64 = 0
+    loop {
+        if !started && now >= next_start {
+            s.begin()
+            if place >= outcomes.len() { started = true } else {
+                s.fail_with(outcomes[place], at(now))
+                place += 1
+                next_start = now + 10_000
+            }
+        }
+        if begun is .Some(seen) {
+            let waited = now - pause_ms
+            if started { return Waited { outcome: .None, ms: waited } }
+            if s.verdict(seen, std.time.Duration { ns: waited * 1_000_000 }) is .Some(why) { return Waited { outcome: .Some(why), ms: waited } }
+        } else if now >= pause_ms {
+            begun = .Some(s.begun)
+            // The call asks for a start right away.
+            next_start = now + 1
+        }
+        now += 1
+    }
+}
+
+fn many(refused: Option<teams.state.Refused>, count: u64) -> Vec<Option<teams.state.Refused>> { [refused for _ in 0..count] }
+
+test "a refused session ends the wait at the next start" {
+    let found = call_during(many(.Some(REFUSED), 50), 1000)
+    assert found.outcome == .Some(.SignInNeeded) && found.ms < 1000
+}
+
+test "a call right after the sign in starts" {
+    let found = call_during(many(.Some(REFUSED), 1), 1000)
+    assert found.outcome == .None && found.ms < 1000
+}
+
+test "an expired session gets time to renew" {
+    let renewed = call_during(many(.Some(EXPIRED), 3), 1000)
+    assert renewed.outcome == .None && renewed.ms >= 10_000
+    // Still refused at the end of the wait: the connection is not to blame.
+    let still = call_during(many(.Some(EXPIRED), 50), 1000)
+    assert still.outcome == .Some(.SignInNeeded) && still.ms == 30_000
+    // Teams had its time to renew before the call.
+    let late = call_during(many(.Some(EXPIRED), 50), 121_000)
+    assert late.outcome == .Some(.SignInNeeded) && late.ms < 1000
+}
+
+test "another failure still blames the connection" {
+    let found = call_during(many(.None, 50), 1000)
+    assert found.outcome == .Some(.Unreachable) && found.ms == 30_000
+}
+
+test "a start that hangs after the sign in does not ask for it again" {
+    let s = starts()
+    s.begin()
+    s.fail_with(.Some(REFUSED), at(0))
+    s.begin()
+    assert s.verdict(s.begun, std.time.seconds(29)) == .None
+    assert s.verdict(s.begun, std.time.seconds(30)) == .Some(.Unreachable)
+}
+
+test "a refusal by microsoft restarts the time to renew" {
+    let s = starts()
+    s.fail_with(.Some(EXPIRED), at(0))
+    assert !s.sign_in && s.expired_since.is_some()
+    s.fail_with(.None, at(0))
+    assert !s.sign_in && s.expired_since.is_some()
+    s.fail_with(.Some(REFUSED), at(0))
+    assert s.sign_in && s.expired_since.is_none()
+}
+
+test "the pauses between the starts grow to ten seconds" {
+    assert [teams.state.engine_retry(failures).ns / 1_000_000_000 for failures in 1u64..=5] == [1, 2, 5, 10, 10]
+}
+
+fn no_token(detail: str) -> teams.session.Error { .NoFreshToken { scope: "graph", detail: detail.clone() } }
+
+test "only a refused session asks for a sign in" {
+    let asks = "(token refresh failed in teams: interaction_required: Teams web asks to sign in again)"
+    assert teams.state.start_refused(.Session { error: no_token(asks) }) == .Some(EXPIRED)
+    let wrapped: teams.state.StartError = .Chat { error: .Session { error: no_token("(token refresh failed in teams: invalid_grant)") } }
+    assert teams.state.start_refused(wrapped) == .Some(teams.state.Refused { expired: false, teams_asks: false })
+    assert teams.state.start_refused(.Session { error: .LoginRequired { detail: "AADSTS9002332" } }) == .None
+    assert teams.state.start_refused(.Session { error: no_token("") }) == .None
+    let own_name: teams.state.StartError = .Calling { error: .Wire { error: teams.calling.wire_error(no_token("(token refresh failed in teams: invalid_grant)")) } }
+    assert teams.state.start_refused(own_name) == .Some(teams.state.Refused { expired: false, teams_asks: false })
+    assert own_name.text().contains("invalid_grant")
+    assert teams.state.start_refused(.Calling { error: .Callback { message: "no status" } }) == .None
+    // What the calling service says about its own user goes through the same session.
+    assert teams.state.start_refused(.Calling { error: .Wire { error: teams.calling.wire_error(no_token(asks)) } }) == .Some(EXPIRED)
+    assert teams.state.start_refused(.Calling { error: .Wire { error: teams.calling.wire_error(.LoginRequired { detail: "AADSTS9002332" }) } }) == .None
+    assert teams.state.start_refused(.Calling { error: .Wire { error: .Other { message: "timed out" } } }) == .None
+}
+
+const LINE: teams.state.CallStart = .Place { spec: .Echo, concurrent: false, camera: .Off }
+
+fn home() -> teams.state.BackendId { teams.state.BackendId { raw: 1 } }
+
+test "a queued call fails after the timeout and a hangup cancels it at once" {
+    let desk = teams.state.CallDesk {}
+    desk.start(home(), 1, LINE, at(0))
+    desk.start(home(), 2, LINE, at(0))
+    assert desk.wake && desk.take_call().is_none() && desk.take_given_up(at(1000)).is_none()
+    desk.command(home(), 2, .Hangup)
+    assert desk.take_given_up(at(1000)) is .Some(first) && first.0.call_id == 2 && first.1 == .Cancelled
+    assert desk.take_given_up(at(29_000)).is_none()
+    assert desk.take_given_up(at(30_000)) is .Some(second) && second.0.call_id == 1 && second.1 == .NotReady { why: .Unreachable }
+}
+
+test "pictures of a call are told once until the window takes them" {
+    let desk = teams.state.CallDesk {}
+    desk.start(home(), 7, LINE, at(0))
+    let picture = teams.calling.VideoPicture { width: 2u32, height: 2u32, rgba: Vec.filled(16u64, 0u8) }
+    let place = desk.newest(7) ?? 9
+    assert desk.lines[place].keep_pictures([(teams.calling.VideoKey.Screen, picture.clone())])
+    assert !desk.lines[place].keep_pictures([(teams.calling.VideoKey.Screen, picture.clone()), (teams.calling.VideoKey.LocalCamera, picture.clone())])
+    assert desk.lines[place].pictures.len() == 2
+    desk.lines[place].forget_picture(.Screen)
+    assert desk.lines[place].pictures.len() == 1
+    desk.close_line(home(), 7)
+    assert desk.newest(7) == .None
+}
+
+test "a wait for the engine ends when it runs or the organization stops" {
+    provide { std.sys.Host, std.tasks.PoolTasks, teams.state.Backends.Live } {
+        let id = teams.state.Backends.open(.None, true)
+        scope {
+            let waiting = fork { (try teams.state.wait_until_ready(id)).is_err() }
+            teams.state.stop_backend(id)
+            assert std.tasks.Task.join_ok(move waiting)
+        }
+    }
+}
+
+test "a demo call runs on the desk until the user hangs up" {
+    provide { std.sys.Host, std.tasks.PoolTasks, teams.state.Backends.Live, teams.calling.Rings.Live, teams.state.testing_tests.QuietEngine } {
+        let id = teams.state.Backends.open(.None, true)
+        scope {
+            let running = fork { teams.state.run_demo_calls(id) }
+            let left = teams.state.run_call_work(id, [.Start { call_id: 1, start: .Demo { script: .Test } }, .ReleasePreview { preview_id: 4 }])
+            assert left.len() == 1
+            let kinds: Vec<str> = []
+            for turn in 0..2000u64 {
+                for event in teams.state.take_backend_events(id) {
+                    if event is .CallUpdate { update: .State { state }, .. } { kinds.push(teams.state.debug_name("$state")) }
+                    if event is .CallStopped { .. } { kinds.push("stopped") }
+                }
+                if turn == 40 { let _ = teams.state.run_call_work(id, [.Command { call_id: 1, command: .Hangup }]) }
+                if kinds.contains("stopped") { break }
+                std.time.sleep(std.time.millis(5))
+            }
+            assert kinds.contains("stopped") && kinds.any({ kind => kind.starts_with("Ended") })
+            teams.state.stop_backend(id)
+            std.tasks.Task.join_ok(move running)
+        }
+    }
+}
+
+/// The media of a call with a camera.
+layer OneCamera: teams.media.engine.MediaWork {
+    fn run(worker: teams.media.engine.Worker) -> () { }
+    fn stop() -> () { }
+    fn drain_pictures() -> Vec<(teams.calling.VideoKey, teams.calling.VideoPicture)> { [] }
+    fn queue_camera_pick() -> () { }
+    fn camera_pick_pending() -> bool { false }
+    fn running_camera() -> Option<str> { .Some("front") }
+    fn bound_camera() -> Option<str> { .Some("preview") }
+}
+
+test "the window hears which camera a call holds" {
+    provide { std.sys.Host, std.tasks.PoolTasks, teams.state.Backends.Live, OneCamera } {
+        let id = teams.state.Backends.open(.None, true)
+        id.desk({ mut d => d.start(id, 5, LINE, at(0)) })
+        assert teams.state.call_camera(id, 5).identity().is_none()
+        scope {
+            let carrying = fork { teams.state.carry_media(id, 5) }
+            for _ in 0..1000u64 {
+                if teams.state.call_camera(id, 5).running.is_some() { break }
+                std.time.sleep(std.time.millis(5))
+            }
+            std.tasks.Task.cancel(move carrying)
+        }
+        let camera = teams.state.call_camera(id, 5)
+        assert camera.identity() == .Some("front") && camera.bound == .Some("preview") && !camera.pick_pending
+        assert teams.state.call_camera(id, 6) == teams.call_model.CallCamera {}
+    }
+}
+
+test "a window that takes no pictures costs no memory" {
+    let desk = teams.state.CallDesk {}
+    desk.start(home(), 7, LINE, at(0))
+    let place = desk.newest(7) ?? 9
+    // 7 GB in all, if the picture before stayed.
+    for n in 0u64..2000u64 {
+        let picture = teams.calling.VideoPicture { width: 1280u32, height: 720u32, rgba: Vec.filled(3_686_400u64, (n % 200).to_u8()) }
+        let _ = desk.lines[place].keep_pictures([(teams.calling.VideoKey.Screen, move picture)])
+    }
+    assert desk.lines[place].pictures.len() == 1 && desk.lines[place].pictures[0].1.rgba[0] == 199u8
+}
+
+test "stopping the organization hangs up the demo calls that run" {
+    provide { std.sys.Host, std.tasks.PoolTasks, teams.state.Backends.Live, teams.calling.Rings.Live, teams.state.testing_tests.QuietEngine } {
+        let id = teams.state.Backends.open(.None, true)
+        scope {
+            let running = fork { teams.state.run_demo_calls(id) }
+            let _ = teams.state.run_call_work(id, [.Start { call_id: 1, start: .Demo { script: .Test } }])
+            let up = false
+            for _ in 0..2000u64 {
+                for event in teams.state.take_backend_events(id) { if event is .CallUpdate { update: .State { state: .Connected { .. } }, .. } { up = true } }
+                if up { break }
+                std.time.sleep(std.time.millis(5))
+            }
+            assert up
+            teams.state.stop_backend(id)
+            // Would wait for ever if the call went on.
+            std.tasks.Task.join_ok(move running)
+        }
+    }
+}

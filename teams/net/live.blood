@@ -1,0 +1,370 @@
+/// The live layers over WinHTTP (`native/winhttp.c`). Windows does TLS, certificate checks and the
+/// proxy; nothing here can turn a certificate check off.
+namespace teams.net
+
+pub shareable extern service Sys {
+    fn warm_up() -> () = "rt_net_warm_up"
+    fn start(flags: u32, method: [u8], host: [u8], port: u32, path: [u8], headers: [u8], body: [u8], max_bytes: u64, mut id: u64) -> i32 = "rt_net_start"
+    fn poll(id: u64, mut info: [u64]) -> i32 = "rt_net_poll"
+    fn read(id: u64, mut head: [u8], mut body: [u8]) -> () = "rt_net_read"
+    fn take_part(id: u64, mut out: [u8]) -> u64 = "rt_net_take"
+    fn drop(id: u64) -> () = "rt_net_drop"
+    fn ws_send(id: u64, kind: u32, data: [u8]) -> i32 = "rt_net_ws_send"
+    fn ws_pop(id: u64, mut token: u64, mut len: u64) -> i32 = "rt_net_ws_pop"
+    fn ws_take(token: u64, mut out: [u8]) -> () = "rt_net_ws_take"
+}
+
+/// What a program provides to reach the network, next to `std.sys.Host` and a `std.tasks` layer.
+pub bundle Live = { Http.Live, Ws.Live, Sys }
+
+priv const FLAG_TLS: u32 = 1
+priv const FLAG_DIRECT: u32 = 2
+priv const FLAG_WS: u32 = 4
+priv const FLAG_STREAMED: u32 = 8
+priv const FLAG_COMPRESSED: u32 = 16
+
+/// The `phase` values of `rt_net_poll`.
+priv const PHASE_RESOLVING: u64 = 1
+priv const PHASE_SENDING: u64 = 4
+
+priv const UNKNOWN: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Whether the scope this runs in was cancelled, e.g. by a timeout around it.
+pub fn cancelled() -> bool needs { std.tasks.Tasks } {
+    // A new scope inherits the cancellation of the ones around it.
+    scope { std.tasks.scope_token().is_cancelled() }
+}
+
+/// Sleeps before the next look: a part of the time waited so far, from 0.25 to 20 ms. An answer after 150 ms
+/// is seen 2 ms later at most and a long poll costs next to nothing. A sleep, unlike a C call that
+/// blocks, leaves the thread to other tasks. The caller looks for a cancelled scope in between.
+priv fn nap(waited_ns: u64, left_ns: u64) needs { std.sys.Clock } {
+    let step = std.num.clamp(waited_ns / 64, 250_000u64, 20_000_000u64)
+    std.time.sleep(std.time.nanos(std.num.min(step, std.num.max(left_ns, 1u64))))
+}
+
+struct Target { host: str, port: u32, path: str, flags: u32 }
+
+fn Target.of(url: std.url.Url, socket: bool) -> Target fails { Error } {
+    let secure = url.scheme == "https" || url.scheme == "wss"
+    let known = if socket { url.scheme == "ws" || url.scheme == "wss" || secure || url.scheme == "http" } else { secure && url.scheme == "https" || url.scheme == "http" }
+    if !known || url.host.is_empty() { fail .BadUrl }
+    let path = if url.path.is_empty() { "/" } else { url.path.clone() }
+    if url.query is .Some(query) { path.push("?"); path.push(query) }
+    let flags = if secure { FLAG_TLS } else { 0 }
+    if is_loopback(url.host) { flags = flags | FLAG_DIRECT }
+    if socket { flags = flags | FLAG_WS }
+    let port: u32 = if url.port is .Some(port) { port.to_u32() } else if secure { 443 } else { 80 }
+    Target { host: url.host.clone(), port, path, flags }
+}
+
+/// This machine is never behind the proxy.
+fn is_loopback(host: str) -> bool {
+    host == "localhost" || host.ends_with(".localhost") || host == "[::1]" || (host.starts_with("127.") && host.split(".").len() == 4)
+}
+
+priv fn is_token(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !letter && !"!#$$%&'*+-.^_`|~".contains(std.text.from_utf8_lossy([b])) { return false }
+    }
+    true
+}
+
+/// Headers a request has once at most. Of a repeated one the last goes out: WinHTTP refuses a second.
+const SINGLE: [str; 6] = ["authorization", "proxy-authorization", "content-type", "host", "referer", "user-agent"]
+
+priv fn comes_again(headers: Vec<Header>, at: u64) -> bool {
+    let name = std.text.ascii_lower_str(headers[at].name)
+    let single = false
+    for known in SINGLE { if known == name { single = true } }
+    if single { for i in at + 1..headers.len() { if std.text.ascii_lower_str(headers[i].name) == name { return true } } }
+    false
+}
+
+/// Header lines for the wire. A name or value that could smuggle in another line is refused.
+fn header_block(headers: Vec<Header>) -> str fails { Error } {
+    let block = ""
+    for i in 0..headers.len() {
+        let h = headers[i]
+        if comes_again(headers, i) { continue }
+        let bad = !is_token(h.name)
+        for i in 0..h.value.len() {
+            let b = h.value.byte(i)
+            if b == '\r' || b == '\n' || b == 0 { bad = true }
+        }
+        if bad { fail .Other { message: "invalid header ${h.name}" } }
+        // WinHTTP counts the body itself.
+        if std.text.eq_ignore_ascii_case(h.name, "content-length") { continue }
+        block.push(h.name)
+        block.push(": ")
+        block.push(h.value)
+        block.push("\r\n")
+    }
+    block
+}
+
+/// The status line and header lines of an answer, as WinHTTP hands them out.
+fn parse_head(head: str) -> Vec<Header> {
+    let headers: Vec<Header> = []
+    for line in head.split("\r\n") {
+        let at = try { line.find(":")? } catch { NotFound => continue }
+        // The status line: a header name has no space.
+        if line[0..at].contains(" ") { continue }
+        headers.push(Header { name: line[0..at].trim(), value: line[at + 1..line.len()].trim() })
+    }
+    headers
+}
+
+/// `phase` tells whether the request was already on its way when it failed.
+fn error_of(code: u64, phase: u64) -> Error {
+    let sent = phase >= PHASE_SENDING
+    match code {
+        12005 | 12006 => .BadUrl,
+        12007 => .Dns,
+        12029 => .Connect,
+        // Bad certificates, no common protocol, a failed handshake.
+        12175 | 12157 | 12037 | 12038 | 12044 | 12045 | 12169 | 12170 | 12179 => .Tls,
+        12002 => if sent { .Timeout } else { .Connect },
+        // The connection broke, or the server closed it instead of an answer.
+        12030 | 12152 | 10054 => if sent { .Closed } else { .Connect },
+        12017 => .Cancelled,
+        _ => .Other { message: "WinHTTP error $code" },
+    }
+}
+
+priv struct Sent { id: u64, info: [u64; 12] }
+
+/// Starts a request and waits for the whole answer, the head of a streamed one, or the upgrade of a
+/// socket. The caller drops the id. `deadline_ns` and `connect_ns` count from now; 0 means no limit.
+priv fn run(
+    target: Target, method: str, headers: str, body: [u8], max_bytes: u64, deadline_ns: u64, connect_ns: u64, on: |ConnectEvent| -> ()
+) -> Sent needs { Sys, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let id: u64 = 0
+    let started = std.sys.Clock.now()
+    let refused = Sys.start(target.flags, method, target.host, target.port, target.path, headers, body, max_bytes, mut id)
+    if refused != 0 { fail error_of(refused.to_u64(), 0) }
+    errdefer Sys.drop(id)
+    let info: [u64; 12] = [0; 12]
+    let connecting = false
+    let resolved = false
+    let ended = false
+    loop {
+        let state = Sys.poll(id, mut info)
+        let now = std.sys.Clock.now()
+        let waited = now - started
+        if info[6] != 0 && !connecting {
+            connecting = true
+            on(.Started { host: target.host.clone() })
+        }
+        if info[7] != UNKNOWN && connecting && !resolved {
+            resolved = true
+            on(.Resolved { ms: info[7] })
+        }
+        if info[8] != UNKNOWN && connecting && !ended {
+            ended = true
+            on(.Ended { how: .Connected, ms: info[8] })
+        }
+        if state == 1 || info[9] != 0 { break Sent { id, info } }
+        if state != 0 {
+            if connecting && !ended { on(.Ended { how: .Failed, ms: waited / 1_000_000 }) }
+            fail error_of(info[1], info[0])
+        }
+        let abandoned: Option<Error> = if cancelled() {
+            .Some(Error.Cancelled)
+        } else if deadline_ns != 0 && waited >= deadline_ns {
+            // Out of time before anything went out: nothing to fear from another try.
+            .Some(if info[0] >= PHASE_SENDING { Error.Timeout } else { Error.Connect })
+        } else if connect_ns != 0 && waited >= connect_ns && info[0] < PHASE_SENDING {
+            .Some(Error.Connect)
+        } else {
+            .None
+        }
+        if move abandoned is .Some(error) {
+            if connecting && !ended { on(.Ended { how: .Abandoned, ms: waited / 1_000_000 }) }
+            fail move error
+        }
+        let left = if deadline_ns != 0 { deadline_ns - waited } else { UNKNOWN }
+        nap(waited, left)
+    }
+}
+
+/// The answer, or only its head when the body is streamed.
+priv fn read_answer(sent: Sent, url: str, whole: bool) -> Response needs { Sys } {
+    let head = std.bytes.Bytes.zeroed(sent.info[4])
+    let over = sent.info[5]
+    let body = std.bytes.Bytes.zeroed(if over != 0 || !whole { 0 } else { sent.info[3] })
+    let head_len = head.len()
+    let body_len = body.len()
+    Sys.read(sent.id, mut head.slice_mut(0, head_len), mut body.slice_mut(0, body_len))
+    Response {
+        status: sent.info[2].to_u32(),
+        headers: parse_head(std.text.from_utf8_lossy(head)),
+        body: body.into_vec(),
+        url: url.clone(),
+        over_limit: if over != 0 { .Some(over) } else { .None },
+    }
+}
+
+fn Method.as_str(method: Method) -> str {
+    match method {
+        .Get => "GET", .Post => "POST", .Put => "PUT", .Patch => "PATCH", .Delete => "DELETE", .Head => "HEAD", .Options => "OPTIONS",
+        .Propfind => "PROPFIND", .Report => "REPORT",
+    }
+}
+
+/// `user:password@` of a URL goes out as Basic authorization, as reqwest does it.
+priv fn basic_auth(url: std.url.Url) -> Option<Header> {
+    if url.userinfo.is_empty() { return .None }
+    let pair = ""
+    try { std.enc.push_percent_decode(mut pair, url.username())? } catch { std.Malformed { .. } => return .None }
+    pair.push(":")
+    try { std.enc.push_percent_decode(mut pair, url.password())? } catch { std.Malformed { .. } => return .None }
+    .Some(Header { name: "Authorization", value: "Basic ${std.enc.base64_str(pair, .Standard)}" })
+}
+
+/// Sends and follows redirects. With `streamed` the answer has no body yet: it is behind the id, which
+/// the caller drops.
+priv fn send_following(req: Request, streamed: bool, on: |ConnectEvent| -> ()) -> (Response, u64) needs { Sys, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let started = std.sys.Clock.now()
+    let hop = Hop { method: req.method, url: parse_url(req.url)?, headers: req.headers.clone(), with_body: true }
+    if header(hop.headers, "accept") is .None { hop.headers.push(Header { name: "Accept", value: "*/*" }) }
+    let hops: u32 = 0
+    loop {
+        let waited = std.sys.Clock.now() - started
+        let limit = req.timeout_ms * 1_000_000
+        if limit != 0 && waited >= limit { fail .Timeout }
+        let target = Target.of(hop.url, false)?
+        if streamed { target.flags = target.flags | FLAG_STREAMED }
+        // A part of a file, or a caller that unpacks by itself, gets the bytes as they are.
+        if req.compressed && !streamed && header(hop.headers, "range") is .None && header(hop.headers, "accept-encoding") is .None { target.flags = target.flags | FLAG_COMPRESSED }
+        let headers = hop.headers.clone()
+        if header(headers, "authorization") is .None && basic_auth(hop.url) is .Some(basic) { headers.push(basic.clone()) }
+        let block = header_block(headers)?
+        let empty: Vec<u8> = []
+        let body: [u8] = if hop.with_body { req.body.view_of() } else { empty.view_of() }
+        // WinHTTP says this for a POST only, and some Teams fronts answer 411 without it.
+        if body.is_empty() && hop.method is .Put | .Patch | .Delete | .Propfind | .Report { block.push("Content-Length: 0\r\n") }
+        let sent = try {
+            run(target, hop.method.as_str(), block, body, req.max_bytes, if limit == 0 { 0 } else { limit - waited }, req.connect_timeout_ms * 1_000_000, on)?
+        } catch {
+            // A server answered before this hop, so the request as a whole did leave.
+            error => if hops > 0 && error.never_sent() { fail .Other { message: "redirect target not reached: $error" } } else { fail move error }
+        }
+        errdefer Sys.drop(sent.id)
+        let response = read_answer(sent, hop.url.href(), !streamed)
+        let next = next_hop(hop, response, req.redirect, hops)?
+        match move next {
+            .Some(following) => hop = following,
+            .None => return (response, sent.id),
+        }
+        Sys.drop(sent.id)
+        hops += 1
+    }
+}
+
+priv fn send_whole(req: Request, on: |ConnectEvent| -> ()) -> Response needs { Sys, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let (response, id) = send_following(req, false, on)?
+    Sys.drop(id)
+    response
+}
+
+/// The largest piece `Http.download` hands out.
+const PART_BYTES: u64 = 262_144
+
+priv fn receive_parts(req: Request, on: |Part| -> bool) -> Response needs { Sys, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let started = std.sys.Clock.now()
+    let limit = req.timeout_ms * 1_000_000
+    let idle_limit = req.idle_timeout_ms * 1_000_000
+    let (response, id) = send_following(req, true, { _event => () })?
+    defer Sys.drop(id)
+    if response.over_limit is .Some(_) || !on(.Head { response }) { return response }
+    let info: [u64; 12] = [0; 12]
+    let part = std.bytes.Bytes.zeroed(PART_BYTES)
+    let last = std.sys.Clock.now()
+    loop {
+        // The state first: what is there after it is all that comes.
+        let state = Sys.poll(id, mut info)
+        let count = Sys.take_part(id, mut part.slice_mut(0, PART_BYTES))
+        let now = std.sys.Clock.now()
+        if count > 0 {
+            last = now
+            if !on(.Body { bytes: part.view_range(0, count) }) { return response }
+        } else if state == 1 {
+            if info[5] != 0 { response.over_limit = .Some(info[5]) }
+            return response
+        } else if state != 0 {
+            fail error_of(info[1], info[0])
+        }
+        if cancelled() { fail .Cancelled }
+        if limit != 0 && now - started >= limit { fail .Timeout }
+        if idle_limit != 0 && now - last >= idle_limit { fail .Timeout }
+        if count == 0 { nap(now - last, UNKNOWN) }
+    }
+}
+
+pub layer Http.Live: Http needs { Sys, std.sys.Clock, std.tasks.Tasks } {
+    fn warm_up() -> () { Sys.warm_up() }
+    fn send(req: Request) -> Response fails { Error } { send_whole(req, { _event => () })? }
+    fn send_watched(req: Request, on: |ConnectEvent| -> ()) -> Response fails { Error } { send_whole(req, on)? }
+    fn download(req: Request, on: |Part| -> bool) -> Response fails { Error } { receive_parts(req, on)? }
+}
+
+pub layer Ws.Live: Ws needs { Sys, std.sys.Clock, std.tasks.Tasks } {
+    fn open(url: str, headers: Vec<Header>) -> u64 fails { Error } {
+        let parsed = parse_url(url)?
+        let target = Target.of(parsed, true)?
+        let block = header_block(headers)?
+        let sent = run(target, "GET", block, [], 0, 0, 0, { _event => () })?
+        if sent.info[2] != 101 {
+            Sys.drop(sent.id)
+            fail .Other { message: "HTTP ${sent.info[2]} instead of a WebSocket" }
+        }
+        sent.id
+    }
+
+    fn send(id: u64, frame: Frame) -> () fails { Error } {
+        let started = std.sys.Clock.now()
+        loop {
+            let answer = match frame {
+                .Text { text } => Sys.ws_send(id, 1, text),
+                .Binary { bytes } => Sys.ws_send(id, 2, bytes),
+                // Closing is `close`; an idle frame is only something `recv` says.
+                .Closed { .. } | .Idle => 0,
+            }
+            if answer == 0 { return }
+            if answer != 1 { fail .Closed }
+            if cancelled() { fail .Cancelled }
+            nap(std.sys.Clock.now() - started, UNKNOWN)
+        }
+    }
+
+    fn recv(id: u64, wait_ms: u64) -> Frame fails { Error } {
+        let started = std.sys.Clock.now()
+        let limit = if wait_ms > UNKNOWN / 1_000_000 { UNKNOWN } else { wait_ms * 1_000_000 }
+        loop {
+            let token: u64 = 0
+            let len: u64 = 0
+            match Sys.ws_pop(id, mut token, mut len) {
+                kind if kind == 1 || kind == 2 => {
+                    let bytes = std.bytes.Bytes.zeroed(len)
+                    Sys.ws_take(token, mut bytes.slice_mut(0, len))
+                    if kind == 2 { return .Binary { bytes: bytes.into_vec() } }
+                    // Text that is no UTF-8 breaks the protocol.
+                    return .Text { text: try { bytes.to_str()? } catch { std.Malformed { .. } => fail .Closed } }
+                }
+                3 => return .Closed { code: len.to_u32() },
+                0 => (),
+                _ => fail .Closed,
+            }
+            let waited = std.sys.Clock.now() - started
+            if waited >= limit { return .Idle }
+            if cancelled() { fail .Cancelled }
+            nap(waited, limit - waited)
+        }
+    }
+
+    fn close(id: u64) -> () { Sys.drop(id) }
+}

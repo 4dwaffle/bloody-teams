@@ -1,0 +1,221 @@
+namespace teams.calling
+
+@derive(Copy, Eq, Show)
+pub enum MicPhase {
+    /// Records, or there is nothing to start (no microphone, synthetic audio, audio off).
+    Settled
+    /// The engine opens the device outside WebRTC.
+    Opening
+    /// Only held: going live or releasing lets the device go.
+    Opened
+    /// No device is open. It is opened when the user wants to be heard.
+    Released
+    Failed
+}
+
+@derive(Copy, Eq, Show)
+pub enum MicStep {
+    Wait
+    GoLive
+    Release
+    Reopen
+    /// Our own capture already records the microphone.
+    TakenOver
+}
+
+/// How long an unmuted user of a connected call waits before a notice says so. The dimmed
+/// microphone button says it at once.
+const STARTING_NOTICE_AFTER: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
+
+/// A driver can hang in the open. Its thread closes the device itself if it ever gets it.
+const OPEN_LIMIT: std.time.Duration = std.time.Duration { ns: 10_000_000_000 }
+
+/// A busy device can become free while the user stays unmuted.
+const RETRY_EVERY: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+const MIC_RETRIES: u8 = 5
+
+/// A headset that comes and goes starts a new round of retries each time, and opening a Bluetooth
+/// microphone can itself make it do so. After this many opens nobody asked for, the user has to
+/// unmute again or pick a device. A device change after a quiet minute also counts as new.
+const OPENS_BY_ITSELF: u8 = 10
+const QUIET_AFTER: std.time.Duration = std.time.Duration { ns: 60_000_000_000 }
+
+const RECHECK_EVERY: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
+
+/// The microphone's way into a call that does not wait for it. The audio track is negotiated
+/// from the start and stays silent; WebRTC's recording is switched on when the device is open.
+@derive(Copy, Eq, Show)
+pub struct MicStart {
+    pub phase: MicPhase
+    priv since: std.time.Instant
+    priv reported: MicStatus = .Ready
+    priv told_starting: bool = false
+    priv seen: Option<(bool, Option<bool>)> = .None
+    priv checked: std.time.Instant
+    pub retried: bool = false
+    priv failed_at: std.time.Instant
+    priv retries_left: u8 = MIC_RETRIES
+    pub opens_by_itself: u8 = 0
+    priv last_by_itself: std.time.Instant
+    /// This open is an automatic retry: the user still sees the failure until it records.
+    priv quiet: bool = false
+    pub warm_up_ms: u64 = 0
+}
+
+pub fn MicStart.new(phase: MicPhase, now: std.time.Instant) -> MicStart { MicStart { phase, since: now, checked: now, failed_at: now, last_by_itself: now } }
+
+pub fn MicStart.settled(now: std.time.Instant) -> MicStart { MicStart.new(.Settled, now) }
+
+pub fn MicStart.released(now: std.time.Instant) -> MicStart { MicStart.new(.Released, now) }
+
+/// The device is already opening: `MediaEngine.warm_microphone` ran.
+pub fn MicStart.opening(now: std.time.Instant) -> MicStart { MicStart.new(.Opening, now) }
+
+/// WebRTC does not record yet, and nothing else may open the device on its worker thread.
+pub fn MicStart.pending(mic: MicStart) -> bool { mic.phase != .Settled }
+
+/// The same device came back. Tried once per failure: a failed open can itself touch the
+/// device and would go on forever.
+pub fn MicStart.retry_failed(mut mic: MicStart, choice: DeviceChoice, now: std.time.Instant) needs { MediaEngine } {
+    if mic.phase == .Failed && !mic.retried && !MediaEngine.warm_microphone_hangs() && mic.may_open_by_itself(now) {
+        open_quietly(mut mic, choice, mic.retries_left, now)
+        mic.retried = true
+    }
+}
+
+/// Whether to look at WebRTC's recording, which a held call and a consult call share: at
+/// once when the user wants to be heard again or our own capture came or went, and now and
+/// then because the other call can switch it off at any time.
+pub fn MicStart.recheck(mut mic: MicStart, silent: bool, own_capture: Option<bool>, now: std.time.Instant) -> bool {
+    let changed = match mic.seen {
+        .Some(seen) => seen.0 != silent || seen.1 != own_capture,
+        .None => true,
+    }
+    mic.seen = .Some((silent, own_capture))
+    let due = !silent && (changed || elapsed(mic.checked, now) >= RECHECK_EVERY)
+    if due { mic.checked = now }
+    due
+}
+
+/// A device switch of a running microphone did not start the new one.
+pub fn MicStart.note_switch(mut mic: MicStart, started: bool, now: std.time.Instant) {
+    if !started && mic.phase == .Settled { mic.fail(MIC_RETRIES, now) }
+}
+
+/// Counts an open the user did not ask for. After too many the microphone counts as failed.
+pub fn MicStart.may_open_by_itself(mut mic: MicStart, now: std.time.Instant) -> bool {
+    if elapsed(mic.last_by_itself, now) >= QUIET_AFTER { mic.opens_by_itself = 0 }
+    mic.last_by_itself = now
+    if mic.opens_by_itself >= OPENS_BY_ITSELF {
+        mic.fail(0, now)
+        return false
+    }
+    mic.opens_by_itself += 1
+    true
+}
+
+pub fn MicStart.fail(mut mic: MicStart, retries_left: u8, now: std.time.Instant) {
+    mic.phase = .Failed
+    mic.failed_at = now
+    mic.retries_left = retries_left
+}
+
+pub fn MicStart.retry_due(mic: MicStart, silent: bool, own_capture: Option<bool>, connected: bool, now: std.time.Instant) -> bool needs { MediaEngine } {
+    mic.phase == .Failed && !silent && own_capture.is_none() && connected && mic.retries_left > 0 && elapsed(mic.failed_at, now) >= RETRY_EVERY && !MediaEngine.warm_microphone_hangs()
+}
+
+pub fn MicStart.retry(mut mic: MicStart, choice: DeviceChoice, now: std.time.Instant) needs { MediaEngine } {
+    if mic.may_open_by_itself(now) { open_quietly(mut mic, choice, if mic.retries_left > 0 { mic.retries_left - 1 } else { 0 }, now) }
+}
+
+priv fn open_quietly(mut mic: MicStart, choice: DeviceChoice, retries_left: u8, now: std.time.Instant) needs { MediaEngine } {
+    mic.open(choice, now)
+    mic.retries_left = retries_left
+    mic.quiet = true
+}
+
+/// The user picked another device.
+pub fn MicStart.reopen(mut mic: MicStart, choice: DeviceChoice, now: std.time.Instant) needs { MediaEngine } {
+    mic.opens_by_itself = 0
+    if not_live_yet(mic) { mic.open(choice, now) }
+}
+
+/// The device changed while the old one still opened or after it failed.
+pub fn MicStart.reopen_changed(mut mic: MicStart, choice: DeviceChoice, now: std.time.Instant) needs { MediaEngine } {
+    if not_live_yet(mic) && mic.may_open_by_itself(now) { mic.open(choice, now) }
+}
+
+priv fn not_live_yet(mic: MicStart) -> bool { mic.phase is .Opening | .Opened | .Failed }
+
+pub fn MicStart.open(mut mic: MicStart, choice: DeviceChoice, now: std.time.Instant) needs { MediaEngine } {
+    MediaEngine.warm_microphone(choice)
+    mic.phase = .Opening
+    mic.since = now
+    mic.retries_left = MIC_RETRIES
+    mic.quiet = false
+}
+
+/// Nothing to start any more: the user switched the call's audio off.
+pub fn MicStart.cancel(mut mic: MicStart) needs { MediaEngine } {
+    MediaEngine.cool_microphone()
+    mic.phase = .Settled
+}
+
+/// When an open that did not answer counts as failed.
+pub fn MicStart.open_deadline(mic: MicStart) -> Option<std.time.Instant> { if mic.phase == .Opening { .Some(after(mic.since, OPEN_LIMIT)) } else { .None } }
+
+/// `result` is the time the open took, or why it failed.
+pub fn MicStart.note_opened(mut mic: MicStart, result: Result<u64, Error>, now: std.time.Instant) needs { Timeline } {
+    match result {
+        .Ok(took) => Timeline.record("microphone device", "warm-up took $took ms"),
+        .Err(error) => Timeline.record("microphone device", "failed, waited ${elapsed_ms(mic.since, now)} ms: ${error.text()}"),
+    }
+    // WebRTC would fail the same way, but on its worker thread and in the way of the voice.
+    if mic.phase != .Opening { return }
+    match result {
+        .Ok(took) => {
+            mic.phase = .Opened
+            mic.warm_up_ms = took
+        },
+        .Err(error) => mic.fail(if error is .MicrophoneDenied { 0 } else { mic.retries_left }, now),
+    }
+}
+
+/// `own_capture` says whether our own capture runs, and then whether it has a microphone.
+pub fn MicStart.step(mic: MicStart, silent: bool, own_capture: Option<bool>) -> MicStep {
+    let holds_device = mic.phase is .Opening | .Opened
+    // Muting ends the automatic retries.
+    if holds_device && silent && mic.quiet { return .Release }
+    if mic.phase == .Settled || own_capture == .Some(false) { return .Wait }
+    if own_capture == .Some(true) { return .TakenOver }
+    match mic.phase {
+        .Opened => if silent { .Wait } else { .GoLive },
+        // So the next unmute tries again.
+        .Failed => if silent { .Release } else { .Wait },
+        .Released => if silent { .Wait } else { .Reopen },
+        _ => .Wait,
+    }
+}
+
+pub fn MicStart.status(mic: MicStart) -> MicStatus {
+    match mic.phase {
+        .Settled => .Ready,
+        .Failed => .Failed,
+        .Released => .Starting,
+        .Opening | .Opened => if mic.quiet { .Failed } else { .Starting },
+    }
+}
+
+pub fn MicStart.report(mut mic: MicStart, silent: bool, own_capture: Option<bool>, connected: bool, now: std.time.Instant) needs { CallPipe } {
+    // Sharing sound without a microphone has its own notice.
+    let status: MicStatus = if own_capture == .Some(false) { .FailedWhileSharing } else { mic.status() }
+    if status != mic.reported {
+        mic.reported = status
+        tell(.Microphone(status))
+        if status == .Failed && !silent { tell(.Notice(MIC_START_FAILED_NOTICE)) }
+    }
+    if status == .Starting && connected && !silent && !mic.told_starting && elapsed(mic.since, now) >= STARTING_NOTICE_AFTER {
+        mic.told_starting = true
+        tell(.Notice(MIC_STARTING_NOTICE))
+    }
+}

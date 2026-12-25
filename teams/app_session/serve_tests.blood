@@ -1,0 +1,113 @@
+/// The way from the browser to the window, against a small browser on 127.0.0.1.
+namespace teams.app_session
+
+const LOGIN_TAB: str = "https://login.microsoftonline.com/common/oauth2/authorize"
+
+bundle ServeServices = {
+    LoadedServices, std.Log.Null, teams.net.Live, teams.session.State.Live, teams.webview.Ui.Live, teams.chatsvc.SessionCache.Memory, teams.chatsvc.RealtimeHub.Memory,
+    teams.state.CallService.Off, teams.chatsvc.KnownMris.Memory
+}
+
+/// A browser whose only tab shows Microsoft's sign-in.
+fn serve_login_tab(listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } { while !teams.net.cancelled() { let _: Result<(), std.sys.IoError> = try answer_tabs(listener) } }
+
+priv fn answer_tabs(listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let peer = teams.net.loopback.accept(listener)?
+    defer peer.close()
+    if !peer.read_request()?.starts_with("GET /json") { return }
+    peer.reply("200 OK", "", "[{\"type\":\"page\",\"url\":\"$LOGIN_TAB\",\"webSocketDebuggerUrl\":\"ws://127.0.0.1:${std.sys.Net.local_port(listener)?}/devtools/page/0\"}]")?
+}
+
+fn quick() -> teams.state.BackendOptions { teams.state.BackendOptions { session: teams.session.SessionConfig { token_wait: std.time.millis(200), token_poll: std.time.millis(50), login_page_wait: std.time.millis(50) }, native_live: true } }
+
+/// Signs in through `url` until the connection is `wanted` and gives what the sign-in window was told.
+fn sign_in(url: str, wanted: teams.state.ConnectionState, seen: std.sync.Channel<str>) -> str needs { teams.state.Ui, teams.state.Backends, teams.state.BackendNeeds, teams.webview.Ui, SignInWindow } fails { std.sys.IoError, teams.store.Error } {
+    let o = two_orgs(.None)?
+    let home = teams.state.open_home(true)
+    o.orgs[0].backend = .Some(home)
+    let guests = std.sync.Channel.unbounded<GuestRun>()
+    let account = o.shown_app().account.clone()
+    let store = o.shown_app().store.clone()
+    scope {
+        let running = fork { serve_account(home, account, store, quick(), guests) }
+        for _i in 0..1000u64 {
+            let out = Outcome {}
+            o.pump(mut out)
+            if o.shown_app().connection == wanted { break }
+            std.time.sleep(std.time.millis(10))
+        }
+        o.stop()
+        guests.close()
+        std.tasks.Task.join_ok(move running)
+    }
+    guests.release()
+    let _ = url
+    if o.shown_app().connection != wanted { return "${o.shown_app().connection}" }
+    if seen.try_recv() is .Ok(said) { said.clone() } else { "" }
+}
+
+test "a browser on the sign-in page opens the sign-in window, and all loops end" {
+    let seen = std.sync.Channel.unbounded<str>()
+    provide { ServeServices, teams.state.calendar_sync.FakeKeyring([]) } {
+        let listener = teams.net.loopback.listen() catch { _ => assert false }
+        let url = teams.net.loopback.base(listener) catch { _ => "" }
+        provide { AccountTransport(.Endpoint { url: url.clone() }), Watched(seen), teams.core.Remote.Live, teams.core.FolderSource.Live } {
+            scope {
+                let server = fork { serve_login_tab(listener) }
+                let said = sign_in(url, .LoginRequired, seen) catch { _ => "failed" }
+                assert said == "show false"
+                std.tasks.Task.cancel(move server)
+            }
+        }
+        std.sys.Net.close_quiet(move listener)
+        assert teams.state.Backends.all().is_empty()
+    }
+    seen.release()
+}
+
+test "without a browser the window says so and nothing opens" {
+    let seen = std.sync.Channel.unbounded<str>()
+    provide { ServeServices, teams.state.calendar_sync.FakeKeyring([]) } {
+        let url = teams.net.loopback.closed_port() catch { _ => "" }
+        provide { AccountTransport(.Endpoint { url: url.clone() }), Watched(seen), teams.core.Remote.Live, teams.core.FolderSource.Live } { assert (sign_in(url, .NoBrowser, seen) catch { _ => "failed" }) == "" }
+    }
+    seen.release()
+}
+
+layer Realm(body: str): teams.net.Http {
+    fn send(req: teams.net.Request) -> teams.net.Response fails { teams.net.Error } {
+        if body.is_empty() { fail teams.net.Error.Dns }
+        teams.net.Response { status: 200, headers: [], body: std.bytes.of_str(body) }
+    }
+}
+
+struct PromptScreen { prompt: EmailPrompt, app: Vec<LoadedOrgs>, look: teams.people.Look, cx: teams.state.Cx }
+
+fn prompt_show(s: PromptScreen, mut v: ui.View<EmailMsg>) { v.stack("root", ui.Box { h: .Fill }) { mut v => draw_email_prompt(s.prompt, ui.Size { w: 800.0, h: 560.0 }, mut v, s.look.env()) } }
+
+fn prompt_on(mut s: PromptScreen, move msg: EmailMsg, mut _fx: teams.ui_kit.Fx<EmailMsg, ()>) { s.prompt.on(move msg, s.app[0].shown_app(), mut s.cx) }
+
+test "the email of a first start is asked for once and sent to the lookup" {
+    provide { LoadedServices } {
+        let s = PromptScreen { prompt: EmailPrompt.new(ui.key("root")), app: [two_orgs(.None)?], look: teams.people.Look.english()?, cx: teams.state.Cx.new() }
+        let p = teams.ui_kit.testing.Probe.open<EmailMsg, ()>(800.0, 600.0)
+        p.show(s, prompt_show)
+        assert p.texts().contains("Sign in to Teams")
+        let submit = ui.key("root").child("email-prompt").child("form").child("submit")
+        p.click(submit, mut s, prompt_show, prompt_on)
+        assert s.cx.requests.is_empty()
+        p.click(s.prompt.focus(), mut s, prompt_show, prompt_on)
+        p.type_text(" ada@example.com ", mut s, prompt_show, prompt_on)
+        p.key(.Enter, ui.Mods {}, mut s, prompt_show, prompt_on)
+        assert s.cx.requests == [teams.state.ShellRequest.LookupRealm { email: "ada@example.com" }] && s.prompt.checking
+        p.click(submit, mut s, prompt_show, prompt_on)
+        p.key(.Enter, ui.Mods {}, mut s, prompt_show, prompt_on)
+        assert s.cx.requests.len() == 1 && p.texts().contains("Checking")
+    }
+}
+
+test "an address without an answer goes the way of work accounts" {
+    provide { Realm(r#"{"ConsumerDomain":true}"#) } { assert look_up_account("ada@example.com") is .Personal }
+    provide { Realm(r#"{"NameSpaceType":"Managed"}"#) } { assert look_up_account("ada@example.com") is .Work }
+    provide { Realm("") } { assert look_up_account("ada@example.com") is .Unknown }
+}

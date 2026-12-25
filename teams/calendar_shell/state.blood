@@ -1,0 +1,315 @@
+/// The state of the calendar and its link to the app state: what the calendar does to it, and what it hears from it.
+namespace teams.calendar_shell
+
+/// The services [[on]] may use.
+pub bundle ShellUi = { teams.state.Ui, teams.ui_kit.clipboard.Clipboard, std.Log }
+
+pub enum Msg {
+    Calendar { msg: teams.calendar.Msg }
+    Mailbox { read: MailboxSettings }
+    WorkHoursSaved { change: teams.calendar_state.WorkHoursChange, saved: bool }
+    Google { result: GoogleSignIn }
+}
+
+pub enum Job {
+    Calendar { of: Owner, work: teams.calendar.Work }
+    Mailbox { of: Owner }
+    SaveWorkHours { of: Owner, change: teams.calendar_state.WorkHoursChange }
+    ConnectGoogle { of: Owner }
+}
+
+/// What only the window can do.
+@derive(Eq, Show)
+pub enum Request { Proposal { id: str, create: bool } }
+
+/// A form waits for this answer of the app state.
+@derive(Eq, Show)
+priv enum Waiting { Sent, Rooms, Checked { check: u64 }, Directory { generation: u64 }, Suggestions { generation: u64 } }
+
+/// The two halves of a search for people: the directory and the suggestions, each asked on its own.
+@derive(std.Default)
+priv struct Search {
+    generation: u64
+    /// None inside: the directory failed.
+    directory: Option<Option<Vec<teams.people.Pick>>>
+    suggestions: Option<Vec<teams.people.Pick>>
+}
+
+/// The calendar of one org.
+pub struct State {
+    pub calendar: teams.calendar.State
+    priv waiting: Vec<(teams.state.RequestId, Waiting)> = []
+    priv search: Search = Search { generation: 0, directory: .None, suggestions: .None }
+    priv session: Option<teams.chatsvc.SearchSession> = .None
+}
+
+/// `overlay_at` is the id of the scope in which the window draws [[overlay]].
+pub fn State.new(app: teams.state.AppState, overlay_at: ui.Id) -> State needs { teams.state.Ui } {
+    let mode = teams.calendar.Mode { demo: app.mode.demo, read_only: app.mode.read_only, available: app.calendar_available() }
+    let s = State { calendar: teams.calendar.State.new(app.store, mode, overlay_at) }
+    s.calendar.has_session = app.engine.is_some()
+    s
+}
+
+/// Handles one message.
+pub fn on(mut s: State, mut app: teams.state.AppState, move msg: Msg, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) -> Vec<Request> needs { ShellUi } {
+    match move msg {
+        .Calendar { msg } => s.turn(mut app, move msg, mut cx, mut fx)
+        .Mailbox { read } => {
+            s.mailbox_read(mut app, read, mut cx, mut fx)
+            []
+        }
+        .WorkHoursSaved { change, saved } => {
+            if !saved { s.revert_work_hours(mut app, change, mut cx, mut fx) }
+            []
+        }
+        .Google { result } => match move result {
+            .Connected { email } => {
+                app.raise_notice(teams.base.ui_locale.tr_with("settings.calendar.connected", [("email", email)]), .None, mut cx)
+                app.refresh_calendar(mut cx)
+                []
+            }
+            .Failed { message } => {
+                app.raise_notice(message, .None, mut cx)
+                []
+            }
+            .Reopened => []
+        }
+    }
+}
+
+/// One message of the calendar, and everything it asks for.
+priv fn State.turn(mut s: State, mut app: teams.state.AppState, move msg: teams.calendar.Msg, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) -> Vec<Request> needs { ShellUi } {
+    s.calendar.mode.available = app.calendar_available()
+    s.calendar.own_time_zone = app.own_time_zone.clone()
+    // Meetings made in the demo stay in the app state.
+    let taken = with_demo_meetings(move msg, app)
+    let had_form = s.calendar.form.is_some()
+    let asked: Vec<teams.calendar.Action> = []
+    let forms: Vec<teams.calendar.form.Job> = []
+    let of = Owner.of(app)
+    fx.scope({ move m => Msg.Calendar { msg: m } }, { move work => Job.Calendar { of: of.clone(), work } }) { mut inner =>
+        let own = teams.ui_kit.Fx<teams.calendar.Msg, teams.calendar.Job> { cmds: std.mem.replace(mut inner.cmds, ui.Cmds.new()), jobs: [] }
+        asked = teams.calendar.on(mut s.calendar, move taken, mut own)
+        let teams.ui_kit.Fx { cmds, jobs } = move own
+        inner.cmds = move cmds
+        for job in move jobs { match move job { .Work { work } => inner.run(work), .Form { job } => forms.push(job) } }
+    }
+    if s.calendar.form.is_none() {
+        // No other form may take the answers of this one.
+        s.waiting = []
+        s.search = std.Default.default()
+    } else if !had_form { s.calendar.contacts = contacts(app) }
+    for job in move forms { s.ask(mut app, move job, mut cx, mut fx) }
+    let left: Vec<Request> = []
+    for action in move asked { s.act(mut app, move action, mut cx, mut fx, mut left) }
+    s.report_grid(mut app, mut cx)
+    left
+}
+
+priv fn with_demo_meetings(move msg: teams.calendar.Msg, app: teams.state.AppState) -> teams.calendar.Msg {
+    if !app.mode.demo || app.demo_meetings.is_empty() { return msg }
+    match move msg {
+        .Loaded { request, load } => {
+            for meeting in app.demo_meetings { load.events.push(meeting.clone()) }
+            .Loaded { request, load }
+        }
+        other => other
+    }
+}
+
+fn contacts(app: teams.state.AppState) -> teams.people.NewChatData {
+    teams.people.NewChatData { chats: app.sidebar.chats.clone(), me: app.directory.me.clone(), demo: app.mode.demo, can_search: app.mode.demo || app.engine.is_some() }
+}
+
+/// Reminders and the meeting banner also look at the events of the grid.
+priv fn State.report_grid(s: State, mut app: teams.state.AppState, mut cx: teams.state.Cx) {
+    if app.grid_events.events == s.calendar.week.events && app.grid_events.from_cache == s.calendar.week.from_cache { return }
+    app.set_grid_events(s.calendar.week.events, s.calendar.week.from_cache, mut cx)
+}
+
+priv fn State.act(mut s: State, mut app: teams.state.AppState, move action: teams.calendar.Action, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>, mut left: Vec<Request>) needs { ShellUi } {
+    match move action {
+        .JoinMeeting { url, subject } => app.join_calendar_meeting(.Some(url), subject, mut cx)
+        .MeetNow => app.start_meet_now(mut cx)
+        .JoinByCode { id, passcode } => { if app.join_meeting_by_id(id, passcode, mut cx) is .Some(problem) { app.raise_notice(problem, .None, mut cx) } }
+        .OpenChat { thread } => app.open_meeting_chat(.Some(thread), mut cx)
+        .OpenLink { url } => teams.state.open_url(url, mut cx)
+        .OpenCalendarAccounts => app.open_settings(.CalendarAccounts, mut cx)
+        .ConnectGoogle => fx.run(Job.ConnectGoogle { of: Owner.of(app) })
+        .Notice { text } => app.raise_notice(text, .None, mut cx)
+        .RequestFaces { addresses } => app.request_address_avatars(addresses, mut cx)
+        .RequestAvatars { user_ids } => app.request_avatars(user_ids, mut cx)
+        .Responded { event, response } => app.set_agenda_response(event, response, mut cx)
+        .Removed { event } => app.remove_agenda_event(event, mut cx)
+        .Restored { event } => app.restore_agenda_event(event, mut cx)
+        .Detailed { key, details } => { for one in details { app.apply_agenda_details(key, one, mut cx) } }
+        .RefreshAgenda => app.refresh_agenda(mut cx)
+        .CreateProposal { id } => left.push(.Proposal { id, create: true })
+        .DiscardProposal { id } => left.push(.Proposal { id, create: false })
+    }
+}
+
+// ---- the forms ----
+
+/// Hands a question of a form to the app state, which has the calling service and the directory.
+priv fn State.ask(mut s: State, mut app: teams.state.AppState, move job: teams.calendar.form.Job, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { ShellUi } {
+    match move job {
+        .Create { draft } => s.waiting.push((app.create_meeting(draft, mut cx), .Sent))
+        .Forward { event, series, people, comment } => s.waiting.push((app.forward_event(event, series, people, comment, mut cx), .Sent))
+        .Rooms => s.waiting.push((app.meeting_rooms(mut cx), .Rooms))
+        .Schedules { check, addresses, start, end } => s.waiting.push((app.room_statuses(addresses, start, teams.state.asked_room_end(start, end), mut cx), .Checked { check }))
+        .FindPeople { generation, query } => s.find_people(mut app, generation, query, mut cx, mut fx)
+    }
+}
+
+priv fn State.find_people(mut s: State, mut app: teams.state.AppState, generation: u64, query: str, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { ShellUi } {
+    if app.mode.demo { fx.send(found(generation, teams.people.demo_people(query))); return }
+    if s.session.is_none() { if (try teams.chatsvc.SearchSession.new()) is .Ok(session) { s.session = .Some(session.clone()) } }
+    let .Some(directory) = app.request(.SearchPeople { query: query.clone() }, mut cx) else { fx.send(found(generation, .Failed)); return }
+    s.search = Search { generation, directory: .None, suggestions: .None }
+    s.waiting.push((directory, .Directory { generation }))
+    let suggestions: Option<teams.state.RequestId> = if s.session is .Some(session) { app.request(.ServerSuggestions { session: session.clone(), text: query.clone(), email_lookup: false }, mut cx) } else { .None }
+    if suggestions is .Some(id) { s.waiting.push((id, .Suggestions { generation })) } else { s.search.suggestions = .Some([]) }
+}
+
+priv fn in_form(move msg: teams.calendar.form.Msg) -> Msg { .Calendar { msg: .Form { msg } } }
+
+priv fn found(generation: u64, move result: teams.people.PeopleFound) -> Msg { in_form(.People { msg: .Found { generation, result } }) }
+
+/// Takes the answers a form waits for. The window calls it with `Cx.take_answers` after every change of the app state; the answers
+/// of other screens are left alone.
+pub fn State.answered(mut s: State, answers: Vec<teams.state.ScreenAnswer>, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { teams.base.Locale } {
+    for one in answers {
+        let .Some(at) = s.waiting.find_index({ known => known.0 == one.id }) else { continue }
+        let .Some(waiting) = s.waiting.try_remove(at) else { continue }
+        match waiting.1 {
+            .Sent => fx.send(in_form(.Sent { error: if one.answer is .Done { "" } else { one.answer.failure() ?? "" }, warning: .None }))
+            .Rooms => fx.send(in_form(.Room { msg: .Listed { rooms: if one.answer is .Rooms { rooms } { .Some(rooms.clone()) } else { .None } } }))
+            .Checked { check } => fx.send(in_form(.Room { msg: .Checked { check, found: if one.answer is .RoomStatuses { statuses } { statuses.clone() } else { [] } } }))
+            .Directory { generation } => {
+                let people: Option<Vec<teams.people.Pick>> = .None
+                if one.answer is .Users { users } {
+                    let picks: Vec<teams.people.Pick> = []
+                    for user in users { if teams.people.pick_from_user(user, .None) is .Some(pick) { picks.push(pick.clone()) } }
+                    people = .Some(picks)
+                }
+                if s.search.generation == generation { s.search.directory = .Some(people) }
+                s.search_done(mut fx)
+            }
+            .Suggestions { generation } => {
+                let picks: Vec<teams.people.Pick> = []
+                if one.answer is .Suggestions { suggestions } { for person in suggestions.people { if teams.people.pick_from_search_person(person) is .Some(pick) { picks.push(pick.clone()) } } }
+                if s.search.generation == generation { s.search.suggestions = .Some(picks) }
+                s.search_done(mut fx)
+            }
+        }
+    }
+}
+
+/// Both halves are there.
+priv fn State.search_done(mut s: State, mut fx: teams.ui_kit.Fx<Msg, Job>) {
+    let .Some(directory) = s.search.directory else { return }
+    let .Some(suggestions) = s.search.suggestions else { return }
+    let result: teams.people.PeopleFound = if directory is .Some(users) { .People { people: teams.people.merge_remote(suggestions, users) } } else if !suggestions.is_empty() { .Suggestions { people: suggestions.clone() } } else { .Failed }
+    fx.send(found(s.search.generation, move result))
+    s.search = std.Default.default()
+}
+
+// ---- what the app state tells ----
+
+/// The window hands every event of the app state on.
+pub fn State.on_app_event(mut s: State, mut app: teams.state.AppState, event: teams.state.AppEvent, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { ShellUi } {
+    match event {
+        .EngineReady => s.on_session(app, mut fx)
+        .Sidebar => { if s.calendar.form.is_some() { s.calendar.contacts = contacts(app) } }
+        .Calendar { request } => match request {
+            .CameOnline => { if s.calendar.settings.take_failed() { s.read_mailbox(app, mut fx) } }
+            .AgendaPolled => { if s.calendar.week.refresh_visible() { s.load(mut app, mut cx, mut fx) } }
+            .Refresh => { if s.calendar.week.start.is_some() { s.load(mut app, mut cx, mut fx) } }
+            .WeekStart => { let _ = s.turn(mut app, .FormatChanged, mut cx, mut fx) }
+            .Open => { let _ = s.turn(mut app, .Show, mut cx, mut fx) }
+            .Close => { let _ = s.turn(mut app, .Hide, mut cx, mut fx) }
+            .DropPeekTarget => s.calendar.week.drop_peek_target()
+        }
+        _ => ()
+    }
+}
+
+/// A load may have waited for the session, and the mailbox settings need it.
+priv fn State.on_session(mut s: State, app: teams.state.AppState, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { ShellUi } {
+    s.calendar.has_session = app.engine.is_some()
+    if s.calendar.week.take_pending() { fx.send(Msg.Calendar { msg: .Reload }) }
+    s.read_mailbox(app, mut fx)
+}
+
+priv fn State.load(mut s: State, mut app: teams.state.AppState, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { ShellUi } { let _ = s.turn(mut app, .Reload, mut cx, mut fx) }
+
+priv fn State.read_mailbox(s: State, app: teams.state.AppState, mut fx: teams.ui_kit.Fx<Msg, Job>) { if !app.mode.demo && app.engine.is_some() { fx.run(Job.Mailbox { of: Owner.of(app) }) } }
+
+priv fn State.mailbox_read(mut s: State, mut app: teams.state.AppState, read: MailboxSettings, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { ShellUi } {
+    if read.shorten_events is .Some(settings) { s.calendar.settings.shorten_events = settings.clone() }
+    if read.categories is .Some(list) { s.calendar.settings.categories_read(list) }
+    if read.hours is .Some(hours) { if s.calendar.settings.work_hours_read(hours) { s.prefs_changed(mut app, mut cx, mut fx) } }
+    if read.hours.is_none() || read.shorten_events.is_none() || read.categories.is_none() { s.calendar.settings.mailbox_failed() }
+    let _ = s.turn(mut app, .Refresh, mut cx, mut fx)
+}
+
+/// Changes a preference of the calendar (`update_calendar_prefs`): saves it and draws the range again.
+pub fn State.change_prefs(mut s: State, mut app: teams.state.AppState, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>, change: |mut teams.call_model.CalendarPrefs| -> ()) needs { ShellUi } {
+    change(mut s.calendar.settings.prefs)
+    s.prefs_changed(mut app, mut cx, mut fx)
+}
+
+priv fn State.prefs_changed(mut s: State, mut app: teams.state.AppState, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { ShellUi } {
+    s.calendar.settings.save(app.store)
+    // The mailbox language can move the first day of week.
+    app.set_mailbox_locale(s.calendar.settings.prefs.mailbox_locale, mut cx)
+    let _ = s.turn(mut app, .FormatChanged, mut cx, mut fx)
+}
+
+/// Saves work days and hours in the mailbox. When it refuses them, the ones before come back.
+pub fn State.set_work_hours(mut s: State, mut app: teams.state.AppState, hours: teams.call_model.WorkHours, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { ShellUi } {
+    let .Some(change) = s.calendar.settings.set_work_hours(hours) else { return }
+    s.prefs_changed(mut app, mut cx, mut fx)
+    if app.mode.demo { return }
+    if app.engine.is_none() { s.revert_work_hours(mut app, change, mut cx, mut fx) } else { fx.run(Job.SaveWorkHours { of: Owner.of(app), change }) }
+}
+
+priv fn State.revert_work_hours(mut s: State, mut app: teams.state.AppState, change: teams.calendar_state.WorkHoursChange, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { ShellUi } {
+    s.calendar.settings.revert_work_hours(change)
+    s.prefs_changed(mut app, mut cx, mut fx)
+    app.raise_notice(teams.calendar_state.work_hours_not_saved(), .None, mut cx)
+}
+
+/// Shows an event from Activity: its week, then its card. The window opens the calendar afterwards.
+pub fn State.show_event(mut s: State, mut app: teams.state.AppState, start: std.time.Timestamp, subjects: Vec<str>, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { ShellUi } {
+    let visible = s.calendar.week.visible
+    s.calendar.show_event(start, subjects.clone())
+    if visible { s.load(mut app, mut cx, mut fx) }
+}
+
+// ---- for the window ----
+
+/// Runs on a worker.
+pub fn run(move job: Job) -> Msg needs { Account } {
+    match move job {
+        .Calendar { of, work } => .Calendar { msg: match move work {
+            .Load { request, from, to, dates, offset } => teams.calendar.Msg.Loaded { request, load: Account.load(of, from, to, dates, offset) }
+            .Reply { event, previous, reply, send_response, comment } => .Replied { event: event.clone(), previous, sent: Account.reply(of, event, reply, send_response, comment) }
+            .Delete { event, send_updates } => .Deleted { event: event.clone(), done: Account.delete(of, event, send_updates) }
+            .Details { event } => .Detailed { key: event.object_id.clone(), details: Account.details(of, event) }
+        } }
+        .Mailbox { of } => .Mailbox { read: Account.mailbox(of) }
+        .SaveWorkHours { of, change } => .WorkHoursSaved { change: change.clone(), saved: Account.set_work_hours(of, change.mailbox) }
+        .ConnectGoogle { of } => .Google { result: Account.connect_google(of) }
+    }
+}
+
+/// The calendar on its island, `size` points large.
+pub fn draw(s: State, e: teams.ui_kit.Env, size: ui.Size, mut v: ui.View<Msg>) { v.scope("calendar", { move msg: teams.calendar.Msg => Msg.Calendar { msg } }) { mut v => teams.calendar.draw(s.calendar, e, size, mut v) } }
+
+/// Its cards, forms and menus. Draw it in the root stack of the window, in the scope whose id went to `State.new`.
+pub fn overlay(s: State, app: teams.state.AppState, e: teams.ui_kit.Env, mut v: ui.View<Msg>) {
+    v.scope("over", { move msg: teams.calendar.Msg => Msg.Calendar { msg } }) { mut v => teams.calendar.overlay(s.calendar, app.directory, e, mut v) }
+}

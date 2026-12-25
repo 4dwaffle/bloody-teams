@@ -1,0 +1,215 @@
+namespace teams.webview
+
+const ENDPOINT_NAME: str = "WebView2"
+const READY_WAIT_NS: u64 = 30_000_000_000
+
+/// What the host is asked to do.
+@derive(Eq)
+enum UiRequest {
+    /// Serve the commands of tab connection `tab`.
+    Open { app: teams.session.App, tab: u64 },
+    Subscribe { app: teams.session.App, tab: u64 },
+    Wake { app: teams.session.App },
+    Hold { app: teams.session.App, held: bool },
+    Retry,
+    /// Shows the sign-in window. `force` brings a visible window forward and reopens one the
+    /// user closed; without it the window is shown once until the session is online again.
+    ShowLogin { force: bool },
+    /// The session is online again: the next automatic `ShowLogin` may show the window.
+    LoginSettled,
+    /// The user has said who signs in: a prepared browser goes to Teams, and its window shows at once.
+    Begin,
+    /// A token wait found its token: the window of a finished sign-in closes.
+    TokenFound,
+    OpenDialog { id: u64, spec: DialogSpec },
+    Dialog { id: u64, command: DialogCommand },
+}
+
+@derive(Eq)
+pub struct HostState {
+    pub ready: bool = false
+    pub failure: Option<str> = .None
+    pub urls: Vec<(teams.session.App, str)> = []
+    /// Counts finished view loads and wakes, so a waiter tells an outcome from a url change.
+    pub settled: u64 = 0
+    /// Counts the pages that came: a new address, or a page that finished loading.
+    pub arrivals: u64 = 0
+    /// Counts how often a view came back from Microsoft's sign-in to Teams.
+    pub sign_ins: u64 = 0
+}
+
+fn HostState.url(state: HostState, app: teams.session.App) -> Option<str> {
+    for (owner, url) in state.urls { if owner == app { return .Some(url.clone()) } }
+    .None
+}
+
+fn HostState.set_url(mut state: HostState, app: teams.session.App, url: str) {
+    state.urls.retain({ entry => entry.0 != app })
+    state.urls.push((app, url.clone()))
+}
+
+/// What the transport and the host share.
+struct UiData {
+    requests: Vec<UiRequest> = []
+    state: HostState = HostState {}
+    /// When the last Retry went out, and the `settled` count it was sent at.
+    last_retry: Option<(u64, u64)> = .None
+    next_dialog: u64 = 1
+    dialogs: Map<u64, Vec<DialogEvent>> = Map.new()
+}
+
+pub shareable service Ui {
+    /// Runs `body` alone on the shared data. It must not wait or call `Ui` again.
+    fn with(body: |mut UiData| -> ()) -> ()
+}
+
+pub layer Ui.Live(): Ui {
+    let data: std.sync.Shared<std.sync.Mutex<UiData>> = std.sync.Shared.new_mutex(UiData {})
+    fn with(body: |mut UiData| -> ()) -> () { std.sync.Shared.with_mutex(data, body) }
+}
+
+/// Queues a request and wakes the host.
+fn ask(request: UiRequest) needs { Ui, teams.session.State } {
+    Ui.with { mut ui => ui.requests.push(request.clone()) }
+    teams.session.State.with { mut d => d.changed = true }
+}
+
+/// Changes the published state and wakes whoever waits for it.
+fn publish(change: |mut HostState| -> ()) needs { Ui, teams.session.State } {
+    Ui.with { mut ui => change(mut ui.state) }
+    teams.session.State.with { mut d => d.changed = true }
+}
+
+pub fn host_state() -> HostState needs { Ui } {
+    let state = HostState {}
+    Ui.with { mut ui => state = ui.state.clone() }
+    state
+}
+
+/// Opens a dialog window. `recv` or `next_event` of the handle tell what happens in it.
+pub fn open_dialog(spec: DialogSpec) -> DialogHandle needs { Ui, teams.session.State } {
+    let id: u64 = 0
+    Ui.with { mut ui => id = ui.next_dialog; ui.next_dialog += 1; ui.dialogs.insert(id, []) }
+    ask(.OpenDialog { id, spec: spec.clone() })
+    DialogHandle { id }
+}
+
+/// Shows the WebView2 sign-in window. See `UiRequest.ShowLogin`.
+pub fn show_login(force: bool) needs { Ui, teams.session.State } { ask(.ShowLogin { force }) }
+
+/// Lets the next automatic sign-in prompt show the window again.
+pub fn login_settled() needs { Ui, teams.session.State } { ask(.LoginSettled) }
+
+/// Goes on from `HostConfig.prepares`. See `UiRequest.Begin`.
+pub fn begin_sign_in() needs { Ui, teams.session.State } { ask(.Begin) }
+
+/// Waits until `done` holds. False when the time is up or the scope was cancelled.
+priv fn wait_for(done: |HostState| -> bool) -> bool needs { Ui, teams.session.State, std.sys.Clock, std.tasks.Tasks } {
+    let deadline = std.sys.Clock.now() + READY_WAIT_NS
+    loop {
+        let seen = teams.session.State.generation()
+        let over = false
+        Ui.with { mut ui => over = done(ui.state) }
+        if over { return true }
+        let now = std.sys.Clock.now()
+        if now >= deadline || teams.net.cancelled() { return false }
+        teams.session.State.wait(seen, .Some(deadline - now))
+    }
+}
+
+/// Views that failed to come back (e.g. a failed wake after sleep) stay down until a
+/// `Retry`, and only `check` sent one. Asks for one at most every `READY_WAIT_NS`, so a
+/// broken WebView2 is not restarted by every caller, and waits until that restart settles.
+priv fn wait_until_ready() -> bool needs { Ui, teams.session.State, std.sys.Clock, std.tasks.Tasks } {
+    let state = host_state()
+    if state.ready { return true }
+    if state.failure is .Some(_) {
+        let .Some(sent_at) = retry_from(state.settled) else { return false }
+        // The restart's load, or a wake already building views, settles next.
+        wait_for({ now => now.settled > sent_at }) && host_state().ready
+    } else {
+        wait_for({ now => now.ready || now.failure is .Some(_) }) && host_state().ready
+    }
+}
+
+/// The `settled` count to wait past: a Retry still on its way is joined, a new one is sent
+/// when none went out within `READY_WAIT_NS`. `.None` when the last Retry already failed.
+priv fn retry_from(settled: u64) -> Option<u64> needs { Ui, teams.session.State, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let answer: Option<u64> = .None
+    let send = false
+    Ui.with { mut ui =>
+        let recent: Option<u64> = if ui.last_retry is .Some(last) && now - last.0 < READY_WAIT_NS { .Some(last.1) } else { .None }
+        if recent is .Some(sent_at) {
+            if settled == sent_at { answer = .Some(sent_at) }
+        } else {
+            send = true
+            ui.last_retry = .Some((now, settled))
+            answer = .Some(settled)
+        }
+    }
+    if send { ask(.Retry) }
+    answer
+}
+
+priv fn no_browser(reason: str) -> teams.session.Error { .NoBrowser { endpoint: ENDPOINT_NAME, reason: reason.clone() } }
+
+/// The web views of `serve_webviews`. `os_sso` is the setting of the running host.
+pub layer WebViewTransport(move os_sso: bool): teams.session.Transport needs { Ui, teams.session.State, std.sys.Clock, std.tasks.Tasks } {
+    fn check() -> () fails { teams.session.Error } {
+        if !wait_for({ state => state.ready || state.failure is .Some(_) }) { fail no_browser("WebView2 did not start in time") }
+        let state = host_state()
+        if !state.ready && state.failure is .Some(reason) {
+            ask(.Retry)
+            fail no_browser(reason)
+        }
+    }
+
+    fn open(app: teams.session.App, with_events: bool) -> Option<teams.session.OpenedTab> fails { teams.session.Error } {
+        if !wait_until_ready() { return .None }
+        let channel = teams.session.TabChannel.new(with_events)
+        let tab = channel.control.tab
+        if with_events { ask(.Subscribe { app, tab }) }
+        ask(.Open { app, tab })
+        .Some(teams.session.OpenedTab { control: channel.control, events: channel.events })
+    }
+
+    fn wake(app: teams.session.App) -> () { ask(.Wake { app }) }
+
+    fn hold(app: teams.session.App, held: bool) -> () { ask(.Hold { app, held }) }
+
+    fn diagnose(apps: Vec<teams.session.App>) -> teams.session.Diagnosis {
+        let state = host_state()
+        let login_pending = false
+        for (_, url) in state.urls { if teams.session.is_login_url(url) { login_pending = true } }
+        let known = false
+        for app in apps { if state.url(app) is .Some(_) { known = true } }
+        teams.session.Diagnosis { login_pending, app_tab_open: state.ready && known }
+    }
+
+    fn arrivals() -> Option<u64> {
+        let count: u64 = 0
+        Ui.with { mut ui => count = ui.state.arrivals }
+        .Some(count)
+    }
+
+    fn sign_ins() -> Option<u64> {
+        let count: u64 = 0
+        Ui.with { mut ui => count = ui.state.sign_ins }
+        .Some(count)
+    }
+
+    fn token_found() -> () { ask(.TokenFound) }
+
+    fn os_sso_took_personal_account() -> bool {
+        os_sso && host_state().url(.Teams) is .Some(url) && teams.session.is_personal_terms_page(url)
+    }
+
+    /// Work startup only creates the Teams view. After a personal sign-in that view sits on
+    /// Teams Free, so the default `.Personal` lookup would miss it.
+    fn personal_tab() -> Option<teams.session.App> {
+        let state = host_state()
+        let app: teams.session.App = if state.url(.Personal) is .Some(_) { .Personal } else { .Teams }
+        if state.url(app) is .Some(url) && teams.session.App.Personal.is_app_url(url) { .Some(app) } else { .None }
+    }
+}

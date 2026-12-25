@@ -1,0 +1,193 @@
+/// Chats, members and messages read from the Teams chat service instead of Graph. What the lookups learn
+/// about people goes into the `PeopleCache` of the engine that asks. `CsaTransport` here is the one for
+/// profiles, with `UserProfiles.scope_()`.
+namespace teams.core.native
+
+priv const THREADS_IN_FLIGHT: u64 = 6
+
+bundle NativeIo = { teams.chatsvc.MessageTransport, teams.chatsvc.CsaTransport, teams.core.EngineState, std.tasks.Tasks, std.sys.Clock, std.Log }
+
+pub fn chats_first_page(engine: u64, page_size: u64) -> teams.core.ChatsPage needs { NativeIo } fails { teams.core.Error } {
+    chats_page(engine, teams.chatsvc.ChatListing.new().first_page_url(page_size))?
+}
+
+/// A listed chat and the roster version it names.
+priv struct ListedChat { id: str, version: str }
+
+pub fn chats_page(engine: u64, url: str) -> teams.core.ChatsPage needs { NativeIo } fails { teams.core.Error } {
+    let page = teams.core.answered(try teams.chatsvc.ChatListing.new().page(url))?
+    let conversations = page.conversations.filter { conversation => chat_type(conversation).is_some() }
+    let rosters: Vec<Vec<NativeMember>> = []
+    let at: u64 = 0
+    while at < conversations.len() {
+        let end = std.num.min(at + THREADS_IN_FLIGHT, conversations.len())
+        let some = [ListedChat { id: teams.core.text_field(conversations[i], "id") ?? "", version: roster_key(conversations[i]) } for i in at..end]
+        rosters.append_move(std.tasks.par_map(some, { listed => chat_roster(engine, listed.id, listed.version) }))
+        at = end
+    }
+    let user_ids: Vec<str> = []
+    for roster in rosters {
+        for member in roster { user_ids.push(member.user_id.clone()) }
+    }
+    learn_profiles(engine, user_ids)
+    let chats = teams.core.ChatsPage { next_link: page.next_url.clone() }
+    for i in 0..conversations.len() {
+        if graph_chat(conversations[i], named_members(engine, rosters[i], true)) is .Some(chat) { chats.items.push(chat.clone()) }
+    }
+    chats
+}
+
+/// One page of the list with what it and the cache say, in one request.
+pub fn listed_page(engine: u64, url: str) -> teams.core.ListedPage needs { NativeIo } fails { teams.core.Error } {
+    let page = teams.core.answered(try teams.chatsvc.ChatListing.new().page(url))?
+    let listed = teams.core.ListedPage { next_link: page.next_url.clone() }
+    for conversation in page.conversations {
+        if chat_type(conversation).is_some() && described(engine, conversation, .None) is .Some(chat) { listed.chats.push(chat.clone()) }
+    }
+    listed
+}
+
+/// A listed conversation with the people known by now. `roster` is who is in it, when that was read for it.
+pub fn described(engine: u64, conversation: std.json.Value, roster: Option<Vec<NativeMember>>) -> Option<teams.core.ListedChat> from {} needs { teams.core.EngineState } {
+    let members = if roster is .Some(read) { Option<Vec<NativeMember>>.Some(read.clone()) } else { known_roster(engine, conversation) }
+    let named = named_members(engine, members.clone() ?? [], true)
+    let known = members is .Some(all_) && people_known(engine, all_)
+    .Some(teams.core.ListedChat { chat: graph_chat(conversation, named)?, known, conversation: .Some(conversation.clone()) })
+}
+
+priv fn people_known(engine: u64, members: Vec<NativeMember>) -> bool needs { teams.core.EngineState } {
+    let known = true
+    teams.core.EngineState.look(engine) { s => known = s.people.knows(members) }
+    known
+}
+
+/// Who is in a listed conversation, as far as no request is needed for it.
+pub fn known_roster(engine: u64, conversation: std.json.Value) -> Option<Vec<NativeMember>> from {} needs { teams.core.EngineState } {
+    let chat_id = teams.core.text_field(conversation, "id") ?? ""
+    if one_on_one_ids(chat_id) is .Some(pair) { return .Some(pair_members(pair.0, pair.1)) }
+    let known: Option<Vec<NativeMember>> = .None
+    teams.core.EngineState.look(engine) { s => known = s.people.roster(chat_id, roster_key(conversation)) }
+    known
+}
+
+priv fn pair_members(first: str, second: str) -> Vec<NativeMember> from {} {
+    [NativeMember { user_id: first.clone(), owner: false, name: .None }, NativeMember { user_id: second.clone(), owner: false, name: .None }]
+}
+
+/// Who is in a listed conversation: a request unless [[known_roster]] has it.
+pub fn listed_roster(engine: u64, conversation: std.json.Value) -> Vec<NativeMember> from {} needs { teams.chatsvc.MessageTransport, teams.core.EngineState } {
+    chat_roster(engine, teams.core.text_field(conversation, "id") ?? "", roster_key(conversation))
+}
+
+/// Looks up the names of these people, as far as they are not known.
+pub fn learn_people(engine: u64, user_ids: Vec<str>) needs { teams.chatsvc.CsaTransport, teams.core.EngineState } { learn_profiles(engine, user_ids) }
+
+/// A chat the aggregator answered with, its members named.
+pub fn described_chat(engine: u64, chat_id: str, chat: std.json.Value) -> teams.graph.Chat needs { NativeIo } fails { teams.core.Error } {
+    if is_team_thread(chat) { fail .UnknownConversation { id: chat_id.clone() } }
+    let members = aggregator_members(chat)
+    learn_profiles(engine, members.map({ member => member.user_id.clone() }))
+    graph_chat_from_aggregator(chat, named_members(engine, members, false)) ?? fail teams.core.Error.Unsupported { what: "a chat the chat service aggregator cannot describe" }
+}
+
+/// A chat just created here, before the chat service lists it.
+pub fn created_chat(engine: u64, chat_id: str, kind: str, topic: Option<str>, user_ids: Vec<str>) -> teams.graph.Chat needs { NativeIo } fails { teams.core.Error } {
+    learn_profiles(engine, user_ids)
+    let members = user_ids.map { user_id => NativeMember { user_id: user_id.clone(), owner: kind != "oneOnOne", name: .None } }
+    let chat = teams.core.graph_chat_of(teams.core.object_of([
+        ("id", teams.core.json_str(chat_id)),
+        ("topic", teams.core.json_opt(topic)),
+        ("chatType", teams.core.json_str(kind)),
+        ("createdDateTime", teams.core.json_str(std.time.format_rfc3339(std.sys.Clock.wall()))),
+        ("members", teams.core.json_list(named_members(engine, members, false))),
+    ]))
+    chat ?? fail teams.core.Error.Unsupported { what: "a new chat without a Graph shape" }
+}
+
+pub fn chat_members(engine: u64, chat_id: str) -> Vec<teams.graph.Member> needs { NativeIo } fails { teams.core.Error } {
+    graph_members(engine, thread_members(teams.core.answered(try teams.chatsvc.ChatListing.new().thread(chat_id))?))
+}
+
+pub fn channel_members(engine: u64, channel_id: str) -> Vec<teams.graph.Member> needs { NativeIo } fails { teams.core.Error } {
+    graph_members(engine, roster_members(teams.core.answered(try teams.chatsvc.ChatListing.new().channel_members(channel_id))?))
+}
+
+priv fn graph_members(engine: u64, members: Vec<NativeMember>) -> Vec<teams.graph.Member> needs { NativeIo } {
+    learn_profiles(engine, members.map({ member => member.user_id.clone() }))
+    let named: Vec<teams.graph.Member> = []
+    for value in named_members(engine, members, false) {
+        if (try teams.graph.Member.read(value)) is .Ok(member) { named.push(member.clone()) }
+    }
+    named
+}
+
+/// The newest page, or with `older_link` the page behind a `RemotePage.next_link` of this chat.
+pub fn chat_messages(chat_id: str, older_link: Option<str>, page_size: u64) -> teams.core.RemotePage needs { teams.chatsvc.MessageTransport, std.Log } fails { teams.core.Error } {
+    let listing = teams.chatsvc.ChatListing.new()
+    let page = if older_link is .Some(link) {
+        teams.core.answered(try listing.messages_at(chat_id, link))?
+    } else {
+        teams.core.answered(try listing.messages(chat_id, page_size))?
+    }
+    let found = teams.core.RemotePage { next_link: page.older_link.clone(), older_unfollowed: page.older_unfollowed }
+    for message in page.messages {
+        if graph_message(chat_id, message) is .Some(shaped) { found.items.push(shaped.clone()) }
+    }
+    if page.covered_from_ms is .Some(millis) { found.oldest_at = .Some(teams.core.time_from_millis(millis)) }
+    found
+}
+
+pub fn chat_message(chat_id: str, message_id: str) -> teams.graph.Message from {} needs { teams.chatsvc.MessageTransport } fails { teams.core.Error } {
+    let native = teams.core.answered(try teams.chatsvc.ChatListing.new().message(chat_id, message_id))?
+    graph_message(chat_id, native) ?? fail teams.core.Error.Unsupported { what: "a chat service message without a Graph shape" }
+}
+
+/// Who is in the chat: from the cache while its version stays, else from the thread.
+fn chat_roster(engine: u64, chat_id: str, version: str) -> Vec<NativeMember> from {} needs { teams.chatsvc.MessageTransport, teams.core.EngineState } {
+    if chat_id.is_empty() { return [] }
+    if one_on_one_ids(chat_id) is .Some(pair) {
+        return pair_members(pair.0, pair.1)
+    }
+    let known: Option<Vec<NativeMember>> = .None
+    teams.core.EngineState.with(engine) { mut s => known = s.people.roster(chat_id, version) }
+    if known is .Some(members) { return members.clone() }
+    let members: Vec<NativeMember> = []
+    match (try teams.chatsvc.ChatListing.new().thread(chat_id)) {
+        .Ok(thread) => {
+            members = thread_members(thread)
+            teams.core.EngineState.with(engine) { mut s =>
+                s.people.remember_tenants(thread)
+                s.people.keep_roster(chat_id, version, members)
+            }
+        }
+        .Err(_) => teams.core.EngineState.with(engine) { mut s => members = s.people.fallback_roster(chat_id, version) },
+    }
+    members
+}
+
+/// Looks up the people not known yet, and those a sync wants to have again.
+fn learn_profiles(engine: u64, user_ids: Vec<str>) needs { teams.chatsvc.CsaTransport, teams.core.EngineState } {
+    let refetch = Refetch {}
+    let unknown: Vec<str> = []
+    teams.core.EngineState.with(engine) { mut s =>
+        refetch = s.people.take_stale_profiles()
+        unknown = s.people.profiles_to_learn(user_ids, refetch)
+    }
+    if unknown.is_empty() { return () }
+    let lookup = teams.chatsvc.UserProfiles.new()
+    let .Ok(inside) = (try lookup.fetch(unknown)) else {
+        teams.core.EngineState.with(engine) { mut s => s.people.give_back(refetch) }
+        return ()
+    }
+    let missing = unknown.filter { user_id => !inside.any({ profile => profile.user_id == user_id }) }
+    let outside: Option<Vec<teams.chatsvc.UserProfile>> = .Some([])
+    if !missing.is_empty() { outside = if (try lookup.fetch_federated(missing)) is .Ok(federated) { .Some(federated.clone()) } else { .None } }
+    teams.core.EngineState.with(engine) { mut s => s.people.learn(unknown, inside, outside, refetch) }
+}
+
+/// `drop_unknown` leaves out ids the directory does not know, which in a 1:1 is a bot.
+priv fn named_members(engine: u64, members: Vec<NativeMember>, drop_unknown: bool) -> Vec<std.json.Value> needs { teams.core.EngineState } {
+    let named: Vec<std.json.Value> = []
+    teams.core.EngineState.with(engine) { mut s => named = s.people.named(members, drop_unknown) }
+    named
+}

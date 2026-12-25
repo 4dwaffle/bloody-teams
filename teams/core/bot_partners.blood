@@ -1,0 +1,154 @@
+/// Bots Graph leaves out of 1:1 chat members, such as the Echo test call bot.
+namespace teams.core
+
+priv const ALONE_TITLE: str = "(only you)"
+
+priv struct KnownPartner { id: str, profile: Option<teams.chatsvc.BotProfile> }
+
+/// By the id in the chat id; one per organization, in `SyncState`.
+pub struct BotPartners { known: Vec<KnownPartner> = [] }
+
+fn BotPartners.is_known(partners: BotPartners, bot_id: str) -> bool { partners.known.any { known => known.id == bot_id } }
+
+pub fn BotPartners.unknown_ids(partners: BotPartners, chats: Vec<teams.graph.Chat>, my_user_id: str) -> Vec<str> from {} {
+    let unknown: Vec<str> = []
+    for chat in chats {
+        if chat.memberless_partner_id(my_user_id) is .Some(partner_id) && !partners.is_known(partner_id) && !unknown.contains(partner_id) { unknown.push(partner_id.clone()) }
+    }
+    unknown.sort()
+    unknown
+}
+
+pub fn BotPartners.remember(mut partners: BotPartners, asked: Vec<str>, profiles: Vec<teams.chatsvc.BotProfile>) {
+    for bot_id in asked {
+        if !partners.is_known(bot_id) { partners.known.push(KnownPartner { id: bot_id.clone(), profile: .None }) }
+    }
+    for profile in profiles {
+        partners.known.retain { known => known.id != profile.bot_id }
+        partners.known.push(KnownPartner { id: profile.bot_id.clone(), profile: .Some(profile.clone()) })
+    }
+}
+
+pub fn BotPartners.profile(partners: BotPartners, bot_id: str) -> Option<teams.chatsvc.BotProfile> from {} {
+    for known in partners.known {
+        if known.id == bot_id { return known.profile.clone() }
+    }
+    .None
+}
+
+pub fn BotPartners.chat_record(partners: BotPartners, chat: teams.graph.Chat, my_user_id: str) -> teams.store.ChatRecord from {} needs { LocalTime } {
+    let record = teams.core.chat_record(chat, my_user_id)
+    if partners.profile(chat.memberless_partner_id(my_user_id) ?? "") is .Some(profile) {
+        record.title = profile.display_name.clone()
+        record.member_summary = profile.display_name.clone()
+        record.members.push(teams.store.MemberRecord { user_id: .Some("${teams.store.BOT_MRI_PREFIX}${profile.bot_id}"), display_name: profile.display_name.clone() })
+    }
+    record
+}
+
+/// Graph either drops a departed person from a 1:1 chat or keeps them without a name.
+fn departed_partner_id(chat: teams.graph.Chat, my_user_id: str) -> Option<str> from {} {
+    let missing = chat.memberless_partner_id(my_user_id)
+    if missing.is_some() { return missing }
+    if !same_ignoring_case(chat.chat_type, "oneOnOne") { return .None }
+    for member in chat.members {
+        if member.user_id != .Some(my_user_id.clone()) { return if member.name() == teams.store.UNKNOWN_USER_NAME { member.user_id.clone() } else { .None } }
+    }
+    .None
+}
+
+/// Graph drops a departed person from the members; Teams keeps their name from the chat history.
+pub fn name_departed_partners(store: teams.store.Store, chats: Vec<teams.graph.Chat>, mut records: Vec<teams.store.ChatRecord>, my_user_id: str) needs { teams.store.Native } fails { teams.store.Error } {
+    let partners: Vec<(u64, str)> = []
+    let ids: Vec<str> = []
+    for index in 0..records.len() {
+        if records[index].title != ALONE_TITLE && records[index].title != teams.store.UNKNOWN_USER_NAME { continue }
+        for chat in chats {
+            if chat.id != records[index].id { continue }
+            if departed_partner_id(chat, my_user_id) is .Some(partner_id) {
+                partners.push((index, partner_id.clone()))
+                ids.push(partner_id.clone())
+            }
+            break
+        }
+    }
+    if partners.is_empty() { return () }
+    let names = store.display_names(ids)?
+    for (index, partner_id) in partners {
+        let name = names.get_cloned_str(partner_id) ?? teams.store.UNKNOWN_USER_NAME
+        records[index].member_summary = name.clone()
+        records[index].title = name
+    }
+}
+
+fn SyncEngine.resolve_bot_partners(e: SyncEngine, chats: Vec<teams.graph.Chat>, my_user_id: str) needs { EngineIo } {
+    let unknown: Vec<str> = []
+    EngineState.with(e.id) { mut s => unknown = s.bot_partners.unknown_ids(chats, my_user_id) }
+    e.fetch_bot_profiles(unknown)
+}
+
+priv fn SyncEngine.fetch_bot_profiles(e: SyncEngine, bot_ids: Vec<str>) needs { EngineIo } {
+    if bot_ids.is_empty() { return () }
+    e.take_slot(false)
+    let answer = try Remote.bot_profiles(e.connection, bot_ids)
+    e.free_slot()
+    match answer {
+        .Ok(profiles) => EngineState.with(e.id) { mut s => s.bot_partners.remember(bot_ids, profiles) },
+        .Err(.Unsupported { .. }) => EngineState.with(e.id) { mut s => s.bot_partners.remember(bot_ids, []) },
+        .Err(error) => e.report("cannot look up bot chats: $error"),
+    }
+}
+
+fn SyncEngine.known_partners(e: SyncEngine) -> BotPartners needs { EngineState } {
+    let partners = BotPartners {}
+    EngineState.with(e.id) { mut s => partners = s.bot_partners.clone() }
+    partners
+}
+
+fn SyncEngine.partner_chat_record(e: SyncEngine, chat: teams.graph.Chat, my_user_id: str) -> teams.store.ChatRecord needs { EngineIo } {
+    let records = [e.known_partners().chat_record(chat, my_user_id)].to_vec()
+    e.name_departed([chat.clone()], mut records, my_user_id)
+    e.keep_confirmed_reads(mut records)
+    records[0].clone()
+}
+
+fn SyncEngine.name_departed(e: SyncEngine, chats: Vec<teams.graph.Chat>, mut records: Vec<teams.store.ChatRecord>, my_user_id: str) needs { EngineIo } {
+    if (try name_departed_partners(e.store, chats, mut records, my_user_id)) is .Err(error) { e.report("cannot name departed chat partners: ${error.to_string()}") }
+}
+
+fn SyncEngine.fetch_bot_icons(e: SyncEngine, bot_mris: Vec<str>) -> Vec<str> needs { EngineIo } fails { Error } {
+    let bot_ids: Vec<str> = []
+    for mri in bot_mris {
+        if cut_prefix(mri, teams.store.BOT_MRI_PREFIX) is .Some(bot_id) { bot_ids.push(bot_id.clone()) }
+    }
+    let partners = e.known_partners()
+    e.fetch_bot_profiles(bot_ids.filter({ bot_id => !partners.is_known(bot_id) }))
+    let changed: Vec<str> = []
+    for bot_id in bot_ids {
+        let profile = e.known_partners().profile(bot_id)
+        let photo: Option<teams.graph.Photo> = .None
+        if profile is .Some(known) && known.image_url is .Some(url) {
+            match (try e.bot_icon(url)) {
+                .Ok(found) => photo = .Some(found.clone()),
+                .Err(error) => {
+                    e.report("cannot load a bot icon: $error")
+                    continue
+                }
+            }
+        }
+        let user_id = "${teams.store.BOT_MRI_PREFIX}$bot_id"
+        let record = teams.store.AvatarRecord { user_id: user_id.clone(), content_type: "", bytes: .None, fetched_at: std.sys.Clock.wall() }
+        if photo is .Some(found) {
+            changed.push(user_id)
+            record.content_type = found.content_type.clone()
+            record.bytes = .Some(found.bytes.clone())
+        }
+        stored(try e.store.upsert_avatar(record))?
+    }
+    changed
+}
+
+/// An organization's own app keeps its icon on the chat service, which answers 401 without the account.
+priv fn SyncEngine.bot_icon(e: SyncEngine, url: str) -> teams.graph.Photo needs { Remote } fails { Error } {
+    if teams.chatsvc.is_ams_object_url(url) { Remote.hosted_content(e.connection, url)? } else { Remote.external_image(e.connection, url)? }
+}

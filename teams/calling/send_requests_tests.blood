@@ -1,0 +1,138 @@
+namespace teams.calling
+
+priv fn asked(text: str) -> SendRequest { parse_request(jp(text)) ?? SendRequest {} }
+
+test "a signaling request with a string fmtp is read" {
+    let request = asked(r#"{"controlVideoStreaming": {"sequenceNumber": 12, "controlInfo": [
+        {"control": "start", "sourceId": 405, "streamMsid": 3, "fmtParams": "max-fs=920;max-mbps=27600;max-fps=3000;KeyFrame=1;x-secret=abc"}]}}"#)
+    assert request.source_id == .Some(405)
+    assert request.sequence == .Some(12)
+    assert request.limits == [SendLimit { max_fs: .Some(920), max_mbps: .Some(27600), max_fps: .Some(30.0), keyframe: true }]
+    assert request.shape == "seq 12 source 405 control start fields [control,fmtParams,sourceId,streamMsid] layers [KeyFrame=1;max-fps=3000;max-fs=920;max-mbps=27600;x-secret]"
+}
+
+test "lists objects and a bare control info are read too" {
+    let listed = asked(r#"{"controlVideoStreaming": {"sequenceNumber": 1, "controlInfo": [{"sourceId": 405, "fmtParamsList": ["max-fs=3600;max-br=1500", "max-fs=920"]}]}}"#)
+    assert listed.limits.len() == 2
+    assert listed.limits[0].max_bitrate == .Some(1_800_000)
+    let objects = asked(r#"{"sequenceNumber": 2, "controlInfo": {"sourceId": 415, "fmtParams": [{"max-fs": 8160, "max-fps": 1500}]}}"#)
+    assert objects.source_id == .Some(415)
+    assert objects.limits[0].max_fs == .Some(8160)
+    assert objects.limits[0].max_fps == .Some(15.0)
+    assert parse_request(jp(r#"{"other": 1}"#)).is_none()
+}
+
+priv fn sequenced(sequence: i64, fmtp: str) -> SendRequest {
+    parse_request(jo([("sequenceNumber", ji(sequence)), ("controlInfo", ja([jo([("sourceId", ji(405)), ("fmtParams", js(fmtp))])]))])) ?? SendRequest {}
+}
+
+test "stale and repeated requests are dropped unless a keyframe is asked" {
+    let filter = RequestFilter {}
+    assert filter.admit(sequenced(5, "max-fs=920")).is_some()
+    assert filter.admit(sequenced(6, "max-fs=920")).is_none()
+    assert filter.admit(sequenced(4, "max-fs=3600")).is_none()
+    assert filter.admit(sequenced(7, "max-fs=920;KeyFrame=1")).is_some()
+    let last = filter.admit(sequenced(8, "max-fs=3600")) ?? []
+    assert last[0].max_fs == .Some(3600)
+}
+
+priv fn simulcast_request(sequence: i64, layers: Vec<str>) -> SendRequest {
+    parse_request(jo([("sequenceNumber", ji(sequence)), ("controlInfo", ja([jo([("sourceId", ji(405)), ("fmtParamsList", ja([js(layer) for layer in layers]))])]))])) ?? SendRequest {}
+}
+
+priv fn three_layers() -> Vec<str> {
+    ["max-fs=405;max-fps=3000;max-br=250;rid=1;ssrc=1111", "max-fs=920;max-fps=3000;max-br=500;rid=2;ssrc=1112", "max-fs=3600;max-fps=3000;max-br=1500;rid=3;ssrc=1113;KeyFrame=0"]
+}
+
+test "three layers keep their rid ssrc and limits" {
+    let request = simulcast_request(1, three_layers())
+    assert request.limits.len() == 3
+    assert holds(request.limits[0].rid, "1") && request.limits[0].ssrc == .Some(1111) && request.limits[0].max_fs == .Some(405)
+    assert holds(request.limits[1].rid, "2") && request.limits[1].ssrc == .Some(1112) && request.limits[1].max_fs == .Some(920)
+    assert holds(request.limits[2].rid, "3") && request.limits[2].ssrc == .Some(1113) && request.limits[2].max_fs == .Some(3600)
+    assert request.limits[2].max_bitrate == .Some(1_800_000)
+}
+
+test "the filter compares the whole layer set" {
+    let filter = RequestFilter {}
+    assert (filter.admit(simulcast_request(1, three_layers())) ?? []).len() == 3
+    assert filter.admit(simulcast_request(2, three_layers())).is_none()
+    let changed = three_layers()
+    changed[1] = "max-fs=405;max-fps=3000;max-br=250;rid=2;ssrc=1112"
+    assert filter.admit(simulcast_request(3, changed)).is_some()
+    assert filter.admit(simulcast_request(4, changed)).is_none()
+    changed[2] = "max-fs=3600;max-fps=3000;max-br=1500;rid=3;ssrc=1113;KeyFrame=1"
+    assert filter.admit(simulcast_request(5, changed)).is_some()
+}
+
+test "bitrate governor cuts after two stressed samples" {
+    let governor = BitrateGovernor {}
+    assert !governor.observe(seconds_in(0), 500.0, 0.0, 2_000_000)
+    assert governor.observe(seconds_in(2), 500.0, 6.0, 2_000_000)
+    assert governor.cap_bps == .Some(1_400_000)
+}
+
+test "bitrate governor floors at 300 kbps" {
+    let governor = BitrateGovernor {}
+    assert !governor.observe(seconds_in(0), 500.0, 10.0, 400_000)
+    assert governor.observe(seconds_in(2), 500.0, 10.0, 400_000)
+    assert governor.cap_bps == .Some(300_000)
+}
+
+test "bitrate governor recovers after clean path" {
+    let governor = BitrateGovernor {}
+    assert !governor.observe(seconds_in(0), 500.0, 8.0, 1_000_000)
+    assert governor.observe(seconds_in(2), 500.0, 8.0, 1_000_000)
+    assert governor.cap_bps == .Some(700_000)
+    assert !governor.observe(seconds_in(3), 100.0, 0.0, 1_000_000)
+    assert governor.observe(seconds_in(7), 100.0, 0.0, 1_000_000)
+    assert governor.cap_bps == .Some(805_000)
+    assert governor.observe(seconds_in(12), 100.0, 0.0, 1_000_000)
+    assert governor.cap_bps == .Some(925_750)
+    assert governor.observe(seconds_in(17), 100.0, 0.0, 1_000_000)
+    assert governor.cap_bps == .None
+}
+
+test "bitrate governor recovers gradually with clamped target and minor loss" {
+    let governor = BitrateGovernor {}
+    assert !governor.observe(seconds_in(0), 550.0, 0.0, 1_000_000)
+    assert governor.observe(seconds_in(2), 550.0, 0.0, 1_000_000)
+    assert governor.cap_bps == .Some(700_000)
+    // Once the cap is applied, WebRTC's live target_bps stays <= cap_bps.
+    // Recovery should still step gradually back toward the pre-cap target
+    // even with minor background packet loss (<= 1%).
+    assert governor.observe(seconds_in(7), 60.0, 0.5, 700_000)
+    assert governor.cap_bps == .Some(805_000)
+    assert governor.observe(seconds_in(12), 60.0, 1.0, 805_000)
+    assert governor.cap_bps == .Some(925_750)
+    // Loss above 1% pauses recovery without cutting.
+    assert !governor.observe(seconds_in(17), 60.0, 2.0, 925_750)
+    assert governor.cap_bps == .Some(925_750)
+    assert governor.observe(seconds_in(22), 60.0, 0.2, 925_750)
+    assert governor.cap_bps == .None
+}
+
+test "bitrate governor does not cap below floor when live target dips" {
+    let governor = BitrateGovernor {}
+    assert !governor.observe(seconds_in(0), 500.0, 0.0, 180_000)
+    assert governor.observe(seconds_in(2), 500.0, 0.0, 180_000)
+    assert governor.cap_bps == .Some(GOVERNOR_FLOOR_BPS)
+    // Prolonged stress at the floor postpones recovery until 4 s after stress ends.
+    assert !governor.observe(seconds_in(8), 500.0, 0.0, 180_000)
+    assert !governor.observe(seconds_in(10), 50.0, 0.0, 180_000)
+    assert governor.observe(seconds_in(12), 50.0, 0.0, 180_000)
+    assert governor.cap_bps == .None
+}
+
+test "bitrate governor ignores invalid samples and supports reset" {
+    let governor = BitrateGovernor {}
+    let nan: f64 = 0.0 / 0.0
+    assert !governor.observe(seconds_in(0), 500.0, 0.0, 1_000_000)
+    // NaN or negative samples must not clear the stress streak.
+    assert !governor.observe(seconds_in(1), 50.0, nan, 1_000_000)
+    assert !governor.observe(seconds_in(1), -10.0, 0.0, 1_000_000)
+    assert governor.observe(seconds_in(2), 500.0, 0.0, 1_000_000)
+    assert governor.cap_bps == .Some(700_000)
+    governor.reset()
+    assert governor.cap_bps == .None
+}

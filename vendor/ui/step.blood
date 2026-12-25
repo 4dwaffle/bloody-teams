@@ -66,6 +66,10 @@ pub struct KeyBind { key: ui.KeyIn, mods: ui.Mods, msg: u32, id: ui.Id, scope: u
 
 namespace ui
 
+/// Where a drag of files from another program stands.
+@derive(Eq, Show, Hash, Copy)
+pub enum FilesPhase { Over, Drop, Leave }
+
 /// Lifecycle phase of a trackpad or momentum scroll gesture (`NSEventPhase` on macOS).
 /// Discrete mouse wheels and platforms without phase reporting emit `None`.
 @derive(Eq, Show, Hash, Copy)
@@ -114,6 +118,8 @@ pub enum Input {
     Voice { id: ui.Id }
     Resize { width: f32, height: f32 }
     Tick { now_ns: u64 }
+    /// Files dragged in from another program, for the closest `View.on_input` under the pointer.
+    Files { x: f32, y: f32, phase: ui.FilesPhase, paths: Vec<str> }
 }
 
 namespace ui.engine
@@ -168,6 +174,10 @@ pub struct Scene<Msg> {
     pub escape_keeps_pointer_focus: bool = false
     /// Set when an effect asked to enter or leave full screen; the next step hands it to the shell.
     fullscreen: bool
+    /// Window operations an update asked for; the runner hands them to the host after the frame.
+    window_ops: Vec<ui.WindowOp> = []
+    /// Keys and modifiers let go since the app loop took them, wherever the focus is.
+    key_releases: Vec<ui.KeyRelease> = []
     /// Field clipboard last written by Cmd+C/Cmd+X and read by Cmd+V.
     clipboard: str
     /// True after a local copy/cut until the next sync_field_clipboard_out flush attempt (not retried on failure without a host change counter).
@@ -230,6 +240,12 @@ pub struct Scene<Msg> {
     input_pending_leave: Option<ui.engine.InputTarget> = .None
     priv probe_view: Option<View<Msg>> = .None
     priv has_staged_backup: bool = false
+    /// The event of the running input probe, kept to ask again once missing text widths are known.
+    priv probe_event: Option<ui.engine.InputRequest> = .None
+    /// The nodes that report their layout, with a hash of what they last reported.
+    reported: Vec<(ui.Id, u64)> = []
+    /// Reports not delivered yet.
+    reports_due: Vec<ui.Id> = []
     priv staged_measure_dropped: bool = false
     priv drag_cleared_leave_target: Option<ui.engine.InputTarget> = .None
 }
@@ -340,13 +356,33 @@ pub fn Scene.set_motion_scale<Msg>(mut w: ui.Scene<Msg>, scale_milli: u32) { w.c
 @budget(max_heap_allocs: 0)
 pub fn Scene.step_motion<Msg>(mut w: ui.Scene<Msg>, dt_ns: u64) -> u64 { w.clock.step(dt_ns) }
 
+/// The pointer shape for what lies under the pointer: `Style.cursor` of the hovered control or of its
+/// closest ancestor that sets one, and the I-beam over a text field.
+pub fn Scene.pointer_cursor<Msg>(w: ui.Scene<Msg>) -> ui.PointerCursor {
+    let id = if w.is_dragging() { w.drag_id() }
+        else if !w.eph.hover.is_none() { w.eph.hover }
+        else if w.eph.input_hover is .Some(t) { ui.Id { bits: t.owner.key } }
+        else { return .Default }
+    let d = w.slab.v.decl
+    let .Some(node) = d.find(id) else { return .Default }
+    let first = node.to_u64()
+    loop (i: u64 = first) {
+        let c = d.styles[d.style[i].to_u64()].cursor
+        if !(c is .Default) { break c }
+        if i == first && d.kind[i] is ui.engine.Kind.Button && ui.engine.field_flags(d, i).1 { break .Text }
+        let p = d.parent[i]
+        if p == ui.NO_NODE { break .Default }
+        continue(p.to_u64())
+    }
+}
+
 /// Whether the shell must request the very next display refresh immediately: a frame is pending,
 /// a spring or scroll track is moving, or a canvas stroke drifts, or a deferred pointer-leave probe
 /// is queued. Unlike `wants_frame`, this stays
 /// false when only a future `Cmds.after` timer is queued, so hosts can wait until `next_deadline_ns`.
 @budget(max_heap_allocs: 0)
 pub fn Scene.wants_frame_now<Msg>(w: ui.Scene<Msg>) -> bool {
-    !(w.pending is ui.engine.FrameKind.Idle) || moving(w)
+    !w.reports_due.is_empty() || !(w.pending is ui.engine.FrameKind.Idle) || moving(w)
         || (!w.quit && w.eph.input_grip is .None && w.eph.drag is .None && w.input_pending_leave is .Some(_))
 }
 
@@ -441,6 +477,15 @@ pub fn Scene.hovered<Msg>(w: ui.Scene<Msg>) -> ui.Id {
 @budget(max_heap_allocs: 0)
 pub fn Scene.focused<Msg>(w: ui.Scene<Msg>) -> ui.Id {
     w.eph.focus
+}
+
+/// Whether the focused control takes text: a field, or a node that drew a caret with `View.ime_caret`.
+pub fn Scene.is_typing<Msg>(w: ui.Scene<Msg>) -> bool {
+    let id = w.eph.focus
+    if id.is_none() { return false }
+    for f in w.slab.v.fields { if f.id == id { return true } }
+    for c in w.slab.v.decl.ime_carets { if c.0 == id { return true } }
+    false
 }
 
 /// Returns the currently pressed control `Id`, or `Id.none()` when none is pressed.
@@ -875,8 +920,49 @@ fn finish_drag_draft<Msg>(mut w: Scene<Msg>) -> (Option<Msg>, bool, u64) {
 
 /// Starts a scratch `View.on_input` probe draw without advancing or disturbing the live memo book.
 fn begin_input_request<Msg>(mut w: Scene<Msg>, key: u64, move event: ui.InputEvent) {
+    event.held = w.eph.input_grip is .Some(_)
+    let decl = w.slab.v.decl
+    for i in 0u64..std.num.min<u64>(decl.style.len(), w.slab.shown.presented.len()) {
+        if decl.styles[decl.style[i].to_u64()].placed { event.places.push(ui.Placed { id: decl.id[i], rect: w.slab.shown.presented[i], clip: visible_part(w, i) }) }
+    }
+    let trail: Vec<ui.Placed> = []
+    if ui.engine.goes_up(event.kind) {
+        for i in 0u64..std.num.min<u64>(decl.id.len(), w.slab.shown.presented.len()) {
+            if decl.id[i].bits != key { continue }
+            let up = decl.parent[i]
+            while up != ui.NO_NODE {
+                let n = up.to_u64()
+                trail.push(ui.Placed { id: decl.id[n], rect: w.slab.shown.presented[n], clip: visible_part(w, n) })
+                if decl.parent[n] == up { break }
+                up = decl.parent[n]
+            }
+            break
+        }
+    }
     begin_probe_draw(mut w, ui.Id { bits: key }, false)
-    w.draft.input_request = .Some(ui.engine.InputRequest { key, event: move event })
+    w.draft.input_request = .Some(ui.engine.InputRequest { key, event: move event, trail })
+    w.probe_event = clone_input_request(w.draft.input_request)
+}
+
+/// The clip of node `i`; the whole window when nothing clips it, which `Shown` keeps as zeros.
+priv fn visible_part<Msg>(w: ui.Scene<Msg>, i: u64) -> ui.Rect {
+    let c = w.slab.shown.clip[i]
+    if c == ui.Rect.zero() { ui.Rect.new(0.0, 0.0, w.slab.v.vw, w.slab.v.vh) } else { c }
+}
+
+/// Resolves the text measurements an input handler missed and readies `w.draft` to ask it again.
+fn Scene.replay_input_probe<Msg>(mut w: ui.Scene<Msg>, pass: u8) -> bool needs { ui.engine.MeasureTextHost } {
+    if !w.draft.request_consumed || w.probe_event is .None || !w.draft.has_pending_measure() || pass + 1u8 >= ui.engine.MAX_MEASURE_PASSES { return false }
+    w.draft.finish_build()
+    if w.draft.resolve_pending_measure() == 0u64 { return false }
+    w.draft.retry_begin()
+    w.draft.springs.probing = true
+    w.draft.is_probe = true
+    w.draft.request_consumed = false
+    w.draft.reply = .None
+    w.draft.input_reply = ui.engine.INPUT_REPLY_NONE
+    w.draft.input_request = clone_input_request(w.probe_event)
+    true
 }
 
 /// Finishes a scratch `View.on_input` probe draw and returns `(reply_msg, reply_kind)`.
@@ -1514,6 +1600,7 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
         w.slab.ran.push(ui.engine.Phase.Present)
         w.motion.sweep(w.now_ns)
         w.shown_ns = w.now_ns
+        ui.engine.note_reports(mut w)
     }
     w.frames = w.frames + 1
     w.last_step_frames = w.frames
@@ -1610,6 +1697,7 @@ priv fn run_effect<Msg>(mut w: ui.Scene<Msg>, move effect: ui.Effect<Msg>) {
         }
         ui.Effect.Quit => { w.quit = true }
         ui.Effect.Fullscreen => { w.fullscreen = !w.fullscreen }
+        ui.Effect.Window { op } => w.window_ops.push(op)
         ui.Effect.Authority(change) => {
             if ui.engine.authorize(mut w, change) { w.live_routes_hash = std.hash.mix64(w.live_routes_hash ^ 1u64) }
             validate_pending_focus(mut w)
@@ -1641,6 +1729,9 @@ fn dispatch_commit<Msg>(mut w: ui.Scene<Msg>, move sink: ui.Cmds<Msg>) {
     begin_draft(mut w)
     w.draft.clear_simple_field_rollback()
 }
+
+/// How many effects wait: the `floor` of [[pop_next_send]] for the ones to come (bloody-teams patch).
+pub fn Scene.waiting_effects<Msg>(w: ui.Scene<Msg>) -> u64 { w.cmd_pending.len() }
 
 /// Internal to `pkg/ui`: runs non-`Send` effects above `floor` and returns the next `Send` message.
 fn pop_next_send<Msg>(mut w: ui.Scene<Msg>, floor: u64) -> Option<Msg> {
@@ -2064,6 +2155,7 @@ priv fn clone_input(ev: ui.Input) -> ui.Input {
         ui.Input.Voice { id } => ui.Input.Voice { id }
         ui.Input.Resize { width, height } => ui.Input.Resize { width, height }
         ui.Input.Tick { now_ns } => ui.Input.Tick { now_ns }
+        ui.Input.Files { x, y, phase, paths } => ui.Input.Files { x, y, phase, paths: paths.clone() }
     }
 }
 
@@ -2273,6 +2365,62 @@ priv fn stage_deferred_input_leave<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>
     }
 }
 
+/// Finds the `reports` nodes whose places differ from what they last heard. Runs after a frame is placed.
+fn note_reports<Msg>(mut w: ui.Scene<Msg>) {
+    let decl = w.slab.v.decl
+    let n = std.num.min<u64>(decl.style.len(), w.slab.shown.presented.len())
+    let some = false
+    for s in decl.styles { if s.reports { some = true } }
+    if !some { return }
+    let next: Vec<(ui.Id, u64)> = []
+    let due: Vec<ui.Id> = []
+    for i in 0u64..n {
+        if !decl.styles[decl.style[i].to_u64()].reports { continue }
+        let box = w.slab.shown.presented[i]
+        // What scrolls moves with every turn of the wheel, which its own handlers know: only its size counts.
+        let still = !scrolls(decl, i)
+        let h = mix_place(1469598103934665603u64, ui.Rect.new(if still { box.x } else { 0.0 }, if still { box.y } else { 0.0 }, box.w, box.h))
+        for j in i + 1u64..std.num.min<u64>(decl.end[i].to_u64(), n) {
+            if decl.styles[decl.style[j].to_u64()].placed {
+                let r = w.slab.shown.presented[j]
+                h = mix_place(h ^ decl.id[j].bits, ui.Rect.new(r.x - box.x, r.y - box.y, r.w, r.h))
+            }
+        }
+        next.push((decl.id[i], h))
+        if !w.reported.contains((decl.id[i], h)) { due.push(decl.id[i]) }
+    }
+    w.reported = move next
+    for id in due { if !w.reports_due.contains(id) { w.reports_due.push(id) } }
+}
+
+/// Whether node `i` lies in something that scrolls.
+priv fn scrolls(decl: ui.engine.Decl, i: u64) -> bool {
+    loop (at: u64 = i) {
+        let up = decl.parent[at].to_u64()
+        if up >= at { break false }
+        if decl.kind[up] is ui.engine.Kind.Scroll | ui.engine.Kind.List { at: _ } { break true }
+        continue(up)
+    }
+}
+
+priv fn mix_place(h: u64, r: ui.Rect) -> u64 {
+    let out = h
+    for v in [r.x, r.y, r.w, r.h] {
+        out = (out ^ (v * 4.0).round().to_bits().to_u64()).wrapping_mul(1099511628211u64)
+    }
+    out
+}
+
+priv fn next_report<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) -> Option<Pump<Msg>> {
+    while !w.reports_due.is_empty() {
+        let id = w.reports_due[0]
+        w.reports_due = [x for x in w.reports_due if x != id]
+        let .Some(rect) = w.rect_of(id) else { continue }
+        return .Some(start_probe(mut d, mut w, id.bits, .NotifyOnly, make_focus_ev(.Layout, rect, d.input_meta.mods, w.now_ns)))
+    }
+    .None
+}
+
 /// Continue one handler at a time. Draw and update can change membership
 /// between probes, so revalidate each handler against its original identity.
 priv fn next_ancestor_probe<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) -> Option<Pump<Msg>> {
@@ -2321,6 +2469,7 @@ priv fn commit_ancestor<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) {
 }
 
 priv fn start_next_leave_probe<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) -> Option<Pump<Msg>> {
+    if !w.quit && !w.reports_due.is_empty() { if next_report(mut d, mut w) is .Some(p) { return .Some(move p) } }
     if w.quit {
         w.input_pending_leave = .None
         d.next_leave = .None
@@ -2583,7 +2732,7 @@ fn route_input_after_prefix<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<
                     let target = w.routing.hover_path[i]
                     if !input_owner_live(w.authority, w.members, target) { continue }
                     let .Some(rect) = w.input_rect_for(target.owner.key) else { continue }
-                    d.next_ancestor = i + 1
+                    // Not `d.next_ancestor = i + 1`: a move a handler passes reaches its containers in this same probe (bloody-teams patch).
                     w.input_stashed = .Some(clone_input(ev))
                     let meta = d.input_meta
                     return start_probe(mut d, mut w, target.owner.key, .MoveHover { target, x, y }, make_pos_ev(.Move, x, y, rect, meta.mods, meta.time_ns))
@@ -2953,6 +3102,17 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: u
             let plan = ui.input_begin(mut w, ev, serial)
             let p = apply_input_plan(mut d, mut w, move plan)
             return (move d, move p)
+        }
+        ui.Input.Files { x, y, phase, paths } => {
+            // Leave carries no position: the last hovered place saw the files, so it hears they are gone.
+            let px = if phase is .Leave { w.eph.pointer_x } else { x }
+            let py = if phase is .Leave { w.eph.pointer_y } else { y }
+            if w.pick_input_below(px, py, w.pointer_routes_len()) is .Some((p, rect, _)) {
+                let pr = start_probe(mut d, mut w, p.target.owner.key, .Wheel { x: px, y: py }, make_pos_ev(.Files { phase, paths: paths.clone() }, px, py, rect, meta.mods, meta.time_ns))
+                return (move d, move pr)
+            }
+            ui.input_finish(mut w, .Idle)
+            return (InputDriver {}, .Done)
         }
         ui.Input.Pan { x, y, dy } => {
             if w.pick_input_below(x, y, w.pointer_routes_len()) is .Some((p, rect, _)) {
@@ -4342,6 +4502,7 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
         }
         ui.Input.Wheel { x, y, dy, phase, momentum_phase, precise, .. } => (on_wheel(mut w, x, y, dy, phase, momentum_phase, precise), .Done)
         ui.Input.Pan { x, y, dy } => (on_pan(mut w, x, y, dy), .Done)
+        ui.Input.Files { .. } => (ui.engine.FrameKind.Idle, .Done)
         ui.Input.Key { key, mods } => {
             let is_escape = w.escape_keeps_pointer_focus && key is ui.KeyIn.Escape
             let reveal = !is_escape && w.eph.pointer_focus

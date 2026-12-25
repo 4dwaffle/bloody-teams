@@ -1,0 +1,107 @@
+namespace teams.calling
+
+// Requests the call loop waits for. A hangup has to get through while Teams does not answer, so the request races a
+// watcher.
+
+pub const SETUP_STEP_TIMEOUT: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
+const STEP_TIMEOUT_TEXT: str = "Teams did not answer in time"
+const TERMINAL_POLL: std.time.Duration = std.time.Duration { ns: 20_000_000 }
+
+pub enum CallStep {
+    ConfirmSocket
+    EchoChat { object_id: str }
+    RelayGrant
+    RelayHost { configured: str }
+    Subscribe { from: Participant, links: CallbackLinks, meeting: MeetingTarget }
+    Join { subscribed: Conversation, invitation: Invitation }
+    Create { invitation: Invitation }
+    Accept { url: str, answer: CallAnswer }
+    EndpointState { conversation: Conversation, participant: Participant, muted: bool }
+    MeetingOffer { url: str, body: std.json.Value }
+    Offer { label: str, url: str, body: std.json.Value }
+    PublishOff { url: str, descriptions: Vec<MediaDescription>, request_id: u32 }
+}
+
+pub enum StepResult {
+    Done
+    Confirmed { found: Confirmed }
+    Text { text: str }
+    Grant { grant: RelayGrant }
+    Host { selection: RelaySelection }
+    Talk { conversation: Conversation }
+    Links { links: StrMap<str> }
+    Described { answer: DescriptionsAnswer }
+}
+
+/// How long a step may take, and what ends it early.
+@derive(Copy, Eq, Show)
+pub struct StepLimit {
+    /// `EndMeeting` ends it too, not only a hangup.
+    pub meeting: bool = false
+    /// Only the time ends it. The call is over already.
+    pub leaving: bool = false
+    pub limit: Option<std.time.Duration> = .None
+}
+
+pub bundle StepIo = { CallRoutes, CallPipe, ChatDirectory, RelayCache, SessionWire, Timeline, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
+
+priv fn run_step(step: CallStep, signaling: Signaling) -> StepResult needs { StepIo } fails { Error } {
+    match step {
+        .ConfirmSocket => .Confirmed(CallRoutes.confirm()),
+        .EchoChat(object_id) => .Text(ensure_echo_bot_thread(object_id)?),
+        .RelayGrant => .Grant(RelayCache.grant()?),
+        .RelayHost(configured) => .Host(RelayCache.resolve_host(configured)),
+        .Subscribe { from, links, meeting } => .Talk(signaling.subscribe_meeting(from, links, meeting)?),
+        .Join { subscribed, invitation } => .Talk(signaling.join_meeting(subscribed, invitation)?),
+        .Create(invitation) => .Talk(signaling.create_conversation(invitation)?),
+        .Accept { url, answer } => .Links(signaling.accept(url, answer)?),
+        .EndpointState { conversation, participant, muted } => {
+            signaling.update_endpoint_state(conversation, participant, muted)?
+            .Done
+        },
+        .MeetingOffer { url, body } => {
+            signaling.post_meeting_offer(url, body.clone())?
+            .Done
+        },
+        .Offer { label, url, body } => {
+            signaling.post_json(label, url, body.clone())?
+            .Done
+        },
+        .PublishOff { url, descriptions, request_id } => .Described(signaling.update_media_descriptions(url, descriptions, request_id)?),
+    }
+}
+
+priv fn watch_step(limits: StepLimit) -> StepResult needs { CallPipe, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let started = clock_now()
+    let ended = loop {
+        if !limits.leaving && CallPipe.terminal_sent(limits.meeting) { break Error.Cancelled }
+        if limits.limit is .Some(limit) && elapsed(started, clock_now()) >= limit { break Error.Signaling(STEP_TIMEOUT_TEXT) }
+        // The step won: its end wakes this sleep.
+        let slept = try std.tasks.sleep(TERMINAL_POLL)
+        if slept.is_err() { break Error.Cancelled }
+    }
+    fail ended
+}
+
+priv fn race_step(step: CallStep, signaling: Signaling, limits: StepLimit) -> StepResult needs { StepIo } fails { Error } {
+    race {
+        run_step(step, signaling)?,
+        watch_step(limits)?,
+    }
+}
+
+/// `until_hangup`, `until_meeting_terminal` and `setup_step`: fails `.Cancelled` when the call ends first. The
+/// other commands stay for the call loop, and an end of the meeting comes first among them.
+pub fn CallControl.wait_step(mut control: CallControl, signaling: Signaling, step: CallStep, limits: StepLimit) -> StepResult needs { StepIo } fails { Error } {
+    if !limits.leaving { control.check_terminal(limits.meeting)? }
+    let raced = try race_step(step, signaling, limits)
+    match raced {
+        .Ok(result) => move result,
+        .Err(error) => {
+            if error == .Cancelled { control.check_terminal(limits.meeting)? }
+            fail error.clone()
+        },
+    }
+}
+
+pub fn is_step_timeout(error: Error) -> bool { error == .Signaling(STEP_TIMEOUT_TEXT) }

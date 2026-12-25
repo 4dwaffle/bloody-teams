@@ -1,0 +1,378 @@
+/// The page before a meeting with the camera behind it. The page itself is drawn by
+/// `teams.call`; here are its devices, its preview and the join.
+namespace teams.call_shell
+
+priv const FRAME_TICK: std.time.Duration = std.time.Duration { ns: 100_000_000i64 }
+priv const FPS_TICK: std.time.Duration = std.time.Duration { ns: 500_000_000i64 }
+
+/// What a preview gives to the tasks beside the window, and what they answer. A newer camera or list replaces one nobody took.
+pub struct PreviewWork {
+    camera: Option<CameraRun> = .None
+    background: Option<teams.call_model.BackgroundLoad> = .None
+    devices: Option<u64> = .None
+    told: Vec<PreviewTold> = []
+    last_load: u64 = 0
+    closed: bool = false
+}
+
+pub shareable service PreviewDesk {
+    /// Changes what is shared. `body` must not wait or call `PreviewDesk` again.
+    fn with(body: |mut PreviewWork| -> ()) -> ()
+    /// Wakes the tasks: there is work, or the end.
+    fn signal() -> ()
+    /// Waits until [[PreviewDesk.signal]] after `seen`, or the time is up. Gives what to pass next time.
+    fn wait(seen: u64, limit: std.time.Duration) -> u64
+}
+
+priv linear struct DeskBell { rung: u64, flag: std.sync.Shared<std.sync.WaitFlag> }
+
+priv fn DeskBell.ring(mut b: DeskBell) {
+    b.rung += 1
+    let old = std.mem.replace(mut b.flag, std.sync.Shared.new(std.sync.WaitFlag.new()))
+    std.sync.Shared.with(old, { flag => flag.notify_all() })
+    std.sync.Shared.release(move old)
+}
+
+priv fn close_bell(move bell: std.sync.Shared<std.sync.Mutex<DeskBell>>) {
+    std.sync.Shared.release_mutex_with(move bell) { move last =>
+        let DeskBell { flag, .. } = move last
+        std.sync.Shared.release(move flag)
+    }
+}
+
+pub layer PreviewDesk.Live(): PreviewDesk {
+    let shared: std.sync.Mutex<PreviewWork> = std.sync.Mutex.new(PreviewWork {})
+    let bell: std.sync.Shared<std.sync.Mutex<DeskBell>> = std.sync.Shared.new_mutex(DeskBell { rung: 0, flag: std.sync.Shared.new(std.sync.WaitFlag.new()) })
+    defer close_bell(move bell)
+
+    fn with(body: |mut PreviewWork| -> ()) -> () { shared.with(body) }
+    fn signal() -> () { std.sync.Shared.with_mutex(bell, { mut b => b.ring() }) }
+    fn wait(seen: u64, limit: std.time.Duration) -> u64 {
+        let flag: Option<std.sync.Shared<std.sync.WaitFlag>> = std.sync.Shared.with_mutex(bell, { mut b => if b.rung == seen { .Some(b.flag.share()) } else { .None } })
+        if move flag is .Some(held) {
+            std.sync.Shared.with(held, { flag => flag.wait_cancel(.Some(limit.ns.to_u64())) })
+            std.sync.Shared.release(move held)
+        }
+        std.sync.Shared.with_mutex(bell, { mut b => b.rung })
+    }
+}
+
+/// The app quits: [[serve_previews]] returns.
+pub fn close_previews() needs { PreviewDesk } {
+    PreviewDesk.with { mut s => s.closed = true }
+    PreviewDesk.signal()
+}
+
+priv fn previews_closed() -> bool needs { PreviewDesk } {
+    let closed = false
+    PreviewDesk.with { mut s => closed = s.closed }
+    closed
+}
+
+/// More than this many answers nobody waits for any more are dropped.
+priv const LEFT_NEWS: u64 = 16
+
+/// The news for the page that asked for the list of devices `devices_load`. Every organization has a page of its own, and all of them share one
+/// desk: a list that another page asked for stays there.
+fn take_told(devices_load: u64) -> Vec<PreviewTold> needs { PreviewDesk } {
+    let told: Vec<PreviewTold> = []
+    PreviewDesk.with { mut s =>
+        let left: Vec<PreviewTold> = []
+        for one in move std.mem.replace(mut s.told, []) { if one is .Devices { load, .. } && load != devices_load { left.push(move one) } else { told.push(move one) } }
+        if left.len() < LEFT_NEWS { s.told = move left }
+    }
+    told
+}
+
+fn now_instant() -> std.time.Instant needs { std.sys.Clock } { std.time.Instant { ns: std.sys.Clock.now() } }
+
+struct CameraRun { capture: u64, choice: teams.media.camera.CameraSelection, quality: teams.calling.VideoQuality }
+
+/// What those tasks answer.
+pub enum PreviewTold {
+    /// The camera of a capture ended; `failure` says why when it failed.
+    Ended { capture: u64, failure: Option<str> }
+    Background { load: teams.call_model.BackgroundLoad, picture: Option<teams.media.background.BackgroundPicture> }
+    Devices { load: u64, cameras: Vec<teams.calling.CameraDevice>, devices: teams.calling.DeviceLists }
+}
+
+pub struct JoinPage {
+    pub id: u64
+    separate: bool
+    demo: bool
+    title: str
+    page: teams.call.Prejoin
+    preview: teams.call_model.CameraPreview
+    cameras: Vec<teams.calling.CameraDevice> = []
+    devices: teams.calling.DeviceLists
+    camera: teams.calling.DeviceChoice
+    input: teams.calling.DeviceChoice
+    output: teams.calling.DeviceChoice
+    source: teams.call.PreviewSource = .Off
+    /// The chosen background is gone from the catalog.
+    background_missing: bool = false
+    /// The backgrounds of `AppState` for the preview: `teams.state` and `teams.call_model` each have this type.
+    library: teams.call_model.BackgroundLibrary
+    /// The camera the running call has, for a second meeting that joins with the same one.
+    shared_binding: Option<str> = .None
+    /// Counts device listings so only the newest one is applied.
+    devices_load: u64
+    tick: u32 = 0u32
+    next_frame: std.time.Instant
+    next_fps: std.time.Instant
+}
+
+pub bundle JoinNeeds = { teams.state.Ui, teams.call_model.PreviewCamera, teams.media.background.Native, PreviewDesk }
+
+fn page_options(o: teams.state.JoinOptions) -> teams.call.JoinOptions {
+    teams.call.JoinOptions { camera_on: o.camera_on, mic_on: o.mic_on, audio: if o.audio == .NoAudio { .NoAudio } else { .Computer } }
+}
+
+fn state_options(o: teams.call.JoinOptions) -> teams.state.JoinOptions {
+    teams.state.JoinOptions { camera_on: o.camera_on, mic_on: o.mic_on, audio: if o.audio == .NoAudio { .NoAudio } else { .Computer } }
+}
+
+pub fn JoinPage.new(mut app: teams.state.AppState, pending: teams.state.PendingJoin, now: std.time.Instant, mut cx: teams.state.Cx) -> JoinPage needs { JoinNeeds } {
+    app.register_preview_camera(pending.id)
+    teams.call_model.PreviewCamera.set_effects(app.call_effects)
+    let options = page_options(app.join_options)
+    options.camera_on = options.camera_on && !app.mode.read_only
+    let demo = app.mode.demo
+    let load: u64 = 0
+    if !demo { PreviewDesk.with { mut s =>
+        s.last_load += 1
+        load = s.last_load
+        s.devices = .Some(load)
+    } }
+    app.prepare_preview_backgrounds(mut cx)
+    let page = JoinPage {
+        id: pending.id, separate: pending.separate_window, demo, title: pending.join.title.clone(), page: teams.call.Prejoin.new(options), preview: teams.call_model.CameraPreview.new(now),
+        devices: if demo { teams.widgets.camera_menu.demo_devices() } else { teams.calling.DeviceLists {} },
+        camera: app.call_camera.clone(), input: app.call_input.clone(), output: app.call_output.clone(), devices_load: load, library: teams.call_model.BackgroundLibrary.new(app.call_backgrounds.cache.directory), next_frame: now, next_fps: now,
+    }
+    page.sync(app, now)
+    PreviewDesk.signal()
+    page
+}
+
+/// The picture of the preview in the pictures of the windows. Nothing loads it.
+pub fn JoinPage.picture_key(p: JoinPage) -> str { "call-video:preview:${p.id}" }
+
+fn media_choice(choice: teams.calling.DeviceChoice) -> teams.media.devices.DeviceChoice { match choice { .Device { key } => .Device { key: key.clone() }, .SystemDefault => .SystemDefault } }
+
+priv fn default_camera(cameras: Vec<teams.calling.CameraDevice>) -> Option<str> {
+    teams.media.camera.preview_camera_key([teams.media.camera.CameraDevice { key: one.key.clone(), name: one.name.clone(), dshow_alias: one.dshow_alias.clone() } for one in cameras], .SystemDefault)
+}
+
+/// Brings the camera in line with the page and the running call. True when the page has to be drawn again.
+pub fn JoinPage.sync(mut p: JoinPage, app: teams.state.AppState, now: std.time.Instant) -> bool needs { JoinNeeds } {
+    let pending: Option<teams.state.PendingJoin> = if app.prejoin is .Some(join) && join.id == p.id { .Some(join.clone()) } else { .None }
+    let background = app.call_background.clone()
+    let quality = app.call_video_quality
+    if pending is .Some(join) && join.separate_window {
+        background = join.background.clone()
+        quality = join.quality
+    }
+    let (live_key, live_binding): (Option<str>, Option<str>) = if app.call is .Some(call) { (call.camera.identity(), call.camera.bound.clone()) } else { (.None, .None) }
+    let source: teams.call.PreviewSource = .Off
+    if pending.is_some() && p.page.options.camera_on {
+        if app.live_camera_starting() { source = .InUse }
+        else if app.call is .Some(call) {
+            source = teams.call.preview_source(.Some(call.model), live_key, p.camera, teams.call.camera_entries(p.cameras), { => if p.demo { .None } else { default_camera(p.cameras) } }, background, quality)
+        } else { source = .Capture { choice: p.camera.clone(), quality } }
+    }
+    p.shared_binding = live_binding
+    p.library.images = app.call_backgrounds.images.clone()
+    p.library.customs = app.call_backgrounds.customs.clone()
+    p.library.selection_revision = app.call_backgrounds.selection_revision
+    let load: Option<teams.call_model.BackgroundLoad> = .None
+    let changed = p.preview.sync_background(p.library, background, mut load)
+    p.background_missing = app.call_backgrounds.selection_missing()
+    if load is .Some(work) {
+        PreviewDesk.with { mut s => s.background = .Some(work.clone()) }
+        PreviewDesk.signal()
+    }
+    // The live call can revoke capture between two view updates, even
+    // when the next source is the same (a failed start or another device).
+    let revoked = !p.demo && source is .Capture { .. } && !teams.call_model.PreviewCamera.capturing() && p.preview.failure().is_none()
+    if p.source == source && !revoked { return changed }
+    p.preview.stop()
+    if source is .Capture { choice, quality } && !p.demo {
+        let capture = p.preview.start(now)
+        // Beside a live camera only the device its guard approved may open.
+        let selection: teams.media.camera.CameraSelection = if app.call.is_some() && choice is .Device { key } { .Exact { key: key.clone() } } else { .Saved { choice: media_choice(choice) } }
+        PreviewDesk.with { mut s => s.camera = .Some(CameraRun { capture, choice: selection.clone(), quality }) }
+        PreviewDesk.signal()
+    }
+    p.source = source.clone()
+    true
+}
+
+/// Takes new pictures into the windows. True when there was one or the page has to be drawn again.
+pub fn JoinPage.follow(mut p: JoinPage, app: teams.state.AppState, mut images: teams.ui_kit.image_memory.Images, now: std.time.Instant, now_ms: i64) -> bool needs { JoinNeeds } {
+    let changed = false
+    if now >= p.next_fps {
+        p.next_fps = teams.calling.after(now, FPS_TICK)
+        p.preview.tick(now)
+        // A pick that keeps the live capture may finish without
+        // a Camera update. Recheck a suspended preview then.
+        if p.source == .InUse { changed = p.sync(app, now) }
+    }
+    if !(p.source is .Capture { .. }) { return changed }
+    if p.demo {
+        if now < p.next_frame { return changed }
+        p.next_frame = teams.calling.after(now, FRAME_TICK)
+        p.tick = p.tick.wrapping_add(1u32)
+        p.preview.publish_demo_frame(p.tick, now)
+    } else { p.preview.take_frames(now) }
+    if p.preview.image(now) is .Some(picture) && teams.call.frame_of(picture.clone()) is .Some(decoded) {
+        let _ = images.touch([p.picture_key()], now_ms)
+        images.put(p.picture_key(), .Some(decoded), now_ms)
+        return true
+    }
+    changed
+}
+
+/// The answer of a task.
+pub fn JoinPage.heard(mut p: JoinPage, mut app: teams.state.AppState, told: PreviewTold, now: std.time.Instant) needs { JoinNeeds } {
+    match told {
+        .Ended { capture, failure } => p.preview.ended(capture, failure)
+        .Background { load, picture } => p.preview.background_loaded(load, picture.clone())
+        .Devices { load, cameras, devices } => {
+            // A slower, older listing must not overwrite a newer one.
+            if load != p.devices_load { return }
+            p.camera = app.adopt_preview_camera_list(p.camera, cameras)
+            p.cameras = cameras.clone()
+            p.devices = devices.clone()
+        }
+    }
+    let _ = p.sync(app, now)
+}
+
+fn JoinPage.binding(p: JoinPage) -> Option<str> needs { teams.call_model.PreviewCamera } {
+    match p.source {
+        .LiveCall => p.shared_binding.clone()
+        .Capture { .. } => if p.preview.camera() is .Some(own) { .Some(own.key.clone()) } else { .None }
+        .Off | .InUse => .None
+    }
+}
+
+/// A second meeting joins with the camera it was shown with, so it waits until that one runs.
+fn JoinPage.may_join(p: JoinPage) -> bool needs { teams.call_model.PreviewCamera } { !(p.separate && !p.demo && p.page.options.camera_on) || p.binding().is_some() }
+
+/// The page is gone.
+pub fn JoinPage.stop(mut p: JoinPage) needs { teams.call_model.PreviewCamera } { p.preview.stop() }
+
+fn JoinPage.state(p: JoinPage, own_camera_live: bool, now: std.time.Instant) -> teams.call.PreviewState {
+    if p.source == .InUse { return .InUse }
+    if p.preview.background_failed() || p.background_missing { return .BackgroundFailed }
+    match p.source {
+        .LiveCall => if own_camera_live { .Picture { key: teams.call.video_key(.LocalCamera) } } else { .Starting }
+        .Capture { .. } => if p.preview.image(now).is_some() { .Picture { key: p.picture_key() } } else if p.preview.failure() is .Some(detail) { .Failed { detail: detail.clone() } } else { .Starting }
+        _ => .Starting
+    }
+}
+
+/// What the page reads in a frame.
+fn JoinPage.scene(p: JoinPage, e: teams.ui_kit.Env, app: view teams.call.CallApp, own_camera_live: bool, may_join: bool, now: std.time.Instant) -> teams.call.PrejoinScene {
+    teams.call.PrejoinScene {
+        e, app, title: p.title.clone(), preview: p.state(own_camera_live, now), cameras: p.cameras.clone(), devices: p.devices.clone(),
+        camera: p.camera.clone(), input: p.input.clone(), output: p.output.clone(), may_join,
+    }
+}
+
+/// Does what the user asked on the page.
+pub fn JoinPage.act(mut p: JoinPage, mut app: teams.state.AppState, act: teams.call.PrejoinAct, now: std.time.Instant, mut cx: teams.state.Cx) needs { JoinNeeds } {
+    match act {
+        .Options { .. } => { let _ = p.sync(app, now) }
+        .PickCamera { choice } => {
+            p.camera = choice.clone()
+            if !p.separate { app.save_call_camera(choice) }
+            let _ = p.sync(app, now)
+        }
+        .PickInput { choice } => {
+            p.input = choice.clone()
+            if !p.separate { app.save_call_input(choice) }
+        }
+        .PickOutput { choice } => {
+            p.output = choice.clone()
+            if !p.separate { app.save_call_output(choice) }
+        }
+        .Background { act } => {
+            let preview: Option<u64> = if p.separate { .Some(p.id) } else { .None }
+            match act {
+                .PickBackground { pick } => app.pick_camera_background(preview, pick, mut cx)
+                .PickQuality { quality } => app.pick_camera_quality(preview, quality, mut cx)
+                .AddBackground => app.add_call_background(preview, mut cx)
+                _ => ()
+            }
+            let _ = p.sync(app, now)
+        }
+        .Join { options } => {
+            let binding = p.binding()
+            if !p.may_join() { return }
+            p.preview.stop()
+            app.set_preview_devices(p.id, p.camera, binding, p.input, p.output)
+            app.confirm_prejoin(p.id, state_options(options), mut cx)
+        }
+        .Cancel => { let _ = app.cancel_pending_join(p.id, mut cx) }
+    }
+}
+
+// ---- the tasks beside the window ----
+
+/// What the preview of a real camera needs.
+pub bundle PreviewIo = {
+    PreviewDesk, ui.Waker, teams.call_model.PreviewCamera, teams.media.host.MediaHost, teams.media.webrtc.Native, teams.media.devices.Native, teams.media.camera_capture.Native, teams.media.background.Native, teams.media.noise_stage.Native,
+    std.sys.Fs, std.sys.Clock, std.tasks.Tasks,
+}
+
+/// Runs the cameras of previews and reads devices and pictures for them, until [[close_previews]].
+pub fn serve_previews() needs { PreviewIo } {
+    scope {
+        let camera = fork { run_cameras() }
+        let seen: u64 = 0
+        while !previews_closed() {
+            let background: Option<teams.call_model.BackgroundLoad> = .None
+            let devices: Option<u64> = .None
+            PreviewDesk.with { mut s =>
+                background = std.mem.replace(mut s.background, .None)
+                devices = std.mem.replace(mut s.devices, .None)
+            }
+            if background is .Some(load) { answer_preview(.Background { load: load.clone(), picture: teams.call_model.load_preview_background(load) }) }
+            if devices is .Some(load) { answer_preview(list_for_preview(load)) }
+            if background.is_none() && devices.is_none() { seen = PreviewDesk.wait(seen, std.time.seconds(5)) }
+        }
+        teams.call_model.PreviewCamera.stop()
+        std.tasks.Task.join_ok(move camera)
+    }
+}
+
+priv fn answer_preview(told: PreviewTold) needs { PreviewDesk, ui.Waker } {
+    PreviewDesk.with { mut s => s.told.push(told.clone()) }
+    let _ = ui.Waker.wake()
+}
+
+priv fn run_cameras() needs { PreviewIo } {
+    let seen: u64 = 0
+    while !previews_closed() {
+        let next: Option<CameraRun> = .None
+        PreviewDesk.with { mut s => next = std.mem.replace(mut s.camera, .None) }
+        if next is .Some(run) { answer_preview(.Ended { capture: run.capture, failure: teams.call_model.PreviewCamera.run(run.capture, run.choice, run.quality) }) }
+        else { seen = PreviewDesk.wait(seen, std.time.seconds(5)) }
+    }
+}
+
+priv fn list_for_preview(load: u64) -> PreviewTold needs { PreviewIo } {
+    let cameras = [teams.calling.CameraDevice { key: one.key.clone(), name: one.name.clone(), dshow_alias: one.dshow_alias.clone() } for one in teams.media.camera_capture.list_camera_inventory().cameras]
+    let devices = teams.calling.DeviceLists {}
+    if (try teams.media.host.MediaHost.factory()) is .Ok(factory) {
+        let found = teams.media.devices.list_devices(factory)
+        devices = teams.calling.DeviceLists { inputs: call_devices(found.inputs), outputs: call_devices(found.outputs) }
+    }
+    .Devices { load, cameras, devices }
+}
+
+priv fn call_devices(devices: Vec<teams.media.devices.AudioDevice>) -> Vec<teams.calling.AudioDevice> {
+    [teams.calling.AudioDevice { index: std.num.max<i32>(one.index, 0i32).to_u16(), guid: one.guid.clone(), name: one.name.clone() } for one in devices]
+}

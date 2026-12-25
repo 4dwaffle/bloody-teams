@@ -1,0 +1,292 @@
+/// The newer and older pages of a chat.
+namespace teams.core
+
+priv const MAX_EMPTY_OLDER_PAGES: u64 = 5
+/// Pages walked from the newest to find where a chat's stored history ends, when no older-page
+/// link was stored for it.
+priv const MAX_RESUME_PAGES: u64 = 10
+
+fn earliest(left: Option<std.time.Timestamp>, right: Option<std.time.Timestamp>) -> Option<std.time.Timestamp> {
+    if left is .Some(a) && right is .Some(b) { return if a.ns <= b.ns { left } else { right } }
+    if left.is_some() { left } else { right }
+}
+
+fn latest(left: Option<std.time.Timestamp>, right: Option<std.time.Timestamp>) -> Option<std.time.Timestamp> {
+    if left is .Some(a) && right is .Some(b) { return if a.ns >= b.ns { left } else { right } }
+    if left.is_some() { left } else { right }
+}
+
+/// Whether `time` is known and at or before `other`, which is known too.
+fn at_or_before(time: Option<std.time.Timestamp>, other: Option<std.time.Timestamp>) -> bool { if time is .Some(a) && other is .Some(b) { a.ns <= b.ns } else { false } }
+
+fn SyncEngine.sync_state(e: SyncEngine, conversation_id: str) -> Option<teams.store.SyncState> needs { teams.store.Native } fails { Error } { stored(try e.store.sync_state(conversation_id))? }
+
+priv fn SyncEngine.older_cursor(e: SyncEngine, conversation_id: str) -> Option<str> needs { teams.store.Native } fails { Error } {
+    if e.sync_state(conversation_id)? is .Some(state) { state.older_cursor.clone() } else { Option<str>.None }
+}
+
+/// The links read in a load of older messages, and whether a stale one was dropped in it.
+struct OlderLoad { seen: std.BTreeSet<str>, dropped: bool }
+
+pub fn SyncEngine.load_older(e: SyncEngine, conversation_id: str) -> Vec<teams.store.MessageRecord> needs { EngineIo } fails { Error } {
+    let conversation = e.resolve(conversation_id)?
+    if e.sync_state(conversation_id)?.is_none() { let _ = e.fetch_newer(conversation_id)? }
+    // A cycle of pages without a message can be longer than one call walks: remember the links
+    // read until a page yields something, so a later scroll ends it instead of walking it again.
+    let read: Option<OlderLinks> = .None
+    EngineState.with(e.id) { mut s => read = s.older_links_read.remove(conversation_id) }
+    // At most one stale link dropped (and one walk from the newest page) per call.
+    let load = OlderLoad { seen: std.BTreeSet.new(), dropped: false }
+    if read is .Some(before) && before.left_at == e.older_cursor(conversation_id)? {
+        for link in before.links.to_vec_cloned() { let _ = load.seen.insert(link.clone()) }
+    }
+    let result = try e.load_older_rounds(conversation_id, conversation, mut load)
+    let progressed = if result is .Ok(records) { !records.is_empty() } else { false }
+    if progressed {
+        EngineState.with(e.id) { mut s => let _ = s.older_links_dropped.remove(conversation_id) }
+    } else if !load.seen.is_empty() {
+        if (try e.older_cursor(conversation_id)) is .Ok(left_at) {
+            EngineState.with(e.id) { mut s => s.older_links_read.insert(conversation_id.clone(), OlderLinks { left_at: left_at.clone(), links: load.seen.clone() }) }
+        }
+    }
+    result?
+}
+
+priv fn SyncEngine.load_older_rounds(e: SyncEngine, conversation_id: str, conversation: Conversation, mut load: OlderLoad) -> Vec<teams.store.MessageRecord> needs { EngineIo } fails { Error } {
+    // A page can hold only events we do not show; walk on so one call yields something.
+    for _ in 0..MAX_EMPTY_OLDER_PAGES {
+        let state = e.sync_state(conversation_id)? ?? teams.store.SyncState {}
+        if !state.has_more { break }
+        let records = match conversation {
+            .Chat => e.load_older_chat(conversation_id, state, mut load)?,
+            .Channel { .. } => e.load_older_channel(conversation_id, state)?,
+        }
+        if !records.is_empty() {
+            e.announce(conversation_id, true)
+            return records
+        }
+        // A page that moved nothing (an older link this client does not follow) would be read
+        // again on the next round.
+        if e.sync_state(conversation_id)? == .Some(state.clone()) { break }
+    }
+    e.announce(conversation_id, false)
+    []
+}
+
+fn SyncEngine.fetch_newer_chat(e: SyncEngine, conversation_id: str) -> Delta needs { EngineIo } fails { Error } {
+    let previous = e.sync_state(conversation_id)? ?? teams.store.SyncState {}
+    let collected: Vec<teams.store.MessageRecord> = []
+    let collected_ids: std.BTreeSet<str> = std.BTreeSet.new()
+    let link: Option<str> = .None
+    let seen_links: std.BTreeSet<str> = std.BTreeSet.new()
+    let unfollowed = false
+    // Where the pages' coverage ends, in last-change time: every message that arrived since
+    // is read. An old message edited since is read too, before it; the view keeps it by its
+    // edit time (`without_islands`), so the boundary does not move back for it.
+    let covered_fetched: Option<std.time.Timestamp> = .None
+    let reached_known = false
+    let ends = false
+    let cycled = false
+    for _ in 0..std.num.max(e.config.max_catch_up_pages, 1) {
+        let page = e.chat_page(conversation_id, link)?
+        let page_covered = covered_from(page)
+        // The list is ordered by last change: an edited message can show up on two pages, the
+        // newer page has its newer version.
+        for message in page.items {
+            if message_record(conversation_id, message) is .Some(record) && collected_ids.insert(record.message_id.clone()) { collected.push(record.clone()) }
+        }
+        covered_fetched = earliest(covered_fetched, page_covered)
+        // A link back to a page read in this catch-up would be asked for again and again.
+        unfollowed = page.older_unfollowed
+        ends = page.next_link.is_none() && !unfollowed
+        cycled = if page.next_link is .Some(next) { !seen_links.insert(next.clone()) } else { false }
+        link = if cycled { .None } else { page.next_link.clone() }
+        if previous.newest_seen.is_none() { break }
+        // An empty page has no boundary: unknown, so the catch-up follows its link. A cycle
+        // ends the walk without reaching the known messages: the gap stays open.
+        reached_known = ends || at_or_before(page_covered, previous.newest_seen)
+        if reached_known || link.is_none() { break }
+    }
+    // A link this client does not follow is not the end of the history, nor is a cycle: with
+    // no link stored, the next older load walks from the newest page.
+    let has_next = link.is_some() || unfollowed || cycled
+    let newest_fetched: Option<std.time.Timestamp> = .None
+    for record in collected { newest_fetched = latest(newest_fetched, .Some(record.created_at)) }
+    let covered: Option<std.time.Timestamp> = if has_next { covered_fetched } else { .None }
+    let delta = e.ingest_with(conversation_id, e.with_known_reactions(conversation_id, collected), false, true)?
+    // Merge with committed paging progress under the same store transaction.
+    stored(try e.store.update_sync_state(conversation_id, { mut state =>
+        let overlaps_latest = state.newest_seen.is_some()
+            && (previous.newest_seen.is_some() && reached_known || ends || at_or_before(covered_fetched, state.newest_seen))
+        state.newest_seen = latest(latest(state.newest_seen, previous.newest_seen), newest_fetched)
+        if !overlaps_latest {
+            // Stored messages before the gap are islands until older pages reach them. With
+            // no boundary read at all, keep the previous one.
+            if covered_fetched.is_some() { state.oldest_loaded = covered_fetched }
+            state.has_more = has_next
+            state.older_cursor = link.clone()
+            state.delta_link = .None
+        }
+    }))?
+    // The timeline can read the messages while their reactions and link previews are still loading.
+    e.announce(conversation_id, !delta.is_empty())
+    let (records, activities) = all { e.with_chat_emotions(conversation_id, collected), e.meeting_activities(conversation_id, covered) }
+    records.append_cloned(activities)
+    let completed = e.ingest_with(conversation_id, records, false, true)?
+    e.announce(conversation_id, !completed.is_empty())
+    delta.then(completed)
+    delta
+}
+
+/// `load.seen`: the older-page links read in this load; a link back to one is a cycle.
+priv fn SyncEngine.load_older_chat(e: SyncEngine, conversation_id: str, state: teams.store.SyncState, mut load: OlderLoad) -> Vec<teams.store.MessageRecord> needs { EngineIo } fails { Error } {
+    let found = match (try e.older_chat_page(conversation_id, state, mut load)) {
+        .Ok(pages) => pages,
+        .Err(error) => {
+            // One drop per call, and never the same link twice: a service that refuses every link
+            // would otherwise cost a walk from the newest page on every round of every scroll.
+            let new_link = false
+            if state.older_cursor is .Some(link) {
+                EngineState.with(e.id) { mut s => new_link = s.older_links_dropped.get_cloned(conversation_id) != .Some(link.clone()) }
+            }
+            if load.dropped || !is_stale_link(error) || !new_link { fail error }
+            load.dropped = true
+            let refused = state.older_cursor.clone() ?? ""
+            EngineState.with(e.id) { mut s => s.older_links_dropped.insert(conversation_id.clone(), refused.clone()) }
+            e.drop_older_link(conversation_id, state)?
+            load.seen.clear()
+            return []
+        }
+    }
+    // The stored link answered: a later refusal of a link is a new one.
+    if state.older_cursor is .Some(link) {
+        EngineState.with(e.id) { mut s => let _ = s.older_links_dropped.remove(conversation_id) }
+        let _ = load.seen.insert(link.clone())
+    }
+    let page = found.page.clone()
+    let page_covered = covered_from(page)
+    // A link back to a page read in this load would be asked for again and again.
+    let next_link: Option<str> = .None
+    if page.next_link is .Some(next) && !load.seen.contains(next) { next_link = .Some(next.clone()) }
+    // A link this client does not follow is not the end: the history stays open, from the same
+    // place (the link read last, else a walk from the newest page).
+    let has_more = next_link.is_some() || page.older_unfollowed
+    let older_cursor = if next_link.is_some() { next_link.clone() } else if page.older_unfollowed { state.older_cursor.clone() } else { Option<str>.None }
+    // Walked pages are newer than the page found: the first copy of a message is its newest.
+    let ids: std.BTreeSet<str> = std.BTreeSet.new()
+    let read: Vec<teams.store.MessageRecord> = []
+    let items = found.walked.clone()
+    items.append_cloned(page.items)
+    for message in items {
+        if message_record(conversation_id, message) is .Some(record) && ids.insert(record.message_id.clone()) { read.push(record.clone()) }
+    }
+    // An older page must not replace a newer version stored from a newer page.
+    let delta = e.ingest_with(conversation_id, e.with_known_reactions(conversation_id, read), true, false)?
+    // A sync that ran meanwhile wins if it moved the boundary.
+    stored(try e.store.update_sync_state(conversation_id, { mut now =>
+        if now.oldest_loaded == state.oldest_loaded && now.older_cursor == state.older_cursor {
+            now.oldest_loaded = earliest(page_covered, state.oldest_loaded)
+            now.has_more = has_more
+            now.older_cursor = older_cursor.clone()
+        }
+    }))?
+    // Whoever scrolls up reads them while their reactions are still loading.
+    e.announce(conversation_id, !delta.is_empty())
+    let covered: Option<std.time.Timestamp> = if has_more { page_covered } else { .None }
+    let (records, activities) = all { e.with_chat_emotions(conversation_id, read), e.meeting_activities(conversation_id, covered) }
+    for record in activities {
+        if state.oldest_loaded is .Some(oldest) && record.created_at.ns > oldest.ns { continue }
+        records.push(record.clone())
+    }
+    delta.then(e.ingest_with(conversation_id, records, true, false)?)
+    // The view already shows every stored message (it reads the cache before asking for a
+    // page): return only what this load added. Pages walked from the newest, rows kept as
+    // newer and rows a catch-up stored before are not new to it.
+    records.retain { record => delta.added.any({ added => added.message_id == record.message_id }) }
+    sorted_records(records)
+}
+
+/// The service no longer answers the stored older-page link (it expires): forget it and keep
+/// the history open, so the next round walks from the newest page instead.
+priv fn SyncEngine.drop_older_link(e: SyncEngine, conversation_id: str, state: teams.store.SyncState) needs { teams.store.Native } fails { Error } {
+    stored(try e.store.update_sync_state(conversation_id, { mut now =>
+        if now.older_cursor == state.older_cursor {
+            now.older_cursor = .None
+            now.has_more = true
+        }
+    }))?
+}
+
+/// One page of a chat's messages. While the account has no notes thread on the server the
+/// chat service answers the notes chat's first page with 404 `LocationLookupFailed`: that
+/// is an empty history, not a failed read to show and retry. Only while nothing of the chat
+/// is stored: with a history here, the same answer must not close it.
+priv fn SyncEngine.chat_page(e: SyncEngine, conversation_id: str, link: Option<str>) -> RemotePage needs { EngineIo } fails { Error } {
+    match (try Remote.chat_messages(e.connection, conversation_id, link, e.config.page_size)) {
+        .Ok(page) => page,
+        .Err(error) => {
+            if link.is_none() && is_notes_chat(conversation_id) && thread_not_located(error) && e.nothing_stored(conversation_id)? { return RemotePage {} }
+            fail error
+        }
+    }
+}
+
+priv fn SyncEngine.nothing_stored(e: SyncEngine, conversation_id: str) -> bool needs { teams.store.Native } fails { Error } {
+    if e.sync_state(conversation_id)? is .Some(state) && (state.newest_seen.is_some() || state.oldest_loaded.is_some()) { return false }
+    stored(try e.store.message_count(conversation_id))? == 0
+}
+
+/// The items of the pages walked past (newest first; they can hold old messages edited since, so
+/// they are stored too) and the page found.
+struct OlderPage { walked: Vec<teams.graph.Message>, page: RemotePage }
+
+/// The page behind the stored older-page link. State stored before chats kept the link has
+/// none: walk from the newest page to the first page reaching past the oldest loaded message.
+/// A walk that reaches its page cap first returns the last page read: its link is stored, so the
+/// next round goes on from there.
+/// The links walked are added to `load.seen`, which starts afresh for a walk.
+priv fn SyncEngine.older_chat_page(e: SyncEngine, conversation_id: str, state: teams.store.SyncState, mut load: OlderLoad) -> OlderPage needs { EngineIo } fails { Error } {
+    if state.older_cursor.is_some() { return OlderPage { walked: [], page: e.chat_page(conversation_id, state.older_cursor)? } }
+    let walked: Vec<teams.graph.Message> = []
+    load.seen.clear()
+    let page = e.chat_page(conversation_id, .None)?
+    for _ in 1..MAX_RESUME_PAGES {
+        let reaches_back = false
+        if covered_from(page) is .Some(oldest) { reaches_back = if state.oldest_loaded is .Some(known) { oldest.ns < known.ns } else { true } }
+        let link = page.next_link.clone() ?? ""
+        if page.next_link.is_none() || reaches_back || !load.seen.insert(link.clone()) { break }
+        let next = e.chat_page(conversation_id, .Some(link))?
+        walked.append_cloned(page.items)
+        page = next
+    }
+    OlderPage { walked, page }
+}
+
+/// Graph leaves meeting chat system events out; chatsvc has them.
+priv fn SyncEngine.meeting_activities(e: SyncEngine, conversation_id: str, covered: Option<std.time.Timestamp>) -> Vec<teams.store.MessageRecord> needs { EngineIo } {
+    let records: Vec<teams.store.MessageRecord> = []
+    let .Some(chat) = e.known_chat(conversation_id) else { return records }
+    if chat.kind != MEETING_CHAT_KIND { return records }
+    for activity in Remote.chat_thread_activities(e.connection, conversation_id) ?? [] {
+        if covered is .Some(since) && activity.created_at.ns < since.ns { continue }
+        records.push(teams.core.roster_event.thread_activity_record(conversation_id, activity))
+    }
+    records
+}
+
+priv const THREAD_NOT_LOCATED: str = "LocationLookupFailed"
+
+/// The chat service knows no place for the thread: it does not exist (yet).
+priv fn thread_not_located(error: Error) -> bool {
+    if session_api(error) is .Some(answer) { answer.0 == 404 && (answer.1.contains(THREAD_NOT_LOCATED) || answer.2.encode().contains(THREAD_NOT_LOCATED)) } else { false }
+}
+
+/// Where the page's coverage ends, the paging boundary: the page's own boundary when it has one
+/// (a chat page lists by last change, so an edited old message must not pull it back), else its
+/// oldest item. Every message that arrived at or after it is in this page or a newer one.
+fn covered_from(page: RemotePage) -> Option<std.time.Timestamp> {
+    if page.oldest_at.is_some() { return page.oldest_at }
+    let oldest: Option<std.time.Timestamp> = .None
+    for message in page.items { oldest = earliest(oldest, message.created_date_time) }
+    oldest
+}

@@ -1,0 +1,479 @@
+/// Chats of a personal account from the two lists of Teams Free, CSA and chatsvc, as rows of the store.
+namespace teams.state
+
+const OWNER_ROLE: str = "admin"
+/// How many chat rows a pass keeps in its snapshot and retitles. Personal accounts hold far
+/// fewer; anything beyond this still gets a per-chat read instead of being dropped.
+const TRACKED_CHATS: u64 = 500
+const ONLY_YOU: str = "(only you)"
+const ONE_ON_ONE: str = "oneOnOne"
+const AUDIO_CARD: str = "application/vnd.microsoft.card.audio"
+
+/// What a chat row takes from the thread when the chat list leaves it out.
+const THREAD_PROPERTIES: [str; 5] = ["topic", "picture", "createdat", "productThreadType", "threadType"]
+
+/// The value behind `path`; a missing part reads as `Null`.
+fn json_at(value: std.json.Value, path: [str]) -> std.json.Value {
+    let found = value.clone()
+    for key in path { found = found.get(key) ?? .Null }
+    found
+}
+
+fn json_text_at(value: std.json.Value, path: [str]) -> Option<str> { json_at(value, path).as_str() }
+
+/// The items of the list `key`, none when there is no list.
+fn json_items(value: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if json_at(value, [key.clone()]) is .List { items } { for i in 0..items.len() { out.push(items.get(i).clone()) } }
+    out
+}
+
+fn has_field(value: std.json.Value, key: str) -> bool { value.get_view(key).is_some() }
+
+/// The text of the first of these fields that is there, trimmed, `.None` when that one is empty.
+fn trimmed_first(value: std.json.Value, keys: [str]) -> Option<str> {
+    for key in keys {
+        if has_field(value, key) {
+            let text = (json_text_at(value, [key.clone()]) ?? "").trim()
+            return if text.is_empty() { .None } else { .Some(text.clone()) }
+        }
+    }
+    .None
+}
+
+/// The id in an mri, or in a contact URL that ends with one.
+fn mri_user_id(mri_or_url: str) -> str {
+    let parts = mri_or_url.split("/")
+    teams.chatsvc.user_id(parts[parts.len() - 1])
+}
+
+fn is_placeholder_name(name: str) -> bool {
+    let trimmed = name.trim()
+    trimmed.is_empty() || trimmed == "?" || trimmed == teams.store.UNKNOWN_USER_NAME
+}
+
+fn needs_member_title(title: str, kind: str) -> bool {
+    if std.text.eq_ignore_ascii_case(kind, ONE_ON_ONE) || title == teams.store.UNKNOWN_USER_NAME || title == ONLY_YOU { return true }
+    for part in title.split(", ") { if part == teams.store.UNKNOWN_USER_NAME { return true } }
+    false
+}
+
+fn millis_since_epoch(at: std.time.Timestamp) -> i64 { std.i64.div_floor(at.ns, 1_000_000) }
+
+fn optional_millis(at: Option<std.time.Timestamp>) -> Option<i64> { if at is .Some(time) { .Some(millis_since_epoch(time)) } else { .None } }
+
+fn same_millis(left: Option<std.time.Timestamp>, right: Option<std.time.Timestamp>) -> bool { optional_millis(left) == optional_millis(right) }
+
+/// Whether `left` is later; no time is earlier than any.
+fn is_later(left: Option<std.time.Timestamp>, right: Option<std.time.Timestamp>) -> bool {
+    let .Some(at) = left else { return false }
+    if right is .Some(other) { at.ns > other.ns } else { true }
+}
+
+/// What the server last said about a chat's newest message.
+@derive(Eq, Show) pub struct LastMessage { pub at_ms: Option<i64>, pub preview: Option<str>, pub deleted: bool }
+
+pub fn last_message_of(chat: teams.store.ChatRecord) -> LastMessage { LastMessage { at_ms: optional_millis(chat.last_message_at), preview: chat.last_message_preview.clone(), deleted: chat.last_message_deleted } }
+
+/// One read of the chat table per pass. The sync asks about every chat it receives, and a
+/// query per chat every eight seconds is wasted work on a laptop. Chats outside the
+/// snapshot (a long history) still fall back to a single indexed read.
+struct StoredChats { chats: std.BTreeMap<str, teams.store.ChatRecord> }
+
+fn StoredChats.load(store: teams.store.Store) -> StoredChats needs { teams.store.Native } {
+    let chats: std.BTreeMap<str, teams.store.ChatRecord> = std.BTreeMap.new()
+    for chat in store.recent_chats(TRACKED_CHATS) ?? [] { chats.insert(chat.id.clone(), chat.clone()) }
+    StoredChats { chats }
+}
+
+fn StoredChats.find(s: StoredChats, store: teams.store.Store, chat_id: str) -> Option<teams.store.ChatRecord> needs { teams.store.Native } {
+    if s.chats.get_cloned(chat_id) is .Some(chat) { return .Some(chat) }
+    store.chat(chat_id) ?? .None
+}
+
+/// Personal CSA carries no read viewpoint, so `chat_record` falls back to «unread when the
+/// last message is not mine» and every viewed chat would flip back on the next pass. A local
+/// read marker that already covers the last message keeps the chat read; a newer message
+/// moves `last_message_at` past the marker, so the chat goes unread again.
+fn keep_local_read(stored: Option<teams.store.ChatRecord>, mut chat: teams.store.ChatRecord) {
+    let .Some(known) = stored else { return }
+    let .Some(local_read) = known.last_read_at else { return }
+    if chat.last_message_at is .Some(at) && at.ns > local_read.ns { return }
+    chat.unread = false
+    chat.last_read_at = .Some(if chat.last_read_at is .Some(server) && server.ns > local_read.ns { server } else { local_read })
+}
+
+/// True when this chat has no stored copy, its last-message fingerprint changed, or the
+/// store has the chat row but no messages yet.
+fn chat_needs_messages(stored: Option<teams.store.ChatRecord>, store: teams.store.Store, incoming: teams.store.ChatRecord) -> bool needs { teams.store.Native } {
+    let .Some(known) = stored else { return true }
+    if last_message_of(known) != last_message_of(incoming) { return true }
+    let rows = try store.messages(incoming.id, .None, 1)
+    if rows is .Ok(found) { found.is_empty() } else { true }
+}
+
+fn chat_changed(stored: Option<teams.store.ChatRecord>, incoming: teams.store.ChatRecord) -> bool {
+    let .Some(known) = stored else { return true }
+    known.kind != incoming.kind
+        || known.title != incoming.title
+        || known.member_summary != incoming.member_summary
+        || known.members != incoming.members
+        || !same_millis(known.last_message_at, incoming.last_message_at)
+        || !same_millis(known.preview_at, incoming.preview_at)
+        || known.last_message_preview != incoming.last_message_preview
+        || known.last_message_deleted != incoming.last_message_deleted
+        || !same_millis(known.last_read_at, incoming.last_read_at)
+        || known.unread != incoming.unread
+        || known.picture_url != incoming.picture_url
+        || known.picture_known != incoming.picture_known
+}
+
+/// Classifies a consumer chatsvc conversation into `oneOnOne`, `group`, `meeting`, or
+/// `.None` for channels and service streams (`48:notifications`, `topic`, `space`).
+pub fn personal_chat_type(conversation: std.json.Value, thread_properties: Option<std.json.Value>) -> Option<str> {
+    let id = json_text_at(conversation, ["id"])?
+    if id == teams.chatsvc.NOTES_CONVERSATION_ID { return .Some(ONE_ON_ONE) }
+    if id.starts_with("48:") || id.ends_with("@thread.tacv2") { return .None }
+    if id.starts_with("8:") { return .Some(ONE_ON_ONE) }
+    let thread_type = thread_field(conversation, thread_properties, "threadType").as_str() ?? ""
+    if thread_type == "topic" || thread_type == "space" { return .None }
+    if thread_field(conversation, thread_properties, "productThreadType").as_str() is .Some(product) {
+        return match product {
+            "OneToOneChat" | "TeamsForLifeOneToOneChat" | "ConsumerOneToOneChat" => .Some(ONE_ON_ONE),
+            "Meeting" => .Some("meeting"),
+            "Chat" | "TeamsForLifeGroupChat" | "ConsumerGroupChat" => .Some("group"),
+            _ => .None,
+        }
+    }
+    let flag = thread_field(conversation, thread_properties, "isOneOnOne")
+    if flag.as_bool() == .Some(true) || std.text.eq_ignore_ascii_case(flag.as_str() ?? "", "true") || thread_type == ONE_ON_ONE { return .Some(ONE_ON_ONE) }
+    if teams.core.native.chat_type(conversation) is .Some(kind) { return .Some(kind.clone()) }
+    if !id.starts_with("19:") { return .None }
+    let topic_empty = (thread_field(conversation, thread_properties, "topic").as_str() ?? "").trim().is_empty()
+    let count = if has_field(conversation, "threadProperties") { json_at(conversation, ["threadProperties", "memberCount"]) } else { json_at(thread_properties ?? .Null, ["memberCount"]) }
+    let members = count.as_u64() ?? (std.num.parse_u64(count.as_str() ?? "") ?? 0)
+    .Some(if id.starts_with("19:uni01_") && topic_empty && members == 2 { ONE_ON_ONE } else { "group" })
+}
+
+/// A thread property of the list row, or else of the thread itself.
+fn thread_field(conversation: std.json.Value, thread_properties: Option<std.json.Value>, key: str) -> std.json.Value {
+    let listed = json_at(conversation, ["threadProperties"])
+    let own = json_at(listed, [key.clone()])
+    if own.is_null() { json_at(thread_properties ?? .Null, [key.clone()]) } else { own }
+}
+
+/// Parses members from `GET /api/chatsvc/consumer/v1/threads/{id}`, accepting `8:live:…`,
+/// legacy Skype `8:<handle>`, and `8:orgid:…` MRIs.
+pub fn personal_thread_members(thread: std.json.Value) -> Vec<teams.core.native.NativeMember> needs { teams.chatsvc.KnownMris } {
+    let members: Vec<teams.core.native.NativeMember> = []
+    for member in json_items(thread, "members") {
+        let mri = json_text_at(member, [if has_field(member, "id") { "id" } else { "mri" }]) ?? continue
+        if !mri.starts_with("8:") { continue }
+        let user_id = teams.chatsvc.user_id(mri)
+        if user_id.is_empty() { continue }
+        teams.chatsvc.remember_mri(mri)
+        members.push(teams.core.native.NativeMember {
+            user_id,
+            owner: std.text.eq_ignore_ascii_case(json_text_at(member, ["role"]) ?? "", OWNER_ROLE),
+            name: trimmed_first(member, ["friendlyName", "displayName"]),
+        })
+    }
+    members
+}
+
+/// The chat list names the members of some chats, which then need no roster of their own.
+pub fn remember_listed_mris(updates: std.json.Value) needs { teams.chatsvc.KnownMris } {
+    for chat in json_items(updates, "chats") {
+        for member in json_items(chat, "members") { if json_text_at(member, ["mri"]) is .Some(mri) { teams.chatsvc.remember_mri(mri) } }
+    }
+}
+
+/// Names of people by their id, as far as lists and messages tell them.
+fn add_name(mut names: std.BTreeMap<str, str>, id: str, name: Option<str>, replaces: bool) {
+    if id.is_empty() { return }
+    if name is .Some(known) && (replaces || !names.contains(id)) { names.insert(id.clone(), known.clone()) }
+}
+
+pub fn collect_name_hints_from_conversations(conversations: Vec<std.json.Value>, mut names: std.BTreeMap<str, str>) {
+    for conversation in conversations {
+        let from = json_text_at(conversation, ["lastMessage", "from"]) ?? continue
+        add_name(mut names, mri_user_id(from), trimmed_first(json_at(conversation, ["lastMessage"]), ["imDisplayName", "imdisplayname", "fromDisplayNameInToken"]), false)
+    }
+}
+
+/// CSA members usually have no friendlyName; lastMessage and users still name people.
+fn name_hints_from_updates(updates: std.json.Value) -> std.BTreeMap<str, str> {
+    let names: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for user in json_items(updates, "users") {
+        let mri = json_text_at(user, [if has_field(user, "mri") { "mri" } else { "id" }]) ?? continue
+        add_name(mut names, mri_user_id(mri), trimmed_first(user, ["displayName", "friendlyName"]), true)
+    }
+    for chat in json_items(updates, "chats") {
+        let from = json_text_at(chat, ["lastMessage", "from"]) ?? continue
+        add_name(mut names, mri_user_id(from), trimmed_first(json_at(chat, ["lastMessage"]), ["imDisplayName", "imdisplayname"]), false)
+    }
+    names
+}
+
+fn named_members(members: Vec<teams.core.native.NativeMember>, names: std.BTreeMap<str, str>) -> Vec<std.json.Value> {
+    let graph: Vec<std.json.Value> = []
+    for member in members {
+        let known = member.clone()
+        if known.name.is_none() { known.name = names.get_cloned(member.user_id) }
+        graph.push(teams.core.native.graph_member(known, .None))
+    }
+    graph
+}
+
+/// Turns the CSA `chats` array into store rows.
+fn map_csa_chats(store: teams.store.Store, updates: std.json.Value, my_user_id: str, stored: StoredChats, names: std.BTreeMap<str, str>) -> Vec<teams.store.ChatRecord> needs { teams.store.Native, teams.core.LocalTime } {
+    let records: Vec<teams.store.ChatRecord> = []
+    for chat in json_items(updates, "chats") {
+        let graph = teams.core.native.graph_chat_from_aggregator(chat, named_members(teams.core.native.aggregator_members(chat), names)) ?? continue
+        let record = teams.core.chat_record(graph, my_user_id)
+        record.read_from_server = false
+        keep_local_read(stored.find(store, record.id), mut record)
+        records.push(record)
+    }
+    records
+}
+
+/// `value` with these fields set, or without them for `.None`. A field that is there keeps its place.
+fn with_fields(value: std.json.Value, changes: Vec<(str, Option<std.json.Value>)>) -> std.json.Value {
+    let out = std.json.object()
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys.get(i).clone()
+            if changes.find({ change => change.0 == key }) is .Some(change) {
+                if change.1 is .Some(next) { out.push(key, next.clone()) }
+            } else { out.push(key, values.get(i).clone()) }
+        }
+    }
+    for change in changes { if change.1 is .Some(next) && !has_field(value, change.0) { out.push(change.0.clone(), next.clone()) } }
+    out.finish()
+}
+
+fn chat_record_from_conversation(
+    conversation: std.json.Value, thread_properties: Option<std.json.Value>, members: Vec<teams.core.native.NativeMember>, names: std.BTreeMap<str, str>, my_user_id: str,
+    stored: Option<teams.store.ChatRecord>,
+) -> Option<teams.store.ChatRecord> needs { teams.core.LocalTime } {
+    let kind = personal_chat_type(conversation, thread_properties)?
+    let listed = json_at(conversation, ["threadProperties"])
+    let changes: Vec<(str, Option<std.json.Value>)> = []
+    if thread_properties is .Some(extra) { for key in THREAD_PROPERTIES { if !has_field(listed, key) && has_field(extra, key) { changes.push((key.clone(), .Some(extra.get(key) ?? .Null))) } } }
+    changes.retain({ change => change.0 != "productThreadType" })
+    let product = match kind { "oneOnOne" => "OneToOneChat", "meeting" => "Meeting", _ => "Chat" }
+    changes.push(("productThreadType", .Some(.Str { value: product })))
+    if kind == ONE_ON_ONE {
+        changes.retain({ change => change.0 != "topic" })
+        changes.push(("topic", .None))
+    }
+    let normalized = with_fields(conversation, [("threadProperties", .Some(with_fields(listed, changes)))])
+    let graph = teams.core.native.graph_chat(normalized, named_members(members, names))?
+    let record = teams.core.chat_record(graph, my_user_id)
+    record.read_from_server = false
+    if thread_properties.is_none() && record.picture_url.is_none() {
+        record.picture_known = false
+        if stored is .Some(existing) {
+            record.picture_url = existing.picture_url.clone()
+            record.picture_known = existing.picture_known
+        }
+    }
+    keep_local_read(stored, mut record)
+    .Some(record)
+}
+
+fn stored_native_members(chat: teams.store.ChatRecord) -> Vec<teams.core.native.NativeMember> {
+    let members: Vec<teams.core.native.NativeMember> = []
+    for member in chat.members {
+        let user_id = member.user_id.clone() ?? continue
+        members.push(teams.core.native.NativeMember { user_id, owner: false, name: if is_placeholder_name(member.display_name) { .None } else { .Some(member.display_name.clone()) } })
+    }
+    members
+}
+
+/// Combines CSA and chatsvc chat rows by id, keeping richer members/titles and the newer preview.
+pub fn merge_chats(csa_chats: Vec<teams.store.ChatRecord>, chatsvc_chats: Vec<teams.store.ChatRecord>) -> Vec<teams.store.ChatRecord> {
+    let merged: Vec<teams.store.ChatRecord> = csa_chats.clone()
+    let places: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..merged.len() { places.insert(merged[i].id.clone(), i) }
+    for incoming in chatsvc_chats {
+        if places.get_cloned(incoming.id) is .Some(at) { merge_chat(mut merged[at], incoming) } else {
+            places.insert(incoming.id.clone(), merged.len())
+            merged.push(incoming.clone())
+        }
+    }
+    merged
+}
+
+fn merge_chat(mut existing: teams.store.ChatRecord, incoming: teams.store.ChatRecord) {
+    if existing.members.is_empty() && !incoming.members.is_empty() {
+        existing.members = incoming.members.clone()
+        if existing.member_summary.is_empty() { existing.member_summary = incoming.member_summary.clone() }
+    }
+    if is_placeholder_name(existing.title) && !is_placeholder_name(incoming.title) { existing.title = incoming.title.clone() }
+    if existing.picture_url.is_none() && incoming.picture_url.is_some() {
+        existing.picture_url = incoming.picture_url.clone()
+        existing.picture_known = incoming.picture_known
+    }
+    if is_later(incoming.last_message_at, existing.last_message_at) {
+        existing.last_message_at = incoming.last_message_at
+        existing.preview_at = incoming.preview_at
+        existing.last_message_preview = incoming.last_message_preview.clone()
+        existing.last_message_deleted = incoming.last_message_deleted
+        existing.unread = incoming.unread
+    }
+    if is_later(incoming.last_read_at, existing.last_read_at) {
+        existing.last_read_at = incoming.last_read_at
+        if existing.last_message_at is .Some(message) && existing.last_read_at is .Some(read) && read.ns >= message.ns { existing.unread = false }
+    }
+}
+
+/// A time in epoch milliseconds, as a number or as text; zero says nothing.
+fn timestamp_ms_field(value: std.json.Value, key: str) -> Option<i64> {
+    let field = json_at(value, [key.clone()])
+    let ms = field.as_i64() ?? (std.num.parse_i64((field.as_str() ?? "").trim()) ?? 0)
+    if ms > 0 { .Some(ms) } else { .None }
+}
+
+/// Collects `historyHiddenTime` / `clearHistoryTime` (epoch ms) from CSA updates and chatsvc
+/// conversations so hidden/cleared personal chats stay out of the list until a newer message
+/// arrives (as `LocallyHidden` of `teams.core` does for work accounts).
+pub fn collect_hidden_until(updates: Option<std.json.Value>, conversations: Vec<std.json.Value>) -> std.BTreeMap<str, i64> {
+    let hidden: std.BTreeMap<str, i64> = std.BTreeMap.new()
+    let chats: Vec<std.json.Value> = if updates is .Some(known) { json_items(known, "chats") } else { [] }
+    chats.append_cloned(conversations)
+    for chat in chats {
+        let id = json_text_at(chat, ["id"]) ?? continue
+        let until = hidden.get_cloned(id) ?? 0
+        for place in [chat.clone(), json_at(chat, ["properties"])] {
+            for key in ["historyHiddenTime", "clearHistoryTime"] { until = std.num.max(until, timestamp_ms_field(place, key) ?? 0) }
+        }
+        if until > 0 { hidden.insert(id, until) }
+    }
+    hidden
+}
+
+fn is_hidden(chat: teams.store.ChatRecord, hidden: std.BTreeMap<str, i64>) -> bool {
+    let .Some(until) = hidden.get_cloned(chat.id) else { return false }
+    if optional_millis(chat.last_message_at) is .Some(last) { last <= until } else { true }
+}
+
+/// What the list shows for a message without text.
+fn stand_in_preview(latest: teams.store.MessageRecord) -> Option<str> {
+    let files = teams.core.files(latest)
+    if files.any({ file => file.kind == .Image }) { return .Some(teams.core.IMAGE_PREVIEW) }
+    if !files.is_empty() { return .Some(teams.core.FILE_PREVIEW) }
+    if latest.attachments_json.contains(AUDIO_CARD) { .Some(teams.core.AUDIO_PREVIEW) } else { .None }
+}
+
+/// Backfills `last_message_preview` / `last_message_deleted` from the newest stored message
+/// for personal chats whose list row arrived with no preview (such as voice notes or deleted
+/// messages). Returns `true` when any chat row changed.
+fn backfill_missing_previews(store: teams.store.Store, pending: std.BTreeSet<str>) -> bool needs { teams.store.Native, teams.core.LocalTime } {
+    let updated: Vec<teams.store.ChatRecord> = []
+    for known in store.recent_chats(TRACKED_CHATS) ?? [] {
+        if pending.contains(known.id) { continue }
+        let latest = (store.messages(known.id, .None, 1) ?? []).get_cloned(0) ?? continue
+        if known.last_message_at is .Some(chat_at) && latest.created_at.ns < chat_at.ns { continue }
+        let chat = known.clone()
+        if latest.deleted {
+            if chat.last_message_deleted { continue }
+            chat.last_message_deleted = true
+            chat.last_message_preview = .None
+            chat.preview_at = .Some(latest.created_at)
+            updated.push(chat)
+            continue
+        }
+        if !chat.last_message_deleted && !(chat.last_message_preview ?? "").trim().is_empty() { continue }
+        if chat.last_message_deleted && chat.last_message_at is .Some(chat_at) && latest.created_at.ns <= chat_at.ns { continue }
+        let preview = teams.core.preview_text(latest.body_html)
+        if (preview ?? "").trim().is_empty() { preview = stand_in_preview(latest) }
+        if preview.is_none() { continue }
+        chat.last_message_deleted = false
+        chat.last_message_preview = preview
+        chat.last_message_sender_id = latest.sender_id.clone()
+        chat.last_message_sender_name = latest.sender_name.clone()
+        chat.preview_at = .Some(latest.created_at)
+        updated.push(chat)
+    }
+    !updated.is_empty() && (try store.upsert_chats(updated)).is_ok()
+}
+
+/// CSA members ship without names; message `imdisplayname` fills them after the first fetch.
+fn enrich_titles_from_messages(store: teams.store.Store, my_user_id: str) -> bool needs { teams.store.Native } {
+    let chats = store.recent_chats(TRACKED_CHATS) ?? return false
+    // One lookup for every member instead of one query per chat.
+    let wanted: std.BTreeSet<str> = std.BTreeSet.new()
+    for chat in chats { for member in chat.members { if member.user_id is .Some(id) { let _ = wanted.insert(id.clone()) } } }
+    let names: std.BTreeMap<str, str> = std.BTreeMap.new()
+    if (try store.display_names(wanted.to_vec_cloned())) is .Ok(found) { for id in wanted.to_vec_cloned() { if found.get_cloned(id) is .Some(name) { names.insert(id.clone(), name) } } }
+    let updated: Vec<teams.store.ChatRecord> = []
+    for known in chats {
+        let chat = known.clone()
+        name_members(mut chat, names, my_user_id)
+        let others = [member.display_name.clone() for member in chat.members if member.user_id != .Some(my_user_id.clone())]
+        chat.member_summary = std.text.join(others, ", ")
+        if needs_member_title(chat.title, chat.kind) { chat.title = member_title(store, chat.id, others, chat.member_summary) }
+        if chat.members != known.members || chat.title != known.title || chat.member_summary != known.member_summary { updated.push(chat) }
+    }
+    !updated.is_empty() && (try store.upsert_chats(updated)).is_ok()
+}
+
+fn name_members(mut chat: teams.store.ChatRecord, names: std.BTreeMap<str, str>, my_user_id: str) {
+    let unnamed_peer: Option<u64> = .None
+    let peers: u64 = 0
+    for i in 0..chat.members.len() {
+        let id = chat.members[i].user_id.clone()
+        if id is .Some(user_id) && is_placeholder_name(chat.members[i].display_name) && names.get_cloned(user_id) is .Some(name) { chat.members[i].display_name = name }
+        if id != .Some(my_user_id.clone()) {
+            peers += 1
+            unnamed_peer = if is_placeholder_name(chat.members[i].display_name) { .Some(i) } else { .None }
+        }
+    }
+    // If a 1:1 chat already has a real title (for example from CSA), copy it onto the
+    // single unnamed peer so Suggested people and profile cards stop showing «Unknown User».
+    let title = chat.title.trim().clone()
+    if !std.text.eq_ignore_ascii_case(chat.kind, ONE_ON_ONE) || is_placeholder_name(title) || title == ONLY_YOU || peers != 1 { return }
+    if unnamed_peer is .Some(at) { chat.members[at].display_name = title }
+}
+
+fn member_title(store: teams.store.Store, chat_id: str, others: Vec<str>, summary: str) -> str needs { teams.store.Native } {
+    if others.is_empty() {
+        if chat_id != teams.chatsvc.NOTES_CONVERSATION_ID { return ONLY_YOU.clone() }
+        let me = my_display_name(store).trim().clone()
+        return if is_placeholder_name(me) { ONLY_YOU.clone() } else { "$me (You)" }
+    }
+    // upsert_chats keeps a prior title when the new one is exactly «Unknown User»;
+    // clear so display_title falls back to member_summary after filtering «me».
+    if others.any({ name => !is_placeholder_name(name) }) { summary.clone() } else { "" }
+}
+
+fn folder_record(folder: teams.chatsvc.Folder) -> teams.store.FolderRecord {
+    let kind = match folder.kind {
+        .Favorites => "Favorites",
+        .UserCreated => "UserCreated",
+        .Recent => "RecentChats",
+        .Meeting => "MeetingChats",
+        .Muted => "MutedChats",
+    }
+    teams.store.FolderRecord { id: folder.id.clone(), name: folder.name.clone(), kind, expanded: folder.expanded, conversation_ids: folder.conversation_ids.clone() }
+}
+
+/// Keeps the sections. Returns `true` when they changed; what the user expanded here stays.
+pub fn store_personal_folders(store: teams.store.Store, folders: teams.chatsvc.Folders) -> bool needs { teams.store.Native, std.Log } {
+    let previous = store.folders() ?? []
+    let records: Vec<teams.store.FolderRecord> = []
+    for folder in folders.folders {
+        let record = folder_record(folder)
+        // Match existing local toggles before comparing so unchanged folders skip the write.
+        if previous.find({ known => known.id == folder.id }) is .Some(known) { record.expanded = known.expanded }
+        records.push(record)
+    }
+    if previous == records { return false }
+    if (try store.replace_folders_preserving_expanded(records)) is .Err(error) {
+        std.Log.warn("personal folders: store update failed: ${error.to_string()}")
+        return false
+    }
+    true
+}

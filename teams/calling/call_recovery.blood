@@ -1,0 +1,220 @@
+namespace teams.calling
+
+/// Meetings wait this long for media to come back by itself before ICE restarts.
+pub const PASSIVE_RECONNECT: std.time.Duration = std.time.Duration { ns: 10_000_000_000 }
+const DIRECT_RECONNECT: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+const PROBE_SETTLE: std.time.Duration = std.time.Duration { ns: 3_000_000_000 }
+
+@derive(Copy, Eq, Show)
+priv struct PendingProbe { check_at: std.time.Instant, sent: bool }
+
+/// Probe once per interruption, even if media recovers independently while the socket is still half-open.
+@derive(Copy, Eq, Show)
+pub struct MediaProbe {
+    priv deadline: Option<std.time.Instant> = .None
+    priv restart: Option<std.time.Instant> = .None
+    priv pending: Option<PendingProbe> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProbeStep {
+    Wait
+    /// Ask `CallRoutes.confirm` in the background and give the answer to `complete`.
+    Check
+    /// The answer did not come before the ICE restart is due.
+    Unconfirmed
+}
+
+pub fn MediaProbe.interrupted(probe: MediaProbe) -> bool { probe.deadline.is_some() }
+
+pub fn MediaProbe.observe(mut probe: MediaProbe, deadline: Option<std.time.Instant>, window: std.time.Duration, meeting: bool, failed: bool, now: std.time.Instant) {
+    if probe.deadline == deadline { return }
+    probe.deadline = deadline
+    probe.restart = .None
+    let .Some(end) = deadline else { return }
+    // Give meetings ten seconds for natural recovery; direct calls keep five.
+    // Shorter custom windows retain the same split and the original hard deadline.
+    let limit = if meeting { PASSIVE_RECONNECT } else { DIRECT_RECONNECT }
+    let third = std.time.Duration { ns: window.ns / 3 }
+    let grace = if third < limit { third } else { limit }
+    let start = if end.ns > window.ns.to_u64() { end.ns - window.ns.to_u64() } else { 0 }
+    probe.restart = .Some(after(std.time.Instant { ns: start }, grace))
+    // Allow transient drops to settle and pre-drop frames to age out
+    // of the native Trouter socket's three-second freshness check.
+    probe.pending = .Some(PendingProbe { check_at: if meeting && !failed { after(now, PROBE_SETTLE) } else { now }, sent: false })
+}
+
+pub fn MediaProbe.step(mut probe: MediaProbe, now: std.time.Instant) -> ProbeStep {
+    let .Some(pending) = probe.pending else { return .Wait }
+    if probe.restart is .Some(at) && now >= at {
+        probe.pending = .None
+        return .Unconfirmed
+    }
+    if pending.sent || now < pending.check_at { return .Wait }
+    probe.pending = .Some(PendingProbe { check_at: pending.check_at, sent: true })
+    .Check
+}
+
+/// The check answered. Says whether it still counts.
+pub fn MediaProbe.complete(mut probe: MediaProbe) -> bool {
+    let counted = probe.pending.is_some()
+    probe.pending = .None
+    counted
+}
+
+pub fn MediaProbe.restart_at(probe: MediaProbe, requested: bool, attempted: bool, now: std.time.Instant) -> Option<std.time.Instant> {
+    let .Some(restart) = probe.restart else { return .None }
+    let .Some(deadline) = probe.deadline else { return .None }
+    if now >= deadline { return .None }
+    // Explicit failures and glare retries need not wait out the grace period.
+    if requested { return .Some(now) }
+    if !attempted && probe.pending.is_none() { .Some(restart) } else { .None }
+}
+
+/// Renews the callback links of a call after the socket moved or lost messages.
+pub struct Recovery {
+    priv due: Option<std.time.Instant> = .None
+    // A successful link repair can have an empty response. Give the meeting
+    // one more opportunity to supply a full list, independently of leg repair.
+    priv roster_due: Option<std.time.Instant> = .None
+    priv want_snapshot: bool = false
+    priv report_delta: bool = false
+    priv running: bool = false
+    priv retries: u64 = 0
+    priv periodic: bool = false
+    // Whether a refresh ran, and for which leg; it may have run before a leg existed.
+    priv attempted: bool = false
+    priv attempted_leg: Option<str> = .None
+}
+
+/// What one refresh has to send.
+@derive(Eq, Show)
+pub struct RefreshPlan { pub leg: Option<str>, pub conversation: bool, pub periodic: bool }
+
+/// What a refresh brought back.
+@derive(Eq)
+pub struct Refresh { pub snapshot: Option<std.json.Value>, pub failed: bool, pub roster_only: bool }
+
+pub fn Recovery.reconnect(mut recovery: Recovery, meeting: bool, now: std.time.Instant) {
+    recovery.schedule(now)
+    recovery.want_snapshot = meeting
+    recovery.report_delta = meeting
+}
+
+pub fn Recovery.roster_push(mut recovery: Recovery, roster: Roster, body: std.json.Value) -> Option<str> {
+    if json_object(body, "participants").is_none() || roster.stale_snapshot(body) { return .None }
+    let full = json_text(body, "type") == "MultiPartyEndpoint"
+    // Even an advancing callback may have been queued before message loss.
+    // Report it, but only a refresh response can satisfy the snapshot request.
+    if full && !roster.advances_snapshot(body) { return .None }
+    let first = recovery.report_delta
+    recovery.report_delta = false
+    if !first { .None } else if full { .Some("received full endpoint roster") } else { .Some("roster deltas resumed") }
+}
+
+pub fn Recovery.observe_leg(mut recovery: Recovery, leg: Option<str>, now: std.time.Instant) {
+    if recovery.attempted && recovery.attempted_leg != leg {
+        recovery.attempted = false
+        recovery.schedule(now)
+    }
+}
+
+pub fn Recovery.schedule(mut recovery: Recovery, now: std.time.Instant) {
+    // The endpoint announcement and message-loss notice often arrive together.
+    recovery.due = .Some(after(now, std.time.millis(250)))
+    recovery.roster_due = .None
+    recovery.retries = 0
+    recovery.periodic = false
+}
+
+pub fn Recovery.keep_alive(mut recovery: Recovery, now: std.time.Instant) {
+    // Bring a delayed repair forward instead of replacing it with a
+    // weaker heartbeat. A repair in flight renews both subscriptions.
+    if recovery.running { return }
+    recovery.periodic = recovery.due.is_none()
+    recovery.due = .Some(now)
+    recovery.retries = 0
+}
+
+/// Whether a refresh has to start now. Refreshes are serialized, so an older address cannot be
+/// written after a newer one.
+pub fn Recovery.is_due(recovery: Recovery, now: std.time.Instant) -> bool {
+    if recovery.running { return false }
+    match recovery.due {
+        .Some(at) => now >= at,
+        .None => match recovery.roster_due {
+            .Some(at) => now >= at,
+            .None => false,
+        },
+    }
+}
+
+/// Starts a refresh. `conversation_link` says whether the conversation has a `notificationLinks` link.
+pub fn Recovery.start(mut recovery: Recovery, leg: Option<str>, conversation_link: bool) -> (RefreshPlan, bool) {
+    let roster_only = recovery.due.is_none() && recovery.roster_due.is_some()
+    // A heartbeat before the retry deadline may also fetch a snapshot,
+    // but an empty heartbeat must not spend the delayed attempt.
+    if roster_only { recovery.roster_due = .None }
+    recovery.due = .None
+    let periodic = recovery.periodic
+    recovery.periodic = false
+    if !conversation_link { recovery.want_snapshot = false }
+    if !periodic && !roster_only {
+        recovery.attempted = true
+        recovery.attempted_leg = leg.clone()
+    }
+    recovery.running = true
+    (RefreshPlan { leg: if roster_only { .None } else { leg.clone() }, conversation: conversation_link, periodic }, roster_only)
+}
+
+priv const REFRESH_DELAYS: [i64; 4] = [2, 5, 15, 30]
+
+/// Takes the answer of a refresh, adds what happened to `events` and gives the roster to apply.
+pub fn Recovery.finish(mut recovery: Recovery, result: Refresh, now: std.time.Instant, mut events: Vec<str>) -> Option<std.json.Value> {
+    recovery.running = false
+    // Another reconnect superseded this response.
+    if recovery.due.is_some() { return .None }
+    if result.failed {
+        if result.roster_only {
+            events.push("roster retry failed")
+            return .None
+        }
+        events.push("link refresh failed")
+        if recovery.retries < REFRESH_DELAYS.len() {
+            // A failed heartbeat needs both links repaired. Include the
+            // leg in the already scheduled retry rather than delaying it.
+            recovery.due = if recovery.roster_due.is_some() { recovery.roster_due } else { .Some(after(now, std.time.seconds(REFRESH_DELAYS[recovery.retries]))) }
+            recovery.roster_due = .None
+            recovery.retries += 1
+        }
+    }
+    let listed = if result.snapshot is .Some(body) { json_object(body, "participants").is_some() } else { false }
+    if listed {
+        recovery.want_snapshot = false
+        recovery.roster_due = .None
+        recovery.report_delta = false
+        events.push("received roster snapshot")
+    } else if !result.failed && recovery.want_snapshot {
+        recovery.want_snapshot = false
+        recovery.roster_due = .Some(after(now, std.time.seconds(2)))
+        events.push("no roster snapshot, retrying conversation once")
+    } else { events.push("no roster snapshot") }
+    result.snapshot.clone()
+}
+
+/// Sends the refresh: both halves run on their own, so one that fails does not hide the other.
+pub fn run_refresh(signaling: Signaling, conversation: Conversation, from: Participant, links: CallbackLinks, plan: RefreshPlan, roster_only: bool) -> Refresh needs { SignalIo } {
+    let refresh = Refresh { snapshot: .None, failed: false, roster_only }
+    if plan.conversation {
+        let answered = try signaling.refresh_conversation_links(conversation, from, links)
+        match answered {
+            .Ok(snapshot) => { refresh.snapshot = snapshot.clone() },
+            .Err(_) => { refresh.failed = true },
+        }
+    }
+    if plan.leg is .Some(url) {
+        let renewed = if plan.periodic { try signaling.keep_call_alive(url) } else { try signaling.refresh_call_links(url, links) }
+        if renewed.is_err() { refresh.failed = true }
+    }
+    refresh
+}

@@ -1,0 +1,642 @@
+namespace teams.chatsvc
+
+const UI_VERSION: str = "1415/26091712213"
+const REALTIME_NATIVE_CLIENT_VERSION: str = "2026.36.01.1"
+const PING_EVERY: std.time.Duration = std.time.Duration { ns: 30000000000 }
+const SILENCE_LIMIT: std.time.Duration = std.time.Duration { ns: 100000000000 }
+/// A frame this recent already proves the socket delivers.
+const FRESH_FRAME: std.time.Duration = std.time.Duration { ns: 3000000000 }
+/// How long the proof request may go unanswered before the socket counts as dead.
+const PROOF_WAIT: std.time.Duration = std.time.Duration { ns: 4000000000 }
+/// The loss reason when the socket did not answer the proof request; the reconnect skips the backoff.
+const NO_PROOF: str = "no_answer_to_probe"
+const REREGISTER_AFTER: std.time.Duration = std.time.Duration { ns: 2400000000000 }
+const REALTIME_NATIVE_CONNECT_TIMEOUT: std.time.Duration = std.time.Duration { ns: 20000000000 }
+const ADDRESS_TIMEOUT: std.time.Duration = std.time.Duration { ns: 5000000000 }
+const MAX_BACKOFF: std.time.Duration = std.time.Duration { ns: 30000000000 }
+const ACTIVITY_DEBOUNCE: std.time.Duration = std.time.Duration { ns: 1000000000 }
+const ACTIVITY_ACK_TIMEOUT: std.time.Duration = std.time.Duration { ns: 10000000000 }
+const CALLBACK_REPLY_TIMEOUT: std.time.Duration = std.time.Duration { ns: 5000000000 }
+const SEND_TIMEOUT: std.time.Duration = std.time.Duration { ns: 10000000000 }
+/// Longer than the wait for a token, which is part of a registration.
+const REGISTER_TIMEOUT: std.time.Duration = std.time.Duration { ns: 75000000000 }
+const CLOSE_TIMEOUT: std.time.Duration = std.time.Duration { ns: 2000000000 }
+const REALTIME_NATIVE_STOP_STEP_TIMEOUT: std.time.Duration = std.time.Duration { ns: 10000000000 }
+const CALLBACK_PREFIX: str = "callAgent/"
+const MAX_PRESENCE_ENTRIES: u64 = 1000
+const MAX_PRESENCE_FIELD: u64 = 128
+const MAX_SENDER_NAME: u64 = 256
+const MAX_RESOURCE_TYPE: u64 = 64
+const MAX_LOSS_DETAIL: u64 = 200
+/// One Trouter frame: `type:id:endpoint:data`.
+@derive(Show, Eq) struct Frame {
+    pub kind: u8
+    pub data: str
+}
+
+fn parse_frame(text: str) -> Option<Frame> {
+    let parts = std.text.splitn(text, ":", 4)
+    if parts.len() < 3 || parts[0].len() != 1 || !std.text.is_ascii_digit(parts[0].byte(0)) { return .None }
+    .Some(Frame { kind: parts[0].byte(0), data: if parts.len() > 3 { parts[3].clone() } else { "" } })
+}
+
+fn socket_url(host: str, endpoint_id: str, correlation: str, now_ms: i64) -> str {
+    let client_info = json_object([
+        ("cv", jv(REALTIME_NATIVE_CLIENT_VERSION)),
+        ("ua", json_text("TeamsCDL")),
+        ("hr", json_text("")),
+        ("v", jv(UI_VERSION)),
+    ]).encode()
+    "wss://${host}/v4/c?tc=${encode(client_info)}&timeout=40&epid=${endpoint_id}&ccid=&cor_id=${correlation}&con_num=${now_ms}_0"
+}
+
+fn registration_body(ringable: bool, endpoint_id: str, surl: str) -> std.json.Value {
+    let (app_id, template_key) = if ringable {
+        ("SkypeSpacesWeb", "SkypeSpacesWeb_2.6")
+    } else {
+        ("TeamsCDLWebWorker", "TeamsCDLWebWorker_2.6")
+    }
+    let description = json_object([
+        ("appId", jv(app_id)),
+        ("aesKey", json_text("")),
+        ("languageId", json_text("en-US")),
+        ("platform", json_text("chrome")),
+        ("templateKey", jv(template_key)),
+        ("platformUIVersion", jv(UI_VERSION)),
+    ])
+    if ringable {
+        description = json_set(description, "productContext", json_text(""))
+    }
+    json_object([
+        ("clientDescription", jv(description)),
+        ("registrationId", jv(endpoint_id)),
+        ("nodeId", json_text("")),
+        ("transports", json_object([
+            ("TROUTER", json_list([json_object([("context", json_text("")), ("path", jv(surl)), ("ttl", json_int(3600))])])),
+        ])),
+    ])
+}
+
+fn header_value(headers: std.json.Value, name: str) -> Option<str> {
+    for (key, value) in fields_of(headers) {
+        if std.text.eq_ignore_ascii_case(key, name) { return .Some(value.as_str() ?? value.encode()) }
+    }
+    .None
+}
+
+/// Headers a callback reply echoes back to Trouter.
+fn echoed_headers(headers: std.json.Value) -> std.json.Value {
+    let echoed = json_object([])
+    for name in ["X-Microsoft-Skype-Chain-ID", "trouter-request"] {
+        if header_value(headers, name) is .Some(value) {
+            echoed = json_with(echoed, name, json_text(value))
+        }
+    }
+    if header_value(headers, "MS-CV") is .Some(correlation) {
+        echoed = json_with(echoed, "MS-CV", json_text("${correlation}.0"))
+    }
+    echoed
+}
+
+fn request_path(url: str) -> str {
+    let (_, path) = split_once(strip_prefix(url, "/v4/f/") ?? return url.clone(), "/") ?? return url.clone()
+    path
+}
+
+fn conversation_of(resource: std.json.Value) -> str {
+    let link = full_text_at(resource, "conversationLink") ?? full_text_at(resource, "to") ?? full_text_at(resource, "id") ?? ""
+    let marker = "conversations/"
+    let start: u64 = if link.contains(marker) { (link.find(marker) ?? 0) + marker.len() } else { 0 }
+    let whole_link = !link.contains(marker)
+    let end: u64 = start
+    while end < link.len() && link.byte(end) != ';' && (whole_link || (link.byte(end) != '/' && link.byte(end) != '?')) { end += 1 }
+    let raw: str = link[start..end]
+    decode_percent(raw) ?? raw.clone()
+}
+
+fn classify(resource_type: str, message_type: str) -> str {
+    match resource_type {
+        "NewMessage" => {
+            if message_type.starts_with("Control/Typing") || message_type.starts_with("Control/ClearTyping") {
+                "typing"
+            } else if message_type == "ThreadActivity/MemberConsumptionHorizonUpdate" {
+                "read_receipt"
+            } else if message_type == "ThreadActivity/PinnedItemsUpdate" {
+                "pins_changed"
+            } else if message_type.starts_with("ThreadActivity/") {
+                "thread_activity"
+            } else if message_type.starts_with("Control/") {
+                "control"
+            } else {
+                "new_message"
+            }
+        },
+        "MessageUpdate" => "message_update",
+        "ThreadUpdate" => "thread_update",
+        _ => "other",
+    }
+}
+
+fn typing_sender(from: str) -> Option<str> {
+    let marker = "/contacts/8:orgid:"
+    let start: u64 = (std.text.rfind(std.text.ascii_lower_str(from), marker) ?? return .None) + marker.len()
+    let id = trim_end_matches(from[start..from.len()], "/")
+    if id.is_empty() || id.len() > 64 { return .None }
+    for i in 0..id.len() { if !std.text.is_ascii_hexdigit(id.byte(i)) && id.byte(i) != '-' { return .None } }
+    .Some(id)
+}
+
+/// The same message the page worker forwards for a Trouter notification.
+fn notification_payload(path: str, body: std.json.Value, received_at_ms: i64) -> Option<std.json.Value> {
+    if path == "unifiedPresenceService" {
+        let entries: Vec<std.json.Value> = []
+        for entry in items_at(body, "presence") {
+            if entries.len() == MAX_PRESENCE_ENTRIES { break }
+            entries.push(json_object([
+                ("mri", json_text(first_chars(text_at(entry, "mri") ?? continue, MAX_PRESENCE_FIELD))),
+                ("availability", json_text(first_chars(text_at(entry, "presence/availability") ?? continue, MAX_PRESENCE_FIELD))),
+                ("activity", json_opt_text(cut_text(text_at(entry, "presence/activity"), MAX_PRESENCE_FIELD))),
+                ("outOfOffice", json_bool(bool_at(entry, "presence/calendarData/isOutOfOffice") ?? false)),
+            ]))
+        }
+        return if entries.is_empty() { .None } else { .Some(json_object([("channel", json_text("presence")), ("entries", json_list(entries))])) }
+    }
+    let resource = json_at(body, "resource")
+    let named = if path.is_empty() { "unknown" } else { path }
+    let resource_type = first_chars(full_text_at(body, "resourceType") ?? named.clone(), MAX_RESOURCE_TYPE)
+    let message_type = text_at(resource, "messagetype") ?? ""
+    let event_kind = if path == "messaging" { classify(resource_type, message_type) } else { "other" }
+    let message_like = event_kind == "new_message" || event_kind == "message_update"
+    let conversation = if resource.is_null() { "" } else { conversation_of(resource) }
+    let id = json_at(resource, "id")
+    let has_id = message_like && at(resource, "id").is_some()
+    let fields: Vec<(str, std.json.Value)> = [
+        ("channel", json_text("event")),
+        ("resourceType", json_text(resource_type)),
+        ("eventKind", json_text(event_kind)),
+        ("receivedAt", json_int(received_at_ms)),
+        ("conversationId", if conversation.is_empty() { .Null } else { json_text(conversation) }),
+        ("messageId", if has_id { json_text(id.as_str() ?? id.encode()) } else { .Null }),
+    ]
+    if event_kind == "typing" && !resource.is_null() {
+        fields.push(("typing", json_text(if message_type.starts_with("Control/ClearTyping") { "clear" } else { "start" })))
+        fields.push(("senderId", json_opt_text(typing_sender(text_at(resource, "from") ?? ""))))
+        fields.push(("senderName", json_opt_text(cut_text(text_at(resource, "imdisplayname"), MAX_SENDER_NAME))))
+    }
+    .Some(json_object(fields))
+}
+
+fn cut_text(text: Option<str>, limit: u64) -> Option<str> { if text is .Some(text) { .Some(first_chars(text, limit)) } else { .None } }
+
+fn status_payload(kind: str, detail: str) -> std.json.Value {
+    json_object([("channel", json_text("status")), ("kind", json_text(kind)), ("detail", json_text(detail))])
+}
+
+struct PendingReply {
+    request_id: i64
+    headers: std.json.Value
+    deadline: std.time.Instant
+}
+
+@derive(Copy)
+enum ConnectStop { Retry, AuthRefused, Stopped }
+
+@derive(Show, Eq) enum Ended {
+    Stopped
+    Lost { was_ready: bool, reason: str }
+}
+
+/// Why a step gave up on the socket.
+@derive(Show, Eq) struct Loss { reason: str }
+
+/// Trouter over a websocket of its own; only the token lookup and the registrar calls run in the app tab, which may stay parked.
+struct NativeTrouter {
+    client: u64
+    config: RealtimeConfig
+    host: str
+    registrar: str
+    endpoint_id: str
+    force_refresh: bool
+    retry: u32
+    ack_counter: u64
+    surl: str
+    registered_at: Option<std.time.Instant>
+    registration_may_exist: bool
+}
+
+struct Connection {
+    socket: u64
+    token: str
+    ready: bool
+    last_frame: std.time.Instant
+    sent_activity: Option<bool>
+    activity_ack_id: u64
+    activity_due: Option<std.time.Instant>
+    activity_resend_due: Option<std.time.Instant>
+    pending: Vec<PendingReply>
+    proof_due: Option<std.time.Instant>
+}
+
+fn NativeTrouter.new(realtime: Realtime) -> NativeTrouter needs { std.sys.Random } fails { Error } {
+    NativeTrouter {
+        client: realtime.client,
+        config: realtime.config.clone(),
+        host: realtime.host.clone(),
+        registrar: realtime.registrar.clone(),
+        endpoint_id: new_uuid()?,
+        force_refresh: false,
+        retry: 0,
+        ack_counter: 0,
+        surl: "",
+        registered_at: .None,
+        registration_may_exist: false,
+    }
+}
+
+fn Connection.new(socket: u64, token: str) -> Connection needs { std.sys.Clock } {
+    Connection {
+        socket,
+        token: token.clone(),
+        ready: false,
+        last_frame: instant_now(),
+        sent_activity: .None,
+        activity_ack_id: 0,
+        activity_due: .None,
+        activity_resend_due: .None,
+        pending: [],
+        proof_due: .None,
+    }
+}
+
+/// `.None` when the client was stopped first.
+fn NativeTrouter.token(mut me: NativeTrouter) -> Option<str> needs { SessionApi, RealtimeHub, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    // Held like the registrar's token for the same scope, so a reconnect or a
+    // restarted start does not run another lookup in the tab.
+    let client = me.client
+    let force = me.force_refresh
+    let looked: Option<Result<str, Error>> = race {
+        Option<Result<str, Error>>.Some(try SessionApi.access_token(.Teams, ic3_scope(), force)),
+        { wait_for_stop(client); Option<Result<str, Error>>.None },
+    }
+    let .Some(answer) = move looked else { return .None }
+    let token = answer?
+    me.force_refresh = false
+    .Some(token)
+}
+
+/// Returns when the client is stopped, or its scope was cancelled.
+fn wait_for_stop(client: u64) needs { RealtimeHub, std.sys.Clock, std.tasks.Tasks } {
+    while !RealtimeHub.stop_asked(client) && !teams.net.cancelled() { sleep(LOOK_AGAIN) }
+}
+
+fn NativeTrouter.run(mut me: NativeTrouter) needs { RealtimeNeeds } {
+    loop {
+        let ended: Ended = match (try me.connect()) {
+            .Ok(connection) => me.drive(mut connection),
+            .Err(.Stopped) => .Stopped,
+            .Err(.AuthRefused) => {
+                me.unregister()
+                return
+            },
+            .Err(.Retry) => .Lost { was_ready: false, reason: "not_connected" },
+        }
+        let .Lost { was_ready, reason } = ended else {
+            me.unregister()
+            return
+        }
+        if was_ready { me.forward(status_payload("disconnected", reason)) }
+        // A caller waits for proof: the new socket gives it, so connect at once.
+        if reason != NO_PROOF {
+            me.retry += 1
+            me.wait_before_reconnect(backoff_after(me.retry))
+        }
+        if RealtimeHub.stop_asked(me.client) {
+            me.unregister()
+            return
+        }
+    }
+}
+
+/// 2, 4, 8, 16 and then 30 seconds.
+fn backoff_after(retry: u32) -> std.time.Duration {
+    let seconds: i64 = 1
+    for _ in 0..std.num.min(retry, 5) { seconds *= 2 }
+    std.time.Duration { ns: std.num.min(seconds * 1000000000, MAX_BACKOFF.ns) }
+}
+
+fn NativeTrouter.wait_before_reconnect(mut me: NativeTrouter, limit: std.time.Duration) needs { RealtimeHub, std.sys.Clock } {
+    let deadline = after(instant_now(), limit)
+    while instant_now().ns < deadline.ns && !RealtimeHub.stop_asked(me.client) {
+        // Someone waits for proof: reconnect now, the new socket gives it.
+        if RealtimeHub.take_ask(me.client, .Retry) || RealtimeHub.take_ask(me.client, .Probe) {
+            me.retry = 0
+            return
+        }
+        sleep(LOOK_AGAIN)
+    }
+}
+
+fn NativeTrouter.connect(mut me: NativeTrouter) -> Connection needs { RealtimeNeeds } fails { ConnectStop } {
+    if RealtimeHub.stop_asked(me.client) { fail .Stopped }
+    if !me.registration_may_exist && me.retry > 0 && me.config.discover_host {
+        let config = me.config.clone()
+        if (try { with_timeout(REALTIME_NATIVE_CONNECT_TIMEOUT) { realtime_host_resolve(config) } }) is .Ok((host, registrar)) {
+            me.host = host.clone()
+            me.registrar = registrar.clone()
+        }
+    }
+    let token = try { me.token()? } catch { error => {
+        me.forward(status_payload("disconnected", "token_failed: ${first_chars(error.to_string(), 120)}"))
+        fail if error.asks_for_sign_in() { ConnectStop.AuthRefused } else { ConnectStop.Retry }
+    } }
+    let .Some(token) = token else { fail .Stopped }
+    let correlation = new_uuid() ?? fail .Retry
+    let url = socket_url(me.host, me.endpoint_id, correlation, timestamp_millis(now()))
+    let opened: Result<Result<u64, teams.net.Error>, std.tasks.Timeout> = try { with_timeout(REALTIME_NATIVE_CONNECT_TIMEOUT) { try teams.net.Ws.open(url, []) } }
+    let socket = match opened {
+        .Ok(.Ok(id)) => id,
+        .Ok(.Err(error)) => {
+            me.forward(status_payload("disconnected", "connect_failed: ${first_chars("${error}", 120)}"))
+            fail .Retry
+        },
+        .Err(_) => {
+            me.forward(status_payload("disconnected", "connect_failed: timed out"))
+            fail .Retry
+        },
+    }
+    Connection.new(socket, token)
+}
+
+fn is_due(at: Option<std.time.Instant>) -> bool needs { std.sys.Clock } { at is .Some(at) && instant_now().ns >= at.ns }
+
+fn elapsed(since: std.time.Instant) -> std.time.Duration needs { std.sys.Clock } {
+    let now = instant_now().ns
+    std.time.Duration { ns: if now > since.ns { (now - since.ns).to_i64() } else { 0 } }
+}
+
+/// Runs one connection until it ends. Every step may lose the socket.
+fn NativeTrouter.drive(mut me: NativeTrouter, mut connection: Connection) -> Ended needs { RealtimeNeeds } {
+    let next_ping = after(instant_now(), PING_EVERY)
+    let connect_deadline = after(instant_now(), REALTIME_NATIVE_CONNECT_TIMEOUT)
+    let wanted = RealtimeHub.activity(me.client)
+    loop {
+        if RealtimeHub.stop_asked(me.client) {
+            teams.net.Ws.close(connection.socket)
+            return .Stopped
+        }
+        let step = try me.step(mut connection, mut next_ping, connect_deadline, mut wanted)
+        if step is .Err(loss) {
+            teams.net.Ws.close(connection.socket)
+            return .Lost { was_ready: connection.ready, reason: loss.reason.clone() }
+        }
+    }
+}
+
+fn NativeTrouter.step(
+    mut me: NativeTrouter,
+    mut connection: Connection,
+    mut next_ping: std.time.Instant,
+    connect_deadline: std.time.Instant,
+    mut wanted: bool,
+) needs { RealtimeNeeds } fails { Loss } {
+    me.on_timers(mut connection, mut next_ping, connect_deadline)?
+    let active = RealtimeHub.activity(me.client)
+    if active != wanted {
+        wanted = active
+        let changed = connection.ready && connection.sent_activity != .Some(active)
+        connection.activity_due = if changed { .Some(after(instant_now(), ACTIVITY_DEBOUNCE)) } else { .None }
+    }
+    if RealtimeHub.take_ask(me.client, .Resend) { me.transmit_activity(mut connection, false)? }
+    // This uses up the request. Not ready yet: the coming trouter.connected proves
+    // the socket. Otherwise the activity state is sent again, because Trouter
+    // acknowledges it (see the activity ack handling); any frame back proves it.
+    if RealtimeHub.take_ask(me.client, .Probe) && connection.ready {
+        if elapsed(connection.last_frame).ns < FRESH_FRAME.ns {
+            RealtimeHub.prove(me.client, false)
+        } else if connection.proof_due is .None {
+            me.transmit_activity(mut connection, true)?
+            connection.proof_due = .Some(after(instant_now(), PROOF_WAIT))
+        }
+    }
+    while RealtimeHub.next_reply(me.client) is .Some(reply) { me.answer(mut connection, reply)? }
+    let frame = try { teams.net.Ws.recv(connection.socket, WAIT_STEP_MS)? } catch { _ => fail Loss { reason: "socket_ended" } }
+    if frame is .Idle { return }
+    // Any frame from the server shows the socket delivers.
+    connection.last_frame = instant_now()
+    if connection.proof_due.is_some() {
+        connection.proof_due = .None
+        RealtimeHub.prove(me.client, false)
+    }
+    match frame {
+        .Text { text } => me.on_frame(mut connection, text)?,
+        .Closed { .. } => fail Loss { reason: "closed_by_server" },
+        .Binary { .. } | .Idle => (),
+    }
+}
+
+fn NativeTrouter.on_timers(
+    mut me: NativeTrouter,
+    mut connection: Connection,
+    mut next_ping: std.time.Instant,
+    connect_deadline: std.time.Instant,
+) needs { RealtimeNeeds } fails { Loss } {
+    if !connection.ready && instant_now().ns >= connect_deadline.ns { fail Loss { reason: "connect_timed_out" } }
+    if is_due(connection.proof_due) { fail Loss { reason: NO_PROOF } }
+    if instant_now().ns >= next_ping.ns {
+        next_ping = after(instant_now(), PING_EVERY)
+        if elapsed(connection.last_frame).ns > SILENCE_LIMIT.ns { fail Loss { reason: "silent_too_long" } }
+        me.send_event(connection, "ping", json_list([]))?
+        if connection.ready && me.registered_at is .Some(at) && elapsed(at).ns > REREGISTER_AFTER.ns {
+            try { me.register(me.surl.clone())? } catch { Loss { reason } => {
+                me.forward(status_payload("error", reason))
+                fail Loss { reason: "reregister_failed" }
+            } }
+        }
+    }
+    if is_due(connection.activity_due) { me.transmit_activity(mut connection, false)? }
+    if is_due(connection.activity_resend_due) { me.transmit_activity(mut connection, true)? }
+    let overdue: Vec<i64> = []
+    for pending in connection.pending { if instant_now().ns >= pending.deadline.ns { overdue.push(pending.request_id) } }
+    for request_id in overdue { me.answer(mut connection, CallbackReply { request_id, status: 200, body: "" })? }
+}
+
+fn NativeTrouter.on_frame(mut me: NativeTrouter, mut connection: Connection, text: str) needs { RealtimeNeeds } fails { Loss } {
+    let frame = parse_frame(text) ?? return
+    if frame.kind == '1' {
+        let headers = json_object([
+            ("X-Ms-Test-User", json_text("False")),
+            ("Authorization", json_text("Bearer ${connection.token}")),
+            ("X-MS-Migration", json_text("True")),
+        ])
+        let args = json_list([json_object([("headers", headers)])])
+        socket_send(connection, "5:::${json_object([("name", json_text("user.authenticate")), ("args", args)]).encode()}")?
+    } else if frame.kind == '2' {
+        socket_send(connection, "2::")?
+    } else if frame.kind == '3' {
+        me.on_request(mut connection, json_parse(frame.data) ?? return)?
+    } else if frame.kind == '5' {
+        me.on_event(mut connection, json_parse(frame.data) ?? return)?
+    } else if frame.kind == '6' {
+        if opt_u64(first(frame.data.split("+")) ?? "") == .Some(connection.activity_ack_id) { connection.activity_resend_due = .None }
+    }
+}
+
+fn NativeTrouter.on_event(mut me: NativeTrouter, mut connection: Connection, event: std.json.Value) needs { RealtimeNeeds } fails { Loss } {
+    match text_at(event, "name") ?? "" {
+        "trouter.connected" => {
+            try { me.register(text_at(event, "args/0/surl") ?? "")? } catch { Loss { reason } => {
+                me.forward(status_payload("error", reason))
+                fail Loss { reason: "frame_refused" }
+            } }
+            connection.ready = true
+            me.retry = 0
+            me.transmit_activity(mut connection, false)?
+            me.forward(json_object([
+                ("channel", json_text("endpoint")),
+                ("endpointId", json_text(me.endpoint_id)),
+                ("trouterUri", json_text("${me.surl}/unifiedPresenceService")),
+            ]))
+            me.forward(status_payload("connected", ""))
+            RealtimeHub.prove(me.client, true)
+        },
+        "trouter.message_loss" => {
+            let args = json_at(event, "args")
+            let dropped: Vec<str> = []
+            for indicator in items_at(args, "0/droppedIndicators") {
+                let tag = json_at(indicator, "tag")
+                dropped.push(if at(indicator, "tag").is_none() { "" } else { tag.as_str() ?? tag.encode() })
+            }
+            let acknowledged = try me.send_event(connection, "trouter.processed_message_loss", args)
+            // The loss is reported also when the acknowledgment did not get out.
+            me.forward(status_payload("message_loss", first_chars(std.text.join(dropped, ","), MAX_LOSS_DETAIL)))
+            if acknowledged is .Err(loss) { fail loss.clone() }
+        },
+        _ => (),
+    }
+}
+
+/// A request Trouter delivers: a callback of a call, or a notification to acknowledge at once.
+fn NativeTrouter.on_request(mut me: NativeTrouter, mut connection: Connection, request: std.json.Value) needs { RealtimeNeeds } fails { Loss } {
+    let request_id = i64_at(request, "id") ?? return
+    let path = request_path(text_at(request, "url") ?? "")
+    let given = json_at(request, "body")
+    let raw_body = given.as_str() ?? given.encode()
+    let headers = json_at(request, "headers")
+    if me.config.forward_callbacks && path.starts_with(CALLBACK_PREFIX) {
+        connection.pending.push(PendingReply { request_id, headers: echoed_headers(headers), deadline: after(instant_now(), CALLBACK_REPLY_TIMEOUT) })
+        me.forward(callback_payload(request_id, path, header_value(headers, "X-Microsoft-Skype-Content-Encoding"), raw_body))
+        return
+    }
+    let answer = json_object([("id", json_int(request_id)), ("status", json_int(200)), ("headers", json_object([])), ("body", json_text(""))])
+    let acknowledged = try socket_send(connection, "3:::${answer.encode()}")
+    // What arrived is forwarded also when the acknowledgment did not get out.
+    let body = json_parse(raw_body) ?? .Null
+    if me.config.forward_callbacks && json_at(body, "evt").is_number() {
+        me.forward(callback_payload(request_id, "", .None, raw_body))
+    } else if notification_payload(path, body, timestamp_millis(now())) is .Some(payload) {
+        me.forward(payload)
+    }
+    if acknowledged is .Err(loss) { fail loss.clone() }
+}
+
+fn callback_payload(request_id: i64, path: str, encoding: Option<str>, body: str) -> std.json.Value {
+    json_object([
+        ("channel", json_text("callback")),
+        ("requestId", json_int(request_id)),
+        ("path", json_text(path)),
+        ("contentEncoding", json_opt_text(encoding)),
+        ("body", json_text(body)),
+    ])
+}
+
+fn NativeTrouter.answer(mut me: NativeTrouter, mut connection: Connection, reply: CallbackReply) needs { teams.net.Ws, std.tasks.Tasks } fails { Loss } {
+    let i = connection.pending.find_index({ pending => pending.request_id == reply.request_id }) ?? return
+    let pending = connection.pending.try_remove(i) ?? return
+    let frame = json_object([
+        ("id", json_int(reply.request_id)),
+        ("status", json_uint(reply.status.to_u64())),
+        ("headers", pending.headers.clone()),
+        ("body", json_text(reply.body)),
+    ])
+    socket_send(connection, "3:::${frame.encode()}")?
+}
+
+fn NativeTrouter.send_event(mut me: NativeTrouter, connection: Connection, name: str, args: std.json.Value) needs { teams.net.Ws, std.tasks.Tasks } fails { Loss } {
+    me.ack_counter += 1
+    socket_send(connection, "5:${me.ack_counter}+::${json_object([("name", json_text(name)), ("args", args.clone())]).encode()}")?
+}
+
+fn NativeTrouter.transmit_activity(mut me: NativeTrouter, mut connection: Connection, resend: bool) needs { RealtimeNeeds } fails { Loss } {
+    connection.activity_due = .None
+    connection.activity_resend_due = .None
+    if RealtimeHub.stop_asked(me.client) { fail Loss { reason: "stopped" } }
+    if !connection.ready { return }
+    let active = RealtimeHub.activity(me.client)
+    let correlation = new_uuid() ?? fail Loss { reason: "no_random_numbers" }
+    me.send_event(connection, "user.activity", json_list([json_object([("state", json_text(activity_label(active))), ("cv", json_text(correlation))])]))?
+    connection.sent_activity = .Some(active)
+    connection.activity_ack_id = me.ack_counter
+    if !resend { connection.activity_resend_due = .Some(after(instant_now(), ACTIVITY_ACK_TIMEOUT)) }
+}
+
+/// The answer to `request`, `.None` when it took longer than `limit`.
+fn send_within(limit: std.time.Duration, request: teams.session.Request) -> Option<Result<teams.session.ApiResponse, Error>> needs { SessionApi, std.tasks.Tasks } {
+    let outcome: Result<Result<teams.session.ApiResponse, Error>, std.tasks.Timeout> = try { with_timeout(limit) { try session_send(request, ic3_scope()) } }
+    outcome.ok()
+}
+
+fn NativeTrouter.register(mut me: NativeTrouter, surl: str) needs { SessionApi, std.sys.Clock, std.tasks.Tasks } fails { Loss } {
+    if !surl.is_empty() { me.surl = surl.clone() }
+    let request = teams.session.Request.with_body(.Post, me.registrar, registration_body(me.config.ringable, me.endpoint_id, me.surl))
+    request.headers = [("X-MS-Migration", "True"), ("Accept", "application/json, text/javascript")]
+    let error = match send_within(REGISTER_TIMEOUT, request) {
+        .Some(.Ok(_)) => {
+            me.registration_may_exist = true
+            me.registered_at = .Some(instant_now())
+            return
+        },
+        .Some(.Err(error)) => error.clone(),
+        .None => {
+            // A timed-out POST may have been accepted; do not change registrar before cleanup.
+            me.registration_may_exist = true
+            fail Loss { reason: "registrar_timed_out" }
+        },
+    }
+    let .Some(status) = error_status(error) else {
+        // The request may have been accepted; do not change registrar before cleanup.
+        me.registration_may_exist = true
+        fail Loss { reason: "registrar_failed" }
+    }
+    if status == 401 || status == 403 { me.force_refresh = true }
+    // No answer (0) can mean the service took the registration.
+    if status == 0 || status >= 500 || status == 408 { me.registration_may_exist = true }
+    fail Loss { reason: "registrar_http_${status}" }
+}
+
+fn NativeTrouter.unregister(me: NativeTrouter) needs { SessionApi, std.tasks.Tasks } {
+    if !me.registration_may_exist { return }
+    let request = teams.session.Request { headers: [("X-MS-Migration", "True")], ..teams.session.Request.delete("${me.registrar}/${me.endpoint_id}") }
+    // The result does not matter: the registration runs out by itself.
+    let _ = send_within(REALTIME_NATIVE_STOP_STEP_TIMEOUT, request)
+}
+
+fn NativeTrouter.forward(mut me: NativeTrouter, payload: std.json.Value) needs { RealtimeHub } {
+    if callback_of(payload) is .Some(callback) {
+        RealtimeHub.push_callback(me.client, callback)
+        return
+    }
+    let event = decode_payload(payload.encode()) ?? return
+    if event is .Status { value } && value.kind == .Error && is_auth_failure(value.detail) { me.force_refresh = true }
+    RealtimeHub.push_event(me.client, event)
+}
+
+fn socket_send(connection: Connection, text: str) needs { teams.net.Ws, std.tasks.Tasks } fails { Loss } {
+    let socket = connection.socket
+    let frame = teams.net.Frame.Text { text: text.clone() }
+    let sent: Result<Result<(), teams.net.Error>, std.tasks.Timeout> = try { with_timeout(SEND_TIMEOUT) { try teams.net.Ws.send(socket, frame) } }
+    match sent {
+        .Ok(.Ok(_)) => {},
+        .Ok(.Err(_)) => fail Loss { reason: "send_failed" },
+        .Err(_) => fail Loss { reason: "send_timed_out" },
+    }
+}

@@ -1,0 +1,180 @@
+/// Measures a start of the whole app with an account of a real size and prints a table:
+///
+///     BLOODY_TEAMS_HOME=<an empty folder> bench.exe [--pace 0,150,400,slow] [--runs 3] [--requests] [--targets]
+///
+/// Everything runs in this process on 127.0.0.1: the scripted Teams with [[teams.core.scripted.busy_cloud]], the real client, sessions, loops, store and
+/// window code; the window is not on the screen. `--pace` is how long each answer takes in milliseconds; `slow` is 150 and every 25th answer 2 s more.
+/// Each run is a start without a cache and then one with the cache it left. `--requests` also prints what was asked when. `--targets` ends with 1 when
+/// a start with 150 ms for each answer misses a target of `docs/performance.md`.
+namespace teams.bench
+
+extern service Memory { fn used() -> u64 = "rt_bench_memory" }
+
+/// The user gives up after this time.
+const LONGEST_MS: i64 = 120_000
+/// Two chats far down the list, which nothing fetches before the user opens them.
+const FAR_CHATS: (u64, u64) = (150, 156)
+/// The same for the start with the cache, which has those two.
+const FAR_CHATS_LATER: (u64, u64) = (162, 168)
+/// How long the app may still work after everything was there, so that long turns of the pictures count as well.
+const REST_MS: i64 = 1500
+
+fn paces() -> Vec<(str, teams.core.scripted.Pace)> {
+    // The page answers a token from its cache without a server.
+    [("0", teams.core.scripted.Pace {}), ("150", teams.core.scripted.Pace { answer: 150, page: 30 }), ("400", teams.core.scripted.Pace { answer: 400, page: 30 }), ("slow", teams.core.scripted.Pace { answer: 150, page: 30, every: 25, slow: 2000 })]
+}
+
+struct Wanted { paces: Vec<(str, teams.core.scripted.Pace)>, runs: u64, requests: bool, targets: bool }
+
+fn wanted_of(arguments: Vec<str>) -> Option<Wanted> {
+    let wanted = Wanted { paces: paces(), runs: 3, requests: false, targets: false }
+    let i: u64 = 0
+    while i < arguments.len() {
+        let next = if i + 1 < arguments.len() { arguments[i + 1].clone() } else { "" }
+        match arguments[i] {
+            "--requests" => { wanted.requests = true }
+            "--targets" => { wanted.targets = true }
+            "--runs" => { wanted.runs = std.num.max(1, std.num.parse_u64(next) ?? return .None); i += 1 }
+            "--pace" => {
+                let names = next.split(",")
+                wanted.paces = paces().filter { one => names.contains(one.0) }
+                if wanted.paces.len() != names.len() { return .None }
+                i += 1
+            }
+            _ => return .None
+        }
+        i += 1
+    }
+    .Some(wanted)
+}
+
+pub fn main() -> u8 {
+    provide { teams.app.MeasuredLayers, Memory } {
+        let arguments: Vec<str> = []
+        while std.sys.Env.arg(arguments.len()) is .Some(a) { arguments.push(a.clone()) }
+        let .Some(wanted) = wanted_of(arguments) else {
+            std.sys.Stdio.eprintln("bench [--pace 0,150,400,slow] [--runs 3] [--requests] [--targets]")
+            return 2
+        }
+        // Everything of the account lies there, so the folders of the user stay as they are.
+        let home = std.sys.Env.var(teams.app.TRIAL_HOME) ?? ""
+        if home.is_empty() {
+            std.sys.Stdio.eprintln("${teams.app.TRIAL_HOME} must name an empty folder; tools/bench.sh does that")
+            return 2
+        }
+        provide { teams.app.SignInPages(true), teams.media.segmentation.Models.Onnx, teams.media.host.MediaHost.Live(""), teams.call_shell.PreviewDesk.Live(), teams.call_model.PreviewCamera.Live([]) } {
+            let kept = measure_all(home, wanted) catch { error => {
+                std.sys.Stdio.eprintln("the measurement ended early")
+                return 1
+            } }
+            if kept { 0 } else { 1 }
+        }
+    }
+}
+
+fn measure_all(home: str, wanted: Wanted) -> bool needs { teams.app.AccountIo, Memory } fails { std.sys.IoError, teams.store.Error } {
+    let kept = true
+    let columns: Vec<Column> = []
+    for (name, pace) in wanted.paces {
+        let label = if name == "slow" { "150 ms, some 2 s more" } else { "$name ms" }
+        let cold = Column { name: label.clone(), runs: [] }
+        let warm = Column { name: "$label, cache", runs: [] }
+        for run in 0..wanted.runs {
+            let folder = std.path.join(home, "run-$name-$run")
+            let _ = try std.sys.Fs.remove_tree(folder)
+            std.sys.Fs.make_dir_all(folder)?
+            cold.runs.push(start_once(folder, FAR_CHATS, pace, wanted.requests && run == 0)?)
+            warm.runs.push(start_once(folder, FAR_CHATS_LATER, pace, wanted.requests && run == 0)?)
+            let _ = try std.sys.Fs.remove_tree(folder)
+            std.sys.Stdio.eprintln("$label, run ${run + 1}: complete after ${shown_ms(cold.runs[run].complete)} and ${shown_ms(warm.runs[run].complete)} ms")
+        }
+        if wanted.targets && name == "150" {
+            let lines = missed(cold.runs, warm.runs)
+            for line in lines { std.sys.Stdio.eprintln("MISSED: $line") }
+            kept = lines.is_empty()
+        }
+        columns.push(move cold)
+        columns.push(move warm)
+    }
+    print(table_of(columns))
+    kept
+}
+
+fn print(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(text) }
+
+/// One start in `folder` until the list is complete and two chats were opened.
+fn start_once(folder: str, chats: (u64, u64), pace: teams.core.scripted.Pace, requests: bool) -> Timeline needs { teams.app.AccountIo, Memory } fails { std.sys.IoError, teams.store.Error } {
+    let t: Timeline = std.Default.default()
+    let start = teams.core.scripted.busy_cloud(std.sys.Clock.wall().ns / 1_000_000)
+    start.pace = pace
+    provide { teams.core.scripted.CloudState = teams.core.scripted.CloudState.Scripted(move start) } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        teams.base.Native.number_set(WIRED_PORT, std.sys.Net.local_port(listener)?.to_i64())
+        let url = teams.net.loopback.base(listener)?
+        let account = teams.store.account.process()
+        std.sys.Fs.make_dir_all(account.data_local_dir() ?? "")?
+        let database = std.path.join(folder, "bench.sqlite3")
+        let options = teams.state.BackendOptions { session: teams.session.SessionConfig { native_http: true }, native_live: true, pictures: .Some(std.path.join(folder, "images")) }
+        let began = std.sys.Clock.now()
+        teams.base.start_log.begin()
+        let store = teams.store.Store.open(database)?
+        let session = teams.app_session.AccountSession { account, mode: std.Default.default(), store, root: "", orgs: teams.base.orgs.Orgs.empty(), database: .Some(database) }
+        scope {
+            let server = fork { serve_page(listener) }
+            provide { teams.net.Http = WiredHttp, teams.net.Ws = WiredWs } {
+                provide { teams.net.Http = teams.app.GuardedHttp, teams.net.Ws = teams.app.GuardedWs } {
+                    let user = User { chats }
+                    teams.app.run_measured(session, url, options) { shown => user.looks(shown, (std.sys.Clock.now() - began).to_i64() / 1_000_000, mut t) }
+                }
+            }
+            std.tasks.Task.cancel(move server)
+        }
+        let times = teams.core.scripted.cloud().times
+        if !times.is_empty() { t.first_request = .Some(since(began, times[0].came).to_i64()) }
+        t.requests = times.len()
+        t.at_once = most_at_once(times)
+        t.memory_mb = Memory.used() / 1_048_576
+        if !t.gave_up.is_empty() { std.sys.Stdio.eprintln("given up with ${t.gave_up}") }
+        if requests { print(kinds_of(times, began)) }
+        for unknown in teams.core.scripted.cloud().unknown { std.sys.Stdio.eprintln("no answer for ${teams.core.scripted.request_family(unknown)}") }
+    }
+    t
+}
+
+@derive(Copy, Eq)
+enum Step { Waits, OpensFar, OpensOther, OpensFarAgain, Rests, Gone }
+
+/// Somebody who waits until the list is complete, opens a chat, then another one, then the first again, and leaves.
+struct User { step: Step = .Waits, since: i64 = 0, chats: (u64, u64) }
+
+fn User.goes_on(mut u: User, step: Step, now: i64) { u.step = step; u.since = now }
+
+fn opens(index: u64) -> Vec<teams.app.Deed> { [teams.app.Deed.OpenChat { id: teams.core.scripted.busy_chat_id(index) }] }
+
+fn User.looks(mut u: User, shown: teams.app.OnScreen, now: i64, mut t: Timeline) -> Vec<teams.app.Deed> {
+    note(mut t.first_turn, now, true)
+    t.longest_turn = shown.longest_ms
+    t.longest_what = shown.longest.clone()
+    t.slow_turns = shown.slow
+    note(mut t.first_rows, now, shown.ready && shown.chats > 0)
+    note(mut t.teams, now, shown.ready && shown.teams == teams.core.scripted.BUSY_TEAMS && shown.channels == teams.core.scripted.BUSY_CHANNELS)
+    note(mut t.first_photo, now, shown.ready && shown.photos > 0)
+    note(mut t.online, now, shown.online)
+    note(mut t.complete, now, shown.ready && shown.chats >= teams.core.scripted.BUSY_CHATS && t.teams.is_some() && shown.synced)
+    if now > LONGEST_MS && u.step != .Gone {
+        t.gave_up = "${shown.chats} chats, ${shown.teams} teams, ${shown.channels} channels, ${shown.rows} rows, ready ${shown.ready}, synced ${shown.synced}, ${shown.messages} messages"
+        u.goes_on(.Gone, now)
+        return [teams.app.Deed.Leave]
+    }
+    let far = shown.conversation == teams.core.scripted.busy_chat_id(u.chats.0) && shown.messages > 0
+    match u.step {
+        .Waits => { if t.complete.is_some() { u.goes_on(.OpensFar, now); return opens(u.chats.0) } }
+        .OpensFar => { if far { t.open_new = .Some(now - u.since); u.goes_on(.OpensOther, now); return opens(u.chats.1) } }
+        .OpensOther => { if shown.conversation == teams.core.scripted.busy_chat_id(u.chats.1) && shown.messages > 0 { u.goes_on(.OpensFarAgain, now); return opens(u.chats.0) } }
+        .OpensFarAgain => { if far { t.open_known = .Some(now - u.since); u.goes_on(.Rests, now) } }
+        .Rests => { if now - u.since > REST_MS { u.goes_on(.Gone, now); return [teams.app.Deed.Leave] } }
+        .Gone => {}
+    }
+    []
+}

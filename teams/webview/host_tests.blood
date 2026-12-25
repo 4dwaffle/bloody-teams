@@ -1,0 +1,452 @@
+/// The host against windows that only exist here.
+namespace teams.webview
+
+struct Desk {
+    orders: Vec<Order> = []
+    events: Vec<Happened> = []
+    visible: bool = false
+    /// Building the views fails with this.
+    broken: Option<str> = .None
+    /// Calls get no answer.
+    silent: bool = false
+    /// Pages do not finish loading.
+    slow: bool = false
+}
+
+shareable service DeskState { fn with(body: |mut Desk| -> ()) -> () }
+
+layer DeskState.Live(): DeskState {
+    let data: std.sync.Shared<std.sync.Mutex<Desk>> = std.sync.Shared.new_mutex(Desk {})
+    fn with(body: |mut Desk| -> ()) -> () { std.sync.Shared.with_mutex(data, body) }
+}
+
+/// Loads every page at once and answers every call.
+layer FakeWindows: Windows needs { DeskState } {
+    fn start(_title: str, _loader: str, _views: u32) -> Option<str> { .None }
+    fn order(what: Order) -> bool {
+        DeskState.with { mut desk =>
+            // Hiding a hidden window is nothing to tell.
+            if desk.visible || !(what is .Hide { .. }) { desk.orders.push(what.clone()) }
+            match what {
+                .Create { urls, .. } => if desk.broken is .Some(reason) {
+                    desk.events.push(.Failed { place: "WebView2 runtime", reason: reason.clone() })
+                } else {
+                    desk.events.push(.Ready)
+                    desk.events.push(.Source { view: 0, url: urls[0].clone() })
+                    if !desk.slow { desk.events.push(.Loaded { view: 0 }) }
+                },
+                .Navigate { view, url } => {
+                    desk.events.push(.Source { view, url: url.clone() })
+                    if !desk.slow { desk.events.push(.Loaded { view }) }
+                }
+                .Call { id, method, .. } => if !desk.silent {
+                    if method == "Bad" { desk.events.push(.Answer { id, ok: false, json: r#"{"code":-32601,"message":"no Bad"}"#, reason: "x" }) }
+                    else { desk.events.push(.Answer { id, ok: true, json: "{\"method\":\"$method\"}", reason: "" }) }
+                },
+                .Show { .. } => desk.visible = true,
+                .Hide { .. } => desk.visible = false,
+                .OpenDialog { id, .. } => desk.events.push(.DialogMessage { id, text: "hi" }),
+                .CloseDialog { id } => desk.events.push(.DialogClosed { id }),
+                _ => (),
+            }
+        }
+        true
+    }
+    fn next() -> Option<Happened> {
+        let next: Option<Happened> = .None
+        DeskState.with { mut desk => next = desk.events.try_remove(0) }
+        next
+    }
+    fn visible(_view: u64) -> bool {
+        let visible = false
+        DeskState.with { mut desk => visible = desk.visible }
+        visible
+    }
+    fn polled() -> bool { false }
+    fn stop() -> () {}
+}
+
+bundle Desktop = { FakeWindows, DeskState.Live, Quiet }
+
+priv fn config() -> HostConfig { HostConfig { user_data_folder: "folder", os_sso: true, window_title: "Sign in", apps: [teams.session.App.Teams] } }
+
+/// The orders since the last call, without those that only save memory.
+priv fn orders() -> Vec<Order> needs { DeskState } {
+    let taken: Vec<Order> = []
+    DeskState.with { mut desk => taken = std.mem.replace(mut desk.orders, []) }
+    taken.retain({ order => !(order is .MemoryLevel { .. } | .ReleaseMemory { .. }) })
+    taken
+}
+
+priv fn happens(event: Happened) needs { DeskState, teams.session.State } {
+    DeskState.with { mut desk => desk.events.push(event.clone()) }
+    teams.session.State.with { mut d => d.changed = true }
+}
+
+priv fn after(seconds: i64) needs { std.sys.Clock } { std.time.sleep(std.time.seconds(seconds)) }
+
+priv fn shown() -> Order { .Show { view: 0 } }
+
+/// The page the views were built at.
+priv fn created(orders: Vec<Order>) -> Option<str> {
+    for order in orders { if order is .Create { urls, .. } { return .Some(urls[0].clone()) } }
+    .None
+}
+
+const PARKED: str = "https://teams.cloud.microsoft/robots.txt"
+const LOGIN: str = "https://login.microsoftonline.com/common/oauth2/authorize"
+
+test "host: loads the app, parks it after a minute, sleeps when unused and wakes for a call" {
+    provide { WebViewTransport(true), Desktop } {
+        scope {
+            let host = fork { serve_webviews(config()) }
+            defer std.tasks.Task.cancel(move host)
+            teams.session.Transport.check()?
+            after(1)
+            assert created(orders()) == .Some(TEAMS) && host_state().url(.Teams) == .Some(TEAMS)
+            after(61)
+            assert orders() == [Order.Navigate { view: 0, url: PARKED }]
+            let .Some(tab) = teams.session.Transport.open(.Teams, false)? else { return }
+            assert tab.control.call("Page.enable", .Null)? == parse(r#"{"method":"Page.enable"}"#)
+            let asked = orders()
+            assert asked.len() == 1 && asked[0] is .Call { method, .. } && method == "Page.enable"
+            after(300)
+            // Three quiet minutes at the park page: the browser goes.
+            assert orders() == [Order.CloseViews]
+            assert tab.control.call("Page.enable", .Null)? == parse(r#"{"method":"Page.enable"}"#)
+            assert created(orders()) == .Some(PARKED)
+            assert host_state().ready
+        }
+    }
+}
+
+test "host: a failed call names the call and the tab" {
+    provide { WebViewTransport(true), Desktop } {
+        scope {
+            let host = fork { serve_webviews(config()) }
+            defer std.tasks.Task.cancel(move host)
+            let .Some(tab) = teams.session.Transport.open(.Teams, false)? else { return }
+            let failed = try tab.control.call("Bad", .Null)
+            assert failed is .Err(error) && "$error" == "browser protocol error: no Bad [Bad code -32601, params 4 bytes, tab app, 1 call(s) in flight]"
+        }
+    }
+}
+
+test "host: the sign in window shows after four seconds and hides once Teams is back" {
+    provide { WebViewTransport(true), Desktop } {
+        scope {
+            let host = fork { serve_webviews(config()) }
+            defer std.tasks.Task.cancel(move host)
+            after(1)
+            let _ = orders()
+            happens(.Source { view: 0, url: LOGIN })
+            after(3)
+            assert orders().is_empty()
+            after(2)
+            assert orders() == [shown()]
+            happens(.Source { view: 0, url: TEAMS })
+            after(1)
+            assert orders() == [Order.Hide { view: 0 }]
+            // A silent sign-in that passes through is not shown.
+            happens(.Source { view: 0, url: LOGIN })
+            after(1)
+            happens(.Source { view: 0, url: TEAMS })
+            after(10)
+            assert orders().is_empty()
+        }
+    }
+}
+
+test "host: an automatic prompt shows once, a forced one always, until the login settled" {
+    provide { WebViewTransport(true), Desktop } {
+        scope {
+            let host = fork { serve_webviews(config()) }
+            defer std.tasks.Task.cancel(move host)
+            after(1)
+            let _ = orders()
+            show_login(false)
+            after(1)
+            assert orders() == [shown()]
+            // The user closes the window.
+            DeskState.with { mut desk => desk.visible = false }
+            show_login(false)
+            after(1)
+            assert orders().is_empty()
+            show_login(true)
+            after(1)
+            assert orders() == [shown()]
+            login_settled()
+            after(1)
+            assert orders() == [Order.Hide { view: 0 }]
+            show_login(false)
+            after(1)
+            assert orders() == [shown()]
+        }
+    }
+}
+
+test "host: a held or visible tab is not parked, a busy one a little later" {
+    provide { WebViewTransport(true), Desktop } {
+        scope {
+            let host = fork { serve_webviews(config()) }
+            defer std.tasks.Task.cancel(move host)
+            teams.session.Transport.hold(.Teams, true)
+            after(200)
+            assert created(orders()) == .Some(TEAMS)
+            DeskState.with { mut desk => desk.visible = true }
+            teams.session.Transport.hold(.Teams, false)
+            after(200)
+            assert orders().is_empty()
+            DeskState.with { mut desk => desk.visible = false }
+            after(61)
+            assert orders() == [Order.Navigate { view: 0, url: PARKED }]
+        }
+    }
+}
+
+test "host: only a page of Teams speaks through a binding" {
+    provide { WebViewTransport(true), Desktop } {
+        scope {
+            let host = fork { serve_webviews(config()) }
+            defer std.tasks.Task.cancel(move host)
+            let .Some(tab) = teams.session.Transport.open(.Teams, true)? else { return }
+            let .Some(events) = tab.events else { return }
+            after(1)
+            for (url, text) in [("https://login.example.com/", "foreign"), ("https://teams.cloud.microsoft.example.com/", "look-alike"), (TEAMS, "own")] {
+                happens(.Source { view: 0, url: url.clone() })
+                happens(.Protocol { view: 0, method: "Runtime.bindingCalled", params: "{\"payload\":\"$text\"}" })
+            }
+            assert events.recv() is .Some(event) && teams.session.text_at(event.params, "payload") == .Some("own")
+        }
+    }
+}
+
+test "host: a dead browser is built again, its calls and event streams end" {
+    provide { WebViewTransport(true), Desktop } {
+        scope {
+            let host = fork { serve_webviews(config()) }
+            defer std.tasks.Task.cancel(move host)
+            let .Some(tab) = teams.session.Transport.open(.Teams, true)? else { return }
+            let .Some(events) = tab.events else { return }
+            after(1)
+            happens(.Protocol { view: 0, method: "Page.frameNavigated", params: "{}" })
+            assert events.recv() is .Some(event) && event.method == "Page.frameNavigated"
+            DeskState.with { mut desk => desk.silent = true }
+            let (lost, _) = all { try tab.control.call("Page.enable", .Null), { after(1); let _ = orders(); happens(.ProcessGone) } }
+            assert lost is .Err(error) && error == .Cdp { reason: "tab connection closed" }
+            assert events.recv() is .None
+            after(1)
+            let again = orders()
+            assert again[0] == .CloseViews && created(again) == .Some(TEAMS)
+            assert host_state().ready
+        }
+    }
+}
+
+test "host: a browser that does not start is tried again when someone asks" {
+    provide { WebViewTransport(true), Desktop } {
+        DeskState.with { mut desk => desk.broken = .Some("not installed") }
+        scope {
+            let host = fork { serve_webviews(config()) }
+            defer std.tasks.Task.cancel(move host)
+            assert (try teams.session.Transport.check()) is .Err(error) && "$error" == "no browser on WebView2: WebView2 runtime: not installed"
+            DeskState.with { mut desk => desk.broken = .None }
+            after(1)
+            // The failed check asked for it.
+            teams.session.Transport.check()?
+            assert teams.session.Transport.open(.Teams, false)? is .Some(_)
+        }
+    }
+}
+
+test "host: a reload of a sleeping or parked tab goes to the running app" {
+    provide { WebViewTransport(true), Desktop } {
+        scope {
+            let host = fork { serve_webviews(config()) }
+            defer std.tasks.Task.cancel(move host)
+            after(1)
+            let _ = orders()
+            teams.session.Transport.wake(.Teams)?
+            after(1)
+            assert orders() == [Order.Reload { view: 0 }]
+            after(65)
+            let _ = orders()
+            teams.session.Transport.wake(.Teams)?
+            after(1)
+            assert orders() == [Order.Navigate { view: 0, url: TEAMS }]
+            after(400)
+            let slept = orders()
+            assert slept[slept.len() - 1] == .CloseViews
+            teams.session.Transport.wake(.Teams)?
+            after(1)
+            assert created(orders()) == .Some(TEAMS)
+        }
+    }
+}
+
+test "host: a dialog tells what happens in it and keeps the browser awake" {
+    provide { WebViewTransport(true), Desktop } {
+        scope {
+            let host = fork { serve_webviews(config()) }
+            defer std.tasks.Task.cancel(move host)
+            let dialog = open_dialog(DialogSpec { mode: .Hosted, title: "t", width: 300, height: 200, background: 0, owner: .None, page_url: "https://app.example/", page_html: "<p>" })
+            assert dialog.recv() == .Some(.Message { text: "hi" })
+            dialog.post("{}")
+            dialog.resize(.Some(10), .None)
+            after(1)
+            let asked = orders()
+            assert asked.slice(asked.len() - 2, asked.len()) == [Order.PostDialog { id: 1, json: "{}" }, Order.ResizeDialog { id: 1, width: .Some(10), height: .None }]
+            happens(.NewWindow { id: 1, url: "https://a.example/\"" })
+            assert dialog.recv() == .Some(.Message { text: r#"{"kind":"newWindow","url":"https://a.example/\""}"# })
+            after(400)
+            // Parked, but not asleep.
+            assert !orders().contains(Order.CloseViews)
+            dialog.close()
+            assert dialog.recv() == .Some(.Closed) && dialog.recv() is .None
+            after(400)
+            assert orders().contains(Order.CloseViews)
+        }
+    }
+}
+
+test "host: an account that was signed in before starts at the park page, and Teams loads when a token wait asks for it" {
+    provide { WebViewTransport(true), Desktop } {
+        DeskState.with { mut desk => desk.slow = true }
+        scope {
+            let host = fork { serve_webviews(HostConfig { known_account: true, ..config() }) }
+            defer std.tasks.Task.cancel(move host)
+            let .Some(tab) = teams.session.Transport.open(.Teams, false)? else { return }
+            let (answer, _) = all {
+                try tab.control.call("Page.enable", .Null),
+                {
+                    after(1)
+                    // The page is not there yet, and a call in an empty page would find no token cache.
+                    let asked = orders()
+                    assert created(asked) == .Some(PARKED) && asked.len() == 1
+                    happens(.Loaded { view: 0 })
+                },
+            }
+            assert answer is .Ok(_)
+            let _ = orders()
+            teams.session.Transport.wake(.Teams)?
+            after(1)
+            assert orders() == [Order.Navigate { view: 0, url: TEAMS }]
+        }
+    }
+}
+
+test "host: Teams on its way is not loaded again" {
+    provide { WebViewTransport(true), Desktop } {
+        DeskState.with { mut desk => desk.slow = true }
+        scope {
+            let host = fork { serve_webviews(config()) }
+            defer std.tasks.Task.cancel(move host)
+            after(1)
+            let _ = orders()
+            teams.session.Transport.wake(.Teams)?
+            after(1)
+            assert orders().is_empty()
+            happens(.Loaded { view: 0 })
+            after(1)
+            teams.session.Transport.wake(.Teams)?
+            teams.session.Transport.wake(.Teams)?
+            after(1)
+            assert orders() == [Order.Reload { view: 0 }]
+            // One that never comes does not hold it for ever.
+            after(31)
+            teams.session.Transport.wake(.Teams)?
+            after(1)
+            assert orders() == [Order.Reload { view: 0 }]
+        }
+    }
+}
+
+test "host: a prepared browser shows nothing before the user has answered, then its window at once, and closes it with the first token" {
+    provide { WebViewTransport(true), Desktop } {
+        scope {
+            let host = fork { serve_webviews(HostConfig { prepares: true, ..config() }) }
+            defer std.tasks.Task.cancel(move host)
+            after(10)
+            assert orders() == [Order.Create { os_sso: true, folder: "folder", arguments: BROWSER_ARGUMENTS, urls: [PARKED] }]
+            begin_sign_in()
+            after(1)
+            assert orders() == [Order.Navigate { view: 0, url: TEAMS }, shown()]
+            happens(.Source { view: 0, url: LOGIN })
+            after(10)
+            assert orders().is_empty() && teams.session.Transport.sign_ins() == .Some(0)
+            happens(.Source { view: 0, url: TEAMS })
+            after(1)
+            // Signed in as far as the address says; the token is the proof.
+            assert orders().is_empty() && teams.session.Transport.sign_ins() == .Some(1)
+            teams.session.Transport.token_found()
+            after(1)
+            assert orders() == [Order.Hide { view: 0 }]
+            // Another answer changes nothing.
+            begin_sign_in()
+            after(1)
+            assert orders().is_empty()
+        }
+    }
+}
+
+test "host: an answer while the browser starts or sleeps goes to Teams too" {
+    provide { WebViewTransport(true), Desktop } {
+        scope {
+            let host = fork { serve_webviews(HostConfig { prepares: true, ..config() }) }
+            defer std.tasks.Task.cancel(move host)
+            after(400)
+            let slept = orders()
+            assert slept[slept.len() - 1] == .CloseViews
+            begin_sign_in()
+            after(1)
+            let woke = orders()
+            assert created(woke) == .Some(TEAMS) && woke.contains(shown())
+        }
+    }
+    provide { WebViewTransport(true), Desktop } {
+        begin_sign_in()
+        scope {
+            let host = fork { serve_webviews(HostConfig { prepares: true, ..config() }) }
+            defer std.tasks.Task.cancel(move host)
+            after(1)
+            let asked = orders()
+            assert created(asked) == .Some(PARKED) && asked.contains(shown()) && asked.contains(Order.Navigate { view: 0, url: TEAMS })
+        }
+    }
+}
+
+test "host: a token closes no window that waits for something else" {
+    provide { WebViewTransport(true), Desktop } {
+        scope {
+            let host = fork { serve_webviews(config()) }
+            defer std.tasks.Task.cancel(move host)
+            after(1)
+            show_login(false)
+            teams.session.Transport.token_found()
+            after(1)
+            // Teams asks on its own page: the user has not been at Microsoft's sign-in yet.
+            assert orders().contains(shown()) && host_state().sign_ins == 0
+            DeskState.with { mut desk => assert desk.visible }
+            // A company's page between the two is part of the sign-in.
+            for url in [LOGIN, "https://login.example.com/", TEAMS] { happens(.Source { view: 0, url: url.clone() }) }
+            after(1)
+            teams.session.Transport.token_found()
+            after(1)
+            assert orders() == [Order.Hide { view: 0 }] && host_state().sign_ins == 1
+        }
+    }
+}
+
+test "host: without single sign-on and without a session the sign-in shows at once" {
+    provide { WebViewTransport(false), Desktop } {
+        scope {
+            let host = fork { serve_webviews(HostConfig { os_sso: false, ..config() }) }
+            defer std.tasks.Task.cancel(move host)
+            after(1)
+            let _ = orders()
+            happens(.Source { view: 0, url: LOGIN })
+            after(1)
+            assert orders() == [shown()]
+        }
+    }
+}

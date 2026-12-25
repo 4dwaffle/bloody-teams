@@ -1,0 +1,148 @@
+/// Quotes, mentions and message properties as Teams writes them to the chat service.
+namespace teams.core
+
+const QUOTE_ITEMTYPE: str = "http://schema.skype.com/Reply"
+const MENTION_ITEMTYPE: str = "http://schema.skype.com/Mention"
+pub const ORGID_PREFIX: str = "8:orgid:"
+priv const BOT_PREFIX: str = "28:"
+priv const FORMAT_VARIANT: str = "TEAMS"
+
+@derive(Eq) pub struct TeamsQuote { pub html: str, pub quoted_message: std.json.Value }
+
+/// Teams' `createBlockquoteTag`: no quote of a deleted message or without sender or name; the preview may be empty.
+pub fn teams_quote(record: teams.store.MessageRecord) -> Option<TeamsQuote> from {} needs { LocalTime } {
+    if record.deleted { return .None }
+    let mri = quoted_sender_mri(record)?
+    let sender_name = filled(record.sender_name)?
+    let preview = quote_preview(record.body_html, attachments(record))
+    .Some(render_quote(record.message_id, .Some(mri), .Some(sender_name), .Some(millis_of(record.created_at)), preview))
+}
+
+priv fn quoted_entry(id: str, mri: Option<str>, time: Option<i64>) -> std.json.Value from {} {
+    let entry: Vec<(str, std.json.Value)> = [("messageId", json_str(id))]
+    if mri is .Some(sender) { entry.push(("sender", json_str(sender))) }
+    if time is .Some(at) { entry.push(("time", std.json.Value.from_i64(at))) }
+    object_of(entry)
+}
+
+pub fn render_quote(id: str, mri: Option<str>, name: Option<str>, time: Option<i64>, preview: str) -> TeamsQuote from {} {
+    let html = "<blockquote itemscope=\"\" itemtype=\"${QUOTE_ITEMTYPE}\" itemid=\"${escape_html(id)}\">"
+    if name.is_some() || mri.is_some() {
+        html.push("<strong itemprop=\"mri\"")
+        if mri is .Some(sender) { html.push(" itemid=\"${escape_html(sender)}\"") }
+        html.push(">${escape_html(name ?? "")}</strong>")
+    }
+    if time is .Some(at) { html.push("<span itemprop=\"time\" itemid=\"$at\"></span>") }
+    html.push("<p itemprop=\"preview\">${escape_html(preview)}</p></blockquote>")
+    TeamsQuote { html, quoted_message: quoted_entry(id, mri, time) }
+}
+
+/// Render the edited chat service body and its matching `properties.qtdMsgs` JSON. `user_mri` gives
+/// the mri of a bare user id: `8:orgid:` plus the id for a work account, for a personal one what
+/// the account knows of the person.
+pub fn chatsvc_kept_html(kept: Vec<teams.graph.KeptAttachment>, body_html: str, user_mri: str -> str) -> (str, Option<str>) from {} {
+    let html = ""
+    let quoted: Vec<std.json.Value> = []
+    let seen = Set.new<str>()
+    let text = body_html.clone()
+    for inline in teams.core.native.inline_quotes(body_html) {
+        text = inline.rest.clone()
+        if seen.insert(inline.quote.message_id.clone()) {
+            let rendered = inline_quote_html(inline)
+            html.push(rendered.html)
+            quoted.push(rendered.quoted_message.clone())
+        }
+    }
+    for attachment in kept {
+        let reference: Option<std.json.Value> = .None
+        if attachment.content_type == .Some("messageReference") && attachment.content is .Some(raw) { reference = parse_json(raw) }
+        let .Some(content) = reference else {
+            html.push(attachment_marker(attachment.id))
+            continue
+        }
+        let id = text_field(content, "messageId") ?? attachment.id.clone()
+        if !seen.insert(id.clone()) { continue }
+        let sender = json_field(content, "messageSender")
+        let is_bot = json_field(sender, "application").is_object()
+        let identity = json_field(sender, if is_bot { "application" } else { "user" })
+        let mri: Option<str> = .None
+        if filled_field(identity, "id") is .Some(sender_id) {
+            mri = .Some(if sender_id.contains(":") { sender_id.clone() } else if is_bot { "$BOT_PREFIX$sender_id" } else { user_mri(sender_id) })
+        }
+        let quote = render_quote(id, mri, text_field(identity, "displayName"), parse_signed(id), text_field(content, "messagePreview") ?? "")
+        html.push(quote.html)
+        quoted.push(quote.quoted_message.clone())
+    }
+    html.push(text)
+    (html, if quoted.is_empty() { .None } else { .Some(json_list(quoted).encode()) })
+}
+
+fn inline_quote_html(inline: teams.core.native.InlineQuote) -> TeamsQuote from {} {
+    let quote = inline.quote.clone()
+    let time = inline.time
+    if time.is_none() { time = parse_signed(quote.message_id) }
+    render_quote(quote.message_id, quote.sender_mri, quote.sender_name, time, quote.preview)
+}
+
+fn attachment_marker(id: str) -> str { "<attachment id=\"${escape_html(id)}\"></attachment>" }
+
+/// The `properties` Teams' `sendMessageInConv` writes; `None` when a mention has no chatsvc shape here.
+pub fn message_properties(quote: Option<TeamsQuote>, all: Vec<teams.graph.OutgoingMention>, importance: Option<str>, attached: std.json.Value) -> Option<std.json.Value> from {} {
+    let entries = mention_entries(all)?
+    let quoted: Vec<std.json.Value> = []
+    if quote is .Some(found) { quoted.push(found.quoted_message.clone()) }
+    .Some(object_of([
+        ("importance", json_str(importance ?? "")),
+        ("links", json_str("[]")),
+        ("mentions", json_str(json_list(entries).encode())),
+        ("onbehalfof", std.json.Value.Null),
+        ("files", json_str(attached.encode())),
+        ("qtdMsgs", json_str(json_list(quoted).encode())),
+        ("formatVariant", json_str(FORMAT_VARIANT)),
+    ]))
+}
+
+/// The chat service `mentions` entries; `None` for a team or tag mention (their chatsvc ids are not at hand).
+pub fn mention_entries(all: Vec<teams.graph.OutgoingMention>) -> Option<Vec<std.json.Value>> from {} {
+    let entries: Vec<std.json.Value> = []
+    for mention in all { entries.push(mention_entry(mention)?) }
+    .Some(entries)
+}
+
+priv fn mention_entry(mention: teams.graph.OutgoingMention) -> Option<std.json.Value> from {} {
+    let app: Option<str> = .None
+    let (mri, mention_type) = match mention.target {
+        .User { user_id } => (prefixed_mri(user_id, ORGID_PREFIX), "person"),
+        .Everyone { chat_id } => (chat_id.clone(), "everyone"),
+        .Channel { channel_id } => (channel_id.clone(), "channel"),
+        .Bot { bot_id, app_id } => {
+            app = app_id.clone()
+            (if bot_id.starts_with(BOT_PREFIX) { bot_id.clone() } else { "$BOT_PREFIX$bot_id" }, "bot")
+        }
+        .Team { .. } | .Tag { .. } => return .None,
+    }
+    let entry: Vec<(str, std.json.Value)> = [
+        ("@type", json_str(MENTION_ITEMTYPE)),
+        ("itemid", json_str("${mention.id}")),
+        ("mri", json_str(mri)),
+        ("mentionType", json_str(mention_type)),
+        ("displayName", json_str(mention.text)),
+    ]
+    if app is .Some(app_id) { entry.push(("appId", json_str(app_id))) }
+    .Some(object_of(entry))
+}
+
+pub fn chatsvc_mention_html(html: str, all: Vec<teams.graph.OutgoingMention>) -> str from {} {
+    let converted = html.clone()
+    for mention in all {
+        converted = converted.replace("<at id=\"${mention.id}\">", "<span itemscope=\"\" itemtype=\"${MENTION_ITEMTYPE}\" itemid=\"${mention.id}\">")
+    }
+    converted.replace("</at>", "</span>")
+}
+
+priv fn quoted_sender_mri(record: teams.store.MessageRecord) -> Option<str> from {} {
+    if record.sender_id is .Some(sender) { return .Some(prefixed_mri(sender, ORGID_PREFIX)) }
+    .Some(prefixed_mri(record.sender_application_id.clone()?, BOT_PREFIX))
+}
+
+fn prefixed_mri(user: str, prefix: str) -> str from {} { if user.contains(":") { user.clone() } else { "$prefix$user" } }

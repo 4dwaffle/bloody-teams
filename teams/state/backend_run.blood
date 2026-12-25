@@ -1,0 +1,549 @@
+/// Keeps the organizations of the account in sync with Teams.
+///
+/// The shell starts the home organization with `open_home` and runs `run_home` in a task until it returns; its events come from
+/// `take_backend_events`. After `BackendEvent.Opener` it opens a guest organization with `open_guest` and `run_guest`.
+/// `stop_backend` ends either; guests end before the home organization, whose engine and session they use.
+///
+/// The personal path (Teams Free), the call engine (`CallService`) and the calendar loop have their own files.
+namespace teams.state
+
+const PERSONAL_ACCOUNT_WAIT: std.time.Duration = std.time.seconds(10)
+const PERSONAL_ACCOUNT_POLL: std.time.Duration = std.time.millis(250)
+/// Pause between two chats while old forwards are read again, and between two unknown last lines.
+const FORWARD_HEAL_PAUSE: std.time.Duration = std.time.seconds(2)
+const LINE_FILL_PAUSE: std.time.Duration = std.time.millis(500)
+const SYNC_TICK: std.time.Duration = std.time.seconds(60)
+const REFRESH_SETTLE: std.time.Duration = std.time.seconds(2)
+const REQUEST_COUNT_INTERVAL: std.time.Duration = std.time.seconds(10 * 60)
+const PRESENCE_RESUBSCRIBE: std.time.Duration = std.time.seconds(30 * 60)
+const IMAGE_DIRECTORY: str = "images"
+const IMAGE_CACHE_MAX_BYTES: u64 = 200 * 1024 * 1024
+/// How many events of one organization are worked on at once.
+const LIVE_WORKERS: u64 = 6
+/// How many messages without their text are waited for at once.
+const ARRIVAL_WORKERS: u64 = 3
+
+/// What the loops need. `teams.core.Remote` and `FolderSource` are the live layers of `teams.core`.
+pub bundle BackendNeeds = {
+    Backends, Diagnostics, teams.core.EngineIo, teams.session.Io, teams.chatsvc.SessionCache, teams.chatsvc.RealtimeHub,
+    teams.net.Ws, teams.state.calendar_sync.Keyring, CallService, teams.chatsvc.KnownMris, teams.base.Locale, std.sys.Random,
+}
+
+pub fn image_directory(account: teams.store.account.Account) -> Option<str> needs { teams.store.Native, std.sys.Fs } { if account.data_local_dir() is .Some(folder) { .Some(std.path.join(folder, IMAGE_DIRECTORY)) } else { .None } }
+
+/// What the environment says about the connections. A task cannot read the environment, so the shell reads this before it starts one.
+pub struct BackendOptions {
+    pub session: teams.session.SessionConfig
+    /// Live updates over a connection of this program, or of the page with `TEAMS_PAGE_TROUTER`.
+    pub native_live: bool
+    /// The folder for the picture files. Without one they are kept in the store.
+    pub pictures: Option<str> = .None
+    /// The account is a personal one (Teams Free).
+    pub personal: bool = false
+    /// The Microsoft account a handoff expects the personal page to be signed in with.
+    pub personal_account: Option<str> = .None
+    /// Nothing is changed at the servers: no live connection, because it registers this computer, no presence, no calls, and `session`
+    /// refuses what is left. The chat list is read as often as beside a live connection.
+    pub read_only: bool = false
+    /// The Google client of the environment or the build. The one the user saved comes first.
+    pub google: Option<teams.chatsvc.GoogleOAuth> = .None
+}
+
+/// `google` is the client compiled into the build.
+pub fn BackendOptions.of(account: teams.store.account.Account, google: Option<teams.chatsvc.GoogleOAuth>) -> BackendOptions needs { teams.store.Native, std.sys.Fs, std.sys.Env } {
+    BackendOptions { pictures: image_directory(account), session: teams.session.SessionConfig.for_app(), native_live: teams.chatsvc.RealtimeConfig.from_env().native, google: teams.chatsvc.client_id_from_env(google) }
+}
+
+/// A new home organization. Its first event says that it connects.
+pub fn open_home(active: bool) -> BackendId needs { Backends } {
+    let id = Backends.open(.None, active)
+    id.send(.Connection { state: .Connecting })
+    id
+}
+
+/// A home organization for a first start, while the user is still asked who signs in. Nothing connects until `begin_home`.
+pub fn open_home_later(active: bool) -> BackendId needs { Backends } {
+    let id = open_home(active)
+    Backends.with(id) { mut s => s.waits = true }
+    id
+}
+
+/// The user has answered.
+pub fn begin_home(id: BackendId) needs { Backends } { Backends.with(id) { mut s => s.waits = false } }
+
+/// Waits for `begin_home`. False when the program ends before, and then the organization is gone.
+pub fn wait_for_begin(id: BackendId) -> bool needs { Backends, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        match id.wait_until(REQUEST_COUNT_INTERVAL, { mut s => !s.waits }) {
+            .Ready => return true,
+            .Stopped => { Backends.close(id); return false }
+            .Resumed | .TimedOut => {}
+        }
+    }
+}
+
+/// Syncs the account's home organization, or a personal account, into `store` until `stop_backend`.
+pub fn run_home(id: BackendId, account: teams.store.account.Account, store: teams.store.Store, options: BackendOptions) needs { BackendNeeds, teams.base.Locale } {
+    if options.personal {
+        run_personal(id, store, options.pictures, options.personal_account, options.read_only)
+        return
+    }
+    let native = options.native_live
+    if connect_home(id, account, teams.session.SessionConfig { read_only: options.read_only, ..options.session.clone() }) is .Some(session) {
+        teams.base.start_log.step("the session is there")
+        Backends.with(id) { mut s =>
+            s.account = .Some(account.clone())
+            s.session = .Some(session.clone())
+            s.native_live = native
+            s.read_only = options.read_only
+            s.pictures = options.pictures.clone()
+        }
+        scope {
+            // One request, and a program that ends soon has kept the organizations. What else waits for the list: see `start_order.blood`.
+            let orgs = fork { org_list(id, session, native) }
+            let key = fork { msal_key_loop(id, session) }
+            let news = fork { sign_in_news_loop(id, session) }
+            let renewals = fork { renewal_loop(id, session) }
+            // The count is for the whole process, so one loop logs it.
+            let calls = fork { if !options.read_only && id.wait_turn(.Calls, { s => s.desk.wake }) { CallService.run(id, account) } }
+            let calendar = fork { run_calendar(id, account, session, store, options.google) }
+            let timeline = fork { timeline_loop(id) }
+            let counts = fork { if Backends.all().get_cloned(0) == .Some(id) { request_count_loop(id) } }
+            run_org(OrgRun { id, account: account.clone(), home_session: session.clone(), session: session.clone(), guest_tenant: .None, engine: build_engine(session, .None, options.pictures, store), native }, true)
+            std.tasks.Task.cancel(move counts)
+            std.tasks.Task.cancel(move timeline)
+            std.tasks.Task.cancel(move key)
+            std.tasks.Task.cancel(move news)
+            std.tasks.Task.cancel(move renewals)
+            std.tasks.Task.cancel(move calendar)
+            // The calls leave and the watches sign off at the server.
+            std.tasks.Task.join_ok(move calls)
+            std.tasks.Task.join_ok(move orgs)
+        }
+        session.release()
+    }
+    Backends.close(id)
+}
+
+/// A guest organization of the signed-in account. Its watch ends, and it gets none again.
+pub fn open_guest(home: BackendId, org: teams.base.orgs.Org) -> BackendId needs { Backends } {
+    let active = false
+    Backends.with(home) { mut s =>
+        push_new(mut s.opened_orgs, org.id)
+        active = s.active
+    }
+    Backends.open(.Some(home), active)
+}
+
+/// Syncs a guest organization on the home session, with the organization's own cache and events.
+pub fn run_guest(id: BackendId, org: teams.base.orgs.Org, store: teams.store.Store) needs { BackendNeeds } {
+    let native = true
+    let pictures: Option<str> = .None
+    let account: Option<teams.store.account.Account> = .None
+    let home_session: Option<teams.session.Session> = .None
+    let home_engine: Option<teams.core.SyncEngine> = .None
+    Backends.look(id.home()) { mut s =>
+        account = s.account.clone()
+        home_session = s.session.clone()
+        home_engine = s.engine.clone()
+        native = s.native_live
+        pictures = s.pictures.clone()
+    }
+    if account is .Some(known) && home_session is .Some(home) {
+        // Its page calls have a queue of their own: a token that takes long there holds up nothing of the home organization, nor the other way round.
+        let session = home.in_tenant(org.id).with_independent_page_queue()
+        // A guest has no OneDrive there: its chat files go to the one at home.
+        let owner: Option<HomeDrive> = if !org.member && home_engine is .Some(engine) { .Some(HomeDrive { session: home.clone(), engine: engine.clone() }) } else { .None }
+        run_org(OrgRun { id, account: known.clone(), home_session: home.clone(), session: session.clone(), guest_tenant: .Some(org.id.clone()), engine: build_engine(session, owner, pictures, store), native }, false)
+        session.release()
+    }
+    Backends.close(id)
+}
+
+struct HomeDrive { session: teams.session.Session, engine: teams.core.SyncEngine }
+
+fn build_engine(session: teams.session.Session, owner: Option<HomeDrive>, pictures: Option<str>, store: teams.store.Store) -> teams.core.SyncEngine needs { BackendNeeds } {
+    let graph = teams.graph.Graph.new(session)
+    if owner is .Some(home) { graph = graph.clone().with_home_drive(home.session) }
+    let engine = teams.core.SyncEngine.new(teams.core.Connection.to(graph), store, teams.core.SyncConfig {})
+    if owner is .Some(home) { engine = engine.with_home_engine(home.engine) }
+    engine = engine.with_folder_source()
+    if pictures is .Some(folder) { let _ = try engine.with_image_dir(folder, IMAGE_CACHE_MAX_BYTES) }
+    engine
+}
+
+/// One organization's sync: its engine on its own cache and what the loops share that never changes.
+struct OrgRun {
+    id: BackendId
+    account: teams.store.account.Account
+    home_session: teams.session.Session
+    session: teams.session.Session
+    guest_tenant: Option<str>
+    engine: teams.core.SyncEngine
+    native: bool
+}
+
+/// Whether this run only reads. It is the same for all organizations of the account.
+fn is_read_only(id: BackendId) -> bool needs { Backends } {
+    let on = false
+    Backends.look(id.home()) { mut s => on = s.read_only }
+    on
+}
+
+/// Runs every loop of the organization until it stops. `opens` says that guests can be opened on its session.
+fn run_org(run: OrgRun, opens: bool) needs { BackendNeeds } {
+    let id = run.id
+    let engine = run.engine.clone()
+    Backends.with(id) { mut s =>
+        s.engine = .Some(engine.clone())
+        s.send(.Engine { engine: engine_id(engine) })
+        s.send(.Calls)
+        if opens { s.send(.Opener) }
+    }
+    let read_only = is_read_only(id)
+    scope {
+        // These two sign off at the server, so they end on their own and are not cancelled.
+        let link = fork { if !read_only { run_presence_link(id, run.session) } }
+        let live = fork {
+            if !read_only {
+                id.send(.Live { state: .Connecting })
+                if id.wait_turn(.Live, { s => s.live_retry }) { run_live_updates(run) }
+            }
+        }
+        scope {
+            let core = fork { forward_core_events(id, engine) }
+            let reconnect = fork { reconnect_loop(run) }
+            let resubscribe = fork { presence_resubscribe_loop(id, engine) }
+            let long = fork { if id.wait_turn(.Repairs, { _s => false }) { work_loop(id, engine, .Long) } }
+            let arrivals = fork { let _ = std.tasks.run_workers(ARRIVAL_WORKERS) { _ix => work_loop(id, engine, .Arrivals) } }
+            let workers = fork { let _ = std.tasks.run_workers(LIVE_WORKERS) { _ix => work_loop(id, engine, .Short) } }
+            refresh_loop(run)
+            std.tasks.Task.cancel(move workers)
+            std.tasks.Task.cancel(move arrivals)
+            std.tasks.Task.cancel(move long)
+            std.tasks.Task.cancel(move resubscribe)
+            std.tasks.Task.cancel(move reconnect)
+            std.tasks.Task.cancel(move core)
+        }
+        std.tasks.Task.join_ok(move live)
+        std.tasks.Task.join_ok(move link)
+    }
+    engine.close()
+    engine.connection.close()
+}
+
+fn run_calendar(id: BackendId, account: teams.store.account.Account, session: teams.session.Session, store: teams.store.Store, google: Option<teams.chatsvc.GoogleOAuth>) needs { BackendNeeds, teams.base.Locale } {
+    let long_runs = session.with_independent_page_queue()
+    provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(session.clone(), long_runs.clone()) } {
+        provide { teams.chatsvc.CardTransport = teams.chatsvc.SessionCardTransport } { calendar_loop(id, account, store, google) }
+    }
+    long_runs.close()
+}
+
+fn run_presence_link(id: BackendId, session: teams.session.Session) needs { BackendNeeds } {
+    let long_runs = session.with_independent_page_queue()
+    provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(session.clone(), long_runs.clone()) } {
+        provide { teams.chatsvc.CardTransport = teams.chatsvc.SessionCardTransport } {
+            let link = PresenceLink.new(teams.chatsvc.PresenceService.new(), id)
+            link.run()
+        }
+    }
+    long_runs.close()
+}
+
+/// The home session once a tab is signed in, `.None` when the organization stopped first.
+fn connect_home(id: BackendId, account: teams.store.account.Account, config: teams.session.SessionConfig) -> Option<teams.session.Session> needs { BackendNeeds } {
+    loop {
+        match (try teams.session.Session.connect_with(config)) {
+            .Ok(session) => {
+                id.renewed()
+                return .Some(session)
+            }
+            .Err(error) => {
+                let now = instant_now()
+                let state = id.renewal({ mut wait => session_error_state(error, mut wait, now) })
+                id.send_connection(state)
+                if state is .UnsupportedAccount { refuse_consumer_token(id, account) }
+                // UnsupportedAccount waits a minute: no sign-in loop, and a work account in the same browser is picked up.
+                if !id.pause(retry_after(state)) { return .None }
+            }
+        }
+    }
+}
+
+/// What to do when the work path is served a consumer token (a personal account signed in).
+///
+/// First time, the Windows account may have signed in silently through OS single sign-on:
+/// mark it and relaunch the work window without SSO, so Microsoft's account picker shows.
+/// If the picker is already behind us, the user chose the personal account:
+/// follow it into the personal path. Returns when the organization stops.
+pub fn refuse_consumer_token(id: BackendId, account: teams.store.account.Account) needs { Backends, Diagnostics, teams.session.Io, teams.store.Native } {
+    let home = id.home()
+    let first = false
+    Backends.look(home) { mut s => first = !std.mem.replace(mut s.refusal_handled, true) }
+    if first {
+        // No marker on disk: a retry would repeat on every start, so follow the account.
+        if consumer_refusal(os_sso_refused(account)) is .RetryWithoutOsSso && mark_os_sso_refused(account) { id.send(.RetryWithoutOsSso) }
+        else if !follow_personal_account(id, { left => personal_account_within(left) }) { Backends.look(home) { mut s => s.refusal_handled = false } }
+    }
+    while id.pause(SLICE) {}
+}
+
+fn personal_account_within(limit: std.time.Duration) -> Option<str> needs { teams.session.Io } {
+    let asked: Result<Option<str>, std.tasks.Timeout> = try { with_timeout(limit) { teams.session.personal_account() } }
+    if asked is .Ok(account) { account.clone() } else { .None }
+}
+
+/// Switches only when the signed-in personal account is ready and can be named; an unnamed
+/// destination could be another account in an existing Teams Free profile, so leave the stop banner up.
+fn follow_personal_account(id: BackendId, ask: |std.time.Duration| -> Option<str>) -> bool needs { Backends, Diagnostics, std.tasks.Tasks } {
+    let deadline = instant_after(instant_now(), PERSONAL_ACCOUNT_WAIT)
+    while instant_now() < deadline {
+        if ask(std.time.since(instant_now(), deadline)) is .Some(account) && !account.trim().is_empty() {
+            id.send(.SwitchToPersonal { account: account.clone() })
+            return true
+        }
+        if !id.pause(PERSONAL_ACCOUNT_POLL) { return false }
+    }
+    teams.base.diagnostics.record("connection: personal account refusal without a ready account name; staying on sign-in")
+    false
+}
+
+/// Runs a reconnect asked for by the user: token waits may start again at once, the chat list
+/// refreshes now and live updates connect again.
+fn reconnect_loop(run: OrgRun) needs { Backends, teams.session.State, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        match run.id.wait_until(REQUEST_COUNT_INTERVAL, { mut s => std.mem.replace(mut s.reconnect, false) }) {
+            .Stopped => return,
+            .Resumed | .TimedOut => {}
+            .Ready => {
+                run.home_session.end_token_cooldowns()
+                run.session.end_token_cooldowns()
+                // After a sign-in pushes may have been missed: chat list and folders, as on the interval.
+                Backends.with(run.id) { mut s =>
+                    s.nudge(.Full)
+                    s.live_retry = true
+                }
+            }
+        }
+    }
+}
+
+/// Gives the MSAL cache key an expiry once the page is signed in, so the next start can read the
+/// token cache. WebView2 drops session cookies with the process just like Chromium does. One
+/// success is enough: the expiry is renewed on the next start, and repeated CDP calls would wake a
+/// parked WebView2.
+fn msal_key_loop(id: BackendId, session: teams.session.Session) needs { BackendNeeds } {
+    if !session.can_persist_msal_key() { return }
+    let wait = std.time.seconds(5)
+    // A sign-in that just worked ends the wait.
+    while !(id.wait_until(wait, { mut s => std.mem.replace(mut s.key_due, false) }) is .Stopped) {
+        let outcome: Result<Result<bool, teams.session.Error>, std.tasks.Timeout> = try { with_timeout(std.time.seconds(10)) { try session.persist_msal_key() } }
+        match outcome {
+            .Ok(.Ok(true)) => {
+                teams.base.diagnostics.record("msal: key cookie persisted")
+                return
+            }
+            .Ok(.Ok(false)) => {}
+            .Ok(.Err(error)) => teams.base.diagnostics.record("msal: key cookie not persisted: $error"),
+            .Err(_) => teams.base.diagnostics.record("msal: key cookie persistence timed out"),
+        }
+        wait = std.num.min(std.time.Duration { ns: wait.ns * 2 }, std.time.seconds(300))
+    }
+}
+
+/// Logs how many requests went out. Quiet once nothing is sent any more, e.g. after sign-out.
+fn request_count_loop(id: BackendId) needs { BackendNeeds } {
+    let since = instant_now()
+    while id.pause(REQUEST_COUNT_INTERVAL) {
+        let counts = [RequestCount { family: entry.0.clone(), count: entry.1 } for entry in teams.session.take_request_counts()]
+        let now = instant_now()
+        let minutes = std.time.since(since, now).ns.to_f64() / 60_000_000_000.0
+        since = now
+        if !counts.is_empty() { teams.base.diagnostics.record(request_count_line(counts, minutes)) }
+    }
+}
+
+fn forward_core_events(id: BackendId, engine: teams.core.SyncEngine) needs { Backends, teams.core.EngineState, std.sys.Clock, std.tasks.Tasks } {
+    let receiver = engine.subscribe()
+    while !id.is_stopped() && !std.tasks.scope_cancelled() { if receiver.recv(SLICE) is .Some(event) {
+        id.send(.Core { event: event.clone() })
+    } }
+    receiver.close()
+}
+
+fn presence_resubscribe_loop(id: BackendId, engine: teams.core.SyncEngine) needs { BackendNeeds } { while id.pause(PRESENCE_RESUBSCRIBE) { let _ = try engine.resubscribe_presence() } }
+
+/// Takes the work that live events and reads leave, one after the other.
+fn work_loop(id: BackendId, engine: teams.core.SyncEngine, queue: WorkQueue) needs { BackendNeeds } {
+    loop {
+        let next: Option<LiveWork> = .None
+        let ended = id.wait_until(REQUEST_COUNT_INTERVAL) { mut s =>
+            next = s.take_from(queue)
+            next.is_some()
+        }
+        if ended is .Stopped { return }
+        if next is .Some(work) { do_live_work(id, engine, work) }
+    }
+}
+
+/// Reads the chat list and the folders when it is time or when something asks for it, and says how the connection is.
+fn refresh_loop(run: OrgRun) needs { BackendNeeds } {
+    let id = run.id
+    let engine = run.engine.clone()
+    let sync_failing = false
+    let forwards_healing = false
+    let clock: SyncClock = std.Default.default()
+    let pending: Option<Resync> = .None
+    // An organization behind another one lets that one go first.
+    if !id.wait_turn(.OtherList, { _s => false }) { return }
+    let next_tick = instant_now()
+    loop {
+        let resync: Resync = .Full
+        if pending is .Some(asked) {
+            resync = asked
+            pending = .None
+        } else {
+            match id.wait_until(std.time.since(instant_now(), next_tick), { mut s => !s.nudges.is_empty() }) {
+                .Stopped => return,
+                .Resumed => {
+                    if !id.wait_turn_after_wake(.OtherList) { return }
+                    continue
+                }
+                .Ready => {
+                    if !id.pause(REFRESH_SETTLE) { return }
+                    Backends.look(id) { mut s => resync = s.take_nudge() ?? .Chats }
+                }
+                .TimedOut => {
+                    next_tick = instant_after(instant_now(), SYNC_TICK)
+                    let live = false
+                    Backends.look(id) { mut s => live = s.live }
+                    if is_read_only(id) { live = true }
+                    resync = clock.due(live, instant_now()) ?? continue
+                }
+            }
+        }
+        let started = instant_now()
+        // Before the read: a live connect from here on may come after the chat list snapshot.
+        Backends.look(id) { mut s => s.first_read_started = true }
+        let (listed, sections) = read_list(id, engine, resync)
+        if listed is .Err(error) {
+            clock.record(resync, started, false, false)
+            sync_failing = true
+            Backends.with(id) { mut s => s.marks.failed = true }
+            if !after_failed_sync(run, error, mut pending) { return }
+            continue
+        }
+        Backends.with(id) { mut s =>
+            if sync_failing { s.network_back += 1 }
+            s.signed_in = false
+            s.marks.listed = true
+            s.marks.failed = false
+        }
+        sync_failing = false
+        // Sidebar success proves the session works; folders can stall on a token wait and must not hold the banner.
+        list_works(id)
+        id.send(.Synced { at: std.sys.Clock.wall(), full: false })
+        if resync == .Chats {
+            clock.record(resync, started, true, false)
+            id.list_settled(mut forwards_healing)
+            continue
+        }
+        let folders = sections.clone() ?? try engine.refresh_folders()
+        let folder_chats = try engine.fill_folder_chats()
+        if folder_chats is .Err(error) { teams.base.diagnostics.record("sync: folder chats unavailable: $error") }
+        // A transient folder-chat failure must shorten the next full read the same
+        // way a failed folder list does. Recording success here would wait out the
+        // live interval (ten minutes) before trying the missing chats again.
+        clock.record(resync, started, true, folders.is_ok() && folder_chats is .Ok(true))
+        id.list_settled(mut forwards_healing)
+        match folders {
+            .Ok(_) => id.send(.Synced { at: std.sys.Clock.wall(), full: true }),
+            .Err(error) => teams.base.diagnostics.record("sync: chat folders and channel layout not refreshed: $error"),
+        }
+    }
+}
+
+/// Nothing on screen waits for the list any more: what repairs old rows may go on.
+fn BackendId.list_settled(id: BackendId, mut forwards_healing: bool) needs { Backends } {
+    let first = !forwards_healing
+    forwards_healing = true
+    Backends.with(id) { mut s =>
+        s.marks.settled = true
+        // One that did not come is not waited for again.
+        s.expects_guest = false
+        if first { s.add_work(.HealForwards) }
+        s.add_work(.FillLines)
+    }
+}
+
+/// Reads the chat list; the very first time with the sections of the list, whose answer is the second one then.
+/// The window works from the first rows on: `Online` comes with them, and `Synced` when the list is complete.
+fn read_list(id: BackendId, engine: teams.core.SyncEngine, resync: Resync) -> (Result<teams.core.SidebarSummary, teams.core.Error>, Option<Result<(), teams.core.Error>>) needs { BackendNeeds } {
+    let first = if resync is .Full { engine.begin_first_sync() } else { Option<teams.core.FirstSync>.None }
+    let .Some(begun) = first else { return (try engine.refresh_sidebar(), .None) }
+    scope {
+        let reading = fork { engine.first_sync(begun) }
+        if engine.first_rows(begun) { list_works(id) }
+        // The names of groups still come. What must work soon begins now: see `start_order.blood`.
+        if engine.all_listed(begun) { Backends.with(id) { mut s => s.marks.listed = true } }
+        let (listed, sections) = std.tasks.Task.join_ok(move reading)
+        (listed, .Some(sections))
+    }
+}
+
+/// The chat list was read. That is not online while live updates are refused: chats can still load on access tokens that
+/// have not expired yet, and calling that online would hide the sign-in the session needs.
+fn list_works(id: BackendId) needs { BackendNeeds } {
+    let live_refused = false
+    Backends.look(id) { mut s => live_refused = s.live_refused }
+    let now = instant_now()
+    let state = id.renewal({ mut wait => connection_after_sync(live_refused, mut wait, now) })
+    id.send_connection(state)
+}
+
+/// Says why the chat list was not read and waits before the next try; false when the organization stopped.
+/// `pending` is what something asked for meanwhile.
+fn after_failed_sync(run: OrgRun, error: teams.core.Error, mut pending: Option<Resync>) -> bool needs { BackendNeeds } {
+    let id = run.id
+    if run.guest_tenant is .Some(tenant) {
+        if account_removed(error) {
+            teams.base.diagnostics.record("orgs: the guest org removed the account: $error")
+            id.send(.OrgGone { org_id: tenant.clone() })
+            // No more refreshes: the org stays open only until its call is done. The other
+            // loops of this org (live updates, the call's events) run on until it closes.
+            while id.pause(CONNECT_RETRY) {}
+            return false
+        }
+        // The plain sign-in window shows the home org's Teams and closes again, so the guest org needs its own.
+        if refresh_refused(error) && home_signs_in(run.home_session) {
+            teams.base.diagnostics.record("orgs: guest org refused: $error")
+            id.send(.GuestOrgRefused { tenant_id: tenant.clone() })
+            return id.pause(CONNECT_RETRY)
+        }
+    }
+    let now = instant_now()
+    let state = id.renewal({ mut wait => core_error_state(error, mut wait, now) })
+    id.send_connection(state)
+    if state is .UnsupportedAccount { refuse_consumer_token(id, run.account) }
+    let asked: Option<Resync> = .None
+    let signed_in = false
+    let ended = id.wait_until(retry_after(state)) { mut s =>
+        asked = s.take_nudge()
+        signed_in = std.mem.replace(mut s.signed_in, false)
+        if signed_in {
+            asked = .Some(.Full)
+            s.live_retry = true
+        }
+        asked.is_some()
+    }
+    if signed_in {
+        // The waits that found nothing were for the time before the sign-in.
+        run.home_session.end_token_cooldowns()
+        run.session.end_token_cooldowns()
+    }
+    pending = asked
+    !(ended is .Stopped)
+}
+
+fn home_signs_in(home: teams.session.Session) -> bool needs { BackendNeeds } { provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(home.clone(), home.clone()) } { (try teams.chatsvc.list_tenants()).is_ok() } }

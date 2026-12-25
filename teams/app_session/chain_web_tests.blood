@@ -1,0 +1,158 @@
+/// The servers behind `chain_tests.blood`: what a first start talks to, all on 127.0.0.1. `Rewired` sends every request and every
+/// socket of the real clients to one listener, which answers with the scripted Teams of `teams.core.scripted` and plays Trouter.
+namespace teams.app_session
+
+/// A connection to the scripted Trouter, and the frames that wait for it.
+struct TrouterLine { id: u64, endpoint: str, frames: Vec<str> = [] }
+
+struct Web {
+    /// Nothing answers: every connection is cut.
+    down: bool = false
+    /// Trouter takes connections, but does not say yet where they are reached.
+    holds_addresses: bool = false
+    lines: Vec<TrouterLine> = []
+    last_line: u64 = 0
+    /// Requests of the program itself that carried its token, and those without it.
+    signed: Vec<str> = []
+    unsigned: Vec<str> = []
+    /// What the clients said on their sockets.
+    said: Vec<str> = []
+}
+
+shareable service WebState { fn with(body: |mut Web| -> ()) -> () }
+
+layer WebState.Scripted: WebState {
+    let data: std.sync.Shared<std.sync.Mutex<Web>> = std.sync.Shared.new_mutex(Web {})
+    fn with(body: |mut Web| -> ()) -> () { std.sync.Shared.with_mutex(data, body) }
+}
+
+fn is_down() -> bool needs { WebState } {
+    let down = false
+    WebState.with { mut w => down = w.down }
+    down
+}
+
+fn holds_addresses() -> bool needs { WebState } {
+    let holds = false
+    WebState.with { mut w => holds = w.holds_addresses }
+    holds
+}
+
+fn is_local(url: str) -> bool { url.starts_with("http://127.0.0.1:") || url.starts_with("ws://127.0.0.1:") }
+
+/// A number of the process that the app does not use: the port of the scripted services. Blood 0.0.19 does not build the engine over a
+/// layer of `Http` or `Ws` that keeps something, so [[RewiredHttp]] and [[RewiredWs]] read it here. Without it nothing gets a connection.
+const SERVICES_PORT: u32 = 7
+
+/// `https://host/path` as `/https/host/path` on `port`, so nothing leaves this computer.
+fn rewired(url: str) -> str needs { teams.base.Native } { "127.0.0.1:${teams.base.Native.number_get(SERVICES_PORT)}/${url.replace("://", "/")}" }
+
+fn rewired_request(req: teams.net.Request) -> teams.net.Request needs { teams.base.Native } { teams.net.Request { url: if is_local(req.url) { req.url.clone() } else { "http://${rewired(req.url)}" }, ..req.clone() } }
+
+layer RewiredHttp: teams.net.Http needs { teams.net.Http, teams.base.Native } {
+    fn send(req: teams.net.Request) -> teams.net.Response fails { teams.net.Error } { teams.net.Http.send(rewired_request(req))? }
+    fn send_watched(req: teams.net.Request, on: |teams.net.ConnectEvent| -> ()) -> teams.net.Response fails { teams.net.Error } { teams.net.Http.send_watched(rewired_request(req), on)? }
+    fn download(req: teams.net.Request, on: |teams.net.Part| -> bool) -> teams.net.Response fails { teams.net.Error } { teams.net.Http.download(rewired_request(req), on)? }
+}
+
+layer RewiredWs: teams.net.Ws needs { teams.net.Ws, teams.base.Native } {
+    fn open(url: str, headers: Vec<teams.net.Header>) -> u64 fails { teams.net.Error } { teams.net.Ws.open(if is_local(url) { url.clone() } else { "ws://${rewired(url)}" }, headers)? }
+    fn send(id: u64, frame: teams.net.Frame) -> () fails { teams.net.Error } { teams.net.Ws.send(id, frame)? }
+    fn recv(id: u64, wait_ms: u64) -> teams.net.Frame fails { teams.net.Error } { teams.net.Ws.recv(id, wait_ms)? }
+    fn close(id: u64) -> () { teams.net.Ws.close(id) }
+}
+
+bundle ServerIo = { WebState, teams.core.scripted.CloudState, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+
+/// Serves the services and Trouter until its scope ends.
+fn serve_web(listener: std.os.Fd) needs { ServerIo } {
+    let _ = std.tasks.run_workers(12) { _ix => while !teams.net.cancelled() { let _ended: Result<(), std.sys.IoError> = try serve_web_client(listener) } }
+}
+
+fn serve_web_client(listener: std.os.Fd) needs { ServerIo } fails { std.sys.IoError } {
+    let peer = teams.net.loopback.accept(listener)?
+    defer peer.close()
+    let request = peer.read_request()?
+    let words = request.split("
+")[0].split(" ")
+    if words.len() < 2 || is_down() { return }
+    let method = words[0].clone()
+    let target = words[1].clone()
+    if target.starts_with("/wss/") {
+        peer.upgrade(request)?
+        let id = add_line(target)
+        defer drop_line(id)
+        play_trouter(mut peer, id)?
+        return
+    }
+    let url = "https://${std.text.strip_prefix(target, "/https/") ?? ""}"
+    let signed = std.text.ascii_lower_str(request).contains("authorization: bearer ")
+    WebState.with { mut w => if signed { w.signed.push("$method $url") } else { w.unsigned.push("$method $url") } }
+    let head = request.find("
+
+") ?? request.len()
+    let body = if head + 4 < request.len() { request[head + 4..request.len()].clone() } else { "" }
+    let (status, answer) = answer_service(method, url, body)
+    peer.reply("$status Answer", "Content-Type: application/json
+", answer.encode())?
+}
+
+/// What the scripted organization answers, as it does for a request of the page.
+fn answer_service(method: str, url: str, body: str) -> (u32, std.json.Value) needs { teams.core.scripted.CloudState } {
+    let request = teams.core.object_of([("method", teams.core.json_str(method)), ("url", teams.core.json_str(url)), ("body", teams.core.json_str(if body.is_empty() { "null" } else { body }))])
+    let payload = teams.core.object_of([("tenant", teams.core.json_str("")), ("requests", teams.core.json_list([request]))])
+    let answered = std.json.Value.Null
+    teams.core.scripted.CloudState.with { mut c => answered = c.fetched(payload) }
+    for one in teams.core.list_field(answered, "results") { return ((teams.core.json_field(one, "status").as_u64() ?? 500).to_u32(), teams.core.json_field(one, "body")) }
+    (401, teams.core.json("{}"))
+}
+
+fn add_line(target: str) -> u64 needs { WebState } {
+    let endpoint = (teams.core.cut(target, "&epid=") ?? ("", "")).1.split("&")[0].clone()
+    let id: u64 = 0
+    WebState.with { mut w =>
+        w.last_line += 1
+        id = w.last_line
+        w.lines.push(TrouterLine { id, endpoint: endpoint.clone() })
+    }
+    id
+}
+
+fn drop_line(id: u64) needs { WebState } { WebState.with { mut w => w.drop(id) } }
+
+fn Web.drop(mut w: Web, id: u64) { w.lines.retain({ line => line.id != id }) }
+
+fn waiting_frames(id: u64) -> Vec<str> needs { WebState } {
+    let frames: Vec<str> = []
+    WebState.with { mut w => for i in 0..w.lines.len() { if w.lines[i].id == id { frames = std.mem.replace(mut w.lines[i].frames, []) } } }
+    frames
+}
+
+/// Teams tells every connection of the program.
+fn push_to_all(url: str, body: std.json.Value) needs { WebState } {
+    let frame = "3:::${teams.core.object_of([("id", teams.core.json("7")), ("url", teams.core.json_str(url)), ("headers", teams.core.json("{}")), ("body", teams.core.json_str(body.encode()))]).encode()}"
+    WebState.with { mut w => for i in 0..w.lines.len() { w.lines[i].frames.push(frame.clone()) } }
+}
+
+fn play_trouter(mut peer: teams.net.loopback.Peer, id: u64) needs { ServerIo } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    peer.send_frame(.Text { text: "1::" })?
+    loop {
+        if is_down() || teams.net.cancelled() { return }
+        for frame in waiting_frames(id) { peer.send_frame(.Text { text: frame.clone() })? }
+        let read: Option<u64> = peer.take_arrived(mut got)
+        if read == .Some(0) { return }
+        while teams.core.scripted.whole_frame(mut got) is .Some(next) {
+            let (opcode, text) = next.clone()
+            if opcode == 8 { return }
+            if opcode != 1 { continue }
+            WebState.with { mut w => w.said.push(text.clone()) }
+            if text.contains("user.authenticate") {
+                while holds_addresses() && !teams.net.cancelled() { std.time.sleep(std.time.millis(5)) }
+            }
+            if text.contains("user.authenticate") { peer.send_frame(.Text { text: "5:1::{\"name\":\"trouter.connected\",\"args\":[{\"surl\":\"https://go-eu.trouter.teams.microsoft.com/v4/f/line$id/\"}]}" })? }
+            if text.starts_with("5:") && teams.core.cut(text, "+::") is .Some(parts) { peer.send_frame(.Text { text: "6:::${parts.0[2..parts.0.len()]}+[]" })? }
+        }
+        if read.is_none() { std.time.sleep(std.time.millis(5)) }
+    }
+}

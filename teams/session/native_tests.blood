@@ -1,0 +1,323 @@
+namespace teams.session
+
+/// The real network layers against 127.0.0.1.
+bundle Loopback = { State.Live, teams.net.Live, std.sys.Host, std.tasks.PoolTasks, std.Log.Null }
+
+priv fn native_http(timeout_ms: i64, max_bytes: u64) -> NativeHttp needs { State } {
+    let cell: u64 = 0
+    State.with { mut d => cell = d.id(); d.cells.insert(cell, Cell {}) }
+    NativeHttp { cell, timeout: std.time.millis(timeout_ms), max_bytes }
+}
+
+priv fn exchanged(http: NativeHttp, request: Request, with: Option<(App, str)>) -> ApiResponse needs { State, teams.net.Http, std.sys.Clock } fails { teams.net.Error } {
+    let answered = false
+    http.exchange(request, with, mut answered, .None, .None)?
+}
+
+priv fn credential() -> Option<(App, str)> { .Some((App.Teams, "secret-token")) }
+
+/// Serves one connection per answer and gives back what each request said. An empty answer closes the
+/// connection without one.
+fn serve(listener: std.os.Fd, answers: Vec<str>) -> Vec<str> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let seen: Vec<str> = []
+    for answer in answers {
+        let peer = teams.net.loopback.accept(listener)?
+        defer peer.close()
+        seen.push(peer.read_request()?)
+        if !answer.is_empty() { peer.send(answer)? }
+    }
+    seen
+}
+
+priv fn redirect(status: str, location: str) -> str { "HTTP/1.1 $status\r\nLocation: $location\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" }
+
+priv const EMPTY_OBJECT: str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+
+test "a write is only sent again when it never left" {
+    provide { Loopback } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let http = native_http(10_000, 1024)
+        let request = Request { method: .Post, url: "${teams.net.loopback.base(listener)?}/" }
+        // the server takes the request and closes without an answer: it can have arrived
+        let (answer, _) = all { http.execute(request, .None, .None), serve(listener, [""])? }
+        assert answer.status == 0 && !page_may_retry(request, answer)
+        // nobody listens there anymore, so nothing was sent
+        let gone = Request { method: .Post, url: "${teams.net.loopback.closed_port()?}/" }
+        let refused = http.execute(gone, .None, .None)
+        assert refused.status == 0 && page_may_retry(gone, refused)
+    }
+}
+
+test "a write that was answered with a redirect is not sent again" {
+    provide { Loopback } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let http = native_http(10_000, 1024)
+        let nowhere = teams.net.loopback.closed_port()?
+        let request = Request.with_body(.Post, "${teams.net.loopback.base(listener)?}/api/chatsvc/emea/v1/messages", json(r#"{"content": "hi"}"#))
+        let (answer, _) = all { http.execute(request, credential(), .None), serve(listener, [redirect("303 See Other", "$nowhere/result")])? }
+        assert answer.status == 0 && !page_may_retry(request, answer)
+        // The first host did answer.
+        assert !http.is_down(request.url)
+    }
+}
+
+test "a redirect to the presence region is followed with the token" {
+    let from = "https://presence.teams.microsoft.com/v1/presence/getpresence/"
+    assert redirect_carries_credentials(from, "https://noam.presence.teams.microsoft.com/v1/presence/getpresence/?redirect=1")
+    // a other host never gets the token
+    assert !redirect_carries_credentials(from, "https://evil.example/x")
+}
+
+test "a token without a readable expiry is not held or shared as a failure" {
+    provide { ScriptedTab(true), Script.Live(script_of(["\"not-a-jwt\"", "\"not-a-jwt\""])), Quiet } {
+        let session = Session.connect_with(SessionConfig { native_http: true })?
+        let .Some(http) = session.native() else { return }
+        let scope_name = Scope.graph("User.Read")
+        // The page path sends it.
+        assert http.token(session, scope_name, false, .None) is .None
+        assert http.held(scope_name, .None) is .None
+        let failures: u64 = 1
+        State.with { mut d => if d.cells.get_view(session.cell) is .Some(cell) { failures = cell.native.failed.len() } }
+        // Not a failure to share, and each caller looks it up.
+        assert failures == 0
+        assert http.token(session, scope_name, false, .None) is .None
+        assert expressions().len() == 2
+    }
+}
+
+test "a token is used until the margin before it expires" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.TestControl.advance(std.time.seconds(1_000))
+        let margin = std.time.seconds(120)
+        assert usable_until(token_expiring_in(3600), margin) == .Some(std.sys.Clock.now() + 3_480_000_000_000)
+        assert usable_until(token_expiring_in(60), margin) is .None
+        assert usable_until("not-a-jwt", margin) is .None
+    }
+}
+
+test "a bodyless delete says its length is zero" {
+    provide { Loopback } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let request = Request.delete("${teams.net.loopback.base(listener)?}/messages/1?behavior=softDelete")
+        let (answer, seen) = all { exchanged(native_http(5000, 1024), request, .None)?, serve(listener, ["HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"])? }
+        assert answer.status == 200
+        assert std.text.ascii_lower_str(seen[0]).contains("content-length: 0")
+    }
+}
+
+test "a redirected post keeps its method body and token" {
+    provide { Loopback } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = teams.net.loopback.base(listener)?
+        let request = Request.with_body(.Post, "$base/api/chatsvc/emea/v1/users/ME/conversations/19%3Aa/messages", json(r#"{"content": "<p>hi</p>"}"#))
+        let body = r#"{"OriginalArrivalTime":1727203440000}"#
+        let (answer, seen) = all {
+            exchanged(native_http(5000, 1024), request, credential())?,
+            serve(listener, [
+                redirect("302 Found", "$base/api/chatsvc/amer/v1/users/ME/conversations/19%3Aa/messages"),
+                "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body",
+            ])?,
+        }
+        assert answer.status == 201 && at(answer.body, "OriginalArrivalTime").as_u64() == .Some(1727203440000)
+        assert seen[0].starts_with("POST /api/chatsvc/emea/") && seen[1].starts_with("POST /api/chatsvc/amer/")
+        assert std.text.ascii_lower_str(seen[1]).contains("authorization: bearer secret-token")
+        assert seen[1].contains("Origin: https://teams.cloud.microsoft")
+        assert seen[1].contains(r#"{"content":"<p>hi</p>"}"#)
+    }
+}
+
+test "a host that can not be reached leaves the other hosts direct" {
+    provide { Loopback } {
+        let request = Request.get("${teams.net.loopback.closed_port()?}/presence")
+        let http = native_http(5000, 1024)
+        assert page_may_retry(request, http.execute(request, credential(), .None))
+        assert http.is_down(request.url)
+        assert !http.is_down("https://teams.cloud.microsoft/api/chatsvc/emea/v1/messages")
+    }
+}
+
+test "a see other redirect turns into a get without a body" {
+    provide { Loopback } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let request = Request.with_body(.Post, "${teams.net.loopback.base(listener)?}/api/chatsvc/emea/v1/messages", json(r#"{"content": "secret"}"#))
+        request.headers.push(("Content-Range", "bytes 0-1/2"))
+        let (answer, seen) = all {
+            exchanged(native_http(5000, 1024), request, credential())?,
+            serve(listener, [redirect("303 See Other", "/result"), EMPTY_OBJECT])?,
+        }
+        assert answer.status == 200
+        let second = std.text.ascii_lower_str(seen[1])
+        assert second.starts_with("get /result ")
+        for gone in ["content\":", "content-type", "content-range"] { assert !second.contains(gone) }
+    }
+}
+
+test "an untrusted origin redirect continues without credentials" {
+    provide { Loopback } {
+        let first = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move first)
+        let second = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move second)
+        let request = Request.get("${teams.net.loopback.base(first)?}/api/file")
+        request.headers = [("Cookie", "session=secret"), ("Authorization", "Bearer header-token"), ("x-skypetoken", "secret-skype")]
+        let cdn = "${teams.net.loopback.base(second)?}/cdn"
+        let (answer, before, after) = all {
+            exchanged(native_http(5000, 1024), request, credential())?,
+            serve(first, [redirect("302 Found", cdn)])?,
+            serve(second, [EMPTY_OBJECT])?,
+        }
+        assert answer.status == 200
+        let sent = std.text.ascii_lower_str(before[0])
+        assert sent.contains("authorization: bearer secret-token") && sent.contains("cookie: session=secret")
+        let leaked = std.text.ascii_lower_str(after[0])
+        assert leaked.starts_with("get /cdn ")
+        for gone in ["authorization", "cookie", "x-skypetoken"] { assert !leaked.contains(gone) }
+    }
+}
+
+test "a payload redirect to an untrusted origin is not followed" {
+    provide { Loopback } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let request = Request.with_body(.Post, "${teams.net.loopback.base(listener)?}/upload", json(r#"{"content": "secret"}"#))
+        let (answer, _) = all {
+            exchanged(native_http(5000, 1024), request, credential())?,
+            serve(listener, [redirect("307 Temporary Redirect", "http://127.0.0.1:9/elsewhere")])?,
+        }
+        assert answer.status == 307
+    }
+}
+
+test "attached credentials stay on their origin" {
+    let current = "https://teams.cloud.microsoft/a"
+    let family = "https://teams.microsoft.com/b"
+    let request = Request.get(current)
+    assert redirect_keeps_credentials(request, current, family)
+    request.anonymous = true
+    request.headers.push(("Authorization", "skype_token secret"))
+    assert !redirect_keeps_credentials(request, current, family)
+    assert redirect_keeps_credentials(request, current, "https://teams.cloud.microsoft/b")
+}
+
+test "upload timeout scales with encoded payload size" {
+    assert upload_timeout_s(Request.get("https://example.test")) == 0
+    // 512 KiB binary -> ~699_052 base64 chars -> ~4 seconds at 128 KiB/s.
+    assert upload_timeout_s(Request { url: "https://example.test", body_base64: .Some("A".repeat(699_052)) }) == 4
+}
+
+test "only the same origin or a trusted redirect keeps credentials" {
+    let chatsvc = "https://teams.cloud.microsoft/api/chatsvc/emea/v1/x"
+    assert same_origin(chatsvc, "https://teams.cloud.microsoft/api/chatsvc/amer/v1/x")
+    assert same_origin(chatsvc, "https://TEAMS.cloud.microsoft:443/x")
+    assert !same_origin(chatsvc, "http://teams.cloud.microsoft/api/x")
+    assert !same_origin(chatsvc, "https://evil.example/api/x")
+    assert redirect_carries_credentials(chatsvc, "https://emea.ng.msg.teams.microsoft.com/v1/x")
+    assert !redirect_carries_credentials(chatsvc, "https://contoso.sharepoint.com/api/x")
+    assert !redirect_carries_credentials(chatsvc, "https://evil.example/api/x")
+}
+
+test "a redirect goes nowhere without a safe address" {
+    let from = "https://teams.cloud.microsoft/a/b"
+    assert redirect_url(from, .Some("../c?d")) == .Some("https://teams.cloud.microsoft/c?d")
+    for bad in ["", "  ", "http://teams.cloud.microsoft/", "ftp://x/", "https://user@teams.cloud.microsoft/", "javascript:alert(1)"] {
+        assert redirect_url(from, .Some(bad.clone())) is .None
+    }
+    assert redirect_url(from, .None) is .None
+}
+
+test "only plain cross origin requests leave the page" {
+    assert eligible(Request.get("https://graph.microsoft.com/v1.0/me"))
+    assert eligible(Request.anonymous_binary_get("https://media.giphy.com/x.gif", []))
+    assert eligible(Request.get("https://teams.cloud.microsoft/api/mt/emea/beta/users"))
+    assert !eligible(Request.get("https://teams.cloud.microsoft/v2/"))
+    assert !eligible(Request.get("http://graph.microsoft.com/v1.0/me"))
+    assert !eligible(Request.with_body(.Post, "https://x.example/", json(r#"{"t": "@@t@@"}"#)).with_body_token("https://r", "s", "@@t@@"))
+}
+
+test "a download over the limit is refused, announced or not" {
+    provide { Loopback } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let request = Request.binary_get("${teams.net.loopback.base(listener)?}/big.bin")
+        for (answer, size) in [
+            ("HTTP/1.1 200 OK\r\nContent-Length: 104857600\r\n\r\n", 104857600u64),
+            ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n60\r\n${"a".repeat(96)}\r\n", 96),
+        ] {
+                let done = std.sync.WaitFlag.new()
+            let (got, _) = all {
+                { defer done.notify_all(); exchanged(native_http(2000, 64), request, .None)? },
+                {
+                    let peer = teams.net.loopback.accept(listener)?
+                    defer peer.close()
+                    let _ = peer.read_request()?
+                    peer.send(answer)?
+                    done.wait_cancel(.None)
+                },
+            }
+            assert got.status == 413 && got.body == text("download is $size bytes, over the 64 limit")
+        }
+    }
+}
+
+test "answers are read as JSON, text or bytes" {
+    provide { Loopback } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = teams.net.loopback.base(listener)?
+        for (binary, extra, body, expected) in [
+            (false, "Retry-After: 4\r\n", "slow", "\"slow\""),
+            (false, "", "", "null"),
+            (false, "Location: /made\r\n", r#"{"id":1}"#, r#"{"id":1,"location":"/made"}"#),
+            (false, "Location: /made\r\n", "", r#"{"location":"/made"}"#),
+            (true, "Content-Type: image/png\r\n", "abc", r#"{"base64":"YWJj","contentType":"image/png"}"#),
+        ] {
+            let request = Request { url: base.clone(), binary }
+            let reply = "HTTP/1.1 200 OK\r\n${extra}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+            let (answer, _) = all { native_http(5000, 1024).execute(request, .None, .None), serve(listener, [reply.clone()])? }
+            assert answer.status == 200 && answer.body.encode() == expected
+            assert answer.retry_after == if body == "slow" { .Some("4") } else { .None }
+        }
+        let broken = Request { method: .Post, url: base.clone(), body_base64: .Some("%%%") }
+        let answer = native_http(5000, 1024).execute(broken, .None, .None)
+        assert answer == ApiResponse.unsent(BAD_BASE64) && !page_may_retry(broken, answer)
+    }
+}
+
+test "several requests run side by side and answer in order" {
+    provide { Loopback } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = teams.net.loopback.base(listener)?
+        let http = native_http(5000, 1024)
+        let requests = [Request.get("$base/$n") for n in 0u64..4]
+        let (answers, _) = all {
+            http.execute_all(requests, .None, .None),
+            {
+                // All four are open before the first is answered.
+                let a = teams.net.loopback.accept(listener)?
+                defer a.close()
+                let b = teams.net.loopback.accept(listener)?
+                defer b.close()
+                let c = teams.net.loopback.accept(listener)?
+                defer c.close()
+                let d = teams.net.loopback.accept(listener)?
+                defer d.close()
+                answer_with_path(mut d)?
+                answer_with_path(mut c)?
+                answer_with_path(mut b)?
+                answer_with_path(mut a)?
+            },
+        }
+        assert [answer.body.encode() for answer in answers] == ["\"/0\"", "\"/1\"", "\"/2\"", "\"/3\""]
+    }
+}
+
+priv fn answer_with_path(mut peer: teams.net.loopback.Peer) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let path = peer.read_request()?.split(" ")[1].clone()
+    peer.reply("200 OK", "", path)?
+}

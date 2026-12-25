@@ -1,0 +1,421 @@
+namespace teams.core
+
+test "chat upload goes to chat files and is shared with the other members" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    let steps: Vec<u8> = []
+    let reference = engine.upload_attachment(CHAT, "plan.pdf", [1, 2, 3], { percent => steps.push(percent) })?
+
+    assert fake().calls == ["upload chat-files plan.pdf 3", "share item-1 user-ada"]
+    assert steps == [50, 100]
+    assert reference.attachment_id == "GUID-1"
+    assert reference.content_url == "https://files.example/dav"
+    assert reference.name == "plan.pdf"
+} }
+
+test "channel upload uses the cached files folder and shares nothing" { provide { World } {
+    let engine = channel_engine()?
+
+    let _ = engine.upload_attachment(CHANNEL, "a.pdf", [1], { _ => () })?
+    let _ = engine.upload_attachment(CHANNEL, "b.pdf", [1, 2], { _ => () })?
+
+    assert fake().folder_requests == 1
+    let uploads: Vec<str> = fake().calls.filter({ call => call.starts_with("upload") || call.starts_with("share") })
+    assert uploads == ["upload drive-1/folder-1 a.pdf 1", "upload drive-1/folder-1 b.pdf 2"]
+} }
+
+fn uploaded() -> teams.graph.UploadedFile {
+    teams.graph.UploadedFile { drive_id: "drive-1", item_id: "item-1", name: "a.pdf", web_url: "https://files.example/web", web_dav_url: .None, etag: "\"{GUID-1},2\"", home_drive: false }
+}
+
+test "a file in the home drive is shared by email" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    let file = teams.graph.UploadedFile { home_drive: true, ..uploaded() }
+    let link = engine.share_attachment(CHAT, file)?
+    assert link == .Some("https://files.example/share")
+    assert fake().calls.contains("share item-1 ada@example.com")
+} }
+
+test "a home drive file is not sent as shared when nobody has an email" { provide { World } {
+    FakeTeams.with { mut f => f.omit_member_email = true }
+    let engine = chat_engine(small_pages())?
+    let file = teams.graph.UploadedFile { home_drive: true, ..uploaded() }
+
+    let error = err_of(try engine.share_attachment(CHAT, file))?
+    assert error is .Graph { error: .SharingDenied { .. } }
+    assert fake().calls.all({ call => !call.starts_with("share") })
+} }
+
+test "sharing fails loudly when the chat members are unknown" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    engine.store.upsert_chats([teams.store.ChatRecord { id: "19:bare@thread.v2" }])?
+
+    let error = err_of(try engine.share_attachment("19:bare@thread.v2", uploaded()))?
+    assert "$error".contains("Chat members not loaded yet.")
+    let _ = engine.share_attachment(CHAT, uploaded())?
+    assert fake().calls.contains("share item-1 user-ada")
+} }
+
+test "discarding an upload deletes the drive item" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    engine.discard_attachment(uploaded())?
+    engine.retry_discarded_attachments()?
+    assert fake().calls == ["delete_file item-1"]
+} }
+
+test "a failed discard is retried after restart until it succeeds" { provide { World } {
+    let folder = std.r#test.TempDir.with_prefix("teams-core")?
+    defer std.r#test.TempDir.close_quiet(move folder)
+    let path = std.path.join(folder.path(), "cache.sqlite3")
+    FakeTeams.with { mut f => f.delete_status = .Some(503) }
+    let first = SyncEngine.new(Connection {}, teams.store.Store.open(path)?, SyncConfig {})
+    let file = uploaded()
+    let _ = err_of(try first.discard_attachment(file))?
+    first.close()
+    first.store.close()
+
+    let engine = SyncEngine.new(Connection {}, teams.store.Store.open(path)?, SyncConfig {})
+    let _ = err_of(try engine.retry_discarded_attachments())?
+    assert engine.store.pending_discards()? == [teams.store.DiscardedUpload { drive_id: file.drive_id, item_id: file.item_id, etag: file.etag }]
+    FakeTeams.with { mut f => f.delete_status = .None }
+    engine.retry_discarded_attachments()?
+    engine.retry_discarded_attachments()?
+    assert fake().calls == ["delete_file item-1", "delete_file item-1", "delete_file item-1"]
+    engine.store.close()
+} }
+
+test "repeated discards keep one retry per drive item" { provide { World } {
+    let engine = engine_with(small_pages())?
+    FakeTeams.with { mut f => f.delete_status = .Some(403) }
+    for drive in ["first", "first", "second"] {
+        let file = teams.graph.UploadedFile { drive_id: drive.clone(), ..uploaded() }
+        let _ = err_of(try engine.discard_attachment(file))?
+    }
+
+    let drives: Vec<str> = engine.store.pending_discards()?.map({ file => file.drive_id.clone() })
+    drives.sort()
+    assert drives == ["first", "second"]
+    FakeTeams.with { mut f => f.delete_status = .None }
+    engine.retry_discarded_attachments()?
+    assert engine.store.pending_discards()?.is_empty()
+} }
+
+test "reattaching a discarded upload cancels the delete" { provide { World } {
+    let engine = channel_engine()?
+    let guest = engine_with(small_pages())?.with_home_engine(engine)
+    let file = teams.graph.UploadedFile { home_drive: true, ..uploaded() }
+    FakeTeams.with { mut f => f.delete_status = .Some(503) }
+    let _ = err_of(try guest.discard_attachment(file))?
+    assert guest.store.pending_discards()?.is_empty()
+    assert engine.store.pending_discards()?.len() == 1
+    guest.close()
+
+    FakeTeams.with { mut f =>
+        f.delete_status = .None
+        f.cloud_file = .Some(file.clone())
+    }
+    let picked = teams.graph.CloudFile { name: file.name.clone(), web_url: file.web_url.clone(), size: 10, drive_id: .None, item_id: .None, last_opened: .None }
+    let _ = engine.attach_cloud_file(CHANNEL, picked)?
+    engine.retry_discarded_attachments()?
+    assert fake().calls == ["delete_file item-1"]
+} }
+
+test "discard retries also protect a version without an attachment guid" { provide { World } {
+    let engine = engine_with(small_pages())?
+    let file = teams.graph.UploadedFile { etag: r#""abc,3""#, ..uploaded() }
+    FakeTeams.with { mut f => f.delete_status = .Some(503) }
+    let _ = err_of(try engine.discard_attachment(file))?
+    FakeTeams.with { mut f => f.delete_status = .None }
+    engine.retry_discarded_attachments()?
+    assert fake().calls == ["delete_file item-1", "delete_file item-1"]
+} }
+
+test "discard retries stop when the upload is gone or changed" { provide { World } {
+    let gone: [u32; 2] = [404, 412]
+    for status in gone {
+        FakeTeams.with { mut f => f.calls = [] }
+        let engine = engine_with(small_pages())?
+        FakeTeams.with { mut f => f.delete_status = .Some(503) }
+        let _ = err_of(try engine.discard_attachment(uploaded()))?
+        FakeTeams.with { mut f => f.delete_status = .Some(status) }
+        engine.retry_discarded_attachments()?
+        engine.retry_discarded_attachments()?
+        assert fake().calls == ["delete_file item-1", "delete_file item-1"]
+    }
+} }
+
+test "an edit keeps the images and files of the original" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    engine.store.upsert_messages([teams.store.MessageRecord {
+            conversation_id: CHAT,
+            message_id: "m-edit",
+            created_at: at_minute(0),
+            body_html: "<p>old</p><p><img src=\"https://graph.microsoft.com/v1.0/chats/c/messages/1/hostedContents/9/$$value\"></p><attachment id=\"G1\"></attachment>",
+            attachments_json: r#"[{"content_type":"reference","name":"a.pdf","url":"https://x/a.pdf","text":null}]"#,
+            reactions_json: "[]",
+            mentions_json: "[]",
+        }])?
+
+    let _ = (try engine.edit_message(CHAT, "m-edit", "new"))
+
+    let call = fake().calls.find({ call => call.starts_with("edit") }).get()?
+    assert call.contains("new<p><img src=\"https://graph.microsoft.com/")
+    let extras = fake().extras_sent
+    assert extras[0].files[0].attachment_id == "G1"
+    assert extras[0].files[0].content_url == "https://x/a.pdf"
+} }
+
+/// Takes a chunk of a download by counting it.
+fn kept(mut written: u64, bytes: [u8]) -> Option<str> {
+    written += bytes.len()
+    .None
+}
+
+fn library_file(cached_url: Option<str>) -> LibraryFile { LibraryFile { drive_id: "drive", item_id: "item", name: "big.bin", size: 2 * teams.graph.DOWNLOAD_CHUNK_BYTES + 3, cached_url: cached_url.clone() } }
+
+test "download streams every chunk and reports progress" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    let written: u64 = 0
+    let percents: Vec<u8> = []
+    let shared = engine.download_file("https://files.example/doc", { bytes => kept(mut written, bytes) }, { percent => percents.push(percent) })?
+    assert written == shared.size
+    let chunk = teams.graph.DOWNLOAD_CHUNK_BYTES
+    let ranges = fake().calls.filter { call => call.starts_with("range") }
+    assert ranges == ["range https://dl.example/big 0-${chunk - 1}", "range https://dl.example/big $chunk-${2 * chunk - 1}", "range https://dl.example/big ${2 * chunk}-"]
+    assert first_of(percents) == .Some(0)
+    assert last_of(percents) == .Some(100)
+    for i in 1..percents.len() { assert percents[i - 1] <= percents[i] }
+} }
+
+test "library download uses the listing url and refetches the item without one" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    let _ = engine.download_library_file(library_file(.Some("https://dl.example/listed")), { _ => Option<str>.None }, { _ => () })?
+    let calls = fake().calls
+    assert !calls.any({ call => call.starts_with("resolve") })
+    assert calls.any({ call => call.starts_with("range https://dl.example/listed ") })
+    let _ = engine.download_library_file(library_file(.None), { _ => Option<str>.None }, { _ => () })?
+    let all_calls = fake().calls
+    assert all_calls.contains("resolve item drive/item")
+    assert all_calls.any({ call => call.starts_with("range https://dl.example/fresh ") })
+} }
+
+test "download keeps a file that grew past the reported size" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    let written: u64 = 0
+    let percents: Vec<u8> = []
+    let shared = engine.download_file("https://files.example/grown", { bytes => kept(mut written, bytes) }, { percent => percents.push(percent) })?
+    assert written == shared.size + 10
+    assert percents.all({ percent => percent <= 100 })
+} }
+
+test "download rejects a short chunk" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    let result = (try engine.download_file("https://files.example/short", { _ => Option<str>.None }, { _ => () }))
+
+    assert result.is_err()
+} }
+
+test "download stops when the writer fails" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    let result = try engine.download_file("https://files.example/doc", { _ => Option<str>.Some("disk full") }, { _ => () })
+    assert result is .Err(.Io { .. })
+    assert fake().calls.filter({ call => call.starts_with("range") }).len() == 1
+} }
+
+test "upload to an unknown conversation fails" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    assert (try engine.upload_attachment("unknown", "a.pdf", [1], { _ => () })).is_err()
+} }
+
+test "send with extras hands images and files to the remote" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    let extras = teams.graph.MessageExtras { images: [teams.graph.HostedImage { content_type: "image/png", bytes: [9], }] }
+
+    let _ = engine.send_message_with_extras(CHAT, "look", .None, [], extras)?
+    let _ = engine.send_message(CHAT, "plain", .None)?
+
+    let calls = fake().calls
+    assert calls.contains("ams upload ${CHAT} image.png 1")
+    let posts = fake().chatsvc_posts
+    assert posts[0].html.contains("0-ams")
+    assert posts[1].html == "plain"
+} }
+
+test "a sent image is cached under the server url without a download" { provide { World } {
+    let folder = std.r#test.TempDir.with_prefix("teams-core")?
+    defer std.r#test.TempDir.close_quiet(move folder)
+    let directory = folder.path().clone()
+    FakeTeams.with { mut f => f.chats = [fake_chat(CHAT, .Some("Planning"), 5, 5, ME, false)] }
+    let engine = engine_with(small_pages())?
+    engine.with_image_dir(directory, 1_048_576)?
+    let _ = engine.refresh_sidebar()?
+    let extras = teams.graph.MessageExtras { images: [teams.graph.HostedImage { content_type: "image/png", bytes: [9, 8, 7], }] }
+    let events = engine.subscribe()
+
+    let _ = engine.send_message_with_extras(CHAT, "look", .None, [], extras)?
+
+    assert engine.image(SENT_AMS_IMAGE).get()?.bytes == [9, 8, 7]
+    assert fake().hosted_requests.is_empty()
+    let seeded = false
+    for event in events.drain() {
+        if event is .ImagesChanged { keys } && keys == [SENT_AMS_IMAGE] { seeded = true }
+    }
+    assert seeded
+} }
+const SENT_AMS_IMAGE: str = "https://de-prod.asyncgw.teams.microsoft.com/v1/objects/0-ams/views/imgpsh_fullsize"
+
+const HOSTED: str = "https://graph.microsoft.com/v1.0/chats/c/messages/m0001/hostedContents/h1/$$value"
+
+fn message_with_image(id: u64, minute: i64, url: str) -> teams.graph.Message { fake_message( id, minute, "<p>look</p><img src=\"${url}\" width=\"300\" height=\"150\">", ) }
+
+test "images are fetched once cached and announced" { provide { World } {
+    FakeTeams.with { mut f => f.chat_messages = [message_with_image(1, 1, HOSTED)] }
+    let engine = chat_engine(small_pages())?
+    let _ = engine.fetch_newer(CHAT)?
+    let record = engine.open_conversation(CHAT)?[0].clone()
+    let found = images(record)
+    assert found.len() == 1
+    assert (found[0].width, found[0].height) == (.Some(300), .Some(150))
+    assert found[0].id.starts_with("0-")
+    assert engine.image(found[0].key()).is_none()
+
+    let events = engine.subscribe()
+    let _ = engine.fetch_image(found[0])?
+    let _ = engine.fetch_image(found[0])?
+    assert fake().hosted_requests.len() == 1
+    assert events.try_recv().get()? == CoreEvent.ImagesChanged { keys: [HOSTED] }
+    let stored = engine.image(found[0].key()).get()?
+    assert stored.content_type == "image/png"
+    assert (stored.width, stored.height) == (.Some(40), .Some(20))
+} }
+
+test "gif and sticker images load without graph and keep their cache key" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    let proxied = "https://de-prod.asyncgw.teams.microsoft.com/urlp/v1/url/content?url=https%3a%2f%2fstatics.teams.cdn.office.net%2fx%2fa.png"
+    let image = ImageRef { id: "x", url: proxied.clone(), width: .None, height: .None, alt: .None }
+    let _ = engine.fetch_image(image)?
+    assert fake().external_requests == ["https://statics.teams.cdn.office.net/x/a.png"]
+    assert engine.image(proxied).is_some()
+} }
+
+fn card_image(url: str) -> ImageRef { ImageRef { id: "card", url: url.clone(), width: .None, height: .None, alt: .None } }
+
+test "a public card picture uses the teams proxy and account ones are refused" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    let public = "https://img.example/hero.png"
+    let events = engine.subscribe()
+    let _ = engine.fetch_public_image(card_image(public))?
+    assert fake().external_requests.is_empty()
+    assert fake().hosted_requests == [teams.chatsvc.card_image_proxy_url(public)]
+    assert events.try_recv().get()? == CoreEvent.ImagesChanged { keys: [public.clone()] }
+    assert engine.image(public).is_some()
+    // Only https, and never an image that needs the account's token.
+    let proxied = "https://eu-prod.asyncgw.teams.microsoft.com/urlp/v1/url/content?url=https%3A%2F%2Fforms.example.com%2Fbar.png"
+    for refused in [
+        "http://img.example/hero.png",
+        proxied,
+        "data:image/png;base64,AAAA",
+    ] {
+        assert (try engine.fetch_public_image(card_image(refused))).is_err()
+    }
+    assert fake().external_requests.is_empty()
+} }
+
+/// The address of a SharePoint thumbnail with a pass that ends at `exp`, a JSON value.
+fn thumbnail(exp: str) -> str {
+    let claims = std.enc.base64_str(std.bytes.of_str("{\"exp\":$exp}").view_of(), .UrlNoPad)
+    "https://north1-mediap.svc.ms/transform/thumbnail?provider=spo&docid=x&access_token=e30.$claims.sig&width=800"
+}
+
+test "a picture of another site in a message comes through the teams proxy" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    let note = "https://www.onenote.com/api/v1.0/resources/r/content?publicAuth=true&mimeType=image/png"
+    let _ = engine.fetch_image(card_image(note))?
+    let fresh = thumbnail("\"99999999999\"")
+    let _ = engine.fetch_image(card_image(fresh))?
+    assert fake().external_requests.is_empty()
+    assert fake().hosted_requests == [teams.chatsvc.card_image_proxy_url(note), teams.chatsvc.card_image_proxy_url(fresh)]
+    assert engine.image(note).is_some() && engine.image(fresh).is_some()
+    // Nobody can load these any more, and http is never asked for.
+    for refused in [thumbnail("\"1700000000\""), thumbnail("1700000000")] { assert (try engine.fetch_image(card_image(refused))).is_err() }
+    assert fake().hosted_requests.len() == 2
+} }
+
+test "a failed image fetch is an error and can be retried" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    let image = ImageRef {
+        id: "x",
+        url: "https://graph.microsoft.com/v1.0/chats/broken",
+        width: .None,
+        height: .None,
+        alt: .None,
+    }
+    assert (try engine.fetch_image(image)).is_err()
+    assert (try engine.fetch_image(image)).is_err()
+    assert fake().hosted_requests.len() == 2
+} }
+
+test "images land as lru files and are served by path" { provide { World } {
+    let folder = std.r#test.TempDir.with_prefix("teams-core")?
+    defer std.r#test.TempDir.close_quiet(move folder)
+    let directory = folder.path().clone()
+    FakeTeams.with { mut f => f.chats = [fake_chat(CHAT, .Some("Planning"), 5, 5, ME, false)] }
+    let engine = engine_with(small_pages())?
+    engine.with_image_dir(directory, 1_048_576)?
+    let _ = engine.refresh_sidebar()?
+    let image = ImageRef { id: "h1", url: HOSTED, width: .None, height: .None, alt: .None }
+    assert engine.image_path(image).is_none()
+    let events = engine.subscribe()
+    let path = engine.fetch_image(image)?.get()?
+    assert path.ends_with(".png")
+    assert path.starts_with(directory)
+    assert engine.image_path(image) == .Some(path.clone())
+    assert engine.fetch_image(image)? == .Some(path)
+    assert fake().hosted_requests.len() == 1
+    assert (events.try_recv().get()? is CoreEvent.ImagesChanged { .. })
+    let stored = engine.image(HOSTED).get()?
+    assert (stored.width, stored.height) == (.Some(40), .Some(20))
+    assert engine.store.image(HOSTED)?.is_none()
+} }
+
+test "a pasted teams image from graph is fetched without the internet proxy" { provide { World } {
+    FakeTeams.with { mut f => f.allow_paste_internet_image = .Some(false) }
+    let engine = chat_engine(small_pages())?
+    // The id encodes `id=..,type=1,url=<AMS url>`.
+    let graph = "https://graph.microsoft.com/v1.0/chats/19:chat@thread.v2/messages/1727/hostedContents/aWQ9MC1ldXdlLWQzLWEsdHlwZT0xLHVybD1odHRwczovL2V1LWFwaS5hc20uc2t5cGUuY29tL3YxL29iamVjdHMvMC1ldXdlLWQzLWEvdmlld3MvaW1ncHNoX2Z1bGxzaXpl/$$value"
+    let _ = engine.pasted_image(graph)?
+    assert fake().hosted_requests == [graph]
+} }
+
+test "a pasted proxied internet image follows the paste policy" { provide { World } {
+    FakeTeams.with { mut f => f.allow_paste_internet_image = .Some(false) }
+    let engine = chat_engine(small_pages())?
+    let proxied = teams.chatsvc.image_proxy_url("https://example.com/a.png")
+    let result = (try engine.pasted_image(proxied))
+    assert (result is .Err(Error.Unsupported { .. }))
+    assert fake().hosted_requests.is_empty()
+
+    FakeTeams.with { mut f => f.allow_paste_internet_image = .Some(true) }
+    let _ = engine.pasted_image(proxied)?
+    assert fake().hosted_requests == [proxied]
+} }
+
+test "a pasted teams object on asyncgw is not an internet image" { provide { World } {
+    FakeTeams.with { mut f => f.allow_paste_internet_image = .Some(false) }
+    let engine = chat_engine(small_pages())?
+    let object = "https://de-prod.asyncgw.teams.microsoft.com/v1/objects/0-weu-d1-abc/views/imgo"
+    let _ = engine.pasted_image(object)?
+    assert fake().hosted_requests == [object]
+} }
+
+test "a hosted contents link around an internet image follows the paste policy" { provide { World } {
+
+    FakeTeams.with { mut f => f.allow_paste_internet_image = .Some(false) }
+    let engine = chat_engine(small_pages())?
+    let proxied = teams.chatsvc.image_proxy_url("https://example.com/track.png")
+    let encoded =
+        base64_of(std.bytes.of_str("id=x,type=1,url=$proxied"))
+    let wrapped = "https://example.com/hostedContents/${encoded}/$$value"
+    let result = (try engine.pasted_image(wrapped))
+    assert (result is .Err(Error.Unsupported { .. }))
+    assert fake().hosted_requests.is_empty()
+} }

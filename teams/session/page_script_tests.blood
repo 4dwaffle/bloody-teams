@@ -1,0 +1,131 @@
+namespace teams.session
+
+test "a slow page script gets the extra time it asks for" {
+    provide { ScriptedTab(true), Script.Live(ScriptData {}), Quiet } {
+        let session = Session.connect()?
+        let scope_name = Scope.graph("User.Read")
+        assert failure(try session.run_with_token(.Teams, scope_name, "", object([]), false, false)) is .Cdp { .. }
+        // The read is tried on a second connection, so two evaluate timeouts of 60 s passed.
+        assert std.sys.Clock.now() == 120_000_000_000
+        let waiting = try {
+            with_timeout(std.time.seconds(120)) { let _ = session.run_with_token_allowing(.Teams, scope_name, "", object([]), false, std.time.seconds(120), false)?; false }
+        } catch {
+            std.tasks.Timeout {} => true
+            error => { let _: Error = error; false }
+        }
+        // Still waiting for the page.
+        assert waiting
+    }
+}
+
+test "an independent queue reaches the personal page" {
+    provide { ScriptedTab(true), Script.Live(ScriptData {}), Quiet } {
+        // The scripted browser has no personal tab: the lookup must report that, not panic.
+        let session = Session.connect_with(SessionConfig.for_personal())?
+        assert failure(try session.with_independent_page_queue().run_page_script(.Personal, "", object([]), false)) is .NoAppTab
+    }
+}
+
+test "closing an independent queue keeps the tokens and the other queue" {
+    provide { ScriptedTab(true), Script.Live(script_of(["1", "2", "3", "4"])), Quiet } {
+        let session = Session.connect()?
+        let zero = std.time.nanos(0)
+        let _ = session.evaluate_in_allowing(.Teams, "a", zero, false)?
+        let upload = session.with_independent_page_queue()
+        let _ = upload.evaluate_in_allowing(.Teams, "b", zero, false)?
+        assert count({ s => s.opens }) == 2
+        let own = kept_control(session.slot(.Teams))
+        let key = session.cache_key()
+        upload.close_page_queue()
+        assert kept_control(upload.slot(.Teams)) is .None
+        assert session.cache_key() == key && upload.cache_key() == key && !session.lifetime().ended()
+        assert own is .Some(_) && kept_control(session.slot(.Teams)) == own
+        // The session still has its connection, the closed queue opens a new one.
+        assert session.evaluate_in_allowing(.Teams, "c", zero, false)? == .Some(json("3"))
+        assert count({ s => s.opens }) == 2
+        assert upload.evaluate_in_allowing(.Teams, "d", zero, false)? == .Some(json("4"))
+        assert count({ s => s.opens }) == 3
+    }
+}
+
+test "closing an independent queue waits for its running call" {
+    provide { ScriptedTab(true), Script.Live(ScriptData {}), Quiet } {
+        let upload = Session.connect()?.with_independent_page_queue()
+        let (answer, _, _) = all {
+            upload.evaluate_in_allowing(.Teams, "a", std.time.nanos(0), false)?,
+            { until({ => expressions().len() == 1 }); upload.close_page_queue() },
+            { try std.tasks.sleep(std.time.millis(20)); push_answer("1") },
+        }
+        assert answer == .Some(json("1"))
+        assert kept_control(upload.slot(.Teams)) is .None
+    }
+}
+
+test "a revoke while the tab is missing stays a withdrawn session" {
+    provide { ScriptedTab(false), Script.Live(ScriptData { released: false, open_waits: true }), Quiet } {
+        let session = Session.connect()?
+        let (outcome, _) = all {
+            try session.run_page_script(.Teams, "", object([]), false),
+            { until({ => count({ s => s.opens }) > 0 }); session.revoke(); Script.with { mut s => s.released = true }; touch() },
+        }
+        assert failure(outcome) == Error.LoginRequired { detail: PERSONAL_SESSION_WITHDRAWN }
+    }
+}
+
+test "a revoked session does not dispatch queued page work" {
+    provide { ScriptedTab(true), Script.Live(ScriptData {}), Quiet } {
+        let session = Session.connect()?
+        let (first, second, _) = all {
+            try session.run_page_script(.Teams, "", object([]), false),
+            { until({ => !expressions().is_empty() }); try session.run_page_script(.Teams, "", object([]), false) },
+            // Nothing tells that the second one waits for its turn, so it gets time to.
+            { try std.tasks.sleep(std.time.millis(20)); session.revoke(); push_answer("{}") },
+        }
+        assert first.is_ok()
+        assert failure(second) == Error.LoginRequired { detail: PERSONAL_SESSION_WITHDRAWN }
+        assert expressions().len() == 1
+    }
+}
+
+test "the dummy user never counts as a dead login" {
+    // the shared sign-in check skips the dummy user in its own way
+    let script = FETCH_SCRIPT().replace(ASKS_FOR_SIGN_IN_SCRIPT, "")
+    // the proxy refusal asks the shared check, which only counts the active account
+    assert script.contains(r#"teamsAsksForSignIn(/"InteractionRequired"/)"#)
+    assert script.split(r#"/^tmp\.auth\.v1\."#).len() == script.split(r#"/^tmp\.auth\.v1\.(?!dummy-user)"#).len()
+}
+
+test "acquirer script returns the acquire function before any request runs" {
+    let script = token_acquirer_script()
+    assert script.starts_with("(async ({") && script.ends_with("return acquire;})")
+    assert !script.contains("const run = ")
+    assert FETCH_SCRIPT().contains(TOKEN_MARKER) && FETCH_SCRIPT().contains(ACQUIRE_CALL)
+}
+
+// The rest of `on_teams_only` is JavaScript; it was run with Node on pages of Teams and others.
+test "the fetch script asks where it is before anything of the page runs" {
+    let script = on_teams_only("X")
+    assert script.starts_with("(location.origin === 'https://teams.cloud.microsoft' || location.origin === 'https://teams.cloud.microsoft.mcas.ms'") && script.contains("'https://teams.live.com'")
+    assert script.contains(") ? X : (async () => ({noToken: true")
+}
+
+test "a write retries a cold document denial" {
+    provide { ScriptedTab(true), Script.Live(ScriptData { failures: [LOADING_DOCUMENT_DENIAL], answers: [json(r#"{"ok": true}"#)] }), Quiet } {
+        assert Session.connect()?.run_page_script(.Teams, "", object([]), true)? == json(r#"{"ok": true}"#)
+        assert expressions().len() == 2
+    }
+}
+
+test "a token write retries a cold document denial" {
+    provide { ScriptedTab(true), Script.Live(ScriptData { failures: [LOADING_DOCUMENT_DENIAL], answers: [json(r#"{"ok": true}"#)] }), Quiet } {
+        assert Session.connect()?.run_with_token(.Teams, Scope.graph("User.Read"), "", object([]), false, true)? == json(r#"{"ok": true}"#)
+        assert expressions().len() == 2
+    }
+}
+
+test "a write does not retry an ambiguous page error" {
+    provide { ScriptedTab(true), Script.Live(ScriptData { failures: ["websocket closed"], answers: [json("{}")] }), Quiet } {
+        assert failure(try Session.connect()?.run_page_script(.Teams, "", object([]), true)) is .WriteInterrupted { .. }
+        assert expressions().len() == 1
+    }
+}

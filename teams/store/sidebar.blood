@@ -1,0 +1,467 @@
+namespace teams.store
+
+const GENERAL_FALLBACK_NAME: str = "General"
+
+struct TeamRow { team: TeamRecord, position: Option<i64>, hidden: bool, rights: TeamRights, key: NameSortKey }
+
+struct ChannelRow { channel: ChannelRecord, general: bool, hidden: bool, notifications: ChannelNotifications, key: NameSortKey }
+
+/// By place in the user's Teams order, then by name; teams without a place come last.
+fn compare_teams(a: TeamRow, b: TeamRow) -> Ordering {
+    let place: Ordering = match a.position {
+        .Some(x) => match b.position {
+            .Some(y) => x.cmp(y),
+            .None => .Less,
+        },
+        .None => if b.position is .Some(_) { .Greater } else { .Equal },
+    }
+    if !(place is .Equal) { return place }
+    let by_name = a.key.cmp_name(b.key)
+    if by_name is .Equal { a.team.id.cmp(b.team.id) } else { by_name }
+}
+
+fn compare_channels(a: ChannelRow, b: ChannelRow) -> Ordering {
+    if a.general != b.general { return if a.general { .Less } else { .Greater } }
+    let by_name = a.key.cmp_name(b.key)
+    if by_name is .Equal { a.channel.id.cmp(b.channel.id) } else { by_name }
+}
+
+fn team_rows(c: Conn) -> Vec<TeamRow> needs { Native } fails { Error } {
+    let q = c.prepare(
+        "SELECT teams.id, teams.name, team_layout.position, COALESCE(team_layout.hidden, 0),
+                COALESCE(team_layout.owner, 0), COALESCE(team_layout.add_channel, 0),
+                COALESCE(team_layout.add_private_channel, 0),
+                COALESCE(team_layout.edit_channel, 0), COALESCE(team_layout.delete_channel, 0)
+         FROM teams LEFT JOIN team_layout ON team_layout.team_id = teams.id",
+    )?
+    defer Stmt.finish(move q)
+    let rows: Vec<TeamRow> = []
+    while q.next()? {
+        let name = q.get_text(1)?
+        rows.push(TeamRow {
+            key: name_sort_key(name),
+            team: TeamRecord { id: q.get_text(0)?, name },
+            position: q.get_opt_int(2)?,
+            hidden: q.get_bool(3)?,
+            rights: TeamRights {
+                owner: q.get_bool(4)?,
+                add_channel: q.get_bool(5)?,
+                add_private_channel: q.get_bool(6)?,
+                edit_channel: q.get_bool(7)?,
+                delete_channel: q.get_bool(8)?,
+            },
+        })
+    }
+    rows.sort_by { a, b => compare_teams(a, b) }
+    rows
+}
+
+fn channel_rows(c: Conn) -> Vec<ChannelRow> needs { Native } fails { Error } {
+    let q = c.prepare(
+        "SELECT id, team_id, name, membership_type, last_message_at, unread,
+                COALESCE(channel_layout.general, name = ?1), COALESCE(channel_layout.hidden, 0),
+                COALESCE(channel_layout.notification_level, 'feed'),
+                COALESCE(channel_layout.include_replies, 0)
+         FROM channels LEFT JOIN channel_layout ON channel_layout.channel_id = channels.id",
+    )?
+    defer Stmt.finish(move q)
+    q.text(GENERAL_FALLBACK_NAME)
+    let rows: Vec<ChannelRow> = []
+    while q.next()? {
+        let channel = channel_from_row(q)?
+        rows.push(ChannelRow {
+            key: name_sort_key(channel.name),
+            channel,
+            general: q.get_bool(6)?,
+            hidden: q.get_bool(7)?,
+            notifications: ChannelNotifications {
+                level: ChannelNotificationLevel.from_key(q.get_text(8)?),
+                include_replies: q.get_bool(9)?,
+            },
+        })
+    }
+    rows.sort_by { a, b => compare_channels(a, b) }
+    rows
+}
+
+fn channel_mentions(c: Conn) -> std.SecureMap<str, ChannelMentions> needs { Native } fails { Error } {
+    let q = c.prepare("SELECT channel_id, personal, channel, team FROM channel_mentions")?
+    defer Stmt.finish(move q)
+    let out: std.SecureMap<str, ChannelMentions> = new_map()?
+    while q.next()? {
+        let counts = ChannelMentions { personal: q.get_u32(1)?, channel: q.get_u32(2)?, team: q.get_u32(3)? }
+        out.insert(q.get_text(0)?, counts)
+    }
+    out
+}
+
+pub fn Store.sidebar(s: Store) -> Sidebar needs { Native } fails { Error } {
+    let chats = s.recent_chats(9223372036854775807)?
+    let c = s.read("sidebar")?
+    defer Conn.unlock(move c)
+    let team_list = team_rows(c)?
+    let channels = channel_rows(c)?
+    let mentions = channel_mentions(c)?
+    let teams: Vec<SidebarTeam> = []
+    let team_index: std.SecureMap<str, u64> = new_map()?
+    for row in team_list {
+        team_index.insert(row.team.id.clone(), teams.len())
+        teams.push(SidebarTeam {
+            team: row.team.clone(),
+            channels: [],
+            hidden: row.hidden,
+            rights: row.rights,
+            hidden_channel_ids: [],
+            notifications: new_map()?,
+            mentions: new_map()?,
+        })
+    }
+    for row in channels {
+        let .Some(index) = team_index.get_cloned_str(row.channel.team_id) else { continue }
+        let id = row.channel.id.clone()
+        if row.hidden { teams[index].hidden_channel_ids.push(id.clone()) }
+        if row.notifications != (ChannelNotifications {}) { teams[index].notifications.insert(id.clone(), row.notifications) }
+        if mentions.get_cloned_str(id) is .Some(counts) { teams[index].mentions.insert(id.clone(), counts) }
+        teams[index].channels.push(row.channel.clone())
+    }
+    Sidebar { chats, teams }
+}
+
+pub fn Store.replace_team_layout(s: Store, layout: [TeamLayoutRecord]) needs { Native } fails { Error } {
+    let c = s.lock("replace_team_layout")?
+    defer Conn.unlock(move c)
+    c.begin()?
+    c.execute_batch(
+        "DELETE FROM team_layout;
+         DELETE FROM meta WHERE key GLOB 'verified_team_thread:*';
+         DELETE FROM channel_layout;
+         DELETE FROM channel_tabs;",
+    )?
+    for position in 0..layout.len() {
+        insert_team_layout(c, position, layout[position])?
+        for channel in layout[position].channels { insert_channel_layout(c, layout[position].team_id, channel)? }
+    }
+    c.commit()?
+}
+
+fn insert_team_layout(c: Conn, position: u64, team: TeamLayoutRecord) needs { Native } fails { Error } {
+    let q = c.prepare(
+        "INSERT OR REPLACE INTO team_layout
+            (team_id, position, hidden, owner, add_channel, add_private_channel, edit_channel, delete_channel)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )?
+    defer Stmt.finish(move q)
+    q.text(team.team_id)
+    q.size(position)
+    q.bool(team.hidden)
+    q.bool(team.rights.owner)
+    q.bool(team.rights.add_channel)
+    q.bool(team.rights.add_private_channel)
+    q.bool(team.rights.edit_channel)
+    q.bool(team.rights.delete_channel)
+    let _ = q.run()?
+}
+
+fn insert_channel_layout(c: Conn, team_id: str, channel: ChannelLayoutRecord) needs { Native } fails { Error } {
+    if channel.general {
+        // Reject ambiguous layouts. A second General designation invalidates the mapping.
+        let _ = c.run_text(
+            "INSERT INTO meta (key, value) VALUES ('verified_team_thread:' || ?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = ''",
+            [team_id, channel.channel_id],
+        )?
+    }
+    let q = c.prepare(
+        "INSERT OR REPLACE INTO channel_layout
+            (channel_id, general, hidden, notification_level, include_replies, substrate_group_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?
+    defer Stmt.finish(move q)
+    q.text(channel.channel_id)
+    q.bool(channel.general)
+    q.bool(channel.hidden)
+    q.text(channel.notifications.level.key())
+    q.bool(channel.notifications.include_replies)
+    q.opt_text(channel.substrate_group_id)
+    let _ = q.run()?
+    let insert_tab = c.prepare(
+        "INSERT OR REPLACE INTO channel_tabs (channel_id, position, tab_id, name, definition_id, open_url)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?
+    defer Stmt.finish(move insert_tab)
+    for position in 0..channel.tabs.len() {
+        let tab = channel.tabs[position]
+        insert_tab.text(channel.channel_id)
+        insert_tab.size(position)
+        insert_tab.text(tab.tab_id)
+        insert_tab.text(tab.name)
+        insert_tab.text(tab.definition_id)
+        insert_tab.opt_text(tab.open_url)
+        let _ = insert_tab.run()?
+    }
+}
+
+/// Replaces every stored mention count; channels left out have none.
+pub fn Store.replace_channel_mentions(s: Store, mentions: [(str, ChannelMentions)]) needs { Native } fails { Error } {
+    let c = s.lock("replace_channel_mentions")?
+    defer Conn.unlock(move c)
+    c.begin()?
+    c.execute_batch("DELETE FROM channel_mentions")?
+    {
+        let q = c.prepare(
+            "INSERT OR REPLACE INTO channel_mentions (channel_id, personal, channel, team)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?
+        defer Stmt.finish(move q)
+        for entry in mentions {
+            if entry.1.is_empty() { continue }
+            q.text(entry.0)
+            q.int(entry.1.personal.to_i64())
+            q.int(entry.1.channel.to_i64())
+            q.int(entry.1.team.to_i64())
+            let _ = q.run()?
+        }
+    }
+    c.commit()?
+}
+
+pub fn Store.clear_channel_mentions(s: Store, channel_id: str) needs { Native } fails { Error } {
+    let c = s.lock("clear_channel_mentions")?
+    defer Conn.unlock(move c)
+    let _ = c.run_text("DELETE FROM channel_mentions WHERE channel_id = ?1", [channel_id])?
+}
+
+pub fn Store.channel_substrate_group_id(s: Store, channel_id: str) -> Option<str> needs { Native } fails { Error } {
+    let c = s.read("channel_substrate_group_id")?
+    defer Conn.unlock(move c)
+    c.first_text(
+        "SELECT substrate_group_id FROM channel_layout WHERE channel_id = ?1 AND substrate_group_id IS NOT NULL",
+        [channel_id],
+    )?
+}
+
+pub fn Store.rename_channel(s: Store, channel_id: str, name: str) needs { Native } fails { Error } {
+    let c = s.lock("rename_channel")?
+    defer Conn.unlock(move c)
+    let _ = c.run_text("UPDATE channels SET name = ?2 WHERE id = ?1", [channel_id, name])?
+}
+
+pub fn Store.remove_channel(s: Store, channel_id: str) needs { Native } fails { Error } {
+    let c = s.lock("remove_channel")?
+    defer Conn.unlock(move c)
+    let _ = c.run_text("DELETE FROM channels WHERE id = ?1", [channel_id])?
+}
+
+/// The team's own thread id, which Teams' CSA routes take: the id of its General channel.
+pub fn Store.team_thread_id(s: Store, team_id: str) -> Option<str> needs { Native } fails { Error } {
+    let c = s.read("team_thread_id")?
+    defer Conn.unlock(move c)
+    c.first_text(
+        "SELECT channels.id FROM channels
+         LEFT JOIN channel_layout ON channel_layout.channel_id = channels.id
+         WHERE channels.team_id = ?1
+           AND COALESCE(channel_layout.general, channels.name = ?2)
+         ORDER BY channels.id LIMIT 1",
+        [team_id, GENERAL_FALLBACK_NAME],
+    )?
+}
+
+/// Mention rosters and tags require one service-confirmed General channel
+/// that still belongs to this team. Never infer its identity from a name.
+pub fn Store.verified_team_thread_id(s: Store, team_id: str) -> Option<str> needs { Native } fails { Error } {
+    let c = s.read("verified_team_thread_id")?
+    defer Conn.unlock(move c)
+    c.first_text(
+        "SELECT channels.id FROM channels JOIN meta ON channels.id = meta.value
+         WHERE channels.team_id = ?1 AND meta.key = 'verified_team_thread:' || ?1
+           AND meta.value <> ''",
+        [team_id],
+    )?
+}
+
+pub fn Store.set_channel_notifications(s: Store, channel_id: str, notifications: ChannelNotifications) needs { Native } fails { Error } {
+    let c = s.lock("set_channel_notifications")?
+    defer Conn.unlock(move c)
+    let q = c.prepare(
+        "INSERT INTO channel_layout (channel_id, general, notification_level, include_replies)
+         SELECT id, name = ?2, ?3, ?4 FROM channels WHERE id = ?1
+         ON CONFLICT (channel_id) DO UPDATE SET
+             notification_level = excluded.notification_level,
+             include_replies = excluded.include_replies",
+    )?
+    defer Stmt.finish(move q)
+    q.text(channel_id)
+    q.text(GENERAL_FALLBACK_NAME)
+    q.text(notifications.level.key())
+    q.bool(notifications.include_replies)
+    let _ = q.run()?
+}
+
+pub fn Store.set_channel_hidden(s: Store, channel_id: str, hidden: bool) needs { Native } fails { Error } {
+    let c = s.lock("set_channel_hidden")?
+    defer Conn.unlock(move c)
+    let q = c.prepare(
+        "INSERT INTO channel_layout (channel_id, general, hidden)
+         SELECT id, name = ?2, ?3 FROM channels WHERE id = ?1
+         ON CONFLICT (channel_id) DO UPDATE SET hidden = excluded.hidden",
+    )?
+    defer Stmt.finish(move q)
+    q.text(channel_id)
+    q.text(GENERAL_FALLBACK_NAME)
+    q.bool(hidden)
+    let _ = q.run()?
+}
+
+pub fn Store.set_team_hidden(s: Store, team_id: str, hidden: bool) needs { Native } fails { Error } {
+    let c = s.lock("set_team_hidden")?
+    defer Conn.unlock(move c)
+    let q = c.prepare(
+        "INSERT INTO team_layout (team_id, position, hidden)
+         SELECT ?1, COALESCE(MAX(position) + 1, 0), ?2 FROM team_layout WHERE true
+         ON CONFLICT (team_id) DO UPDATE SET hidden = excluded.hidden",
+    )?
+    defer Stmt.finish(move q)
+    q.text(team_id)
+    q.bool(hidden)
+    let _ = q.run()?
+}
+
+pub fn Store.channel_tabs(s: Store, channel_id: str) -> Vec<ChannelTabRecord> needs { Native } fails { Error } {
+    let c = s.read("channel_tabs")?
+    defer Conn.unlock(move c)
+    let q = c.prepare(
+        "SELECT tab_id, name, definition_id, open_url FROM channel_tabs
+         WHERE channel_id = ?1 ORDER BY position",
+    )?
+    defer Stmt.finish(move q)
+    q.text(channel_id)
+    let out: Vec<ChannelTabRecord> = []
+    while q.next()? {
+        out.push(ChannelTabRecord {
+            tab_id: q.get_text(0)?,
+            name: q.get_text(1)?,
+            definition_id: q.get_text(2)?,
+            open_url: q.get_opt_text(3)?,
+        })
+    }
+    out
+}
+
+/// Sort key that orders names the way a person reads them: case and accents only break
+/// ties, so "Élodie" sorts with the E names and "Österreich" with the O names. Build it once
+/// per name, it allocates.
+@derive(Eq, Ord, Show)
+pub struct NameSortKey { priv primary: Vec<(u8, u32)>, priv lowered: str, priv name: str }
+
+/// Case and accents break a tie, the exact spelling does not.
+fn NameSortKey.cmp_name(a: NameSortKey, b: NameSortKey) -> Ordering {
+    let by_letters = std.slice.cmp(a.primary, b.primary)
+    if by_letters is .Equal { a.lowered.cmp(b.lowered) } else { by_letters }
+}
+
+const PUNCTUATION_ORDER: str = "_-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$$"
+
+const LETTER_FOLDS: [(str, str); 25] = [
+    ("àáâãäåāăą", "a"),
+    ("æ", "ae"),
+    ("çćĉċč", "c"),
+    ("ďđ", "d"),
+    ("èéêëēĕėęě", "e"),
+    ("ĝğġģ", "g"),
+    ("ĥħ", "h"),
+    ("ìíîïĩīĭįıǐ", "i"),
+    ("ĵ", "j"),
+    ("ķ", "k"),
+    ("ĺļľŀł", "l"),
+    ("ñńņňŉ", "n"),
+    ("òóôõöøōŏőǒ", "o"),
+    ("œ", "oe"),
+    ("ŕŗř", "r"),
+    ("śŝşšș", "s"),
+    ("ß", "ss"),
+    ("ţťŧț", "t"),
+    ("ùúûüũūŭůűųǔ", "u"),
+    ("ŵ", "w"),
+    ("ýÿŷ", "y"),
+    ("źżž", "z"),
+    // Cyrillic letters that sort with a base letter in Ukrainian and Russian order.
+    ("ґ", "г"),
+    ("єё", "е"),
+    ("ії", "и"),
+]
+
+fn holds_char(s: str, wanted: std.text.Char) -> bool {
+    for ch in s.chars() {
+        if ch == wanted { return true }
+    }
+    false
+}
+
+/// The byte offset of `wanted` in `PUNCTUATION_ORDER`, which is ASCII.
+fn punctuation_place(wanted: std.text.Char) -> Option<u32> {
+    for i in 0..PUNCTUATION_ORDER.len() {
+        if PUNCTUATION_ORDER.byte(i).to_u32() == wanted { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Letters that are numbers too (Unicode category Nl).
+fn is_letter_number(ch: std.text.Char) -> bool {
+    (ch >= 0x16ee && ch <= 0x16f0)
+        || (ch >= 0x2160 && ch <= 0x2188 && ch != 0x2183 && ch != 0x2184)
+        || ch == 0x3007
+        || (ch >= 0x3021 && ch <= 0x3029)
+        || (ch >= 0x3038 && ch <= 0x303a)
+        || (ch >= 0xa6e6 && ch <= 0xa6ef)
+        || (ch >= 0x10140 && ch <= 0x10174)
+        || ch == 0x10341
+        || ch == 0x1034a
+        || (ch >= 0x103d1 && ch <= 0x103d5)
+        || (ch >= 0x12400 && ch <= 0x1246e)
+}
+
+fn code(ch: std.text.Char) -> u32 { ch }
+
+fn push_primary_weights(ch: std.text.Char, mut out: Vec<(u8, u32)>) {
+    if std.text.is_whitespace(ch) {
+        out.push((0u8, 0u32))
+        return
+    }
+    if punctuation_place(ch) is .Some(place) {
+        out.push((1u8, place))
+        return
+    }
+    let digit = ch >= 48 && ch <= 57
+    if digit || std.text.is_alphabetic(ch) {
+        let class: u8 = if digit || is_letter_number(ch) { 2 } else { 3 }
+        if ch >= 128 {
+            for fold in LETTER_FOLDS {
+                if !holds_char(fold.0, ch) { continue }
+                for letter in fold.1.chars() { out.push((class, code(letter))) }
+                return
+            }
+        }
+        out.push((class, code(ch)))
+        return
+    }
+    out.push((1u8, PUNCTUATION_ORDER.len().to_u32() + code(ch)))
+}
+
+pub fn name_sort_key(name: str) -> NameSortKey {
+    let lowered = ""
+    let primary: Vec<(u8, u32)> = []
+    let started = false
+    for ch in name.chars() {
+        if !started && std.text.is_whitespace(ch) { continue }
+        started = true
+        let low = std.text.lower_char(ch)
+        lowered.push_char(low)
+        push_primary_weights(low, mut primary)
+        // The only letter whose lowercase form is two characters.
+        if ch == 0x130 {
+            lowered.push_char(std.text.Char(0x307))
+            push_primary_weights(std.text.Char(0x307), mut primary)
+        }
+    }
+    NameSortKey { primary, lowered, name: name.clone() }
+}

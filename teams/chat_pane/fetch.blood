@@ -1,0 +1,345 @@
+/// What an open conversation asks the server for: its newest and older messages, receipts, one post and the replies of
+/// a thread.
+namespace teams.chat_pane
+
+/// Waits before a failed load is tried again, without a word to the user.
+const QUIET_RETRY_DELAYS: [i64; 3] = [2_000, 5_000, 15_000]
+/// The pause after a page that held nothing to show.
+const OLDER_EMPTY_PAGE_GAP: i64 = 1_000
+const MAX_EMPTY_OLDER_ROUNDS: u64 = 3
+/// When an empty conversation says that it loads, and when that it takes long.
+const PROGRESS_DELAY: i64 = 400
+const SLOW_AFTER: i64 = 8_000
+const PROGRESS_MIN_VISIBLE: i64 = 500
+
+/// How far the load of the newest messages is.
+struct SyncProgress {
+    messages: bool = false
+    receipts: bool = false
+    /// The store had nothing to show at first.
+    empty_cache: bool = false
+    newest_cached: Option<std.time.Timestamp> = .None
+    started_at: std.time.Timestamp = std.time.Timestamp { ns: 0 }
+    shown_at: Option<i64> = .None
+    slow: bool = false
+    failed: bool = false
+}
+
+fn SyncProgress.running(p: SyncProgress) -> bool { p.messages || p.receipts }
+
+/// Something to look at again after a while.
+@derive(Eq, Show)
+enum Later {
+    /// The first (0) or second time a load of an empty conversation shows.
+    Progress { generation: u64, stage: u64 }
+    /// The line that says so was long enough in sight.
+    Settled { generation: u64 }
+    RetryFetch { generation: u64 }
+    Older { conversation_id: str, retry_at: i64 }
+    /// The demo pretends to be done.
+    DemoSynced { generation: u64 }
+}
+
+/// Waits longer after each failed older page, up to the longest quiet retry delay.
+fn older_retry_delay(failures: u64) -> i64 { QUIET_RETRY_DELAYS[std.num.min<u64>(failures, QUIET_RETRY_DELAYS.len() - 1)] }
+
+fn later(mut fx: teams.ui_kit.Fx<Msg, Job>, ms: i64, move what: Later) { fx.after(std.time.millis(ms), Msg.Later { what }) }
+
+fn failed_with(key: str, reason: str) -> str needs { teams.base.Locale } { teams.base.ui_locale.tr_with(key, [("error", teams.state.short_error(reason).clone())]) }
+
+/// What the answer says went wrong, short enough for the line under the header.
+fn trouble(answer: teams.state.Answer) -> Option<str> needs { teams.base.Locale } { if answer.failure() is .Some(reason) { .Some(teams.state.short_error(reason).clone()) } else { .None } }
+
+/// The server has a chat but does not let the user in.
+fn denies_access(reason: str) -> bool needs { teams.base.Locale } { reason == teams.state.describe_core(teams.core.Error.Graph { error: .NotAMember }) }
+
+/// An empty chat of two that Teams does not know yet: there is nothing to load, which is no error.
+fn Current.missing_one_on_one(c: Current, answer: teams.state.Answer) -> bool {
+    c.loaded_count == 0 && answer is .UnknownThread { .. } && (if c.selection is .Chat { id } { teams.core.native.one_on_one_ids(id).is_some() } else { false })
+}
+
+fn State.fetch_follows(_s: State, app: teams.state.AppState) -> bool { app.engine.is_some() || app.mode.demo_sync.is_some() }
+
+/// Asks for the newest messages, once until `fetched` is cleared again.
+fn State.start_fetch(mut s: State, mut app: teams.state.AppState, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    if !s.fetch_follows(app) { return }
+    let .Some(c) = s.current else { return }
+    if c.fetched || s.is_opening() { return }
+    let id = c.selection.conversation_id()
+    let chat = c.selection is .Chat { .. }
+    if c.sync.failed { s.notice = "" }
+    let newest: Option<std.time.Timestamp> = .None
+    teams.conversation.each_message(s.chat.rows) { m =>
+        if m.is_real() && m.delivery is .Delivered && !(newest is .Some(known) && known >= m.created_at) { newest = .Some(m.created_at) }
+    }
+    s.sync_generation = s.sync_generation + 1
+    let generation = s.sync_generation
+    s.change { mut now =>
+        now.fetched = true
+        now.sync = SyncProgress { messages: true, receipts: chat, empty_cache: newest.is_none(), newest_cached: newest, started_at: teams.state.now_utc() }
+    }
+    if app.engine.is_some() {
+        s.expect(app.request(if s.pinned_thread is .Some(root) { teams.state.EngineCall.OpenChannelThread { conversation_id: id.clone(), root_id: root.clone() } } else { teams.state.EngineCall.FetchNewer { conversation_id: id.clone() } }, mut cx), .FirstPage { generation })
+        if chat { s.expect(app.request(.RefreshReceipts { conversation_id: id.clone() }, mut cx), .Receipts { generation }) }
+    } else if app.mode.demo_sync is .Some(delay) { fx.after(delay, Msg.Later { what: .DemoSynced { generation } }) }
+    later(mut fx, PROGRESS_DELAY, .Progress { generation, stage: 0 })
+    later(mut fx, SLOW_AFTER, .Progress { generation, stage: 1 })
+    s.rebuild(mut app, turn, mut cx, mut fx)
+    s.mark_read(mut app, .Incoming, mut cx)
+}
+
+/// The load of `generation` still counts.
+fn State.is_syncing(s: State, generation: u64) -> bool { generation == s.sync_generation && s.current.is_some() }
+
+fn State.retry_fetch(mut s: State, mut app: teams.state.AppState, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    s.change { mut c => c.fetched = false }
+    s.start_fetch(mut app, turn, mut cx, mut fx)
+}
+
+/// A timer of this pane rang.
+fn State.on_later(mut s: State, mut app: teams.state.AppState, what: Later, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    match what {
+        .Progress { generation, stage } => {
+            if !s.is_syncing(generation) { return }
+            s.change { mut c =>
+                if c.sync.running() && c.sync.empty_cache { if stage == 0 { c.sync.shown_at = .Some(turn.now_ms) } else { c.sync.slow = true } }
+            }
+        }
+        .Settled { generation } => { if s.is_syncing(generation) { s.change { mut c => c.sync.shown_at = .None; c.sync.slow = false } } }
+        .RetryFetch { generation } => { if generation == s.sync_generation { s.retry_fetch(mut app, turn, mut cx, mut fx) } }
+        .DemoSynced { generation } => {
+            if s.is_syncing(generation) { s.change { mut c => c.sync.receipts = false } }
+            s.finish_fetch(mut app, generation, .Done, turn, mut cx, mut fx)
+        }
+        .Older { conversation_id, retry_at } => {
+            let .Some(c) = s.current else { return }
+            if c.detached.is_some() || c.selection.conversation_id() != conversation_id || c.older_retry_at != .Some(retry_at) { return }
+            let failed = c.older_empty_rounds == 0
+            s.change { mut now => now.older_retry_at = .None }
+            // After an empty page only while the loader shows.
+            if failed || s.chat.loader_in_view() { s.request_older(mut app, turn, mut cx, mut fx) }
+        }
+    }
+    s.furnish(app)
+}
+
+fn State.finish_fetch(mut s: State, mut app: teams.state.AppState, generation: u64, move answer: teams.state.Answer, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    if !s.is_syncing(generation) { return }
+    let .Some(c) = s.current else { return }
+    let missing = false
+    if answer.failure() is .Some(reason) {
+        missing = c.sync.empty_cache && c.missing_one_on_one(answer)
+        s.change { mut now => now.sync.messages = false }
+        if missing {
+            s.change { mut now => now.quiet_retries = 0; now.sync.receipts = false }
+            s.settle_missing_thread()
+        } else if denies_access(reason) {
+            s.change { mut now => now.sync.failed = true; now.sync.receipts = false }
+            s.notice = teams.base.ui_locale.tr("conversation.notice.no_access")
+        } else { s.fail_sync(generation, reason, mut fx) }
+    } else {
+        s.change { mut now => now.sync.messages = false; now.missing_thread = false; now.quiet_retries = 0 }
+        s.mark_fetched_new(app)
+    }
+    s.rebuild(mut app, turn, mut cx, mut fx)
+    s.settle_progress(generation, turn.now_ms, mut fx)
+}
+
+fn State.settle_missing_thread(mut s: State) {
+    s.change { mut c =>
+        c.missing_thread = true
+        c.older_empty_rounds = 0
+        c.older_failures = 0
+        c.older_retry_at = .None
+    }
+    s.clear_older_notice()
+}
+
+fn State.clear_older_notice(mut s: State) {
+    if !s.older_failed_notice.is_empty() && s.notice == s.older_failed_notice { s.notice = "" }
+    s.older_failed_notice = ""
+}
+
+fn State.fail_sync(mut s: State, generation: u64, reason: str, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { teams.base.Locale } {
+    let retries: u64 = if s.current is .Some(c) { c.quiet_retries } else { 0 }
+    if retries < QUIET_RETRY_DELAYS.len() {
+        s.change { mut c => c.quiet_retries = retries + 1 }
+        later(mut fx, QUIET_RETRY_DELAYS[retries], .RetryFetch { generation })
+        return
+    }
+    s.change { mut c => c.sync.failed = true; c.sync.receipts = false }
+    s.notice = failed_with("conversation.notice.refresh_failed", reason)
+}
+
+/// Puts the "New" line over what came since the app was here last, once the server has answered.
+priv fn State.mark_fetched_new(mut s: State, app: teams.state.AppState) needs { teams.store.Native } {
+    let .Some(c) = s.current else { return }
+    let .Some(newest) = c.sync.newest_cached else { return }
+    let .Some(me) = my_user_id(app) else { return }
+    if c.first_unread.is_some() || !(c.mode is .Flat) || s.pending.any({ p => p.row.created_at >= c.opened_at }) { return }
+    let records = app.store.messages(c.selection.conversation_id(), .None, std.num.max<u64>(c.loaded_limit, c.loaded_count + GROWTH_HEADROOM)) ?? []
+    let found = teams.conversation.late_divider([(r.message_id.clone(), r.created_at, r.sender_id == .Some(me.clone())) for r in records], newest, c.sync.started_at)
+    s.change { mut now => now.first_unread = found.clone() }
+}
+
+/// Takes the line that says "loading" away, but not before it was readable.
+fn State.settle_progress(mut s: State, generation: u64, now_ms: i64, mut fx: teams.ui_kit.Fx<Msg, Job>) {
+    if !s.is_syncing(generation) { return }
+    let .Some(c) = s.current else { return }
+    if c.sync.running() { return }
+    let left: i64 = if c.sync.shown_at is .Some(at) { PROGRESS_MIN_VISIBLE - (now_ms - at) } else { 0 }
+    if left <= 0 { s.change { mut now => now.sync.shown_at = .None; now.sync.slow = false } } else { later(mut fx, left, .Settled { generation }) }
+}
+
+fn State.finish_receipts(mut s: State, mut app: teams.state.AppState, generation: u64, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    if !s.is_syncing(generation) { return }
+    s.change { mut c => c.sync.receipts = false }
+    s.rebuild(mut app, turn, mut cx, mut fx)
+    s.settle_progress(generation, turn.now_ms, mut fx)
+}
+
+// ---- older messages ----
+
+/// Loads more when the view is near the oldest message: from the store, or from the server.
+fn State.request_older(mut s: State, mut app: teams.state.AppState, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    let .Some(c) = s.current else { return }
+    if c.detached.is_some() { return s.request_window_page(mut app, .Backward, mut cx) }
+    if c.loading_older || !c.has_older { return }
+    if c.more_cached {
+        s.change { mut now => now.loaded_limit = now.loaded_count + OLDER_CACHED_ROWS }
+        return s.rebuild(mut app, turn, mut cx, mut fx)
+    }
+    if c.older_empty_rounds >= MAX_EMPTY_OLDER_ROUNDS { return }
+    if c.older_retry_at is .Some(at) && turn.now_ms < at { return }
+    if app.engine.is_none() { return }
+    let id = c.selection.conversation_id()
+    s.change { mut now => now.loading_older = true }
+    s.expect(app.request(.LoadOlder { conversation_id: id.clone() }, mut cx), .Older { conversation_id: id })
+}
+
+fn State.finish_older(mut s: State, mut app: teams.state.AppState, conversation_id: str, move answer: teams.state.Answer, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    if s.conversation_id() != .Some(conversation_id.clone()) { return }
+    let .Some(c) = s.current else { return }
+    let failed = answer.failure()
+    let missing = c.missing_one_on_one(answer)
+    let settled = c.missing_thread && c.loaded_count == 0
+    let before = c.older_empty_rounds
+    s.change { mut now => now.loading_older = false }
+    if failed is .Some(reason) {
+        if missing { s.settle_missing_thread() }
+        // The first load may have settled the empty chat while this page was on its way.
+        else if !settled { s.fail_older(reason, turn.now_ms, mut fx) }
+    } else {
+        let count: u64 = if answer is .Messages { records } { records.len() } else { 0 }
+        let rounds: u64 = if count == 0 { before + 1 } else { 0 }
+        s.change { mut now =>
+            now.missing_thread = false
+            now.older_failures = 0
+            now.older_retry_at = .None
+            now.older_empty_rounds = rounds
+            if count > 0 { now.loaded_limit = now.loaded_count + count }
+        }
+        teams.base.diagnostics.record(if count == 0 { "chat: no older messages" } else { "chat: older page, ${count} messages" })
+        // Only hidden events so far: go on while the loader is in view, not in one burst and not for ever.
+        if count == 0 && rounds < MAX_EMPTY_OLDER_ROUNDS && s.chat.loader_in_view() { s.schedule_older(OLDER_EMPTY_PAGE_GAP, turn.now_ms, mut fx) }
+        s.clear_older_notice()
+    }
+    s.rebuild(mut app, turn, mut cx, mut fx)
+}
+
+priv fn State.schedule_older(mut s: State, delay: i64, now_ms: i64, mut fx: teams.ui_kit.Fx<Msg, Job>) {
+    let .Some(id) = s.conversation_id() else { return }
+    let retry_at = now_ms + delay
+    s.change { mut c => c.older_retry_at = .Some(retry_at) }
+    later(mut fx, delay, .Older { conversation_id: id, retry_at })
+}
+
+/// Keeps the loader and tries again later.
+fn State.fail_older(mut s: State, reason: str, now_ms: i64, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { teams.base.Locale, teams.base.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let failures: u64 = if s.current is .Some(c) { c.older_failures } else { return }
+    s.change { mut c => c.older_failures = failures + 1 }
+    let short = teams.state.short_error(reason)
+    teams.base.diagnostics.record("chat: older page failed: ${short}")
+    if failures == 0 {
+        s.older_failed_notice = "${teams.base.ui_locale.tr("conversation.older_failed")}: ${short}"
+        s.notice = s.older_failed_notice.clone()
+    }
+    s.schedule_older(older_retry_delay(failures), now_ms, mut fx)
+}
+
+/// The user scrolls: paging over empty pages that stopped after `MAX_EMPTY_OLDER_ROUNDS` goes on.
+fn State.resume_older(mut s: State) -> bool {
+    if !(s.current is .Some(c) && c.older_empty_rounds >= MAX_EMPTY_OLDER_ROUNDS) { return false }
+    s.change { mut c => c.older_empty_rounds = 0 }
+    true
+}
+
+// ---- after the connection came ----
+
+/// What `open` could not read without a session. Runs before anything marks the conversation read, so the "New" line
+/// still finds its place.
+fn State.load_after_connect(mut s: State, mut app: teams.state.AppState, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    if !s.opened_offline || app.engine.is_none() { return }
+    s.opened_offline = false
+    let .Some(c) = s.current else { return }
+    let selection = c.selection.clone()
+    let id = selection.conversation_id()
+    let unread = first_unread_id(app, selection)
+    let until = channel_read_until(app, selection)
+    s.change { mut now => now.first_unread = unread.clone(); now.posts_new_after = until }
+    s.reset_recap(mut app, turn, mut cx)
+    app.refresh_pins(id, mut cx)
+    app.refresh_partner_absence(id, mut cx)
+    app.refresh_language_stamps(id, mut cx)
+    if s.open_thread_root() is .Some(root) { s.refresh_thread(mut app, root, mut cx) }
+    s.rebuild(mut app, turn, mut cx, mut fx)
+}
+
+// ---- threads ----
+
+fn State.refresh_thread(mut s: State, mut app: teams.state.AppState, root: str, mut cx: teams.state.Cx) {
+    if app.mode.demo || app.mode.read_only { return }
+    let .Some(id) = s.conversation_id() else { return }
+    s.expect(app.request(.RefreshThread { conversation_id: id.clone(), root_id: root.clone() }, mut cx), .Thread { conversation_id: id, root: root.clone() })
+}
+
+fn State.finish_thread_refresh(mut s: State, mut app: teams.state.AppState, conversation_id: str, root: str, move answer: teams.state.Answer, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    if s.conversation_id() != .Some(conversation_id.clone()) || s.open_thread_root() != .Some(root.clone()) { return }
+    if answer.failure() is .Some(reason) { s.notice = failed_with("conversation.notice.load_replies_failed", reason) }
+    s.rebuild(mut app, turn, mut cx, mut fx)
+    // Refreshes that overlap may end before the wanted reply is here.
+    let wanted: Option<str> = if s.current is .Some(c) { c.pending_reply_jump.clone() } else { .None }
+    if wanted is .Some(reply) && teams.conversation.find_message(s.chat.rows, reply).is_some() {
+        s.change { mut now => now.pending_reply_jump = .None }
+        s.reveal(reply, turn, mut fx)
+    }
+}
+
+/// Loads a post the store does not have, and shows its thread meanwhile.
+fn State.open_unloaded_post(mut s: State, mut app: teams.state.AppState, message_id: str, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    let .Some(c) = s.current else { return }
+    if app.engine.is_none() || app.mode.demo || !(c.selection is .Channel { .. }) || s.fetched_jump == message_id { return }
+    s.fetched_jump = message_id.clone()
+    let id = c.selection.conversation_id()
+    s.expect(app.request(.OpenPost { conversation_id: id.clone(), message_id: message_id.clone() }, mut cx), .Post { conversation_id: id, message_id: message_id.clone() })
+    s.enter_mode(app, .Thread { root: message_id.clone() })
+    s.loading_post = message_id.clone()
+    s.reload_pending(app)
+    s.reset(mut app, turn, mut cx, mut fx)
+}
+
+fn State.finish_loading_post(mut s: State, mut app: teams.state.AppState, conversation_id: str, message_id: str, move answer: teams.state.Answer, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    if s.loading_post != message_id { return }
+    s.loading_post = ""
+    if s.conversation_id() != .Some(conversation_id.clone()) { return }
+    let waiting = s.open_thread_root() == .Some(message_id.clone())
+    if answer is .OpenedPost { record: .Some(_), replies_loaded } {
+        if !waiting { return s.reset(mut app, turn, mut cx, mut fx) }
+        let reply: Option<str> = if s.current is .Some(c) { c.pending_reply_jump.clone() } else { .None }
+        s.change { mut c => c.pending_reply_jump = .None }
+        return s.jump_to_post(mut app, message_id, reply, turn, mut cx, mut fx, !replies_loaded)
+    }
+    // The post came back empty, for example deleted: say so, as a jump in a chat does.
+    s.notice = if answer.failure() is .Some(reason) { failed_with("conversation.notice.load_post_failed", reason) } else { teams.base.ui_locale.tr("conversation.notice.message_not_found") }
+    if waiting { s.back_to_threads(mut app, turn, mut cx, mut fx) } else { s.furnish(app) }
+}

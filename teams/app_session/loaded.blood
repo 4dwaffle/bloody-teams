@@ -1,0 +1,426 @@
+/// The organizations of the account that are loaded in the window: the home organization's state, every guest organization opened so far,
+/// and the one the window shows. Switching shows another one in place; the others keep syncing behind it and stay
+/// loaded until the app quits.
+///
+/// `LoadedOrgs` owns the states. Everything that changes one goes through
+/// `LoadedOrgs.with`, which follows its events and leaves in `Outcome` what the shell has to do.
+namespace teams.app_session
+
+/// How often a guest organization that removed the account is checked for the end of its call.
+pub const GONE_POLL: std.time.Duration = std.time.seconds(1)
+
+pub struct LoadedOrg {
+    pub id: teams.state.StateId
+    pub app: teams.state.AppState
+    /// `.None` for the home organization.
+    pub org: Option<teams.base.orgs.Org> = .None
+    /// Its sync; `.None` until the home organization signed in, and in the demo.
+    pub backend: Option<teams.state.BackendId> = .None
+}
+
+pub struct LoadedOrgs {
+    /// The home organization first, then the guests in the order they were opened.
+    orgs: Vec<LoadedOrg>
+    shown: teams.state.StateId
+    next_id: u64
+    /// Guests that removed the account while they held a call: they close when it ends.
+    gone_after_call: Vec<str> = []
+    /// Where the caches of guests are: beside the cache `--database` names, or in the account's folder.
+    folder: str
+    /// The backends are only for the calls of the demo: set it before `start`.
+    pub plays_calls: bool = false
+    /// The cache of a guest is opened by a worker: `LoadedChange.Open` asks for it and `guest_opened` goes on. Without it `show` opens it at once.
+    pub opens_behind: bool = false
+    /// The guest the user waits for, and the caches that are open already.
+    opening: str = ""
+    ready: Vec<(str, teams.store.Store)> = []
+}
+
+/// What the shell does after `with`, in this order.
+pub struct Outcome {
+    /// What the methods asked for, for `Envelope.state`: jobs, timers, requests, and the events for the screens.
+    pub asked: Vec<(teams.state.StateId, teams.state.Cx)> = []
+    pub changes: Vec<LoadedChange> = []
+}
+
+pub enum LoadedChange {
+    /// The window shows another organization now, or opens this conversation in the one it shows.
+    Shown { open_conversation: Option<str> }
+    /// A guest organization was opened: its calendar, notifications and agents start.
+    Opened { state: teams.state.StateId }
+    /// Run `plan.open` on a worker and give the result to `guest_opened`.
+    Open { plan: GuestPlan, open_conversation: Option<str> }
+    /// Hand this to `GuestRuns.send`.
+    Run { guest: GuestRun }
+    /// A guest organization stopped; its screens go.
+    Closed { state: teams.state.StateId }
+    /// Which organization holds the call: the call windows and sounds follow it.
+    CallIn { state: teams.state.StateId }
+    /// Call `leave_gone` again after `GONE_POLL`.
+    CheckGone { tenant_id: str }
+}
+
+/// Holds the home organization's state. Call `start` once the shell can take an `Outcome`.
+pub fn LoadedOrgs.new(home: AccountSession, move app: teams.state.AppState, backend: Option<teams.state.BackendId>) -> LoadedOrgs {
+    let first = teams.state.StateId { raw: 1 }
+    LoadedOrgs {
+        orgs: [LoadedOrg { id: first, app, backend }], shown: first, next_id: 2
+        folder: if home.database is .Some(path) { std.path.parent(path) ?? "." } else { home.root.clone() }
+    }
+}
+
+/// Shows the guest organization the window showed last time, if any.
+pub fn LoadedOrgs.start(mut o: LoadedOrgs, start_org: Option<teams.base.orgs.Org>, mut out: Outcome) needs { teams.state.Ui, teams.state.Backends } {
+    if start_org is .Some(org) { o.show(org, .None, mut out) }
+}
+
+pub fn LoadedOrgs.states(o: LoadedOrgs) -> Vec<teams.state.StateId> { [one.id for one in o.orgs] }
+
+pub fn LoadedOrgs.shown_id(o: LoadedOrgs) -> teams.state.StateId { o.shown }
+
+/// The state on screen, for `draw`.
+pub fn LoadedOrgs.shown_app(o: LoadedOrgs) -> view teams.state.AppState { o.orgs[o.place(o.shown) ?? 0].app }
+
+/// The state of a loaded organization, for `draw`; that on screen for one that is closed.
+pub fn LoadedOrgs.app_of(o: LoadedOrgs, id: teams.state.StateId) -> view teams.state.AppState { o.orgs[o.place(id) ?? o.place(o.shown) ?? 0].app }
+
+/// The sync of an organization, for what the window asks of it. `.None` before the sign-in, in the demo and once it is closed.
+pub fn LoadedOrgs.backend_of(o: LoadedOrgs, id: teams.state.StateId) -> Option<teams.state.BackendId> { if o.place(id) is .Some(ix) { o.orgs[ix].backend } else { .None } }
+
+pub fn LoadedOrgs.home_id(o: LoadedOrgs) -> teams.state.StateId { o.orgs[0].id }
+
+/// The state with this id, `.None` once it is closed.
+pub fn LoadedOrgs.place(o: LoadedOrgs, id: teams.state.StateId) -> Option<u64> {
+    for ix in 0..o.orgs.len() { if o.orgs[ix].id == id { return .Some(ix) } }
+    .None
+}
+
+fn LoadedOrgs.guest_place(o: LoadedOrgs, tenant_id: str) -> Option<u64> {
+    for ix in 1..o.orgs.len() { if o.orgs[ix].org is .Some(org) && org.id == tenant_id { return .Some(ix) } }
+    .None
+}
+
+/// The loaded organization that holds the call, if one does.
+pub fn LoadedOrgs.call_holder(o: LoadedOrgs) -> Option<teams.state.StateId> {
+    for one in o.orgs { if one.app.call.is_some() { return .Some(one.id) } }
+    .None
+}
+
+/// The organization a quit or a sign-out asks about: the one that holds the call, else the shown one.
+pub fn LoadedOrgs.call_or_shown(o: LoadedOrgs) -> teams.state.StateId { o.call_holder() ?? o.shown }
+
+/// Lets `body` change one state, then follows the events it left. Nothing happens for a closed one, so late answers are dropped.
+pub fn LoadedOrgs.with(mut o: LoadedOrgs, id: teams.state.StateId, mut out: Outcome, body: |mut teams.state.AppState, mut teams.state.Cx| -> ()) needs { teams.state.Ui, teams.state.Backends } {
+    let .Some(ix) = o.place(id) else { return }
+    let cx = teams.state.Cx.new()
+    body(mut o.orgs[ix].app, mut cx)
+    o.hand_out(id, move cx, mut out)
+}
+
+/// Lets `body` change one state without following its events: what it asked for goes through `with` later. False for a closed one.
+/// For work many times a second that seldom leaves anything, such as the windows of a call.
+pub fn LoadedOrgs.touch(mut o: LoadedOrgs, id: teams.state.StateId, body: |mut teams.state.AppState| -> ()) -> bool {
+    let .Some(ix) = o.place(id) else { return false }
+    body(mut o.orgs[ix].app)
+    true
+}
+
+/// Gives the answer of a job, or a timer, to the state it is for.
+pub fn LoadedOrgs.deliver(mut o: LoadedOrgs, move envelope: teams.state.Envelope, mut out: Outcome) needs { teams.state.Ui, teams.state.Backends } {
+    let teams.state.Envelope { state, body } = move envelope
+    let .Some(ix) = o.place(state) else { return }
+    let cx = teams.state.Cx.new()
+    o.orgs[ix].app.deliver(move body, mut cx)
+    o.hand_out(state, move cx, mut out)
+}
+
+priv fn LoadedOrgs.hand_out(mut o: LoadedOrgs, id: teams.state.StateId, move cx: teams.state.Cx, mut out: Outcome) needs { teams.state.Ui, teams.state.Backends } {
+    let own: Vec<OrgEvent> = [event_of(event) for event in cx.events]
+    out.asked.push((id, move cx))
+    for event in own { o.follow(id, event, mut out) }
+}
+
+/// The events of a state that concern the others.
+@derive(Eq)
+priv enum OrgEvent { Other, Status, Sidebar, Call, Org { request: teams.state.OrgRequest } }
+
+priv fn event_of(event: teams.state.AppEvent) -> OrgEvent {
+    match event {
+        .Status | .OrgMessage { .. } => .Status
+        .Sidebar => .Sidebar
+        .Call => .Call
+        .Org { request } => .Org { request: request.clone() }
+        _ => .Other
+    }
+}
+
+priv fn LoadedOrgs.follow(mut o: LoadedOrgs, from: teams.state.StateId, event: OrgEvent, mut out: Outcome) needs { teams.state.Ui, teams.state.Backends } {
+    match event {
+        .Other => ()
+        .Status => {
+            if from != o.home_id() { return }
+            o.share_account_orgs(mut out)
+            o.start_waiting(mut out)
+        }
+        .Sidebar => o.share_unread(from, mut out)
+        .Call => o.follow_call(mut out)
+        .Org { request } => match request {
+            .Show { org, open_conversation } => o.show(org, open_conversation, mut out)
+            .Refused { tenant_id } => o.leave_refused(tenant_id, mut out)
+            .Gone { org_id } => o.leave_gone(org_id, mut out)
+            .HangUpElsewhere => { for id in o.states() { if id != from { o.with(id, mut out) { mut app, mut cx => if app.call.is_some() { app.leave_call(mut cx) } } } } }
+        }
+    }
+}
+
+fn LoadedOrgs.show(mut o: LoadedOrgs, org: teams.base.orgs.Org, open_conversation: Option<str>, mut out: Outcome) needs { teams.state.Ui, teams.state.Backends } {
+    let orgs = o.orgs[0].app.orgs.clone()
+    orgs.activate(org)
+    // An org that is not a guest tenant (any more) is the home org: never its cache twice.
+    let target = o.home_id()
+    o.opening = ""
+    if orgs.active_guest().is_some() {
+        if o.guest_place(org.id) is .Some(ix) { target = o.orgs[ix].id }
+        else if o.opens_behind && !o.ready.any({ one => one.0 == org.id }) {
+            o.opening = org.id.clone()
+            out.changes.push(.Open { plan: o.plan_of(org, orgs), open_conversation: open_conversation.clone() })
+            return
+        }
+        else if o.open_guest(org, orgs, mut out) is .Some(id) { target = id }
+        else { return }
+    }
+    // A chat of a guest org that is no longer listed (a notification from before) is not looked up in the home org.
+    let open: Option<str> = if org.guest && target == o.home_id() { .None } else { open_conversation.clone() }
+    o.show_state(target, open, mut out)
+}
+
+priv fn LoadedOrgs.show_state(mut o: LoadedOrgs, target: teams.state.StateId, open_conversation: Option<str>, mut out: Outcome) needs { teams.state.Ui, teams.state.Backends } {
+    if target != o.shown {
+        let previous = o.shown
+        o.shown = target
+        o.with(previous, mut out) { mut app, mut cx =>
+            app.set_shown(false)
+            cx.notify()
+        }
+        o.with(target, mut out) { mut app, mut cx =>
+            app.set_shown(true)
+            cx.emit(.Status)
+            cx.notify()
+        }
+    }
+    out.changes.push(.Shown { open_conversation: open_conversation.clone() })
+}
+
+/// Loads a guest organization behind the shown one. `.None` when its cache cannot be opened, which the home organization says.
+priv fn LoadedOrgs.open_guest(mut o: LoadedOrgs, org: teams.base.orgs.Org, orgs: teams.base.orgs.Orgs, mut out: Outcome) -> Option<teams.state.StateId> needs { teams.state.Ui, teams.state.Backends } {
+    let id = teams.state.StateId { raw: o.next_id }
+    let opened: Option<teams.state.AppState> = .None
+    let problem = ""
+    let ready: Option<teams.store.Store> = .None
+    if o.ready.find_index({ one => one.0 == org.id }) is .Some(at) {
+        ready = .Some(o.ready[at].1)
+        let _ = o.ready.try_remove(at)
+    }
+    match (try o.guest_state(org, orgs, ready)) {
+        .Ok(app) => opened = .Some(move app)
+        .Err(error) => problem = "$error"
+    }
+    let .Some(app) = move opened else {
+        o.say_not_opened(problem, mut out)
+        return .None
+    }
+    // Its own sync tells again when it needs a sign-in.
+    let _ = o.orgs[0].app.org_sign_in.remove(org.id)
+    let _ = o.orgs[0].app.blocked_orgs.remove(org.id)
+    o.next_id += 1
+    // Nothing syncs, only the calls of the demo play. Those of a guest need a place of their own too.
+    let demo: Option<teams.state.BackendId> = if o.plays_calls && o.orgs[0].backend is .Some(home) { .Some(teams.state.open_guest(home, org)) } else { .None }
+    o.orgs.push(LoadedOrg { id, app: move app, org: .Some(org.clone()), backend: demo })
+    out.changes.push(.Opened { state: id })
+    o.share_account_orgs(mut out)
+    o.start_waiting(mut out)
+    o.share_unread(o.home_id(), mut out)
+    o.share_unread(id, mut out)
+    o.follow_call(mut out)
+    .Some(id)
+}
+
+fn LoadedOrgs.say_not_opened(mut o: LoadedOrgs, problem: str, mut out: Outcome) needs { teams.state.Ui, teams.state.Backends } {
+    o.with(o.home_id(), mut out) { mut home, mut cx => home.raise_notice(teams.base.ui_locale.tr_with("notice.generic_detail", [("detail", problem.clone())]), .None, mut cx) }
+}
+
+@derive(Eq, Show)
+priv struct GuestError { reason: str }
+
+priv fn LoadedOrgs.guest_state(o: LoadedOrgs, org: teams.base.orgs.Org, orgs: teams.base.orgs.Orgs, ready: Option<teams.store.Store>) -> teams.state.AppState needs { teams.state.Ui } fails { GuestError } {
+    let home = o.orgs[0].app
+    let store = match (if ready is .Some(open) { Result<teams.store.Store, str>.Ok(open) } else { o.plan_of(org, orgs).open() }) {
+        .Ok(opened) => opened
+        .Err(reason) => fail GuestError { reason: reason.clone() }
+    }
+    store.take_app_settings_from(home.store)
+    let app = match (try teams.state.AppState.new(store, home.mode, home.emoticons.clone())) { .Ok(made) => move made, .Err(error) => fail GuestError { reason: "$error" } }
+    app.set_account(home.account)
+    app.database = home.database.clone()
+    app.orgs = orgs.clone()
+    app.has_browser = home.has_browser
+    app.shown = false
+    app
+}
+
+/// Starts the sync of every guest organization opened before the home organization signed in.
+priv fn LoadedOrgs.start_waiting(mut o: LoadedOrgs, mut out: Outcome) needs { teams.state.Backends } {
+    let .Some(home) = o.orgs[0].backend else { return }
+    if !o.orgs[0].app.org_opener { return }
+    for ix in 1..o.orgs.len() {
+        if o.orgs[ix].backend.is_some() { continue }
+        let .Some(org) = o.orgs[ix].org.clone() else { continue }
+        let id = teams.state.open_guest(home, org)
+        o.orgs[ix].backend = .Some(id)
+        out.changes.push(.Run { guest: GuestRun { id, org, store: o.orgs[ix].app.store.clone() } })
+    }
+}
+
+/// One call at a time across organizations: the others refuse a second one, and the call windows and sounds follow the one that holds it.
+pub fn LoadedOrgs.follow_call(mut o: LoadedOrgs, mut out: Outcome) {
+    let holder = o.call_holder()
+    for ix in 0..o.orgs.len() {
+        o.orgs[ix].app.call_elsewhere = holder.is_some() && holder != .Some(o.orgs[ix].id)
+        o.orgs[ix].app.sync_call_presence()
+    }
+    out.changes.push(.CallIn { state: holder ?? o.home_id() })
+}
+
+/// A call, or a call report still waiting for the engine's diagnostics, as on sign-out.
+priv fn LoadedOrgs.guest_busy(o: LoadedOrgs, tenant_id: str) -> bool {
+    let .Some(ix) = o.guest_place(tenant_id) else { return false }
+    o.orgs[ix].app.in_call() || o.orgs[ix].app.call_reports_awaiting_diagnostics()
+}
+
+/// Microsoft refused the guest organization's sign-in: back to the home organization, and the guest stops.
+priv fn LoadedOrgs.leave_refused(mut o: LoadedOrgs, tenant_id: str, mut out: Outcome) needs { teams.state.Ui, teams.state.Backends } {
+    // A running call is not cut: the sync tells again, and the guest leaves once the call ended.
+    if o.guest_place(tenant_id) is .Some(ix) && o.orgs[ix].app.in_call() { return }
+    // A guest that removed the account closes on its own once its call report is done.
+    if o.gone_after_call.contains(tenant_id) || !o.close_guest(tenant_id, mut out) { return }
+    o.with(o.home_id(), mut out) { mut app, mut cx => app.announce_refused_org(tenant_id, mut cx) }
+    o.share_account_orgs(mut out)
+}
+
+/// The guest organization removed the account: close it if it is loaded, then drop it everywhere. A guest in a call stays until the
+/// call and its report are done; the shell asks again after `GONE_POLL`.
+pub fn LoadedOrgs.leave_gone(mut o: LoadedOrgs, tenant_id: str, mut out: Outcome) needs { teams.state.Ui, teams.state.Backends } {
+    if o.guest_busy(tenant_id) {
+        if !o.gone_after_call.contains(tenant_id) { o.gone_after_call.push(tenant_id.clone()) }
+        out.changes.push(.CheckGone { tenant_id: tenant_id.clone() })
+        return
+    }
+    o.gone_after_call.retain({ one => one != tenant_id })
+    let _ = o.close_guest(tenant_id, mut out)
+    o.with(o.home_id(), mut out) { mut app, mut cx => app.drop_gone_org(tenant_id, mut cx) }
+    o.share_account_orgs(mut out)
+}
+
+/// Stops a loaded guest organization and shows the home organization if it was shown. False when it is not loaded.
+priv fn LoadedOrgs.close_guest(mut o: LoadedOrgs, tenant_id: str, mut out: Outcome) -> bool needs { teams.state.Ui, teams.state.Backends } {
+    let .Some(ix) = o.guest_place(tenant_id) else { return false }
+    let id = o.orgs[ix].id
+    if o.orgs[ix].backend is .Some(backend) { teams.state.stop_backend(backend) }
+    if o.shown == id { o.show_state(o.home_id(), .None, mut out) }
+    let _ = o.orgs.try_remove(ix)
+    out.changes.push(.Closed { state: id })
+    for at in 0..o.orgs.len() { let _ = o.orgs[at].app.org_unread.remove(tenant_id) }
+    o.follow_call(mut out)
+    true
+}
+
+/// The saved list of an earlier version does not know which organizations the account is a member of. A sync started from it stops here,
+/// and `start_waiting` starts it with the right drive. A guest in a call keeps its sync until the next list or start.
+priv fn LoadedOrgs.take_guest_membership(mut o: LoadedOrgs) needs { teams.state.Backends } {
+    for listed in o.orgs[0].app.orgs.list.clone() {
+        let .Some(ix) = o.guest_place(listed.id) else { continue }
+        let .Some(known) = o.orgs[ix].org.clone() else { continue }
+        if known.member == listed.member || o.guest_busy(listed.id) { continue }
+        o.orgs[ix].org = .Some(listed.clone())
+        if o.orgs[ix].backend is .Some(backend) { teams.state.stop_backend(backend) }
+        o.orgs[ix].backend = .None
+    }
+}
+
+/// The list of organizations, the sign-in marks and the new chats of watched ones reach the home organization only.
+priv fn LoadedOrgs.share_account_orgs(mut o: LoadedOrgs, mut out: Outcome) needs { teams.state.Ui, teams.state.Backends } {
+    o.take_guest_membership()
+    let loaded: Vec<str> = []
+    for one in o.orgs { if one.org is .Some(org) { loaded.push(org.id.clone()) } }
+    let list = o.orgs[0].app.orgs.list.clone()
+    let sign_in = o.orgs[0].app.org_sign_in.items()
+    let blocked = o.orgs[0].app.blocked_orgs.items()
+    let unread: Vec<(str, Vec<str>)> = []
+    for org_id in o.orgs[0].app.org_unread.keys() { if !loaded.contains(org_id) { unread.push((org_id.clone(), o.orgs[0].app.org_unread.get_cloned(org_id) ?? [])) } }
+    for ix in 1..o.orgs.len() {
+        let .Some(own) = o.orgs[ix].org.clone() else { continue }
+        // A guest kept open for its call keeps its own org, so it still knows who it is.
+        let known = list.clone()
+        if !known.any({ org => org.id == own.id }) { known.push(own) }
+        let id = o.orgs[ix].id
+        let cx = teams.state.Cx.new()
+        let _ = o.orgs[ix].app.take_org_list(known)
+        o.orgs[ix].app.org_sign_in.clear()
+        for one in sign_in { let _ = o.orgs[ix].app.org_sign_in.insert(one) }
+        o.orgs[ix].app.blocked_orgs.clear()
+        for one in blocked { let _ = o.orgs[ix].app.blocked_orgs.insert(one) }
+        for one in unread { o.orgs[ix].app.org_unread.insert(one.0.clone(), one.1.clone()) }
+        cx.notify()
+        out.asked.push((id, move cx))
+    }
+}
+
+/// The chats and channels with something new.
+fn unread_ids(sidebar: teams.store.Sidebar) -> Vec<str> {
+    let ids = [chat.id.clone() for chat in sidebar.chats if chat.unread]
+    for entry in sidebar.teams { for channel in entry.channels { if channel.unread { ids.push(channel.id.clone()) } } }
+    ids.sort()
+    ids
+}
+
+/// A loaded organization counts its unread chats in the account menu of every other loaded one.
+priv fn LoadedOrgs.share_unread(mut o: LoadedOrgs, from: teams.state.StateId, mut out: Outcome) {
+    let .Some(source) = o.place(from) else { return }
+    let .Some(org) = o.orgs[source].app.org() else { return }
+    let chats = unread_ids(o.orgs[source].app.sidebar)
+    for ix in 0..o.orgs.len() {
+        if ix == source || o.orgs[ix].app.org_unread.get_cloned(org.id) == .Some(chats.clone()) { continue }
+        o.orgs[ix].app.org_unread.insert(org.id.clone(), chats.clone())
+        let cx = teams.state.Cx.new()
+        cx.notify()
+        out.asked.push((o.orgs[ix].id, move cx))
+    }
+}
+
+/// Takes what the syncs have told since the last look. Call it when `Backends` changed, and with every frame.
+pub fn LoadedOrgs.pump(mut o: LoadedOrgs, mut out: Outcome) needs { teams.state.Ui, teams.state.Backends, SignInWindow } { o.hear(o.take_news({ _id, _event => false }), mut out) }
+
+/// What the syncs and the calls have told, with the state each is for. `keep` sees every event first and takes those it says true to:
+/// that a call has pictures concerns its windows only.
+pub fn LoadedOrgs.take_news(o: LoadedOrgs, keep: |teams.state.StateId, teams.state.BackendEvent| -> bool) -> Vec<(teams.state.StateId, teams.state.BackendEvent)> needs { teams.state.Backends } {
+    let news: Vec<(teams.state.StateId, teams.state.BackendEvent)> = []
+    for one in o.orgs {
+        let .Some(backend) = one.backend else { continue }
+        for event in teams.state.take_backend_events(backend) { if !keep(one.id, event) { news.push((one.id, event.clone())) } }
+    }
+    news
+}
+
+/// Applies them in this order. Those of an organization that closed meanwhile are dropped.
+pub fn LoadedOrgs.hear(mut o: LoadedOrgs, move news: Vec<(teams.state.StateId, teams.state.BackendEvent)>, mut out: Outcome) needs { teams.state.Ui, teams.state.Backends, SignInWindow } {
+    for one in news {
+        let (id, event) = one
+        if o.place(id) is .None { continue }
+        // The sign-in window follows the home organization only.
+        if id == o.home_id() { follow_sign_in(event, o.orgs[0].app.connection) }
+        o.with(id, mut out) { mut app, mut cx => app.apply(event.clone(), mut cx) }
+    }
+}
+
+/// Stops every sync. `serve_account` returns once they have signed off, after the shell closed its `GuestRuns`.
+pub fn LoadedOrgs.stop(o: LoadedOrgs) needs { teams.state.Backends } { for ix in 1..o.orgs.len() { if o.orgs[ix].backend is .Some(id) { teams.state.stop_backend(id) } } }

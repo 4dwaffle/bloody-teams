@@ -1,0 +1,134 @@
+/// Standout mode: the presenter, cut out of the camera, in the corner of the shared screen.
+namespace teams.media.standout
+
+const CUTOUT_WIDTH: u32 = 480u32
+const WIDTH_SHARE: f32 = 0.22f32
+const MARGIN_SHARE: f32 = 0.03f32
+const CORNER_SHARE: f32 = 0.1f32
+const MIN_TARGET_WIDTH: u64 = 64
+
+/// Every plane at full resolution, so it blends at any position.
+pub struct Cutout { priv width: u64, priv height: u64, priv luma: Vec<u8>, priv chroma_blue: Vec<u8>, priv chroma_red: Vec<u8>, priv alpha: Vec<u8> }
+
+priv fn corner_coverage(column: u64, row: u64, width: u64, height: u64, radius: f32) -> f32 {
+    let x = column.to_f32() + 0.5f32
+    let y = row.to_f32() + 0.5f32
+    let dx = x - std.f32.clamp(x, radius, width.to_f32() - radius)
+    let dy = y - std.f32.clamp(y, radius, height.to_f32() - radius)
+    std.f32.clamp(radius - std.f32.sqrt(dx * dx + dy * dy) + 0.5f32, 0.0f32, 1.0f32)
+}
+
+pub fn Cutout.from_camera(camera: teams.media.webrtc.I420Buffer, mask: teams.media.mask.Mask) -> Option<Cutout> needs { std.tasks.Tasks } {
+    if mask.is_empty() || camera.width < 2u32 || camera.height < 2u32 { return .None }
+    let w = std.num.min(CUTOUT_WIDTH, camera.width) / 2u32 * 2u32
+    let h = (camera.height.to_u64() * w.to_u64() / camera.width.to_u64()).to_u32() / 2u32 * 2u32
+    if h == 0u32 { return .None }
+    let scaled = teams.media.yuv.scale_i420(camera, w, h)
+    let matte = teams.media.matte.refine(mask, scaled)
+    let width = w.to_u64()
+    let height = h.to_u64()
+    let chroma = scaled.chroma_width().to_u64()
+    let radius = width.to_f32() * CORNER_SHARE
+    let blue: Vec<u8> = Vec.with_capacity(width * height)
+    let red: Vec<u8> = Vec.with_capacity(width * height)
+    let alpha: Vec<u8> = Vec.with_capacity(width * height)
+    for row in 0..height {
+        for column in 0..width {
+            let person = matte.alpha[row * width + column].to_f32() / 255.0f32
+            blue.push(scaled.u[row / 2 * chroma + column / 2])
+            red.push(scaled.v[row / 2 * chroma + column / 2])
+            alpha.push((person * corner_coverage(column, row, width, height, radius) * 255.0f32 + 0.5f32).to_u8())
+        }
+    }
+    let teams.media.webrtc.I420Buffer { y, .. } = move scaled
+    .Some(Cutout { width, height, luma: move y, chroma_blue: blue, chroma_red: red, alpha })
+}
+
+priv fn resampled(plane: [u8], width: u64, across: teams.media.mask.Axis, down: teams.media.mask.Axis) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(across.first.len() * down.first.len())
+    for row in 0..down.first.len() {
+        let top = down.first[row] * width
+        let bottom = down.second[row] * width
+        let v = down.weight[row]
+        for column in 0..across.first.len() {
+            let l = across.first[column]
+            let r = across.second[column]
+            let h = across.weight[column]
+            let upper = plane[top + l].to_f32() * (1.0f32 - h) + plane[top + r].to_f32() * h
+            let lower = plane[bottom + l].to_f32() * (1.0f32 - h) + plane[bottom + r].to_f32() * h
+            out.push((upper * (1.0f32 - v) + lower * v + 0.5f32).to_u8())
+        }
+    }
+    out
+}
+
+pub fn Cutout.scaled_to(c: Cutout, width: u64, height: u64) -> Cutout {
+    let across = teams.media.mask.axis(width, c.width)
+    let down = teams.media.mask.axis(height, c.height)
+    Cutout {
+        width
+        height
+        luma: resampled(c.luma, c.width, across, down)
+        chroma_blue: resampled(c.chroma_blue, c.width, across, down)
+        chroma_red: resampled(c.chroma_red, c.width, across, down)
+        alpha: resampled(c.alpha, c.width, across, down)
+    }
+}
+
+@inline priv fn mix(below: u8, above: u8, alpha: u8) -> u8 {
+    let weight = alpha.to_u32()
+    ((below.to_u32() * (255u32 - weight) + above.to_u32() * weight + 127u32) / 255u32).to_u8()
+}
+
+priv fn blend_onto(c: Cutout, mut target: teams.media.webrtc.I420Buffer, left: u64, top: u64) {
+    let stride = target.width.to_u64()
+    let chroma = target.chroma_width().to_u64()
+    for row in 0..c.height {
+        for column in 0..c.width {
+            let from = row * c.width + column
+            let alpha = c.alpha[from]
+            if alpha == 0u8 { continue }
+            let x = left + column
+            let y = top + row
+            target.y[y * stride + x] = mix(target.y[y * stride + x], c.luma[from], alpha)
+            if x % 2 == 0 && y % 2 == 0 {
+                let at = y / 2 * chroma + x / 2
+                target.u[at] = mix(target.u[at], c.chroma_blue[from], alpha)
+                target.v[at] = mix(target.v[at], c.chroma_red[from], alpha)
+            }
+        }
+    }
+}
+
+/// A cutout scaled for one frame size, and where it goes there.
+pub struct PlacedCutout { priv left: u64, priv top: u64, priv cutout: Cutout }
+
+/// `None` when the frame is too small for the cutout.
+pub fn Cutout.placed(c: Cutout, frame_width: u64, frame_height: u64) -> Option<PlacedCutout> {
+    let width = (frame_width.to_f32() * WIDTH_SHARE).to_u64() / 2 * 2
+    if width < MIN_TARGET_WIDTH { return .None }
+    let height = width * c.height / c.width / 2 * 2
+    let margin = (frame_width.to_f32() * MARGIN_SHARE).to_u64()
+    if height == 0 || height + margin >= frame_height || width + margin >= frame_width { return .None }
+    .Some(PlacedCutout { left: (frame_width - width - margin) / 2 * 2, top: (frame_height - height - margin) / 2 * 2, cutout: c.scaled_to(width, height) })
+}
+
+/// Lives with the screen share and reads the newest cutout of the camera's effects.
+pub struct StandoutOverlay { priv id: u64 = 0, priv width: u32 = 0u32, priv height: u32 = 0u32, priv placed: Option<PlacedCutout> = .None }
+
+pub fn StandoutOverlay.new() -> StandoutOverlay { StandoutOverlay {} }
+
+pub fn StandoutOverlay.apply(mut o: StandoutOverlay, mut frame: teams.media.webrtc.I420Buffer, settings: teams.media.blur.BlurSettings) {
+    let id = settings.cutout_id()
+    if id == 0 || !settings.standout() {
+        o = StandoutOverlay {}
+        return
+    }
+    if o.id != id || o.width != frame.width || o.height != frame.height {
+        o.placed = settings.placed_cutout(frame.width.to_u64(), frame.height.to_u64())
+        o.id = id
+        o.width = frame.width
+        o.height = frame.height
+    }
+    if o.placed is .Some(p) { blend_onto(p.cutout, mut frame, p.left, p.top) }
+}

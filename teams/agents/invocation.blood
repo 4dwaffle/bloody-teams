@@ -1,0 +1,301 @@
+/// The exact programs and arguments of agent runs: build, resume, stop, open and version check.
+namespace teams.agents
+
+priv const WSL_PROGRAM: str = "wsl.exe"
+priv const APP_STOP_SCRIPT: str = r#"for p in $(pgrep -f -- "$1"); do c=$(tr '\0' ' ' </proc/$p/cmdline 2>/dev/null) || continue; case "$c" in *app-stop-marker*) continue;; esac; case "$c" in *" -p "*|*" --print "*) ;; *) continue;; esac; case "$c" in *--output-format*) ;; *) continue;; esac; case "$c" in *"--session-id $1 "*) kill -9 "$p";; *"--resume $1 "*) case "$c" in *--fork-session*) ;; *) kill -9 "$p";; esac;; esac; done"#
+priv const SESSION_FLAG: str = "--session-id {session_id}"
+priv const RESUME_FLAG: str = "--resume {session_id}"
+priv const WSL_SCRIPT: str = r#"case "$1" in "~"|"~/"*) dir="$HOME${1#\~}";; *) dir="$1";; esac; case "$dir" in */.bloody-teams/answer|*/.bloody-teams/build|*/.bloody-teams/build/*) mkdir -p "$dir" || exit;; esac; cd "$dir" && shift && exec "$@""#
+priv const MCP_TOKEN_VARIABLE: str = "BLOODY_TEAMS_MCP_TOKEN"
+
+@derive(Eq)
+pub struct EnvVar { pub name: str, pub value: str }
+
+@derive(Eq)
+pub struct Invocation {
+    pub program: str
+    pub args: Vec<str> = []
+    pub cwd: Option<str> = .None
+    pub stdin: Option<str> = .None
+    /// Overrides for this child only. Credentials must never go in `args`.
+    pub env: Vec<EnvVar> = []
+}
+
+@derive(Eq)
+pub struct McpEndpoint { pub url: str, pub token: str }
+
+@derive(Eq)
+pub struct RunPlan {
+    pub run: Invocation
+    pub stop: Option<Invocation> = .None
+    pub cleanup: Vec<str> = []
+}
+
+@derive(Eq)
+pub enum InvocationError {
+    EmptyCommand
+    UnknownPlaceholder { name: str }
+    McpConfig { message: str }
+    CannotResume
+    InvalidSessionId
+}
+
+impl Show for InvocationError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .EmptyCommand => s.push("the command is empty"),
+            .UnknownPlaceholder(name) => s.push("unknown placeholder {$name}"),
+            .McpConfig(message) => s.push("cannot write the MCP config: $message"),
+            .CannotResume => s.push("the agent command has no \"$SESSION_FLAG\" to resume with"),
+            .InvalidSessionId => s.push("the session id is not valid"),
+        }
+    }
+}
+
+/// The user's home folder.
+priv fn home_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(home) { return .Some(home.clone()) }
+    std.sys.Env.var("USERPROFILE")
+}
+
+priv fn expand_home(path: str) -> str needs { std.sys.Env } {
+    let is_home = path == "~" || path.starts_with("~/") || path.starts_with(r"~\")
+    if !is_home { return path.clone() }
+    let .Some(home) = home_dir() else { return path.clone() }
+    home.push(path[1..])
+    home
+}
+
+@derive(std.Json)
+priv struct McpConfigHeaders { Authorization: str }
+@derive(std.Json)
+priv struct McpConfigServer { @std.Json(rename: "type") kind: str, url: str, headers: McpConfigHeaders }
+@derive(std.Json)
+priv struct McpConfigServers { @std.Json(rename: "teams-blood") teams: McpConfigServer }
+@derive(std.Json)
+priv struct McpConfigFile { mcpServers: McpConfigServers }
+
+priv fn mcp_config_json(endpoint: McpEndpoint) -> str {
+    let headers = McpConfigHeaders { Authorization: "Bearer ${endpoint.token}" }
+    let teams = McpConfigServer { kind: "http", url: endpoint.url.clone(), headers }
+    std.json.encode(McpConfigFile { mcpServers: McpConfigServers { teams } })
+}
+
+/// The part of a `\\wsl.localhost\` or `\\wsl$\` path from the distribution's name on.
+priv fn wsl_unc_rest(path: str) -> Option<str> {
+    for prefix in [r"\\wsl.localhost\", r"\\wsl$\"] {
+        if path.starts_with(prefix) { return .Some(path[prefix.len()..].clone()) }
+    }
+    .None
+}
+
+pub fn wsl_unc_distro(path: str) -> Option<str> {
+    let rest = wsl_unc_rest(path)?
+    let end = rest.find(r"\") ?? rest.len()
+    .Some(rest[..end].clone())
+}
+
+pub fn linux_path(path: str) -> str {
+    let .Some(rest) = wsl_unc_rest(path) else { return wsl_path(path) }
+    let .Some(at) = (try rest.find(r"\")).ok() else { return "/" }
+    let relative: str = rest[at + 1..].clone()
+    "/${relative.replace(r"\", "/")}"
+}
+
+pub fn wsl_path(path: str) -> str {
+    let is_drive = path.len() >= 3 && std.text.is_ascii_alpha(path.byte(0)) && path.byte(1) == ':'
+        && (path.byte(2) == '/' || path.byte(2) == '\\')
+    if !is_drive { return path.clone() }
+    let drive: str = path[..1].clone()
+    let rest: str = path[3..].clone()
+    "/mnt/${std.text.ascii_lower_str(drive)}/${rest.replace(r"\", "/")}"
+}
+
+/// `child` below `base`, with this system's separator.
+priv fn join_path(base: str, child: str) -> str { std.path.join_in(std.path.host_flavor(), base, child) }
+
+/// Why a file or process call failed, without the path.
+priv fn io_reason(error: std.sys.IoError) -> str {
+    match error.kind {
+        .NotFound => "it does not exist",
+        .Denied => "access is denied",
+        .Exists => "it already exists",
+        .NotDir => "it is not a folder",
+        .IsDir => "it is a folder",
+        .Invalid => "the name is not valid",
+        .NotEmpty => "the folder is not empty",
+        .TimedOut => "it took too long",
+        .BrokenPipe => "the pipe is closed",
+        .UnexpectedEof => "the file is too short",
+        .WouldBlock => "it is in use",
+        .Other(code) => "error $code",
+    }
+}
+
+priv fn write_mcp_config(directory: str, session_id: str, endpoint: McpEndpoint) -> str needs { std.sys.Fs } fails { InvocationError } {
+    let path = join_path(directory, "mcp-$session_id.json")
+    try {
+        std.sys.Fs.make_dir_all(directory)?
+        // Only the user may read it, where the system has file modes.
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 384)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.write_all(file, mcp_config_json(endpoint))?
+    } catch {
+        std.sys.IoError { kind, path: at } => fail .McpConfig(io_reason(std.sys.IoError { kind, path: at })),
+    }
+    path
+}
+
+priv fn mcp_config_argument(flag: str, path: str, environment: Environment) -> str {
+    let text = if environment is .Wsl { .. } && std.os.windows() { wsl_path(path) } else { path.clone() }
+    if flag.ends_with("additional-mcp-config") { "@$text" } else { text }
+}
+
+priv fn wsl_prefix(environment: Environment) -> Vec<str> {
+    if environment is .Wsl { distro } && distro is .Some(name) { return ["-d", name.clone()] }
+    []
+}
+
+priv fn working_directory(profile: AgentProfile, directory: str) -> str needs { std.sys.Env } {
+    if profile.environment is .Host { expand_home(directory) } else { directory.clone() }
+}
+
+/// The prompt starts with text from other people; a leading dash would make the CLI read it as an option.
+priv fn never_an_option(prompt: str) -> str { if prompt.starts_with("-") { " $prompt" } else { prompt.clone() } }
+
+/// `render` with its failure as an `InvocationError`.
+priv fn render_token(token: str, values: Values) -> str fails { InvocationError } {
+    try { render(token, values)? } catch { UnknownPlaceholder { name } => fail InvocationError.UnknownPlaceholder(name.clone()) }
+}
+
+pub fn build_invocation(
+    profile: AgentProfile,
+    action: AgentAction,
+    prompt: str,
+    session_id: str,
+    mcp: Option<McpEndpoint>,
+    mcp_config_directory: Option<str>,
+) -> RunPlan needs { std.sys.Env, std.sys.Fs } fails { InvocationError } {
+    if !is_plain_session_id(session_id) { fail .InvalidSessionId }
+    let working_dir = working_directory(profile, action.working_dir)
+    let values = Values {
+        session_id: session_id.clone()
+        agent: profile.id.clone()
+        prompt: never_an_option(prompt)
+        cwd: working_dir.clone()
+    }
+    let raw_tokens = split_command(profile.command)
+    raw_tokens.append_move(split_command(action.extra_args_for(profile)))
+    if raw_tokens.is_empty() { fail .EmptyCommand }
+    let uses_prompt_placeholder = false
+    let tokens: Vec<str> = []
+    for token in raw_tokens {
+        if placeholders_in(token).contains("prompt") { uses_prompt_placeholder = true }
+        tokens.push(render_token(token, values)?)
+    }
+    let cleanup: Vec<str> = []
+    let env: Vec<EnvVar> = []
+    if mcp is .Some(endpoint) && mcp_config_directory is .Some(directory) && !profile.mcp_config_flag.is_empty() {
+        tokens.push(profile.mcp_config_flag.clone())
+        if profile.mcp_config_flag == "-c" {
+            // Codex has no --mcp-config. Replace the installed entry without hiding other servers.
+            tokens.push("mcp_servers.teams-blood={url=${std.json.encode(endpoint.url)},bearer_token_env_var=\"$MCP_TOKEN_VARIABLE\"}")
+            env.push(EnvVar { name: MCP_TOKEN_VARIABLE, value: endpoint.token.clone() })
+        } else {
+            let path = write_mcp_config(directory, session_id, endpoint)?
+            tokens.push(mcp_config_argument(profile.mcp_config_flag, path, profile.environment))
+            cleanup.push(move path)
+        }
+    }
+    let stdin: Option<str> = if uses_prompt_placeholder { .None } else { .Some(prompt.clone()) }
+
+    if profile.environment is .Host {
+        let program = (try tokens.remove(0)).ok() ?? ""
+        return RunPlan { run: Invocation { program, args: tokens, cwd: .Some(working_dir), stdin, env }, cleanup }
+    }
+    let args = wsl_prefix(profile.environment)
+    args.append_move(["-e", "sh", "-lc", WSL_SCRIPT, "sh", working_dir])
+    args.append_move(move tokens)
+    if !env.is_empty() {
+        let wslenv = std.sys.Env.var("WSLENV") ?? ""
+        if !wslenv.is_empty() { wslenv.push(":") }
+        wslenv.push("$MCP_TOKEN_VARIABLE/u")
+        env.push(EnvVar { name: "WSLENV", value: wslenv })
+    }
+    RunPlan {
+        run: Invocation { program: WSL_PROGRAM, args, stdin, env }
+        stop: .Some(app_stop_invocation(profile.environment, session_id))
+        cleanup
+    }
+}
+
+priv fn app_stop_invocation(environment: Environment, session_id: str) -> Invocation {
+    let args = wsl_prefix(environment)
+    args.append_move(["-e", "sh", "-c", APP_STOP_SCRIPT, "sh", session_id.clone()])
+    Invocation { program: WSL_PROGRAM, args }
+}
+
+pub fn wsl_stop_invocation(environment: Environment, session_id: str) -> Option<Invocation> {
+    if environment is .Host || !is_plain_session_id(session_id) { return .None }
+    .Some(app_stop_invocation(environment, session_id))
+}
+
+priv fn is_plain_session_id(session_id: str) -> bool {
+    for i in 0..session_id.len() {
+        let c = session_id.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' { return false }
+    }
+    !session_id.is_empty()
+}
+
+pub fn kill_process_invocation(process_id: u32, session_id: str) -> Option<Invocation> {
+    if !is_plain_session_id(session_id) { return .None }
+    if std.os.windows() {
+        let script = "$$p = Get-CimInstance Win32_Process -Filter 'ProcessId=$process_id'; if ($$p -and $$p.CommandLine -like '*$session_id*') { taskkill /PID $process_id /T /F }"
+        return .Some(Invocation { program: "powershell", args: ["-NoProfile", "-Command", script] })
+    }
+    .Some(Invocation {
+        program: "sh"
+        args: ["-c", r#"grep -qaF -- "$2" "/proc/$1/cmdline" && kill -9 "$1""#, "sh", "$process_id", session_id.clone()]
+    })
+}
+
+pub fn supports_resume(profile: AgentProfile) -> bool { profile.is_command() && profile.command.contains(SESSION_FLAG) }
+
+pub fn resume_invocation(
+    profile: AgentProfile,
+    action: AgentAction,
+    prompt: str,
+    session_id: str,
+    mcp: Option<McpEndpoint>,
+    mcp_config_directory: Option<str>,
+) -> RunPlan needs { std.sys.Env, std.sys.Fs } fails { InvocationError } {
+    if !supports_resume(profile) { fail .CannotResume }
+    if !is_plain_session_id(session_id) { fail .InvalidSessionId }
+    let resuming_profile = AgentProfile { command: profile.command.replace(SESSION_FLAG, RESUME_FLAG), ..profile.clone() }
+    build_invocation(resuming_profile, action, prompt, session_id, mcp, mcp_config_directory)?
+}
+
+pub fn open_session_invocation(profile: AgentProfile, action: AgentAction, session_id: str) -> Invocation needs { std.sys.Env } fails { InvocationError } {
+    // Checked for every profile, because whether the id reaches a shell depends on the command:
+    // the WSL presets render it inside an `sh -lc` argument, the host ones pass it on its own.
+    if !is_plain_session_id(session_id) { fail .InvalidSessionId }
+    let values = Values {
+        session_id: session_id.clone()
+        agent: profile.id.clone()
+        cwd: working_directory(profile, action.working_dir)
+    }
+    let args: Vec<str> = []
+    for token in split_command(profile.open_session_command) { args.push(render_token(token, values)?) }
+    if args.is_empty() { fail .EmptyCommand }
+    let program = (try args.remove(0)).ok() ?? ""
+    Invocation { program, args }
+}
+
+pub fn version_check_invocation(profile: AgentProfile) -> Invocation {
+    let program = (try split_command(profile.command).get(0)).ok() ?? ""
+    if profile.environment is .Host { return Invocation { program, args: ["--version"] } }
+    let args = wsl_prefix(profile.environment)
+    args.append_move(["-e", "sh", "-lc", WSL_SCRIPT, "sh", "~", program, "--version"])
+    Invocation { program: WSL_PROGRAM, args }
+}

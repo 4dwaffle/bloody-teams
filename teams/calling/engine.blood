@@ -1,0 +1,230 @@
+namespace teams.calling
+
+// Rings and the calls of the app. The Trouter socket under it is in engine_live.blood.
+
+/// Extra grace beyond `RING_TIMEOUT` before a ring task cleans itself up if Teams
+/// never delivers an `End` callback and no command drops it.
+const RING_TASK_GRACE: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
+const SEEN_WINDOW: std.time.Duration = std.time.Duration { ns: 120_000_000_000 }
+const PRESENCE_SUFFIX: str = "unifiedPresenceService"
+const RING_POLL: std.time.Duration = std.time.Duration { ns: 20_000_000 }
+
+/// The base of the callback links under the address of the socket.
+pub fn callback_base(trouter_uri: str) -> str {
+    let trimmed = trouter_uri.clone()
+    if trimmed.ends_with(PRESENCE_SUFFIX) { trimmed = trimmed[..trimmed.len() - PRESENCE_SUFFIX.len()].clone() }
+    "${trim_end_of(trimmed, '/')}/"
+}
+
+@derive(Eq, Show)
+pub struct IncomingRing {
+    pub ring_id: u64
+    pub caller: Caller
+    pub thread_id: Option<str>
+    pub video: bool
+    pub is_group: bool
+    pub subject: Option<str>
+}
+
+@derive(Eq, Show)
+pub enum EngineEvent {
+    Incoming { ring: IncomingRing }
+    RingEnded { ring_id: u64, kind: EndKind, answered_by: Option<str> }
+    /// The calling Trouter socket changed state, with the reason it gave, for the diagnostics
+    /// log: a dead callback socket leaves a join on "Joining".
+    CallbackSocket { status: teams.chatsvc.StatusEvent }
+}
+
+@derive(Copy, Eq, Show)
+pub enum RingCommand {
+    Accept { mode: AcceptMode }
+    Decline
+    /// Stops ringing locally without telling Teams; the call keeps ringing elsewhere.
+    Drop
+}
+
+/// Rings between the app and their tasks.
+pub shareable service Rings {
+    /// A new ring, or `.None` for a push that came before: Teams sends some twice.
+    fn begin(notification: CallNotification, now: std.time.Instant) -> Option<u64>
+    fn command(ring_id: u64, command: RingCommand) -> ()
+    fn next_command(ring_id: u64) -> Option<RingCommand>
+    fn end(ring_id: u64) -> ()
+    /// Leaves a new ring for whoever runs `ring_task`.
+    fn hand_out(ring_id: u64, notification: CallNotification) -> ()
+    fn next_ring() -> Option<(u64, CallNotification)>
+    fn is_ringing(ring_id: u64) -> bool
+    fn emit(event: EngineEvent) -> ()
+    fn next_event() -> Option<EngineEvent>
+}
+
+priv struct RingEntry { id: u64, commands: Vec<RingCommand> }
+priv struct SeenPush { key: (str, str), at: std.time.Instant }
+priv struct RingBook { rings: Vec<RingEntry> = [], seen: Vec<SeenPush> = [], last_id: u64 = 0, events: Vec<EngineEvent> = [], handed_out: Vec<(u64, CallNotification)> = [] }
+
+priv fn already_seen(mut state: RingBook, key: (str, str), now: std.time.Instant) -> bool {
+    state.seen.retain { push => elapsed(push.at, now) < SEEN_WINDOW }
+    if state.seen.any({ push => push.key == key }) { return true }
+    state.seen.push(SeenPush { key: key.clone(), at: now })
+    false
+}
+
+priv fn take_ring_command(mut state: RingBook, ring_id: u64) -> Option<RingCommand> {
+    let .Some(at) = state.rings.find_index({ ring => ring.id == ring_id }) else { return .None }
+    state.rings[at].commands.try_remove(0)
+}
+
+pub layer Rings.Live(): Rings {
+    let shared: std.sync.Mutex<RingBook> = std.sync.Mutex.new(RingBook {})
+
+    fn begin(notification: CallNotification, now: std.time.Instant) -> Option<u64> {
+        shared.with { mut state =>
+            if already_seen(mut state, notification.dedupe_key(), now) { return .None }
+            state.last_id += 1
+            state.rings.push(RingEntry { id: state.last_id, commands: [] })
+            .Some(state.last_id)
+        }
+    }
+    fn command(ring_id: u64, command: RingCommand) -> () {
+        shared.with { mut state =>
+            if state.rings.find_index({ ring => ring.id == ring_id }) is .Some(at) { state.rings[at].commands.push(command) }
+        }
+    }
+    fn next_command(ring_id: u64) -> Option<RingCommand> { shared.with { mut state => take_ring_command(mut state, ring_id) } }
+    fn end(ring_id: u64) -> () { shared.with { mut state => state.rings.retain { ring => ring.id != ring_id } } }
+    fn hand_out(ring_id: u64, notification: CallNotification) -> () { shared.with { mut state => state.handed_out.push((ring_id, notification.clone())) } }
+    fn next_ring() -> Option<(u64, CallNotification)> { shared.with { mut state => state.handed_out.try_remove(0) } }
+    fn is_ringing(ring_id: u64) -> bool { shared.with { mut state => state.rings.any({ ring => ring.id == ring_id }) } }
+    fn emit(event: EngineEvent) -> () { shared.with { mut state => state.events.push(event.clone()) } }
+    fn next_event() -> Option<EngineEvent> { shared.with { mut state => state.events.try_remove(0) } }
+}
+
+pub bundle RingIo = { Rings, CallRoutes, SessionWire, Timeline, std.sys.Random, std.sys.Clock }
+
+/// `handle_push`: rings for a call push that was not seen before. The caller runs `ring_task` with the result.
+pub fn ring_from_push(ringable: bool, body: str) -> Option<(u64, CallNotification)> needs { Rings, std.sys.Clock } {
+    if !ringable { return .None }
+    let decoded = try decode_push(body)
+    let .Ok(event) = decoded else { return .None }
+    let .IncomingCall(notification) = event else { return .None }
+    let .Some(ring_id) = Rings.begin(notification, clock_now()) else { return .None }
+    .Some((ring_id, notification.clone()))
+}
+
+/// Attaches to a ring, tells the app and waits for the answer. Gives the call to run when the user accepted.
+pub fn ring_task(identity: CallIdentity, notification: CallNotification, ring_id: u64, signaling: Signaling) -> Option<IncomingCall> needs { RingIo } {
+    let changes_seen = CallRoutes.changes()
+    let links = CallRoutes.register()
+    let participant = identity.participant(if notification.participant_id.is_empty() { new_uuid() } else { notification.participant_id.clone() })
+    let .Some(attach_url) = notification.links.get_cloned("attach") else {
+        forget_ring(links, ring_id)
+        return .None
+    }
+    let request = AttachRequest { from: participant.clone(), callbacks: links.clone(), controller: notification.conversation_controller.clone(), needs_media: notification.offer_sdp.is_none() }
+    let answered = try signaling.attach(attach_url, request)
+    match answered {
+        .Ok(found) => {
+            let attached = found.clone()
+            if attached.offer_sdp.is_none() { attached.offer_sdp = notification.offer_sdp.clone() }
+            if attached.links.get_cloned("progress") is .Some(progress) {
+                let told = try signaling.send_ringing(progress, participant)
+                if told is .Err(error) { Timeline.record("ringing progress failed", error.text()) }
+            }
+            Rings.emit(.Incoming(IncomingRing {
+                ring_id,
+                caller: notification.caller.clone(),
+                thread_id: notification.thread_id.clone(),
+                video: notification.video,
+                is_group: notification.is_multi_party,
+                subject: notification.subject.clone(),
+            }))
+            let call = IncomingCall { changes_seen, accept: .Audio, notification: notification.clone(), attached, links, participant }
+            wait_for_answer(call, ring_id, signaling, std.time.Duration { ns: RING_TIMEOUT.ns + RING_TASK_GRACE.ns })
+        },
+        .Err(error) => {
+            Timeline.record("attach failed", error.text())
+            forget_ring(links, ring_id)
+            .None
+        },
+    }
+}
+
+priv fn forget_ring(links: CallbackLinks, ring_id: u64) needs { Rings, CallRoutes } {
+    CallRoutes.unregister(links.call_id())
+    Rings.end(ring_id)
+}
+
+/// Only for a click on Decline: it ends the call for all of the user's devices.
+priv fn decline_ring(call: IncomingCall, signaling: Signaling) needs { SignalIo } {
+    let .Some(call_leg) = call.attached.links.get_cloned("callLeg") else { return }
+    let declined = try signaling.decline(call_leg)
+    if declined is .Err(error) { Timeline.record("decline failed", error.text()) }
+}
+
+/// `ring_wait_loop`: commands of the user come first, then the callbacks of Teams, then the time.
+pub fn wait_for_answer(call: IncomingCall, ring_id: u64, signaling: Signaling, limit: std.time.Duration) -> Option<IncomingCall> needs { RingIo } {
+    let deadline = after(clock_now(), limit)
+    loop {
+        // Drain callbacks that were already queued at the deadline, but don't allow a
+        // continual stream of nonterminal events to extend the ring's lifetime.
+        let expired = clock_now() >= deadline
+        if Rings.next_command(ring_id) is .Some(command) {
+            if command is .Accept(mode) {
+                // The route stays: it is the call's now.
+                Rings.end(ring_id)
+                return .Some(accepted_call(call, mode))
+            }
+            if command == .Decline { decline_ring(call, signaling) }
+            break
+        }
+        if ended_remotely(call, ring_id, expired) { break }
+        if expired {
+            // Teams never ended the ring: tell the UI too, so no toast outlives the task.
+            Rings.emit(.RingEnded { ring_id, kind: .NoAnswer, answered_by: .None })
+            break
+        }
+        std.sys.Clock.sleep(RING_POLL)
+    }
+    forget_ring(call.links, ring_id)
+    .None
+}
+
+priv fn accepted_call(call: IncomingCall, mode: AcceptMode) -> IncomingCall {
+    IncomingCall { changes_seen: call.changes_seen, accept: mode, notification: call.notification.clone(), attached: call.attached.clone(), links: call.links.clone(), participant: call.participant.clone() }
+}
+
+/// The most callbacks read after the deadline.
+const LAST_CALLBACKS: u64 = 64
+
+/// Whether Teams ended the ring. Tells the app then.
+priv fn ended_remotely(call: IncomingCall, ring_id: u64, expired: bool) -> bool needs { Rings, CallRoutes } {
+    for _ in 0..(if expired { LAST_CALLBACKS } else { 1 }) {
+        let .Some(callback) = CallRoutes.next_callback(call.links.call_id()) else { return false }
+        let read = try ring_end_in(callback)
+        if read is .Ok(found) && found is .Some(end) {
+            Rings.emit(.RingEnded { ring_id, kind: end.kind(), answered_by: end.accepted_elsewhere_by.clone() })
+            return true
+        }
+    }
+    false
+}
+
+priv fn ring_end_in(callback: TrouterCallback) -> Option<CallEnd> fails { Error } {
+    let (_, event) = classify(callback.path, decode_body(callback)?)?
+    if event is .End(end) { .Some(end.clone()) } else { .None }
+}
+
+/// `resolve_meeting`: the coordinates behind meeting data, asked for without joining.
+pub fn resolve_meeting(identity: CallIdentity, signaling: Signaling, meeting_data: std.json.Value) -> MeetingTarget needs { SignalIo, CallRoutes } fails { Error } {
+    let from = identity.participant(new_uuid())
+    let links = CallRoutes.register()
+    let resolved = try signaling.resolve_meeting(from, links, meeting_data)
+    CallRoutes.unregister(links.call_id())
+    match resolved {
+        .Ok(found) => {
+            let _ = try signaling.leave(found.1, from, .Cancel)
+            found.0.clone()
+        },
+        .Err(error) => fail error.clone(),
+    }
+}

@@ -1,0 +1,191 @@
+namespace teams.calling
+
+/// The check's answer, or `Unconfirmed` once ICE has to restart.
+fn completed(mut probe: MediaProbe, answer: Option<Confirmed>, from: std.time.Instant) -> Confirmed {
+    let now = from
+    for _ in 0..200 {
+        match probe.step(now) {
+            .Wait => (),
+            .Unconfirmed => return .Unconfirmed,
+            .Check => {
+                if answer is .Some(confirmed) {
+                    assert probe.complete()
+                    return confirmed
+                }
+            },
+        }
+        now = later(now, 250)
+    }
+    assert false
+    .Unsupported
+}
+
+fn window() -> std.time.Duration { std.time.seconds(30) }
+
+test "direct restart keeps five seconds and failure bypasses the probe" {
+    let probe = MediaProbe {}
+    let now = moment()
+    probe.observe(.Some(after(now, window())), window(), false, false, now)
+    assert probe.restart_at(true, false, now) == .Some(now)
+    assert completed(mut probe, .Some(.Alive), now) == .Alive
+    assert probe.restart_at(false, false, now) == .Some(later(now, 5000))
+}
+
+test "a stalled socket cannot consume the ice recovery window" {
+    let probe = MediaProbe {}
+    let now = moment()
+    let end = later(now, 20_000)
+    probe.observe(.Some(end), window(), true, false, now)
+    assert completed(mut probe, .None, now) == .Unconfirmed
+    assert probe.restart_at(false, false, now) == .Some(now)
+    assert probe.restart_at(false, true, now) == .None
+    assert probe.restart_at(true, true, end) == .None
+}
+
+test "natural recovery cancels ice and the next route change gets a fresh window" {
+    let probe = MediaProbe {}
+    let now = moment()
+    probe.observe(.Some(later(now, 30_000)), window(), true, false, now)
+    probe.observe(.None, window(), true, false, now)
+    assert probe.restart_at(false, false, now) == .None
+    let next = later(now, 5000)
+    probe.observe(.Some(after(next, window())), window(), true, true, next)
+    assert completed(mut probe, .Some(.Alive), next) == .Alive
+    assert probe.restart_at(true, false, next) == .Some(next)
+    assert probe.restart_at(false, false, next) == .Some(later(next, 10_000))
+    assert probe.restart_at(false, true, next) == .None
+    assert probe.restart_at(true, true, next) == .Some(next)
+}
+
+fn empty_list() -> std.json.Value { jp(r#"{"participants":{}}"#) }
+
+fn refreshed(snapshot: Option<std.json.Value>, failed: bool, roster_only: bool) -> Refresh { Refresh { snapshot: snapshot.clone(), failed, roster_only } }
+
+test "a leg adopted during a refresh supersedes even a successful skip" {
+    for had_leg in [false, true] {
+        let recovery = Recovery { attempted: true, attempted_leg: if had_leg { .Some("previous") } else { .None }, running: true }
+        recovery.observe_leg(.Some("active"), moment())
+        let events: Vec<str> = []
+        assert recovery.finish(refreshed(.Some(empty_list()), false, false), moment(), mut events).is_none()
+        assert events.is_empty()
+        let due = recovery.due
+        assert due.is_some()
+        recovery.observe_leg(.Some("active"), later(moment(), 100))
+        assert recovery.due == due
+    }
+}
+
+test "periodic renewal still runs after the last callback retry failed" {
+    let recovery = Recovery { retries: 4 }
+    let events: Vec<str> = []
+    recovery.finish(refreshed(.None, true, false), moment(), mut events)
+    assert recovery.due.is_none()
+    recovery.keep_alive(moment())
+    assert recovery.is_due(moment())
+    assert recovery.periodic
+    assert recovery.start(.None, true).0.periodic
+}
+
+test "a heartbeat snapshot satisfies the retry but failure keeps its deadline" {
+    let deadline = later(moment(), 1000)
+    for failed in [false, true] {
+        let recovery = Recovery { roster_due: .Some(deadline) }
+        let events: Vec<str> = []
+        let received = recovery.finish(refreshed(if failed { .None } else { .Some(empty_list()) }, failed, false), moment(), mut events)
+        assert received.is_some() == !failed
+        assert recovery.due == (if failed { .Some(deadline) } else { .None })
+        assert recovery.roster_due.is_none()
+    }
+}
+
+test "a second disconnect supersedes the pending roster" {
+    let recovery = Recovery { running: true }
+    recovery.schedule(moment())
+    recovery.schedule(moment())
+    // One refresh at a time.
+    assert !recovery.is_due(later(moment(), 1000))
+    let events: Vec<str> = []
+    assert recovery.finish(refreshed(.Some(empty_list()), false, false), moment(), mut events).is_none()
+    assert events.is_empty()
+    assert recovery.due.is_some()
+}
+
+test "empty refresh retries once only for a reconnecting meeting" {
+    let empty = refreshed(.None, false, false)
+    let recovery = Recovery {}
+    let ignored: Vec<str> = []
+    recovery.reconnect(false, moment())
+    recovery.due = .None
+    recovery.finish(empty, moment(), mut ignored)
+    assert recovery.roster_due.is_none()
+    recovery.reconnect(true, moment())
+    recovery.due = .None
+    recovery.finish(empty, moment(), mut ignored)
+    assert recovery.roster_due.is_some()
+    recovery.roster_due = .None
+    recovery.finish(empty, moment(), mut ignored)
+    assert recovery.roster_due.is_none()
+    recovery.reconnect(true, moment())
+    recovery.due = .None
+    recovery.finish(empty, moment(), mut ignored)
+    let roster = Roster {}
+    assert recovery.roster_push(roster, jp(r#"{"type":"Delta","participants":{"a":{"state":"active"}}}"#)).is_some()
+    assert recovery.roster_due.is_some()
+    assert recovery.roster_push(roster, jp(r#"{"type":"MultiPartyEndpoint","sequenceNumber":1,"participants":{}}"#)).is_none()
+    assert recovery.roster_due.is_some()
+    recovery.roster_due = .None
+    let events: Vec<str> = []
+    recovery.finish(refreshed(.None, true, true), moment(), mut events)
+    assert events == ["roster retry failed"]
+    assert recovery.due.is_none() && recovery.roster_due.is_none()
+}
+
+fn mute_list(sequence: str, muted: bool) -> std.json.Value {
+    let body = r#"{"type":"MultiPartyEndpoint","sequenceNumber":SEQ,"participants":{"a":{"endpoints":{"ep":{"call":{},"endpointState":{"state":{"isMuted":MUTED}}}}}}}"#
+    jp(body.replace("SEQ", sequence).replace("MUTED", "$muted"))
+}
+
+test "replayed roster cannot cancel the retry for a missed mute" {
+    let roster = Roster {}
+    roster.apply_snapshot(mute_list("5", false))
+    let recovery = Recovery {}
+    let events: Vec<str> = []
+    recovery.reconnect(true, moment())
+    assert recovery.roster_push(roster, mute_list("5", false)).is_none()
+    // A previously unseen list overtook the disconnect notification.
+    assert recovery.roster_push(roster, mute_list("6", false)).is_some()
+    roster.apply(mute_list("6", false))
+    recovery.due = .None
+    recovery.finish(refreshed(.None, false, false), moment(), mut events)
+    let retry = recovery.roster_due
+    assert retry.is_some()
+    for sequence in ["null", "4", "5"] {
+        assert recovery.roster_push(roster, mute_list(sequence, false)).is_none()
+        assert recovery.roster_due == retry
+    }
+    recovery.roster_push(roster, mute_list("7", false))
+    roster.apply(mute_list("7", false))
+    assert recovery.roster_due == retry
+    recovery.roster_due = .None
+    assert !roster.entries()[0].muted
+    let snapshot = recovery.finish(refreshed(.Some(mute_list("8", true)), false, true), moment(), mut events)
+    assert snapshot is .Some(body) && roster.apply_snapshot(body)
+    assert roster.entries()[0].muted
+    assert recovery.roster_due.is_none()
+}
+
+test "a failed media refresh still repairs missed joins and departures" {
+    let roster = Roster {}
+    roster.apply_snapshot(jp(r#"{"sequenceNumber": 1, "participants": {"gone": {"state":"active"}, "leaving": {"state":"active"}}}"#))
+    roster.apply(jp(r#"{"sequenceNumber": 6, "participants": {"leaving": null, "newer": {"state":"active"}}}"#))
+    let recovery = Recovery {}
+    let answer = jp(r#"{"type":"Delta", "sequenceNumber": 5, "participants": {"joined": {"state":"active"}, "leaving": {"state":"active"}}}"#)
+    let events: Vec<str> = []
+    let snapshot = recovery.finish(refreshed(.Some(answer), true, false), moment(), mut events)
+    assert events == ["link refresh failed", "received roster snapshot"]
+    assert recovery.due.is_some()
+    assert snapshot is .Some(body) && roster.apply_snapshot(body)
+    let ids = [member.mri.clone() for member in roster.members]
+    ids.sort()
+    assert ids == ["joined", "newer"]
+}

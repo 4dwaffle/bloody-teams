@@ -1,0 +1,222 @@
+namespace teams.browser
+
+priv const TEAMS_PAGE: str = "https://teams.cloud.microsoft/v2/"
+
+struct FakeChromium {
+    pages: Vec<Context> = []
+    seen: Vec<std.json.Value> = []
+    /// Frames the app has not read yet.
+    waiting: Vec<str> = []
+    closed: bool = false
+}
+
+shareable service Chromium { fn with(body: |mut FakeChromium| -> ()) -> () }
+
+layer Chromium.Live(move start: FakeChromium): Chromium {
+    let cell: std.sync.Shared<std.sync.Mutex<FakeChromium>> = std.sync.Shared.new_mutex(move start)
+    fn with(body: |mut FakeChromium| -> ()) -> () { std.sync.Shared.with_mutex(cell, body) }
+}
+
+/// A Chromium stand-in on the far end of an in-memory pipe. It answers the `Target.*`
+/// commands, echoes `Runtime.evaluate` back with the session it came on, and records
+/// every command it saw.
+layer PipeIo.Chromium: PipeIo needs { Chromium, std.sys.Clock, std.tasks.Tasks } {
+    fn read(_pipe: u64, wait_ms: u64) -> Option<Vec<u8>> {
+        let deadline = std.sys.Clock.now() + wait_ms * 1_000_000
+        loop {
+            let next: Option<str> = .None
+            let over = false
+            Chromium.with { mut c =>
+                next = c.waiting.try_remove(0)
+                over = c.closed
+            }
+            if next is .Some(frame) { return .Some(std.bytes.of_str("$frame\0")) }
+            if over { return .None }
+            if teams.net.cancelled() || std.sys.Clock.now() >= deadline { return .Some([]) }
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+    }
+    fn write(_pipe: u64, bytes: Vec<u8>) -> bool {
+        let taken = false
+        Chromium.with { mut c =>
+            taken = !c.closed
+            if taken { answer_pipe(mut c, json_value(std.text.from_utf8_lossy(bytes[..bytes.len() - 1]))) }
+        }
+        taken
+    }
+    fn close(_pipe: u64) -> () { Chromium.with { mut c => c.closed = true } }
+}
+
+priv fn answer_pipe(mut c: FakeChromium, frame: std.json.Value) {
+    c.seen.push(frame.clone())
+    let params = member(frame, "params")
+    let result = match json_text(frame, "method") {
+        "Browser.getVersion" => r#"{"product":"Chrome/150.0"}"#,
+        "Target.getTargets" => {
+            let infos = c.pages.map { page => "{\"targetId\":\"${page.id}\",\"type\":\"page\",\"url\":\"${page.url}\",\"attached\":false}" }
+            "{\"targetInfos\":[${std.text.join(infos, ",")}]}"
+        }
+        "Target.attachToTarget" => "{\"sessionId\":\"S-${json_text(params, "targetId")}\"}",
+        "Runtime.evaluate" => "{\"result\":{\"value\":${member(frame, "sessionId").encode()}}}",
+        _ => "{}",
+    }
+    c.waiting.push("{\"id\":${member(frame, "id").encode()},\"result\":$result}")
+}
+
+priv fn emit(frame: str) needs { Chromium } { Chromium.with { mut c => c.waiting.push(frame.clone()) } }
+
+priv fn saw(method: str) -> Vec<std.json.Value> needs { Chromium } {
+    let found: Vec<std.json.Value> = []
+    Chromium.with { mut c => for frame in c.seen { if json_text(frame, "method") == method { found.push(frame.clone()) } } }
+    found
+}
+
+priv fn page_at(id: str, url: str) -> Context { Context { id: id.clone(), url: url.clone() } }
+
+bundle Wired = { PipeIo.Chromium, State.Live, teams.session.State.Live, NoWs, NoHttp, std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.Log.Null }
+
+layer NoWs: teams.net.Ws {
+    fn open(_url: str, _headers: Vec<teams.net.Header>) -> u64 fails { teams.net.Error } { fail .Connect }
+    fn send(_id: u64, _frame: teams.net.Frame) -> () fails { teams.net.Error } { fail .Closed }
+    fn recv(_id: u64, _wait_ms: u64) -> teams.net.Frame fails { teams.net.Error } { fail .Closed }
+    fn close(_id: u64) -> () {}
+}
+
+layer NoHttp: teams.net.Http { fn send(_req: teams.net.Request) -> teams.net.Response fails { teams.net.Error } { fail .Connect } }
+
+/// The connection to the Teams tab, which must be there.
+priv fn opened_tab(with_events: bool) -> teams.session.OpenedTab needs { teams.session.Transport } fails { teams.session.Error } {
+    let .Some(opened) = teams.session.Transport.open(.Teams, with_events)? else { fail .NoAppTab }
+    opened
+}
+
+priv fn events_of(opened: teams.session.OpenedTab) -> teams.session.TabEvents fails { teams.session.Error } { opened.events ?? fail .NoAppTab }
+
+priv const DETACHED: str = r#"{"method":"Target.detachedFromTarget","params":{"sessionId":"S-TEAMS"}}"#
+
+test "open attaches a flat session to the app tab and sends commands in it" {
+    provide { Chromium.Live(FakeChromium { pages: [page_at("OTHER", "https://example.com/"), page_at("TEAMS", TEAMS_PAGE)] }), Wired } {
+        provide { PipeTransport(.Fixed(PipeConnection.new(1))) } {
+            let opened = opened_tab(false)?
+            assert member(saw("Target.attachToTarget")[0], "params").encode() == r#"{"targetId":"TEAMS","flatten":true}"#
+            let value = opened.control.call("Runtime.evaluate", json_value(r#"{"expression":"1"}"#))?
+            assert json_text(member(value, "result"), "value") == "S-TEAMS"
+        }
+    }
+}
+
+test "no app tab opens nothing" {
+    provide { Chromium.Live(FakeChromium { pages: [page_at("OTHER", "https://example.com/")] }), Wired } {
+        provide { PipeTransport(.Fixed(PipeConnection.new(1))) } {
+            assert teams.session.Transport.open(.Teams, true)? is .None
+            assert saw("Target.attachToTarget").is_empty()
+        }
+    }
+}
+
+test "tab events reach the session and a detach ends them" {
+    provide { Chromium.Live(FakeChromium { pages: [page_at("TEAMS", TEAMS_PAGE)] }), Wired } {
+        provide { PipeTransport(.Fixed(PipeConnection.new(1))) } {
+            let opened = opened_tab(true)?
+            let events = events_of(opened)?
+            emit(r#"{"method":"Runtime.bindingCalled","params":{"name":"b","payload":"p"},"sessionId":"S-TEAMS"}"#)
+            emit(r#"{"method":"Runtime.bindingCalled","params":{"name":"b","payload":"other"},"sessionId":"S-ELSE"}"#)
+            assert events.recv() is .Some(event) && event.binding_payload("b") == .Some("p")
+            emit(DETACHED)
+            assert events.recv() is .None
+        }
+    }
+}
+
+test "a tab without events also ends when its session detaches" {
+    provide { Chromium.Live(FakeChromium { pages: [page_at("TEAMS", TEAMS_PAGE)] }), Wired } {
+        provide { PipeTransport(.Fixed(PipeConnection.new(1))) } {
+            let opened = opened_tab(false)?
+            assert opened.events is .None
+            emit(DETACHED)
+            let calls: u64 = 0
+            while (try opened.control.call("Runtime.evaluate", json_value("{}"))).is_ok() && calls < 10 { calls += 1 }
+            assert calls < 10
+        }
+    }
+}
+
+test "closing the tab detaches its session" {
+    provide { Chromium.Live(FakeChromium { pages: [page_at("TEAMS", TEAMS_PAGE)] }), Wired } {
+        provide { PipeTransport(.Fixed(PipeConnection.new(1))) } {
+            let opened = opened_tab(true)?
+            let events = events_of(opened)?
+            opened.control.close()
+            assert saw("Target.detachFromTarget").is_empty()
+            events.close()
+            let detached = saw("Target.detachFromTarget")
+            assert detached.len() == 1 && json_text(member(detached[0], "params"), "sessionId") == "S-TEAMS"
+        }
+    }
+}
+
+test "a closed pipe fails the tab like a closed socket" {
+    provide { Chromium.Live(FakeChromium { pages: [page_at("TEAMS", TEAMS_PAGE)] }), Wired } {
+        let pipe = PipeConnection.new(1)
+        provide { PipeTransport(.Fixed(pipe)) } {
+            let opened = opened_tab(true)?
+            let events = events_of(opened)?
+            pipe.shutdown()
+            assert events.recv() is .None
+            assert (try opened.control.call("Runtime.evaluate", json_value("{}"))) is .Err(.Cdp(_))
+        }
+    }
+}
+
+test "wake navigates a parked tab back and reloads a running one" {
+    provide { Chromium.Live(FakeChromium { pages: [page_at("TEAMS", App.Teams.park_url(false))] }), Wired } {
+        provide { PipeTransport(.Fixed(PipeConnection.new(1))) } {
+            teams.session.Transport.wake(.Teams)?
+            let navigate = saw("Page.navigate")
+            assert navigate.len() == 1 && json_text(navigate[0], "sessionId") == "S-TEAMS"
+            assert is_app_url(json_text(member(navigate[0], "params"), "url"))
+            Chromium.with { mut c => c.pages = [page_at("TEAMS", TEAMS_PAGE)] }
+            teams.session.Transport.wake(.Teams)?
+            assert saw("Page.reload").len() == 1 && saw("Page.navigate").len() == 1
+        }
+    }
+}
+
+test "diagnose and check read the pipe" {
+    provide { Chromium.Live(FakeChromium { pages: [page_at("LOGIN", "https://login.microsoftonline.com/common/oauth2"), page_at("TEAMS", TEAMS_PAGE)] }), Wired } {
+        provide { PipeTransport(.Fixed(PipeConnection.new(1))) } {
+            teams.session.Transport.check()?
+            let diagnosis = teams.session.Transport.diagnose([.Teams])?
+            assert diagnosis.login_pending && diagnosis.app_tab_open
+        }
+    }
+}
+
+test "no running browser is no browser" {
+    provide { Chromium.Live(FakeChromium { pages: [] }), Wired } {
+        provide { PipeTransport(.Nothing) } {
+            assert (try teams.session.Transport.check()) is .Err(.NoBrowser { .. })
+            assert (try teams.session.Transport.open(.Teams, false)) is .Err(.NoBrowser { .. })
+        }
+    }
+}
+
+/// How long the page takes for one evaluation, on the virtual clock.
+priv fn timed_call(control: teams.session.TabControl, expression: str) -> str needs { teams.session.Io } {
+    let answer = (try control.call("Runtime.evaluate", json_value("{\"expression\":\"$expression\"}"))).ok() ?? std.json.Value.Null
+    json_text(member(answer, "result"), "value")
+}
+
+test "two callers of one tab both get their answers" {
+    provide { Chromium.Live(FakeChromium { pages: [page_at("TEAMS", TEAMS_PAGE)] }), Wired } {
+        provide { PipeTransport(.Fixed(PipeConnection.new(1))) } {
+            let opened = opened_tab(false)?
+            let control = opened.control
+            let started = std.sys.Clock.now()
+            let (a, b, c) = all { timed_call(control, "1"), timed_call(control, "2"), timed_call(control, "3") }
+            assert a == "S-TEAMS" && b == "S-TEAMS" && c == "S-TEAMS"
+            // Nobody sat out a wait for an answer another caller had already read.
+            assert std.sys.Clock.now() - started < 100_000_000
+        }
+    }
+}

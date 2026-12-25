@@ -1,0 +1,750 @@
+namespace teams.core
+
+test "refresh sidebar fills chats teams and channels" { provide { World } {
+    FakeTeams.with { mut f => f.chats = [
+        fake_chat("19:read@thread.v2", .Some("Read"), 10, 10, "user-ada", false),
+        fake_chat("19:unread@thread.v2", .None, 30, 10, "user-ada", false),
+        fake_chat("19:mine@thread.v2", .Some("Mine"), 20, 5, ME, false),
+        fake_chat("19:hidden@thread.v2", .Some("Hidden"), 40, 1, "user-ada", true),
+    ] }
+    FakeTeams.with { mut f => f.teams = [squad()] }
+    let engine = engine_with(SyncConfig {})?
+    let events = engine.subscribe()
+
+    let summary = engine.refresh_sidebar()?
+    assert (summary.chats, summary.teams, summary.channels, summary.failed_teams) == (4, 1, 1, 0)
+    let sent = events.drain()
+    assert sent.contains(CoreEvent.SidebarChanged)
+
+    let sidebar = engine.sidebar()?
+    let order: Vec<(str, bool)> = sidebar.chats.map({ chat => (chat.title.clone(), chat.unread) })
+    assert order == [("Ada Example", true), ("Mine", false), ("Read", false)]
+    assert sidebar.chats[0].kind == "oneOnOne"
+    assert sidebar.chats[1].member_summary == "Ada Example"
+    assert sidebar.teams[0].channels[0].name == "General"
+} }
+
+test "channel unread comes from the read horizon and opening marks it read" { provide { World } {
+    FakeTeams.with { mut f => f.teams = [squad()] }
+    FakeTeams.with { mut f => f.read_states.push((CHANNEL, teams.chatsvc.ReadHorizon { consumed_until_ms: 5, last_message_ms: 9, last_message_from: .Some("8:orgid:user-ada"), ..blank_state().read })) }
+    let engine = engine_with(SyncConfig {})?
+    let _ = engine.refresh_sidebar()?
+    let _ = engine.refresh_sidebar()?
+    let channel = engine.store.channel(CHANNEL)?.get()?
+    assert channel.unread
+    assert channel.last_message_at == .Some(time_from_millis(9))
+
+    engine.mark_read(CHANNEL)?
+
+    assert !engine.store.channel(CHANNEL)?.get()?.unread
+    let call = last_of(fake().calls).get()?.clone()
+    assert call.starts_with("read horizon ${CHANNEL} 9;")
+    assert call.ends_with(";0")
+} }
+
+test "refresh sidebar marks muted chats and keeps flags when the lookup fails" { provide { World } {
+    FakeTeams.with { mut f => f.chats = [fake_chat(CHAT, .Some("Planning"), 5, 5, ME, false)] }
+    FakeTeams.with { mut f => f.muted_states.push((CHAT, true)) }
+    let engine = engine_with(SyncConfig {})?
+    let _ = engine.refresh_sidebar()?
+    assert engine.sidebar()?.chats[0].muted
+
+    FakeTeams.with { mut f => f.muted_fails = true }
+    FakeTeams.with { mut f => f.muted_states.clear() }
+    let events = engine.subscribe()
+    let _ = engine.refresh_sidebar()?
+    assert engine.sidebar()?.chats[0].muted
+    assert events.drain().any({ event => event is .Error { .. } })
+
+    FakeTeams.with { mut f => f.muted_fails = false }
+    let _ = engine.refresh_sidebar()?
+    assert engine.sidebar()?.chats[0].muted
+
+    FakeTeams.with { mut f => f.muted_states.push((CHAT, false)) }
+    let _ = engine.refresh_sidebar()?
+    assert !engine.sidebar()?.chats[0].muted
+} }
+
+test "failing channel listing is reported not fatal" { provide { World } {
+    FakeTeams.with { mut f => f.teams = [
+        teams.graph.Team { id: "team-ok", display_name: "Fine" },
+        teams.graph.Team { id: "team-bad", display_name: "Broken" },
+    ] }
+    FakeTeams.with { mut f => f.failing_team = .Some("team-bad") }
+    let engine = engine_with(SyncConfig {})?
+    let events = engine.subscribe()
+    let summary = engine.refresh_sidebar()?
+    assert (summary.teams, summary.channels, summary.failed_teams) == (2, 1, 1)
+    let sent = events.drain()
+    assert sent.any({ event => event is .Error { .. } })
+    assert sent.contains(CoreEvent.SidebarChanged)
+} }
+
+fn many_chats(count: u64) -> Vec<teams.graph.Chat> { [fake_chat("19:c${padded_to(index, 3)}@thread.v2", .Some("Topic"), index.to_i64(), index.to_i64(), "user-ada", false) for index in 1..count + 1] }
+
+test "warm refresh stops after the first unchanged page" { provide { World } {
+    FakeTeams.with { mut f => f.chats = many_chats(120) }
+    let engine = engine_with(SyncConfig { chat_page_size: 25 })?
+    let cold = engine.refresh_sidebar()?
+    assert cold.full_chat_refresh
+    assert cold.chat_pages == 5
+    assert engine.store.chat_count()? == 120
+
+    FakeTeams.with { mut f => f.chat_page_calls = 0 }
+    FakeTeams.with { mut f => f.team_calls = 0 }
+    let warm = engine.refresh_sidebar()?
+    assert !warm.full_chat_refresh
+    assert warm.chat_pages == 1
+    assert fake().chat_page_calls == 1
+    assert fake().team_calls == 0
+    assert !warm.teams_refreshed
+} }
+
+test "warm refresh walks on while pages hold new activity" { provide { World } {
+    FakeTeams.with { mut f => f.chats = many_chats(120) }
+    let engine = engine_with(SyncConfig { chat_page_size: 25 })?
+    let _ = engine.refresh_sidebar()?
+
+    let chats = many_chats(120)
+    for i in 0..30 { chats[i] = fake_chat(chats[i].id, .Some("Topic"), 500, 1, "user-ada", false) }
+    FakeTeams.with { mut f => f.chats = chats.clone() }
+    FakeTeams.with { mut f => f.chat_page_calls = 0 }
+    let warm = engine.refresh_sidebar()?
+    assert warm.chat_pages == 3
+} }
+
+test "full refresh prunes chats the user left" { provide { World } {
+    FakeTeams.with { mut f => f.chats = many_chats(5) }
+    let engine = engine_with(SyncConfig {})?
+    let _ = engine.refresh_sidebar()?
+    assert engine.store.chat_count()? == 5
+
+    FakeTeams.with { mut f => f.chats = many_chats(3) }
+    let _ = engine.refresh_sidebar_full()?
+    assert engine.store.chat_count()? == 3
+} }
+
+test "teams refresh is skipped inside the interval" { provide { World } {
+    FakeTeams.with { mut f => f.teams = [squad()] }
+    let engine = engine_with(SyncConfig {})?
+    assert engine.refresh_sidebar()?.teams_refreshed
+    assert !engine.refresh_sidebar()?.teams_refreshed
+    assert engine.refresh_sidebar_full()?.teams_refreshed
+    assert fake().team_calls == 2
+} }
+
+test "a message in a channel not yet listed lists the teams again" { provide { World } {
+    FakeTeams.with { mut f => f.team_threads = [CHANNEL] }
+    FakeTeams.with { mut f => f.channel_pages = [[thread(30, 30, 1)]] }
+    let engine = engine_with(small_pages())?
+    FakeTeams.with { mut f => f.teams = [squad()] }
+
+    let _ = engine.fetch_newer(CHANNEL)?
+
+    assert fake().team_calls == 1
+    let sidebar = engine.sidebar()?
+    assert sidebar.chats.all({ chat => chat.id != CHANNEL })
+    assert sidebar.teams[0].channels[0].id == CHANNEL
+} }
+
+test "a channel stored as a chat leaves the chats when the teams list it" { provide { World } {
+    let engine = channel_engine()?
+    engine.store.upsert_chats([teams.store.ChatRecord { id: CHANNEL }])?
+
+    let _ = engine.refresh_sidebar_full()?
+
+    assert engine.sidebar()?.chats.all({ chat => chat.id != CHANNEL })
+} }
+
+test "new chats are cached and people are searched" { provide { World } {
+    let engine = engine_with(SyncConfig {})?
+    let one_on_one = engine.create_one_on_one("user-ada")?
+    let group = engine.create_group(["user-ada", "user-bob"], .Some("Crew"))?
+    assert (one_on_one, group) == ("19:user-ada_user-me@unq.gbl.spaces", "19:group@thread.v2")
+    assert engine.store.chat_count()? == 2
+    assert last_of(fake().calls).get()? == "group ${ME} user-ada,user-bob Some(\"Crew\")"
+    assert engine.search_people("ada")?.len() == 1
+} }
+
+fn chat_with_preview(id: str, minute: i64, content_type: str, content: str, deleted: bool) -> teams.graph.Chat {
+    let preview = teams.graph.Message { id: "p", ..fake_message(1, minute, content) }
+    if content_type != "html" { preview.body = .Some(teams.graph.Body { content_type: content_type.clone(), content: .Some(content.clone()) }) }
+    if deleted { preview.deleted_date_time = .Some(at_minute(0)) }
+    teams.graph.Chat { last_message_preview: .Some(preview), ..fake_chat(id, .Some("Planning"), minute, 0, "user-ada", false) }
+}
+
+test "sidebar sync fills the last message preview" { provide { World } {
+    FakeTeams.with { mut f => f.chats = [
+        chat_with_preview("c-html", 5, "html", "<p>Hello <b>team</b></p><p>second</p>", false),
+        chat_with_preview("c-gone", 4, "html", "<p>secret</p>", true),
+        chat_with_preview("c-image", 3, "html", "<p><img src=\"x\"></p>", false),
+        chat_with_preview("c-text", 2, "text", std.text.repeat("x", 500), false),
+    ] }
+    let engine = engine_with(SyncConfig {})?
+    let _ = engine.refresh_sidebar()?
+    let chats = engine.sidebar()?.chats
+    let html = chats.find({ chat => chat.id == "c-html" }).get()?
+    assert html.last_message_preview == .Some("Hello team second")
+    assert html.last_message_sender_name == .Some("Ada Example")
+    assert html.last_message_sender_id == .Some("user-ada")
+    assert !html.last_message_deleted
+    let gone = chats.find({ chat => chat.id == "c-gone" }).get()?
+    assert gone.last_message_deleted
+    assert gone.last_message_preview.is_none()
+    assert chats.find({ chat => chat.id == "c-image" }).get()?.last_message_preview == .Some("Sent an image")
+    assert chats.find({ chat => chat.id == "c-text" }).get()?.last_message_preview.get()?.len() == 200
+    assert html.members.all({ member => member.user_id.is_some() && !member.display_name.is_empty() })
+} }
+
+test "a newer message updates the preview and announces the sidebar" { provide { World } {
+    FakeTeams.with { mut f => f.chat_messages = numbered(3) }
+    let engine = chat_engine(SyncConfig {})?
+    let _ = engine.fetch_newer(CHAT)?
+    let events = engine.subscribe()
+    let all = numbered(3)
+    all.push(fake_message(4, 40, "<p>brand <i>new</i></p>"))
+    FakeTeams.with { mut f => f.chat_messages = all.clone() }
+    let _ = engine.fetch_newer(CHAT)?
+    let record = engine.sidebar()?.chats[0].clone()
+    assert record.last_message_preview == .Some("brand new")
+    assert record.last_message_sender_name == .Some("Ada Example")
+    assert record.last_message_at == .Some(at_minute(40))
+    assert events.drain().contains(CoreEvent.SidebarChanged)
+} }
+
+test "a card line survives the graph chat refresh" { provide { World } {
+    let engine = chat_engine(SyncConfig {})?
+    let body = r#"<attachment id="a1"></attachment>"#
+    let content = r#"{"type":"AdaptiveCard","body":[{"type":"TextBlock","text":"Ada edited Engine Notes"}]}"#
+    let card = teams.graph.Message { attachments: [teams.graph.Attachment { id: .Some("a1"), content_type: .Some("application/vnd.microsoft.card.adaptive"), content: .Some(content) }], ..fake_message(1, 5, body) }
+    FakeTeams.with { mut f => f.chat_messages = [card.clone()] }
+    let _ = engine.fetch_newer(CHAT)?
+    assert engine.sidebar()?.chats[0].last_message_preview == .Some("Ada edited Engine Notes")
+    FakeTeams.with { mut f => f.chats = [chat_with_preview(CHAT, 5, "html", body, false)] }
+    let _ = engine.refresh_sidebar()?
+    assert engine.sidebar()?.chats[0].last_message_preview == .Some("Ada edited Engine Notes")
+} }
+
+test "a newer call event keeps the line and moves the time" { provide { World } {
+    let before = numbered(3)
+    before.push(fake_message(4, 30, "<p>before the call</p>"))
+    FakeTeams.with { mut f => f.chat_messages = before.clone() }
+    let engine = chat_engine(SyncConfig {})?
+    let _ = engine.fetch_newer(CHAT)?
+    let call: teams.graph.Message = graph_message("{\"id\":\"call\",\"messageType\":\"systemEventMessage\",\"createdDateTime\":${std.json.encode(minute_text(40))},\"body\":{\"contentType\":\"html\",\"content\":\"<systemEventMessage/>\"},\"eventDetail\":{\"@odata.type\":\"#microsoft.graph.callEndedEventMessageDetail\",\"callId\":\"c1\",\"callDuration\":\"PT1M2S\",\"callEventType\":\"call\",\"callParticipants\":[]}}")
+    before.push(call.clone())
+    FakeTeams.with { mut f => f.chat_messages = before.clone() }
+    let _ = engine.fetch_newer(CHAT)?
+    let record = engine.sidebar()?.chats[0].clone()
+    assert record.last_message_preview == .Some("before the call")
+    assert record.last_message_at == .Some(at_minute(40))
+} }
+
+test "a chat listed with a call last gets its line when opened" { provide { World } {
+    let listed = fake_chat(CHAT, .Some("Planning"), 40, 40, "user-ada", false)
+    listed.last_message_preview = .Some(ended_call(40))
+    FakeTeams.with { mut f => f.chats = [listed.clone()] }
+    let engine = engine_with(SyncConfig {})?
+    let _ = engine.refresh_sidebar()?
+    let record = engine.sidebar()?.chats[0].clone()
+    assert record.last_message_preview.is_none()
+    assert record.last_message_at == .Some(at_minute(40))
+
+    let opened = numbered(3)
+    opened.push(fake_message(4, 30, "<p>before the call</p>"))
+    opened.push(ended_call(40))
+    FakeTeams.with { mut f => f.chat_messages = opened.clone() }
+    let _ = engine.fetch_newer(CHAT)?
+    let record = engine.sidebar()?.chats[0].clone()
+    assert record.last_message_preview == .Some("before the call")
+    assert record.last_message_at == .Some(at_minute(40))
+
+    let _ = engine.refresh_sidebar()?
+    let record = engine.sidebar()?.chats[0].clone()
+    assert record.last_message_preview == .Some("before the call")
+} }
+
+fn ended_call(minute: i64) -> teams.graph.Message {
+    graph_message("{\"id\":\"call-$minute\",\"messageType\":\"systemEventMessage\",\"createdDateTime\":\"${minute_text(minute)}\",\"body\":{\"contentType\":\"html\",\"content\":\"\"},\"eventDetail\":{\"@odata.type\":\"#microsoft.graph.callEndedEventMessageDetail\",\"callId\":\"c1\",\"callDuration\":\"PT1M2S\",\"callEventType\":\"meeting\",\"callParticipants\":[]}}")
+}
+
+fn listed_with_call(minute: i64) -> teams.graph.Chat { teams.graph.Chat { last_message_preview: .Some(ended_call(minute)), ..fake_chat(CHAT, .Some("Planning"), minute, minute, "user-ada", false) } }
+
+test "a listed line never known is filled without opening the chat" { provide { World } {
+    FakeTeams.with { mut f => f.chats = [listed_with_call(40)] }
+    let engine = engine_with(SyncConfig {})?
+    let _ = engine.refresh_sidebar()?
+    let unread_before = engine.sidebar()?.chats[0].unread
+    FakeTeams.with { mut f => f.chat_messages = [
+        fake_message(4, 30, "<p>before the call</p>"),
+        ended_call(40),
+        // Arrived after the listing: not this listing's line, and the chat time stays.
+        fake_message(5, 50, "<p>after the listing</p>"),
+        ended_call(55),
+    ] }
+    let requests_before = fake().chat_calls
+    let events = engine.subscribe()
+
+    engine.fill_unknown_lines(no_pause())
+
+    // The chat list hears about the filled line at once.
+    assert events.try_recv().get()? == CoreEvent.SidebarChanged
+    assert events.try_recv().is_none()
+    let record = engine.sidebar()?.chats[0].clone()
+    assert record.last_message_preview == .Some("before the call")
+    assert record.last_message_at == .Some(at_minute(40))
+    assert record.unread == unread_before
+    assert fake().chat_calls == requests_before + 1
+    // Read only: opening the chat later still starts from its own sync.
+    assert engine.open_conversation(CHAT)?.is_empty()
+
+    engine.fill_unknown_lines(no_pause())
+
+    assert fake().chat_calls == requests_before + 1
+} }
+
+test "a page of only calls leaves the line unknown until a newer listed message" { provide { World } {
+    FakeTeams.with { mut f => f.chats = [listed_with_call(40)] }
+    let engine = engine_with(SyncConfig {})?
+    let _ = engine.refresh_sidebar()?
+    FakeTeams.with { mut f => f.chat_messages = [ended_call(40)] }
+    let requests_before = fake().chat_calls
+
+    engine.fill_unknown_lines(no_pause())
+
+    let record = engine.sidebar()?.chats[0].clone()
+    assert record.last_message_preview.is_none()
+    assert record.preview_at.is_none()
+    assert fake().chat_calls == requests_before + 1
+    // Asked once for this listed message.
+    engine.fill_unknown_lines(no_pause())
+
+    assert fake().chat_calls == requests_before + 1
+
+    // A newer listed message is asked for once more.
+    FakeTeams.with { mut f => f.chats = [listed_with_call(60)] }
+    let _ = engine.refresh_sidebar()?
+    FakeTeams.with { mut f => f.chat_messages = [fake_message(6, 58, "<p>back from the call</p>"), ended_call(60)] }
+    let requests_before = fake().chat_calls
+    engine.fill_unknown_lines(no_pause())
+
+    let record = engine.sidebar()?.chats[0].clone()
+    assert record.last_message_preview == .Some("back from the call")
+    assert fake().chat_calls == requests_before + 1
+} }
+
+test "a failed line read is tried once more on a later run" { provide { World } {
+    FakeTeams.with { mut f => f.chats = [listed_with_call(40)] }
+    let engine = engine_with(SyncConfig {})?
+    let _ = engine.refresh_sidebar()?
+    FakeTeams.with { mut f => f.chat_messages_fail = true }
+    let requests_before = fake().chat_calls
+    for _ in 0..3 {
+        engine.fill_unknown_lines(no_pause())
+
+    }
+    assert fake().chat_calls == requests_before + 2
+} }
+
+test "a line fill stops when the session is gone" { provide { World } {
+    FakeTeams.with { mut f => f.chats = [listed_with_call(40)] }
+    let engine = engine_with(SyncConfig {})?
+    let _ = engine.refresh_sidebar()?
+    let requests_before = fake().chat_calls
+
+    engine.close()
+    engine.fill_unknown_lines(no_pause())
+
+    assert fake().chat_calls == requests_before
+} }
+
+fn listed_calls(count: u64) -> Vec<teams.graph.Chat> {
+    let chats: Vec<teams.graph.Chat> = []
+    for n in 0..count {
+        let minute = 100 - n.to_i64()
+        chats.push(teams.graph.Chat { last_message_preview: .Some(ended_call(minute)), ..fake_chat("19:chat-$n@thread.v2", .Some("Planning"), minute, minute, "user-ada", false) })
+    }
+    chats
+}
+
+fn no_pause() -> std.time.Duration { std.time.seconds(0) }
+
+test "a line fill run asks for at most 20 chats" { provide { World } {
+    FakeTeams.with { mut f => f.chats = listed_calls(25) }
+    let engine = engine_with(SyncConfig {})?
+    let _ = engine.refresh_sidebar()?
+    // An empty page leaves every line unknown.
+    FakeTeams.with { mut f => f.chat_messages = [] }
+    let requests_before = fake().chat_calls
+
+    engine.fill_unknown_lines(no_pause())
+    assert fake().chat_calls == requests_before + 20
+    engine.fill_unknown_lines(no_pause())
+    assert fake().chat_calls == requests_before + 25
+} }
+
+test "a line fill asks only for the first 50 rows of the chat list" { provide { World } {
+    FakeTeams.with { mut f => f.chats = listed_calls(60) }
+    let engine = engine_with(SyncConfig {})?
+    let _ = engine.refresh_sidebar()?
+    FakeTeams.with { mut f => f.chat_messages = [] }
+    let requests_before = fake().chat_calls
+
+    for _ in 0..5 {
+        engine.fill_unknown_lines(no_pause())
+    }
+    assert fake().chat_calls == requests_before + 50
+} }
+
+test "a restart does not ask again for the same listed message" { provide { World } {
+    FakeTeams.with { mut f => f.chats = [listed_with_call(40)] }
+    let store = teams.store.Store.open_in_memory()?
+    let engine = SyncEngine.new(Connection {}, store, SyncConfig {})
+    let _ = engine.refresh_sidebar()?
+    FakeTeams.with { mut f => f.chat_messages = [ended_call(40)] }
+    let requests_before = fake().chat_calls
+    engine.fill_unknown_lines(no_pause())
+    assert fake().chat_calls == requests_before + 1
+    engine.close()
+
+    let restarted = SyncEngine.new(Connection {}, store, SyncConfig {})
+    let _ = restarted.refresh_sidebar()?
+    let requests_before = fake().chat_calls
+    restarted.fill_unknown_lines(no_pause())
+    assert fake().chat_calls == requests_before
+
+    // A newer listed message is asked for once.
+    FakeTeams.with { mut f => f.chats = [listed_with_call(60)] }
+    let _ = restarted.refresh_sidebar()?
+    let requests_before = fake().chat_calls
+    restarted.fill_unknown_lines(no_pause())
+    assert fake().chat_calls == requests_before + 1
+} }
+
+test "a line fill stops at the first failed read" { provide { World } {
+    FakeTeams.with { mut f => f.chats = listed_calls(5) }
+    let engine = engine_with(SyncConfig {})?
+    let _ = engine.refresh_sidebar()?
+    FakeTeams.with { mut f => f.chat_messages_fail = true }
+    let requests_before = fake().chat_calls
+
+    engine.fill_unknown_lines(no_pause())
+    assert fake().chat_calls == requests_before + 1
+} }
+
+test "only one line fill runs at a time" { provide { BusyWorld } {
+    FakeTeams.with { mut f => f.chats = listed_calls(25) }
+    let engine = engine_with(SyncConfig {})?
+    let _ = engine.refresh_sidebar()?
+    FakeTeams.with { mut f => f.chat_messages = [] }
+    let requests_before = fake().chat_calls
+
+    // The second run starts while the first waits after its first page: it returns at once
+    // instead of asking for the 5 chats the first run left.
+    let pause = std.time.millis(5)
+    let _ = all { engine.fill_unknown_lines(pause), engine.fill_unknown_lines(pause) }
+    assert fake().chat_calls == requests_before + 20
+    // Once the first run ended, the next one starts.
+    engine.fill_unknown_lines(no_pause())
+    assert fake().chat_calls == requests_before + 25
+} }
+
+fn cached(id: str, minute: i64, body: str) -> teams.store.MessageRecord {
+    teams.store.MessageRecord { conversation_id: CHAT, message_id: id.clone(), sender_id: .Some("user-ada"), sender_name: .Some("Ada Example"), created_at: at_minute(minute), body_html: body.clone() }
+}
+
+/// Listed with a card whose text the listing left out.
+fn listed_with_card(minute: i64) -> teams.graph.Chat { teams.graph.Chat { last_message_preview: .Some(fake_message(1, minute, "<attachment id=\"1\"></attachment>")), ..fake_chat(CHAT, .Some("Planning"), minute, minute, "user-ada", false) } }
+
+test "a line in the cache is filled without a request or a pause" { provide { World } {
+    FakeTeams.with { mut f => f.chats = [listed_with_card(40)] }
+    let engine = engine_with(SyncConfig {})?
+    let _ = engine.refresh_sidebar()?
+    assert engine.sidebar()?.chats[0].preview_at.is_none()
+    // Cached after the listing, e.g. by a sync of the chat that did not touch the row.
+    engine.store.upsert_messages([cached("m40", 40, "<p>the card's text</p>")])?
+    let requests_before = fake().chat_calls
+
+    // A pause after a cached line would hold the run for an hour.
+    let hour = std.time.seconds(3600)
+    let started = std.sys.Clock.now()
+    engine.fill_unknown_lines(hour)
+    assert std.sys.Clock.now() - started < 10_000_000_000
+    let record = engine.sidebar()?.chats[0].clone()
+    assert record.last_message_preview == .Some("the card's text")
+    assert fake().chat_calls == requests_before
+} }
+/// Lists the chat with a call at minute 40, then caches a message at minute 30 and a sync boundary
+/// at `newest_seen`, as a sync that read the newest messages (the call row not stored) leaves them.
+fn cached_short_of_the_listed_call(newest_seen: i64) -> SyncEngine needs { EngineIo, FakeTeams } fails { Error, teams.store.Error, std.NotFound } {
+    FakeTeams.with { mut f => f.chats = [listed_with_call(40)] }
+    let engine = engine_with(SyncConfig {})?
+    let _ = engine.refresh_sidebar()?
+    assert engine.sidebar()?.chats[0].last_message_preview.is_none()
+    engine.store.upsert_messages([cached("m30", 30, "<p>before the call</p>")])?
+    engine.store.set_sync_state(CHAT, teams.store.SyncState { newest_seen: .Some(at_minute(newest_seen)) })?
+    engine
+}
+
+test "a sync boundary at the listed time fills the line from the cache" { provide { World } {
+    let engine = cached_short_of_the_listed_call(40)?
+    let requests_before = fake().chat_calls
+
+    let started = std.sys.Clock.now()
+    engine.fill_unknown_lines(std.time.seconds(3600))
+    assert std.sys.Clock.now() - started < 10_000_000_000
+    let record = engine.sidebar()?.chats[0].clone()
+    assert record.last_message_preview == .Some("before the call")
+    assert record.last_message_at == .Some(at_minute(40))
+    assert fake().chat_calls == requests_before
+} }
+
+test "a sync boundary before the listed time leaves the line unknown" { provide { World } {
+    let engine = cached_short_of_the_listed_call(35)?
+    let requests_before = fake().chat_calls
+
+    let _ = engine.refresh_sidebar()?
+    let record = engine.sidebar()?.chats[0].clone()
+    assert record.last_message_preview.is_none()
+    assert record.preview_at.is_none()
+    assert fake().chat_calls == requests_before
+} }
+
+test "a listed line that cannot be read is filled from the cache by the sync" { provide { World } {
+    FakeTeams.with { mut f => f.chats = [listed_with_card(40)] }
+    let engine = engine_with(SyncConfig {})?
+    engine.store.upsert_messages([cached("m30", 30, "<p>before</p>"), cached("m40", 40, "<p>the card's text</p>")])?
+    let requests_before = fake().chat_calls
+
+    let _ = engine.refresh_sidebar()?
+    let record = engine.sidebar()?.chats[0].clone()
+    assert record.last_message_preview == .Some("the card's text")
+    assert record.preview_at == .Some(at_minute(40))
+    assert fake().chat_calls == requests_before
+} }
+
+test "a kept line fills from the cache only when it reaches the listed time" { provide { World } {
+    let listed = fake_chat(CHAT, .Some("Planning"), 40, 40, "user-ada", false)
+    listed.last_message_preview = .Some(ended_call(40))
+    FakeTeams.with { mut f => f.chats = [listed.clone()] }
+    let engine = engine_with(SyncConfig {})?
+    let _ = engine.refresh_sidebar()?
+
+    // A window around an older message is not the newest page: its newest row is not the line.
+    let messages = numbered(3)
+    messages.push(fake_message(4, 30, "<p>before the call</p>"))
+    messages.push(ended_call(40))
+    FakeTeams.with { mut f => f.chat_messages = messages.clone() }
+    FakeTeams.with { mut f => f.window_answer = .Some(teams.chatsvc.MessageWindow { message_ids: ["m0003", "m0002", "m0001"], older_cursor: .None, newer_cursor: .Some("4") }) }
+    let _ = engine.load_window(CHAT, "m0002")?
+    let _ = engine.refresh_sidebar()?
+    let record = engine.sidebar()?.chats[0].clone()
+    assert record.last_message_preview.is_none()
+    assert record.last_message_at == .Some(at_minute(40))
+
+    // A window that reaches the listed call holds the newest messages.
+    FakeTeams.with { mut f => f.window_answer = .Some(teams.chatsvc.MessageWindow { message_ids: ["call-40", "m0004"], older_cursor: .Some("3"), newer_cursor: .None }) }
+    let _ = engine.load_window(CHAT, "call-40")?
+    let _ = engine.refresh_sidebar()?
+    let record = engine.sidebar()?.chats[0].clone()
+    assert record.last_message_preview == .Some("before the call")
+    assert record.last_message_at == .Some(at_minute(40))
+} }
+
+test "a departed partner keeps their name from the chat history" { provide { World } {
+    let departed = "19:user-ada_user-me@unq.gbl.spaces"
+    let alone = fake_chat(departed, .None, 5, 5, ME, false)
+    alone.members.retain { member => member.user_id == .Some(ME) }
+    FakeTeams.with { mut f => f.chats = [alone.clone()] }
+    let engine = engine_with(SyncConfig {})?
+    let _ = engine.refresh_sidebar()?
+    assert engine.sidebar()?.chats[0].title == "Unknown User"
+    FakeTeams.with { mut f => f.chat_messages = numbered(1) }
+    let _ = engine.fetch_newer(departed)?
+    let _ = engine.refresh_sidebar()?
+    assert engine.sidebar()?.chats[0].title == "Ada Example"
+} }
+
+test "a partner graph lists as question mark keeps their name from the chat history" { provide { World } {
+    let departed = "19:user-ada_user-me@unq.gbl.spaces"
+    let unnamed = fake_chat(departed, .None, 5, 5, ME, false)
+    for i in 0..unnamed.members.len() {
+        if unnamed.members[i].user_id == .Some("user-ada") { unnamed.members[i].display_name = .Some("?") }
+    }
+    FakeTeams.with { mut f => f.chats = [unnamed.clone()] }
+    let engine = engine_with(SyncConfig {})?
+    let _ = engine.refresh_sidebar()?
+    assert engine.sidebar()?.chats[0].title == "Unknown User"
+    FakeTeams.with { mut f => f.chat_messages = numbered(1) }
+    let _ = engine.fetch_newer(departed)?
+    let _ = engine.refresh_sidebar()?
+    assert engine.sidebar()?.chats[0].title == "Ada Example"
+} }
+
+test "an edited old message leaves the preview alone" { provide { World } {
+    FakeTeams.with { mut f => f.chat_messages = numbered(3) }
+    let engine = chat_engine(SyncConfig {})?
+    let _ = engine.fetch_newer(CHAT)?
+    let before = engine.sidebar()?.chats[0].clone()
+    let all = numbered(3)
+    all[0] = fake_message(1, 1, "<p>edited early</p>")
+    FakeTeams.with { mut f => f.chat_messages = all.clone() }
+    let _ = engine.fetch_newer(CHAT)?
+    assert engine.sidebar()?.chats[0].clone() == before
+} }
+
+test "me is known after the first sync" { provide { World } {
+    let engine = engine_with(SyncConfig {})?
+    assert engine.me().is_none()
+    FakeTeams.with { mut f => f.chats = [fake_chat(CHAT, .Some("Planning"), 5, 5, ME, false)] }
+    let _ = engine.refresh_sidebar()?
+    let me = engine.me().get()?
+    assert me.user_id == ME
+    assert me.display_name == "Me Myself"
+} }
+
+test "unread count uses cached messages after the read time" { provide { World } {
+    FakeTeams.with { mut f => f.chats = [fake_chat(CHAT, .Some("Planning"), 10, 2, "user-ada", false)] }
+    FakeTeams.with { mut f => f.chat_messages = numbered(5) }
+    let engine = engine_with(SyncConfig {})?
+    let _ = engine.refresh_sidebar()?
+    assert engine.unread_count(CHAT) == 1
+    let _ = engine.fetch_newer(CHAT)?
+    assert engine.unread_count(CHAT) == 3
+    assert engine.unread_count("unknown") == 0
+    engine.mark_read(CHAT)?
+    assert engine.unread_count(CHAT) == 0
+} }
+
+fn bare_layout(id: str) -> teams.store.TeamLayoutRecord { teams.store.TeamLayoutRecord { rights: teams.store.TeamRights {}, team_id: id.clone(), hidden: false, channels: [] } }
+
+fn team_ids(engine: SyncEngine) -> Vec<str> needs { teams.store.Native } fails { teams.store.Error } { engine.store.sidebar()?.teams.map { entry => entry.team.id.clone() } }
+
+test "team order follows teams order and survives a failing order lookup" { provide { World } {
+    FakeTeams.with { mut f => f.folders = new_folders() }
+    FakeTeams.with { mut f =>
+        f.folders.layout = [bare_layout("a"), bare_layout("b"), bare_layout("c")]
+        f.folders.team_order = .Some([("c", 0), ("b", 1)])
+    }
+    let engine = engine_with(SyncConfig { team_layout_refresh_interval: std.time.seconds(0) })?.with_folder_source()
+    engine.store.upsert_teams([teams.store.TeamRecord { id: "a", name: "a" }, teams.store.TeamRecord { id: "b", name: "b" }, teams.store.TeamRecord { id: "c", name: "c" }])?
+
+    engine.refresh_folders()?
+    assert team_ids(engine)? == ["c", "b", "a"]
+
+    FakeTeams.with { mut f => f.folders.team_order = .None }
+    let events = engine.subscribe()
+    engine.refresh_folders()?
+    assert team_ids(engine)? == ["c", "b", "a"]
+    assert events.drain().any({ event => event is .Error { .. } })
+} }
+
+test "team layout from teams orders and hides the sidebar" { provide { World } {
+    FakeTeams.with { mut f => f.folders = new_folders() }
+    FakeTeams.with { mut f =>
+        f.folders.layout = [
+            teams.store.TeamLayoutRecord { channels: [listed_channel("zeta-old", false, true, false)], ..bare_layout("zeta") },
+            teams.store.TeamLayoutRecord { hidden: true, ..bare_layout("alpha") },
+        ]
+    }
+    let engine = engine_with(SyncConfig {})?.with_folder_source()
+    engine.store.upsert_teams([teams.store.TeamRecord { id: "alpha", name: "alpha" }, teams.store.TeamRecord { id: "zeta", name: "zeta" }])?
+    engine.store.upsert_channels([
+        teams.store.ChannelRecord { id: "zeta-old", team_id: "zeta", name: "Archiv", membership_type: .None, last_message_at: .None, unread: false },
+        teams.store.ChannelRecord { id: "zeta-general", team_id: "zeta", name: "General", membership_type: .None, last_message_at: .None, unread: false },
+    ])?
+    let events = engine.subscribe()
+
+    engine.refresh_folders()?
+
+    let listed = engine.store.sidebar()?.teams
+    assert team_ids(engine)? == ["zeta", "alpha"]
+    assert listed[1].hidden
+    assert listed[0].channels[0].id == "zeta-general"
+    assert listed[0].hidden_channel_ids == ["zeta-old"]
+    let received = events.drain()
+    assert received.contains(CoreEvent.SidebarChanged)
+} }
+
+test "first unread is the first message from others after the read time" { provide { World } {
+    FakeTeams.with { mut f => f.chats = [fake_chat(CHAT, .Some("Planning"), 10, 2, "user-ada", false)] }
+    FakeTeams.with { mut f => f.chat_messages = numbered(5) }
+    let engine = engine_with(SyncConfig {})?
+    let _ = engine.refresh_sidebar()?
+    let _ = engine.fetch_newer(CHAT)?
+    assert engine.first_unread_message_id(CHAT) == .Some("m0003")
+    assert engine.first_unread_message_id("unknown").is_none()
+    engine.mark_read(CHAT)?
+    assert engine.first_unread_message_id(CHAT).is_none()
+} }
+
+test "a read chat has no first unread message" { provide { World } {
+    FakeTeams.with { mut f => f.chats = [fake_chat(CHAT, .Some("Planning"), 10, 10, "user-ada", false)] }
+    FakeTeams.with { mut f => f.chat_messages = numbered(5) }
+    let engine = engine_with(SyncConfig {})?
+    let _ = engine.refresh_sidebar()?
+    let _ = engine.fetch_newer(CHAT)?
+    assert engine.first_unread_message_id(CHAT).is_none()
+} }
+
+test "reading a chat stores the time its receipt sends" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    FakeTeams.with { mut f => f.chat_messages = [fake_message(1, 5, "<p>old</p>"), fake_message(2, 7, "<p>new</p>")] }
+    let _ = engine.fetch_newer(CHAT)?
+    let _ = engine.refresh_sidebar()?
+
+    engine.mark_read(CHAT)?
+
+    let newest = at_minute(7)
+    let calls = fake().calls
+    assert calls.any({ call => call.starts_with("read horizon ${CHAT} ${millis_of(newest)};") })
+    let chat = engine.store.chat(CHAT)?.get()?
+    assert chat.last_read_at == .Some(newest)
+} }
+
+test "mark unread from a message backs up one millisecond" { provide { World } {
+    let engine = chat_engine(small_pages())?
+    let created_at = at_minute(2)
+    engine.mark_unread_from(CHAT, created_at)?
+    assert last_of(fake().calls).get()?.starts_with("read bookmark ${CHAT} ${millis_of(created_at) - 1};")
+} }
+
+fn guest_listing() -> Vec<teams.chatsvc.ListedTeam> {
+    [teams.chatsvc.ListedTeam {
+        id: "group-1",
+        name: "Host team",
+        channels: [
+            teams.chatsvc.ListedChannel { id: "19:general@thread.tacv2", name: "General", membership_type: "standard" },
+            teams.chatsvc.ListedChannel { id: "19:design@thread.tacv2", name: "Design", membership_type: "shared" },
+        ],
+    }]
+}
+
+fn engine_with_listing() -> SyncEngine needs { EngineIo, FakeTeams } fails { teams.store.Error } {
+    FakeTeams.with { mut f =>
+        f.folders = new_folders()
+        f.folders.listing = guest_listing()
+    }
+    engine_with(SyncConfig {})?.with_folder_source()
+}
+
+test "a guest refused by graph gets the teams teams lists" { provide { World } {
+    FakeTeams.with { mut f => f.teams_status = .Some(403) }
+    let engine = engine_with_listing()?
+
+    let summary = engine.refresh_sidebar()?
+    assert (summary.teams, summary.channels, summary.failed_teams) == (1, 2, 0)
+    let sidebar = engine.sidebar()?
+    assert sidebar.teams[0].team.name == "Host team"
+    let channels: Vec<str> = sidebar.teams[0].channels.map({ channel => channel.name.clone() })
+    assert channels == ["General", "Design"]
+} }
+
+test "other team failures do not switch to the teams listing" { provide { World } {
+    FakeTeams.with { mut f => f.teams_status = .Some(500) }
+    let engine = engine_with_listing()?
+
+    let summary = engine.refresh_sidebar()?
+    assert (summary.teams, summary.channels) == (0, 0)
+    assert engine.sidebar()?.teams.is_empty()
+} }

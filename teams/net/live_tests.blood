@@ -1,0 +1,405 @@
+namespace teams.net
+
+priv fn request(method: Method, url: str) -> Request {
+    Request { method, url: url.clone(), headers: [], body: [], timeout_ms: 10_000 }
+}
+
+priv fn failure(result: Result<Response, Error>) -> str {
+    match result { .Ok(response) => "answered ${response.status}", .Err(error) => "$error" }
+}
+
+test "live: a GET carries the caller's headers and nothing about this machine" {
+    provide { Live, std.sys.Host, std.tasks.PoolTasks } {
+        let listener = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "${loopback.base(listener)?}/a%20b?q=1&r=%C4%8D#part"
+        let (response, seen) = all {
+            { let req = request(.Get, url); req.headers.push(Header { name: "X-One", value: "č" }); Http.send(req)? },
+            {
+                let peer = loopback.accept(listener)?
+                defer peer.close()
+                let text = peer.read_request()?
+                peer.reply("200 OK", "X-Two: č\r\nSet-Cookie: a=b\r\n", "hello")?
+                text
+            },
+        }
+        assert response.status == 200
+        assert std.text.from_utf8_lossy(response.body) == "hello"
+        assert header(response.headers, "x-two") == .Some("č")
+        assert response.url == url
+        let lower = std.text.ascii_lower_str(seen)
+        assert seen.starts_with("GET /a%20b?q=1&r=%C4%8D HTTP/1.1\r\n")
+        assert seen.contains("X-One: č\r\n") && lower.contains("accept: */*\r\n")
+        assert !lower.contains("user-agent") && !lower.contains("cookie") && !lower.contains("content-length")
+    }
+}
+
+test "live: writes carry their body, and a bodyless write says its length is zero" {
+    provide { Live, std.sys.Host, std.tasks.PoolTasks } {
+        let listener = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = loopback.base(listener)?
+        for method in [Method.Post, Method.Put, Method.Patch, Method.Delete] {
+            for body in ["", "{\"a\":\"č\"}"] {
+                let (response, seen) = all {
+                    { let req = request(method, url); req.body = std.bytes.of_str(body); Http.send(req)? },
+                    {
+                        let peer = loopback.accept(listener)?
+                        defer peer.close()
+                        let text = peer.read_request()?
+                        peer.reply("404 Not Found", "", "gone")?
+                        text
+                    },
+                }
+                assert response.status == 404 && response.body.len() == 4
+                assert std.text.ascii_lower_str(seen).contains("content-length: ${body.len()}\r\n")
+                assert seen.starts_with("${method.as_str()} / ") && seen.ends_with("\r\n\r\n$body")
+            }
+        }
+    }
+}
+
+test "live: a connection is reused, and its loss mid-request is no reason to send a write twice" {
+    provide { Live, std.sys.Host, std.tasks.PoolTasks } {
+        let listener = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = loopback.base(listener)?
+        let events: std.sync.Channel<str> = std.sync.Channel.new(0)
+        defer std.sync.Channel.release(move events)
+        let (second, quiet) = all {
+            {
+                let first = Http.send(request(.Get, url))?
+                assert first.status == 200
+                let req = request(.Post, url)
+                req.body = std.bytes.of_str("once")
+                failure(try Http.send_watched(req, { event => let _ = events.try_send("$event") }))
+            },
+            {
+                {
+                    let peer = loopback.accept(listener)?
+                    defer peer.close()
+                    let _ = peer.read_request()?
+                    peer.send("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")?
+                    assert peer.read_request()?.ends_with("once")
+                }
+                loopback.stays_quiet(listener, 300)
+            },
+        }
+        assert second.contains("Closed")
+        assert quiet
+        assert events.try_recv().is_err()
+    }
+}
+
+test "live: nothing listening means nothing was sent" {
+    provide { Live, std.sys.Host, std.tasks.PoolTasks } {
+        let url = loopback.closed_port()?
+        let events: std.sync.Channel<ConnectEvent> = std.sync.Channel.new(0)
+        defer std.sync.Channel.release(move events)
+        let error = try { Http.send_watched(request(.Post, url), { event => let _ = events.try_send(event.clone()) })?; Error.Closed } catch { error => error }
+        assert error == .Connect && error.never_sent()
+        assert events.recv()? == .Started { host: "127.0.0.1" }
+        assert events.recv()? is .Resolved { .. }
+        assert events.recv()? is .Ended { how: .Failed, .. }
+    }
+}
+
+test "live: a server that never answers runs into the timeout or the cancelled scope" {
+    provide { Live, std.sys.Host, std.tasks.PoolTasks } {
+        let listener = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = loopback.base(listener)?
+        let req = request(.Get, url)
+        req.timeout_ms = 200
+        let started = std.sys.Clock.now()
+        assert failure(try Http.send(req)).contains("Timeout")
+        let took = std.sys.Clock.now() - started
+        assert took >= 200_000_000 && took < 2_000_000_000
+        let cancelled = try { with_timeout(std.time.millis(100)) { Http.send(request(.Get, url))?; false } } catch {
+            std.tasks.Timeout {} => true
+            Error.Cancelled => false
+            _ => ?
+        }
+        assert cancelled
+        assert std.sys.Clock.now() - started < 4_000_000_000
+    }
+}
+
+test "live: a body over the limit is not buffered, announced or not" {
+    provide { Live, std.sys.Host, std.tasks.PoolTasks } {
+        let listener = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = loopback.base(listener)?
+        for (answer, size) in [
+            ("HTTP/1.1 200 OK\r\nContent-Length: 104857600\r\n\r\n", 104857600u64),
+            ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n60\r\n${"a".repeat(96)}\r\n", 96),
+        ] {
+            let done = std.sync.WaitFlag.new()
+            let (response, _) = all {
+                { let req = request(.Get, url); req.max_bytes = 64; defer done.notify_all(); Http.send(req)? },
+                {
+                    let peer = loopback.accept(listener)?
+                    defer peer.close()
+                    let _ = peer.read_request()?
+                    peer.send(answer)?
+                    done.wait_cancel(.None)
+                },
+            }
+            assert response.over_limit == .Some(size) && response.body.is_empty()
+        }
+    }
+}
+
+test "live: a large body and a chunked one arrive whole" {
+    provide { Live, std.sys.Host, std.tasks.PoolTasks } {
+        let listener = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = loopback.base(listener)?
+        let big = "0123456789abcdef".repeat(512 * 1024)
+        let (response, echoed) = all {
+            { let req = request(.Post, url); req.body = std.bytes.of_str(big); Http.send(req)? },
+            {
+                let peer = loopback.accept(listener)?
+                defer peer.close()
+                let text = peer.read_request()?
+                peer.reply("200 OK", "", big)?
+                text.ends_with(big)
+            },
+        }
+        assert echoed && std.text.from_utf8_lossy(response.body) == big
+        let done = std.sync.WaitFlag.new()
+        let (chunked, _) = all {
+            { defer done.notify_all(); Http.send(request(.Get, url))? },
+            {
+                let peer = loopback.accept(listener)?
+                defer peer.close()
+                let _ = peer.read_request()?
+                peer.send("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n")?
+                // Chrome keeps the socket open after the answer: that must not hold the client up.
+                done.wait_cancel(.None)
+            },
+        }
+        assert std.text.from_utf8_lossy(chunked.body) == "abcde"
+    }
+}
+
+test "live: IPv6 works" {
+    provide { Live, std.sys.Host, std.tasks.PoolTasks } {
+        let listener = loopback.listen_on(std.sys.SocketAddr.localhost_v6(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (response, seen) = all {
+            Http.send(request(.Get, "http://[::1]:$port/six"))?,
+            {
+                let peer = loopback.accept(listener)?
+                defer peer.close()
+                let text = peer.read_request()?
+                peer.reply("200 OK", "", "")?
+                text
+            },
+        }
+        assert response.status == 200
+        assert std.text.ascii_lower_str(seen).contains("host: [::1]:$port\r\n")
+    }
+}
+
+test "live: https to a server without TLS is refused before anything is sent" {
+    provide { Live, std.sys.Host, std.tasks.PoolTasks } {
+        let listener = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        // Windows connects again with another TLS version; nobody takes that one.
+        let req = request(.Get, "https://127.0.0.1:$port/")
+        req.connect_timeout_ms = 500
+        let (error, _) = all {
+            try { Http.send(req)?; Error.Closed } catch { error => error },
+            {
+                let peer = loopback.accept(listener)?
+                defer peer.close()
+                peer.send("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")?
+                peer.read_request()?
+            },
+        }
+        assert error.never_sent()
+    }
+}
+
+test "a header can not smuggle in another one" {
+    provide { Live, std.sys.Host, std.tasks.PoolTasks } {
+        for bad in [
+            Header { name: "X", value: "a\r\nY: b" }, Header { name: "X\r\nY", value: "a" }, Header { name: "X Y", value: "a" },
+            Header { name: "", value: "a" }, Header { name: "X:", value: "a" },
+        ] {
+            let req = request(.Get, "http://127.0.0.1:9/")
+            req.headers = [bad.clone()]
+            assert failure(try Http.send(req)).contains("invalid header")
+        }
+        for url in ["", "not a url", "ftp://127.0.0.1/", "file:///c:/x", "javascript:alert(1)"] {
+            assert failure(try Http.send(request(.Get, url))).contains("BadUrl")
+        }
+    }
+}
+
+test "only failures before the request left are safe to repeat" {
+    for (code, phase, expected) in [
+        (12007u64, 1u64, Error.Dns), (12029, 2, .Connect), (12030, 3, .Connect), (12030, 4, .Closed), (12152, 4, .Closed),
+        (12175, 3, .Tls), (12002, 2, .Connect), (12002, 5, .Timeout), (12017, 4, .Cancelled),
+    ] {
+        assert error_of(code, phase) == expected
+        assert expected.never_sent() == (phase < 4)
+    }
+}
+
+test "this machine is never reached through the proxy" {
+    for host in ["localhost", "a.localhost", "127.0.0.1", "127.8.9.10", "[::1]"] { assert is_loopback(host) }
+    for host in ["example.com", "127.evil.example", "localhost.example", "10.0.0.1", "[::2]"] { assert !is_loopback(host) }
+}
+
+/// Serves one connection per answer and gives back what each request said.
+priv fn script(listener: std.os.Fd, answers: Vec<str>) -> Vec<str> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let seen: Vec<str> = []
+    for answer in answers {
+        let peer = loopback.accept(listener)?
+        defer peer.close()
+        seen.push(peer.read_request()?)
+        peer.send(answer)?
+    }
+    seen
+}
+
+priv fn moved(status: u32, location: str) -> str {
+    "HTTP/1.1 $status Moved\r\nLocation: $location\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+}
+
+priv const DONE: str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+
+priv fn secret_post(url: str) -> Request {
+    let req = request(.Post, url)
+    req.body = std.bytes.of_str("payload")
+    req.headers = [Header { name: "Content-Type", value: "text/plain" }, Header { name: "Authorization", value: "Bearer t" }, Header { name: "Cookie", value: "c=1" }]
+    for name in ["X-Skypetoken", "Authentication", "x-api-key"] { req.headers.push(Header { name: name.clone(), value: "secret" }) }
+    req
+}
+
+test "live: a redirected POST turns into a GET, 307 and 308 keep it" {
+    provide { Live, std.sys.Host, std.tasks.PoolTasks } {
+        let listener = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = loopback.base(listener)?
+        for status in [301u32, 302, 303, 307, 308] {
+            let (response, seen) = all { Http.send(secret_post("$base/a?b=c"))?, script(listener, [moved(status, "/next"), DONE])? }
+            assert response.status == 200 && response.url == "$base/next"
+            let kept = status == 307 || status == 308
+            assert seen[1].starts_with(if kept { "POST /next " } else { "GET /next " })
+            assert seen[1].contains("payload") == kept && seen[1].contains("Content-Type") == kept
+            assert seen[1].contains("Authorization: Bearer t") && seen[1].contains("Cookie: c=1")
+            assert seen[1].contains("Referer: $base/a?b=c\r\n")
+        }
+    }
+}
+
+test "live: a redirect to another port loses the credentials" {
+    provide { Live, std.sys.Host, std.tasks.PoolTasks } {
+        let first = loopback.listen()?
+        defer std.sys.Net.close_quiet(move first)
+        let second = loopback.listen()?
+        defer std.sys.Net.close_quiet(move second)
+        let target = "${loopback.base(second)?}/cdn"
+        let (response, _, seen) = all { Http.send(secret_post("${loopback.base(first)?}/a?key=secret"))?, script(first, [moved(307, target)])?, script(second, [DONE])? }
+        assert response.status == 200
+        assert seen[0].starts_with("POST /cdn ") && seen[0].contains("payload")
+        assert !seen[0].contains("Authorization") && !seen[0].contains("Cookie") && !seen[0].contains("secret")
+    }
+}
+
+test "live: the redirect policy decides how far to go" {
+    provide { Live, std.sys.Host, std.tasks.PoolTasks } {
+        let listener = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = loopback.base(listener)?
+        let stay = request(.Get, base)
+        stay.redirect = .None
+        let (response, _) = all { Http.send(stay)?, script(listener, [moved(302, "/next")])? }
+        assert response.status == 302 && header(response.headers, "location") == .Some("/next")
+        let once = request(.Get, base)
+        once.redirect = .Follow { max: 1, allow_downgrade: true }
+        let (text, _) = all { failure(try Http.send(once)), script(listener, [moved(302, "/a"), moved(302, "/b")])? }
+        assert text.contains("too many redirects")
+        for nowhere in ["ftp://127.0.0.1/", "http://"] {
+            let (response, _) = all { Http.send(request(.Get, base))?, script(listener, [moved(302, nowhere)])? }
+            assert response.status == 302
+        }
+        // The first server had the request, so its loss on the way is not "never sent".
+        let gone = loopback.closed_port()?
+        let (error, _) = all {
+            try { Http.send(request(.Post, base))?; Error.Connect } catch { error => error },
+            script(listener, [moved(307, gone)])?,
+        }
+        assert !error.never_sent()
+    }
+}
+
+test "a redirect from https to http is only followed when allowed" {
+    let hop = Hop { method: .Get, url: parse_url("https://a.example/x")?, headers: [], with_body: true }
+    let response = Response { status: 302, headers: [Header { name: "Location", value: "http://a.example/y" }], body: [] }
+    assert try { let _ = next_hop(hop, response, .Follow { max: 10, allow_downgrade: false }, 0)?; false } catch { error => "$error".contains("downgrade") }
+    let next = next_hop(hop, response, .Follow { max: 10, allow_downgrade: true }, 0)?
+    assert next is .Some(followed) && followed.url.href() == "http://a.example/y" && header(followed.headers, "referer") is .None
+}
+
+test "a redirect to another scheme on the same port is another place" {
+    let hop = Hop { method: .Get, url: parse_url("https://a.example:8443/x")?, headers: [Header { name: "Authorization", value: "Bearer t" }], with_body: true }
+    let next = next_hop(hop, Response { status: 302, headers: [Header { name: "Location", value: "http://a.example:8443/x" }], body: [] }, .Follow { max: 10, allow_downgrade: true }, 0)?
+    assert next is .Some(followed) && header(followed.headers, "authorization") is .None
+}
+
+test "nothing in an address can add a line to the request" {
+    for url in ["http://a.example/x
+X-Evil: 1", "http://a.example/x y", "http://a.example/?q=
+X-Evil: 1", "http://a.example
+X: 1/", "http://a.example/\u{0}x"] {
+        let target = try { Target.of(parse_url(url)?, false)? } catch { error => { assert error == .BadUrl; continue } }
+        for part in [target.host.clone(), target.path.clone()] { for i in 0..part.len() { assert part.byte(i) > ' ' && part.byte(i) != 0x7F } }
+    }
+}
+
+test "live: a watched request tells about its new connection" {
+    provide { Live, std.sys.Host, std.tasks.PoolTasks } {
+        let listener = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = loopback.base(listener)?
+        let events: std.sync.Channel<ConnectEvent> = std.sync.Channel.new(0)
+        defer std.sync.Channel.release(move events)
+        let (response, _) = all { Http.send_watched(request(.Get, url), { event => let _ = events.try_send(event.clone()) })?, script(listener, [DONE])? }
+        assert response.status == 200
+        assert events.recv()? == .Started { host: "127.0.0.1" }
+        assert events.recv()? is .Resolved { .. }
+        assert events.recv()? is .Ended { how: .Connected, .. }
+        assert events.try_recv().is_err()
+    }
+}
+
+test "of a repeated authorization the last goes out" {
+    let headers: Vec<Header> = [Header { name: "authorization", value: "a" }, Header { name: "X", value: "1" }, Header { name: "X", value: "2" }, Header { name: "Authorization", value: "b" }]
+    assert header_block(headers)? == "X: 1\r\nX: 2\r\nAuthorization: b\r\n"
+}
+
+test "live: PROPFIND and REPORT keep method and body through a redirect, and the final address is known" {
+    provide { Live, std.sys.Host, std.tasks.PoolTasks } {
+        let listener = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = loopback.base(listener)?
+        for (method, name) in [(Method.Propfind, "PROPFIND"), (Method.Report, "REPORT")] {
+            for status in [301u32, 302, 307, 308] {
+                let req = request(method, "$base/.well-known/caldav")
+                req.headers = [Header { name: "Depth", value: "1" }, Header { name: "Content-Type", value: "application/xml" }]
+                req.body = std.bytes.of_str("<d:propfind/>")
+                let answer = "HTTP/1.1 207 Multi-Status\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                let (response, seen) = all { Http.send(req)?, script(listener, [moved(status, "/a/"), moved(status, "b?c=d"), answer.clone()])? }
+                assert response.status == 207 && response.url == "$base/a/b?c=d"
+                assert seen[0].starts_with("$name /.well-known/caldav HTTP/1.1\r\n") && seen[2].starts_with("$name /a/b?c=d HTTP/1.1\r\n")
+                for text in seen { assert text.ends_with("\r\n\r\n<d:propfind/>") && text.contains("Depth: 1\r\n") && text.contains("Content-Type: application/xml\r\n") }
+            }
+        }
+    }
+}

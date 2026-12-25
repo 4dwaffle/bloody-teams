@@ -1,0 +1,329 @@
+/// The DevTools protocol over `--remote-debugging-pipe`: Chromium reads commands from fd 3 and
+/// writes answers and events to fd 4, each message one JSON text ended by a NUL byte. Only the
+/// process that started the browser holds those descriptors, so no other program on the
+/// computer can drive the signed-in Teams page, unlike a debugging port on loopback.
+///
+/// One connection serves the whole browser. Tabs are reached through flat sessions
+/// (`Target.attachToTarget` with `flatten`): a command carries the tab's `sessionId`, and the
+/// events of that tab come back with it.
+namespace teams.browser
+
+priv const EVENT_BUFFER: u64 = 1024
+priv const CLOSED: str = "the browser closed the debugging pipe"
+/// The route key of `PipeConnection.subscribe_browser`; no `sessionId` starts with NUL.
+priv const BROWSER_ROUTE: str = "\0browser"
+priv const DETACHED_MEMORY: u64 = 64
+
+/// The app's end of a pipe to a browser. Only macOS and Linux start a browser on one.
+pub shareable service PipeIo {
+    /// What the browser wrote, waiting up to `wait_ms`: nothing when it wrote nothing in time, `None` at the end.
+    fn read(pipe: u64, wait_ms: u64) -> Option<Vec<u8>>
+    /// Writes all of `bytes`, whole and before those of a later call; false when the browser is gone.
+    fn write(pipe: u64, bytes: Vec<u8>) -> bool
+    fn close(pipe: u64) -> ()
+}
+
+/// A system whose browsers listen on a port instead. There is no pipe to read or write.
+pub layer PipeIo.Unused: PipeIo {
+    fn read(_pipe: u64, _wait_ms: u64) -> Option<Vec<u8>> { .None }
+    fn write(_pipe: u64, _bytes: Vec<u8>) -> bool { false }
+    fn close(_pipe: u64) -> () {}
+}
+
+/// Everything a call over the pipe may use.
+pub bundle PipeCalls = { State, PipeIo, std.sys.Clock, std.tasks.Tasks }
+
+/// One call on its way.
+priv struct PipeCall { answer: Option<Result<std.json.Value, BrowserError>> = .None }
+
+/// The events a subscriber has not read yet. `open` ends with its session or the pipe.
+priv struct PipeRoute { events: Vec<std.json.Value> = [], open: bool = true }
+
+struct PipeState {
+    pipe: u64
+    next_id: u64 = 1
+    calls: Map<u64, PipeCall> = Map.new<u64, PipeCall>()
+    routes: Map<str, PipeRoute> = Map.new<str, PipeRoute>()
+    /// Readers of the events no tab subscription took.
+    listeners: Map<u64, PipeRoute> = Map.new<u64, PipeRoute>()
+    /// Sessions that detached while nobody had subscribed yet, newest last.
+    detached: Vec<str> = []
+    buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+    closed: bool = false
+    /// Someone reads the pipe right now; others wait for what it brings.
+    reading: bool = false
+}
+
+/// The app's end of the debugging pipe. Every copy names the one pipe.
+@derive(Copy, Eq, Show)
+pub struct PipeConnection { id: u64 }
+
+/// Events of one tab, of the browser, or the ones nobody else took.
+@derive(Eq)
+pub struct PipeEvents { connection: PipeConnection, route: str, listener: u64 }
+
+/// Serves the protocol over `pipe` of `PipeIo`.
+pub fn PipeConnection.new(pipe: u64) -> PipeConnection needs { State } {
+    let id: u64 = 0
+    State.with { mut d =>
+        id = d.id()
+        d.pipes.insert(id, PipeState { pipe })
+    }
+    PipeConnection { id }
+}
+
+priv fn on_pipe(c: PipeConnection, change: |mut PipeState| -> ()) needs { State } {
+    State.with { mut d =>
+        let _ = d.pipes.modify(c.id, change)
+        d.changed = true
+    }
+}
+
+/// Forgets the connection after its pipe is closed and nobody reads from it anymore.
+pub fn PipeConnection.release(c: PipeConnection) needs { State, PipeIo } {
+    c.shutdown()
+    State.with { mut d => let _ = d.pipes.remove(c.id) }
+}
+
+/// Closes the app's end of the pipe. Chromium quits when it reads the end of its command
+/// stream, so this stops a browser that ignores `Browser.close`.
+pub fn PipeConnection.shutdown(c: PipeConnection) needs { State, PipeIo } {
+    let pipe: Option<u64> = .None
+    on_pipe(c) { mut p =>
+        if !p.closed { pipe = .Some(p.pipe) }
+        end_pipe(mut p)
+    }
+    if pipe is .Some(open) { PipeIo.close(open) }
+}
+
+/// Every waiting call fails and every subscription ends.
+priv fn end_pipe(mut p: PipeState) {
+    p.closed = true
+    p.calls.for_each_mut { _id, mut call => if call.answer is .None { call.answer = .Some(.Err(.Cdp(CLOSED))) } }
+    p.routes.for_each_mut { _key, mut route => route.open = false }
+    p.listeners.for_each_mut { _id, mut route => route.open = false }
+}
+
+pub fn PipeConnection.is_closed(c: PipeConnection) -> bool needs { State } {
+    let closed = true
+    State.with { mut d => if d.pipes.get_view(c.id) is .Some(p) { closed = p.closed } }
+    closed
+}
+
+/// Sends `method` to the browser, or to the tab of `session` when given, and waits for its
+/// answer up to `timeout`. Fails at once when the pipe is closed.
+pub fn PipeConnection.call(c: PipeConnection, method: str, params: std.json.Value, session: Option<str>, timeout: std.time.Duration) -> std.json.Value needs { PipeCalls } fails { BrowserError } {
+    let deadline = std.sys.Clock.now() + timeout.ns.to_u64()
+    let id = c.begin(method, params, session)?
+    loop {
+        let seen = State.generation()
+        let give_up = if std.sys.Clock.now() >= deadline { "$method timed out" } else if teams.net.cancelled() { "cancelled" } else { "" }
+        if c.take_answer(id, !give_up.is_empty()) is .Some(answer) {
+            match answer {
+                .Ok(result) => return result.clone(),
+                .Err(error) => fail error.clone(),
+            }
+        }
+        if !give_up.is_empty() { fail .Cdp(give_up) }
+        c.pump_after(seen, milliseconds_until(deadline))
+    }
+}
+
+/// Sends a command without waiting; `take_answer` has its answer once it came.
+fn PipeConnection.begin(c: PipeConnection, method: str, params: std.json.Value, session: Option<str>) -> u64 needs { State, PipeIo } fails { BrowserError } {
+    let id: u64 = 0
+    let pipe: Option<u64> = .None
+    on_pipe(c) { mut p =>
+        if !p.closed {
+            id = p.next_id
+            p.next_id += 1
+            // The answer can come before the write returns, so the call is noted first.
+            p.calls.insert(id, PipeCall {})
+            pipe = .Some(p.pipe)
+        }
+    }
+    let .Some(open) = pipe else { fail .Cdp(CLOSED) }
+    let frame = std.json.object()
+    frame.push("id", std.json.Value.from_u64(id))
+    frame.push("method", .Str(method.clone()))
+    frame.push("params", params)
+    if session is .Some(tab) { frame.push("sessionId", .Str(tab.clone())) }
+    let bytes = std.bytes.of_str(std.json.ObjectBuilder.finish(move frame).encode())
+    bytes.push(0)
+    if !PipeIo.write(open, bytes) { c.shutdown() }
+    id
+}
+
+/// The answer of a call, once. With `forget` nobody waits for it any longer.
+fn PipeConnection.take_answer(c: PipeConnection, id: u64, forget: bool) -> Option<Result<std.json.Value, BrowserError>> needs { State } {
+    let answer: Option<Result<std.json.Value, BrowserError>> = .Some(.Err(.Cdp(CLOSED)))
+    State.with { mut d =>
+        let _ = d.pipes.modify(c.id, { mut p =>
+            answer = .None
+            if p.calls.get_view(id) is .Some(call) { answer = call.answer.clone() }
+            if answer.is_some() || forget { let _ = p.calls.remove(id) }
+        })
+    }
+    answer
+}
+
+/// Moves the messages of the browser along for up to `wait_ms`, or waits for the task that does.
+pub fn PipeConnection.pump(c: PipeConnection, wait_ms: u64) needs { State, PipeIo } { c.pump_after(State.generation(), wait_ms) }
+
+/// `pump` for a caller that found nothing at generation `seen`: it returns at once when something changed since,
+/// because what the caller waits for may be there already.
+fn PipeConnection.pump_after(c: PipeConnection, seen: u64, wait_ms: u64) needs { State, PipeIo } {
+    let limit = std.num.min(wait_ms, PUMP_MS)
+    let pipe: Option<u64> = .None
+    let busy = false
+    State.with { mut d =>
+        let _ = d.pipes.modify(c.id, { mut p =>
+            busy = p.reading
+            if !p.reading && !p.closed {
+                p.reading = true
+                pipe = .Some(p.pipe)
+            }
+        })
+    }
+    let .Some(open) = pipe else {
+        if busy { State.wait(seen, limit * 1_000_000) }
+        return
+    }
+    // Only the reader brings messages, so from here on nothing can come in unseen.
+    let read = PipeIo.read(open, if State.generation() == seen { limit } else { 0 })
+    on_pipe(c) { mut p =>
+        p.reading = false
+        if read is .Some(bytes) {
+            p.buffer.push_bytes(bytes)
+            for frame in take_frames(mut p.buffer) { dispatch(mut p, frame) }
+        }
+    }
+    if read is .None { c.shutdown() }
+}
+
+/// The complete NUL-ended messages at the front of `buffer`, parsed; a partial message stays, an unreadable one goes.
+priv fn take_frames(mut buffer: std.bytes.Bytes) -> Vec<std.json.Value> {
+    let frames: Vec<std.json.Value> = []
+    let start: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(buffer, start, buffer.len(), 0)
+        if end >= buffer.len() { break }
+        if (try std.json.Value.parse_bytes(buffer.view_of()[start..end])).ok() is .Some(frame) { frames.push(frame.clone()) }
+        start = end + 1
+    }
+    buffer.consume(start)
+    frames
+}
+
+priv fn dispatch(mut p: PipeState, frame: std.json.Value) {
+    if frame.get_view("id") is .Some(number) && number.as_u64() is .Some(id) {
+        // The answer of a call that gave up has no reader.
+        let _ = p.calls.modify(id, { mut call => if call.answer is .None { call.answer = .Some(pipe_answer(frame)) } })
+        return
+    }
+    let session = json_text(frame, "sessionId")
+    if session.is_empty() {
+        if json_text(frame, "method") == "Target.detachedFromTarget" {
+            // Ending the route ends its subscriber, and a detach before the subscription is
+            // remembered for it: a detach can never be missed.
+            detach(mut p, json_text(member(frame, "params"), "sessionId"))
+        }
+        let _ = p.routes.modify(BROWSER_ROUTE, { mut route => if route.open { route.events.push(frame.clone()) } })
+        p.listeners.for_each_mut { _id, mut route =>
+            // A listener that does not keep up loses its oldest events.
+            if route.events.len() == EVENT_BUFFER { let _ = route.events.try_remove(0) }
+            route.events.push(frame.clone())
+        }
+        return
+    }
+    // A session nobody subscribed to (a one-off page call) has no reader for its events.
+    let _ = p.routes.modify(session, { mut route =>
+        if route.open {
+            let event = std.json.object()
+            event.push("method", member(frame, "method"))
+            event.push("params", member(frame, "params"))
+            route.events.push(std.json.ObjectBuilder.finish(move event))
+        }
+    })
+}
+
+priv fn detach(mut p: PipeState, session: str) {
+    if session.is_empty() || p.routes.modify(session, { mut route => route.open = false }) { return }
+    if p.detached.len() == DETACHED_MEMORY { let _ = p.detached.try_remove(0) }
+    p.detached.push(session.clone())
+}
+
+priv fn pipe_answer(frame: std.json.Value) -> Result<std.json.Value, BrowserError> {
+    if frame.get_view("error") is .Some(error) {
+        let message = json_text(error, "message")
+        return .Err(.Cdp(if message.is_empty() { "unknown error" } else { message }))
+    }
+    .Ok(member(frame, "result"))
+}
+
+/// Events of the tab behind `session`, as `{method, params}`, until `PipeEvents.forget` or the pipe closes.
+pub fn PipeConnection.subscribe_session(c: PipeConnection, session: str) -> PipeEvents needs { State } {
+    on_pipe(c) { mut p => open_route(mut p, session) }
+    PipeEvents { connection: c, route: session.clone(), listener: 0 }
+}
+
+priv fn open_route(mut p: PipeState, session: str) {
+    let gone = p.detached.contains(session)
+    p.detached.retain { known => known != session }
+    p.routes.insert(session.clone(), PipeRoute { open: !p.closed && !gone })
+}
+
+/// Every browser-level event (one without a `sessionId`), whole, until the pipe closes or a
+/// later call replaces this subscriber. Unlike `events` it never drops an event, for a
+/// reader that must answer each one, such as paused requests.
+pub fn PipeConnection.subscribe_browser(c: PipeConnection) -> PipeEvents needs { State } { c.subscribe_session(BROWSER_ROUTE) }
+
+/// Events no tab subscription took, browser-level ones included, from the moment of the call.
+pub fn PipeConnection.events(c: PipeConnection) -> PipeEvents needs { State } {
+    let listener: u64 = 0
+    State.with { mut d =>
+        listener = d.id()
+        let _ = d.pipes.modify(c.id, { mut p => p.listeners.insert(listener, PipeRoute { open: !p.closed }) })
+    }
+    PipeEvents { connection: c, route: "", listener }
+}
+
+/// Ends the subscription; what it had not read yet is gone.
+pub fn PipeEvents.forget(e: PipeEvents) needs { State } {
+    on_pipe(e.connection) { mut p =>
+        if e.listener == 0 { let _ = p.routes.remove(e.route) } else { let _ = p.listeners.remove(e.listener) }
+    }
+}
+
+priv fn take_event(mut route: PipeRoute) -> Received {
+    if route.events.is_empty() { return if route.open { .Idle } else { .Closed } }
+    .Event(route.events.try_remove(0) ?? std.json.Value.Null)
+}
+
+/// The next event, if one is there.
+fn PipeEvents.take(e: PipeEvents) -> Received needs { State } {
+    let received: Received = .Closed
+    State.with { mut d =>
+        let _ = d.pipes.modify(e.connection.id, { mut p =>
+            if e.listener == 0 {
+                let _ = p.routes.modify(e.route, { mut route => received = take_event(mut route) })
+            } else {
+                let _ = p.listeners.modify(e.listener, { mut route => received = take_event(mut route) })
+            }
+        })
+    }
+    received
+}
+
+/// The next event, waiting for it up to `timeout`.
+pub fn PipeEvents.recv(e: PipeEvents, timeout: std.time.Duration) -> Received needs { PipeCalls } {
+    let deadline = std.sys.Clock.now() + timeout.ns.to_u64()
+    loop {
+        let seen = State.generation()
+        let received = e.take()
+        let left = milliseconds_until(deadline)
+        if !(received is .Idle) || left == 0 { return received }
+        if teams.net.cancelled() { return .Closed }
+        e.connection.pump_after(seen, left)
+    }
+}

@@ -1,0 +1,177 @@
+/// The events of a week from all sources: merging, keeping those of a source that failed, and the saved copy.
+namespace teams.calendar_state
+
+priv const CACHE_KEEP_DAYS: i64 = 90i64
+priv const CACHE_KEEP_AHEAD_DAYS: i64 = 365i64
+
+/// One calendar source that did not load for the visible range.
+@derive(Eq, Show)
+pub struct CalendarLoadFailure {
+    pub source: teams.chatsvc.CalendarSource
+    pub message: str
+    /// The user must sign in again. Retry would use the same rejected token.
+    pub sign_in: bool
+}
+
+/// The key of an event in the saved week.
+priv fn cache_key(event: teams.chatsvc.CalendarEvent) -> str {
+    "${event.source.label()}:${event.account_id ?? ""}:${event.calendar_id ?? ""}:${event.object_id}@${unix_seconds(event.start)}"
+}
+
+/// The saved form: the event with a mark for one that was kept because its source failed.
+priv fn cached_payload(event: teams.chatsvc.CalendarEvent, restored: bool) -> str {
+    let json = std.json.encode(event)
+    "${json[0..json.len() - 1u64]},\"restored\":$restored}"
+}
+
+/// The saved events of a range: the fresh ones and the restored ones.
+/// Older rows without the mark count as fresh. Rows that cannot be read are left out.
+pub fn cached_source_events(store: teams.store.Store, from: std.time.Timestamp, to: std.time.Timestamp) -> (Vec<teams.chatsvc.CalendarEvent>, Vec<teams.chatsvc.CalendarEvent>) needs {
+    teams.store.Native, std.Log,
+} {
+    let fresh: Vec<teams.chatsvc.CalendarEvent> = []
+    let restored: Vec<teams.chatsvc.CalendarEvent> = []
+    let payloads = match (try store.cached_calendar_events(from, to)) {
+        .Ok(rows) => rows
+        .Err(error) => {
+            std.Log.warn("calendar cache not read: ${error.to_string()}")
+            return (fresh, restored)
+        }
+    }
+    let unreadable = 0u64
+    for payload in payloads {
+        let .Ok(event) = try std.json.decode<teams.chatsvc.CalendarEvent>(payload) else {
+            unreadable += 1u64
+            continue
+        }
+        if was_restored(payload) { restored.push(event) } else { fresh.push(event) }
+    }
+    if unreadable > 0u64 { std.Log.warn("calendar cache: $unreadable of ${payloads.len()} events unreadable") }
+    (fresh, restored)
+}
+
+priv fn was_restored(payload: str) -> bool {
+    let .Ok(value) = try std.json.Value.parse(payload) else { return false }
+    let .Some(mark) = value.get_view("restored") else { return false }
+    mark.as_bool() ?? false
+}
+
+/// Replaces what is saved for a range. Weeks far away are forgotten.
+pub fn save_cached_events(
+    store: teams.store.Store, from: std.time.Timestamp, to: std.time.Timestamp, events: Vec<teams.chatsvc.CalendarEvent>, restored: Vec<teams.chatsvc.CalendarEvent>,
+) needs { teams.store.Native, std.sys.Clock, std.Log } {
+    let rows: Vec<teams.store.CachedCalendarEvent> = []
+    for event in events { rows.push(teams.store.CachedCalendarEvent { key: cache_key(event), start: event.start, end: event.end, payload: cached_payload(event, false) }) }
+    for event in restored { rows.push(teams.store.CachedCalendarEvent { key: cache_key(event), start: event.start, end: event.end, payload: cached_payload(event, true) }) }
+    let now = time_now()
+    let keep = (std.time.Timestamp { ns: now.ns - CACHE_KEEP_DAYS * NS_PER_DAY }, std.time.Timestamp { ns: now.ns + CACHE_KEEP_AHEAD_DAYS * NS_PER_DAY })
+    if (try store.replace_calendar_events(from, to, rows, keep)) is .Err(error) { std.Log.warn("calendar cache not saved: ${error.to_string()}") }
+}
+
+pub fn forget_calendar_cache(store: teams.store.Store) needs { teams.store.Native, std.Log } {
+    if (try store.clear_calendar_events()) is .Err(error) { std.Log.warn("calendar cache not cleared: ${error.to_string()}") }
+}
+
+/// A source that failed keeps its previous events on screen instead of blanking the week.
+/// When the round already returned some events for that source (partial calendar failure),
+/// previous events are left out so successful calendars are not duplicated. For Google the
+/// calendars that failed are known, so exactly their previous events stay.
+pub fn failed_source_events(
+    previous: Vec<teams.chatsvc.CalendarEvent>, events: Vec<teams.chatsvc.CalendarEvent>, failures: Vec<CalendarLoadFailure>, failed_google: Vec<teams.state.calendar_sync.FailedCalendar>,
+) -> Vec<teams.chatsvc.CalendarEvent> {
+    previous.filter({ old =>
+        failures.any({ failure => failure.source == old.source }) && stays_after_failure(old, events, failed_google)
+            && !events.any({ fresh => teams.state.same_source_event(fresh, old) })
+    })
+}
+
+priv fn stays_after_failure(old: teams.chatsvc.CalendarEvent, events: Vec<teams.chatsvc.CalendarEvent>, failed_google: Vec<teams.state.calendar_sync.FailedCalendar>) -> bool {
+    if old.source != .Google || failed_google.is_empty() { return !events.any({ fresh => fresh.source == old.source }) }
+    failed_google.any({ failed => old.account_id == .Some(failed.account_id.clone()) && old.calendar_id == .Some(failed.calendar_id.clone()) })
+}
+
+/// Earlier first, then the shorter ones; equal ones keep their order.
+priv fn sort_by_time(mut events: Vec<teams.chatsvc.CalendarEvent>) { events.sort_by_key({ event => (event.start.ns, event.end.ns) }) }
+
+/// One list without duplicates. A fresh copy of a meeting wins over a restored one.
+pub fn merge_fresh_and_restored(
+    fresh: Vec<teams.chatsvc.CalendarEvent>, restored: Vec<teams.chatsvc.CalendarEvent>, home: Option<teams.chatsvc.HomeCalendar>,
+) -> Vec<teams.chatsvc.CalendarEvent> {
+    let events = teams.chatsvc.merge_calendar_events(fresh, home)
+    let kept = teams.chatsvc.merge_calendar_events(restored, home).filter({ old => !events.any({ current => teams.chatsvc.same_meeting(current, old) }) })
+    for event in kept { events.push(event.clone()) }
+    sort_by_time(mut events)
+    events
+}
+
+/// One source's fetch: its events and partial failures, or the error that stopped it. `.None` when it was not asked.
+/// Adds its events and failures, and gives its event count when it loaded.
+priv fn take_source(
+    fetched: Option<Result<teams.state.calendar_sync.SourceEvents, teams.state.calendar_sync.CalendarError>>, source: teams.chatsvc.CalendarSource, needs_sign_in: |str| -> bool,
+    mut events: Vec<teams.chatsvc.CalendarEvent>, mut failures: Vec<CalendarLoadFailure>,
+) -> Option<u64> {
+    let .Some(result) = fetched else { return .None }
+    match result {
+        .Ok(found) => {
+            for event in found.events { events.push(event.clone()) }
+            for message in found.failures { failures.push(CalendarLoadFailure { source, message: message.clone(), sign_in: needs_sign_in(message) }) }
+            .Some(found.events.len())
+        }
+        .Err(error) => {
+            failures.push(CalendarLoadFailure { source, message: error.message.clone(), sign_in: needs_sign_in(error.message) })
+            .None
+        }
+    }
+}
+
+/// How many events each source gave, `.None` when it was not asked or failed.
+@derive(Copy, Eq, Show) pub struct SourceCounts { pub outlook: Option<u64>, pub google: Option<u64>, pub caldav: Option<u64> }
+
+priv fn count_text(count: Option<u64>) -> str { if count is .Some(n) { "$n" } else { "-" } }
+
+priv fn first_chars(text: str, count: u64) -> str {
+    let out = ""
+    let taken = 0u64
+    for c in text.chars() {
+        if taken == count { break }
+        out.push_scalar(c)
+        taken += 1u64
+    }
+    out
+}
+
+/// One diagnostics line per grid load, so an empty week can be traced to its cause.
+pub fn load_summary(from: std.time.Timestamp, to: std.time.Timestamp, counts: SourceCounts, elapsed_ms: u64, failures: Vec<CalendarLoadFailure>) -> str {
+    let stamp = "%Y-%m-%dT%H:%MZ"
+    let line = "calendar grid: ${std.time.format_civil(std.time.utc(from), stamp)}..${std.time.format_civil(std.time.utc(to), stamp)}"
+    line.push(" outlook=${count_text(counts.outlook)} google=${count_text(counts.google)} caldav=${count_text(counts.caldav)} in $elapsed_ms ms")
+    for failure in failures { line.push("; ${failure.source.label()} failed: ${first_chars(failure.message, 160u64)}") }
+    line
+}
+
+pub fn home_calendar(home: teams.store.CalendarRef) -> teams.chatsvc.HomeCalendar {
+    teams.chatsvc.HomeCalendar {
+        source: match home.provider { .Outlook => .Outlook, .Google => .Google, .CalDav => .CalDav }, account_id: home.account_id.clone(), calendar_id: home.calendar_id.clone(),
+    }
+}
+
+/// Details that were read for a card stay when a refresh brings the short form of the event.
+priv fn retain_peek_details(previous: Vec<teams.chatsvc.CalendarEvent>, mut events: Vec<teams.chatsvc.CalendarEvent>) {
+    for i in 0..events.len() {
+        if previous.find_index({ old => teams.state.same_source_event(old, events[i]) }) is .Some(at) { keep_details(previous[at], mut events[i]) }
+    }
+}
+
+priv fn keep_details(old: teams.chatsvc.CalendarEvent, mut event: teams.chatsvc.CalendarEvent) {
+    if event.body_preview is .None { event.body_preview = old.body_preview.clone() }
+    if event.body_html is .None { event.body_html = old.body_html.clone() }
+    if event.attendees.is_empty() { event.attendees = old.attendees.clone() }
+    if event.location is .None { event.location = old.location.clone() }
+    if event.response_counts is .None { event.response_counts = old.response_counts }
+    if event.series_master_id is .None { event.series_master_id = old.series_master_id.clone() }
+    if event.reminders.is_empty() { event.reminders = old.reminders.clone() }
+    if event.source_link is .None { event.source_link = old.source_link.clone() }
+    if event.web_link is .None { event.web_link = old.web_link.clone() }
+    if event.calendar_name is .None { event.calendar_name = old.calendar_name.clone() }
+    if old.series { event.series = true }
+}

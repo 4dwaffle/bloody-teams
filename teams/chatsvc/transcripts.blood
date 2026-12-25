@@ -1,0 +1,206 @@
+namespace teams.chatsvc
+
+const TRANSCRIPTS_RECORDING_EVENT: str = "#microsoft.graph.callRecordingEventMessageDetail"
+const TRANSCRIPTS_RECORDING_SUCCESS: str = "success"
+const TRANSCRIPTS_SITE_SCOPE: str = ".default"
+const MAX_MESSAGE_PAGES: u64 = 40
+const MESSAGE_PAGE_SIZE: u64 = 200
+const UNKNOWN_SPEAKER: str = "?"
+@derive(Show, Eq) pub struct TranscriptTurn {
+    pub speaker: str
+    pub start_seconds: f64
+    pub end_seconds: f64
+    pub text: str
+}
+
+@derive(Show, Eq) pub struct MeetingTranscript {
+    pub meeting_thread_id: str
+    pub recording_name: Option<str>
+    pub created_at: Option<str>
+    pub turns: Vec<TranscriptTurn>
+}
+
+pub enum TranscriptError {
+    NoRecording
+    NoTranscript
+    AccessDenied
+    Request { value: Error }
+}
+
+@derive(Show, Eq) pub struct Recording {
+    pub url: str
+    pub name: Option<str>
+}
+
+@derive(Show, Eq) pub struct TranscriptInfo {
+    pub id: str
+    pub created_at: Option<str>
+}
+
+@derive(Copy)
+pub struct Transcripts { priv unit: () = () }
+
+pub fn Transcripts.new() -> Transcripts { Transcripts {} }
+
+pub fn Transcripts.for_meeting_chat(
+    me: Transcripts,
+    thread_id: str,
+) -> MeetingTranscript needs { SessionApi, MessageTransport, std.Log } fails { TranscriptError } {
+    let recording = me.newest_recording(thread_id)?
+    let site = site_origin(recording.url)
+    let site_scope = teams.session.Scope.new(site, TRANSCRIPTS_SITE_SCOPE)
+    let item_url = me.drive_item_url(recording.url, site, site_scope)?
+    let listing = me.get("${item_url}/media/transcripts", site_scope, TranscriptError.NoTranscript)?
+    let transcript = newest_transcript(parse_transcript_list(listing)) ?? fail TranscriptError.NoTranscript
+    let content = me.get("${item_url}/media/transcripts/${encode(transcript.id)}/streamContent?format=json", site_scope, TranscriptError.NoTranscript)?
+    MeetingTranscript {
+        meeting_thread_id: thread_id.clone(),
+        recording_name: recording.name,
+        created_at: transcript.created_at,
+        turns: parse_turns(content),
+    }
+}
+
+fn Transcripts.newest_recording(
+    me: Transcripts,
+    thread_id: str,
+) -> Recording needs { MessageTransport, std.Log } fails { TranscriptError } {
+    let recording: Option<Recording> = .None
+    me.visit_message_pages(thread_id, { page =>
+        recording = find_recording(graph_event_page(thread_id, page))
+        recording.is_some()
+    })?
+    recording ?? fail TranscriptError.NoRecording
+}
+
+/// Chat service message pages, newest change first, along the older-page links until `visit`
+/// returns true; at most `MAX_MESSAGE_PAGES`.
+fn Transcripts.visit_message_pages(
+    me: Transcripts,
+    thread_id: str,
+    visit: |std.json.Value| -> bool,
+) needs { MessageTransport, std.Log } fails { TranscriptError } {
+    let listing = ChatListing.new()
+    let older_link: Option<str> = .None
+    for page_index in 0..MAX_MESSAGE_PAGES {
+        let answer = if older_link is .Some(link) { try listing.messages_at(thread_id, link) } else { try listing.messages(thread_id, MESSAGE_PAGE_SIZE) }
+        let page = match answer {
+            .Ok(page) => page,
+            .Err(error) => {
+                if page_index == 0 { fail chatsvc_failure(error) }
+                return
+            },
+        }
+        if visit(json_object([("messages", json_list(page.messages.clone()))])) { return }
+        older_link = page.older_link.clone()
+        if older_link is .None { return }
+    }
+}
+
+fn Transcripts.drive_item_url(
+    me: Transcripts,
+    recording_url: str,
+    site: str,
+    site_scope: teams.session.Scope,
+) -> str needs { SessionApi } fails { TranscriptError } {
+    let item = me.get("${site}/_api/v2.1/shares/${share_id(recording_url)}/driveItem?$$select=id,parentReference", site_scope, TranscriptError.NoRecording)?
+    item_url(site, item) ?? fail TranscriptError.NoRecording
+}
+
+fn Transcripts.get(
+    me: Transcripts,
+    url: str,
+    scope_: teams.session.Scope,
+    not_found: TranscriptError,
+) -> std.json.Value needs { SessionApi } fails { TranscriptError } {
+    match (try session_send(teams.session.Request.get(url), scope_)) {
+        .Ok(answer) => answer.body.clone(),
+        .Err(error) => {
+            if error_status(error) == .Some(404) { fail not_found.clone() }
+            fail request_failure(error)
+        },
+    }
+}
+
+fn chatsvc_failure(error: Error) -> TranscriptError {
+    if !(error is .Session { .. }) || error_status(error) == .Some(404) { return .NoRecording }
+    request_failure(error)
+}
+
+pub fn find_recording(messages_json: std.json.Value) -> Option<Recording> {
+    for message in items_at(messages_json, "value") {
+        if text_at(message, "eventDetail/@odata.type") != .Some(TRANSCRIPTS_RECORDING_EVENT) || text_at(message, "eventDetail/callRecordingStatus") != .Some(TRANSCRIPTS_RECORDING_SUCCESS) { continue }
+        let url = text_at(message, "eventDetail/callRecordingUrl") ?? continue
+        if !url.starts_with("https://") { continue }
+        return .Some(Recording { url, name: full_text_at(message, "eventDetail/callRecordingDisplayName") })
+    }
+    .None
+}
+
+pub fn find_recording_url(messages_json: std.json.Value) -> Option<str> {
+    find_recording(messages_json).map({ move recording => recording.url.clone() })
+}
+
+pub fn share_id(url: str) -> str {
+    "u!${base64_url_of(url)}"
+}
+
+pub fn site_origin(url: str) -> str {
+    let (scheme, rest) = split_once(url, "://") ?? ("https", url.clone())
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) != '/' && rest.byte(end) != '?' && rest.byte(end) != '#' { end += 1 }
+    "${scheme}://${rest[0..end]}"
+}
+
+pub fn parse_transcript_list(listing_json: std.json.Value) -> Vec<TranscriptInfo> {
+    let out: Vec<TranscriptInfo> = []
+    for entry in items_at(listing_json, "value") {
+        if !(bool_at(entry, "isVisible") ?? true) { continue }
+        out.push(TranscriptInfo { id: full_text_at(entry, "id") ?? continue, created_at: text_at(entry, "createdDateTime") })
+    }
+    out
+}
+
+pub fn newest_transcript(transcripts: Vec<TranscriptInfo>) -> Option<TranscriptInfo> {
+    // The last of several equal ones, and one without a time only when no other is there.
+    let best: Option<TranscriptInfo> = .None
+    for transcript in transcripts {
+        if best is .Some(b) && (transcript.created_at.clone() ?? "") < (b.created_at.clone() ?? "") { continue }
+        best = .Some(transcript.clone())
+    }
+    best
+}
+
+pub fn parse_turns(content_json: std.json.Value) -> Vec<TranscriptTurn> {
+    let turns: Vec<TranscriptTurn> = []
+    for entry in items_at(content_json, "entries") {
+        turns.push(TranscriptTurn {
+            text: trimmed_text_at(entry, "text") ?? continue,
+            speaker: full_text_at(entry, "speakerDisplayName") ?? UNKNOWN_SPEAKER,
+            start_seconds: offset_seconds(entry, "startOffset"),
+            end_seconds: offset_seconds(entry, "endOffset"),
+        })
+    }
+    merge_consecutive_turns(turns)
+}
+
+pub fn merge_consecutive_turns(turns: Vec<TranscriptTurn>) -> Vec<TranscriptTurn> {
+    let merged: Vec<TranscriptTurn> = []
+    for turn in turns {
+        let n = merged.len()
+        if n > 0 && merged[n - 1].speaker == turn.speaker {
+            merged[n - 1].text = "${merged[n - 1].text} ${turn.text}"
+            merged[n - 1].end_seconds = turn.end_seconds
+        } else {
+            merged.push(turn.clone())
+        }
+    }
+    merged
+}
+
+fn offset_seconds(entry: std.json.Value, key: str) -> f64 {
+    let total = 0.0
+    for part in (text_at(entry, key) ?? return 0.0).split(":") { total = total * 60.0 + (opt_f64(part) ?? 0.0) }
+    total
+}
+

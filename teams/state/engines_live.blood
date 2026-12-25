@@ -1,0 +1,370 @@
+/// `Engines` over the sync engines of `teams.core`. A call finds the engine of its [[EngineId]] with `Backends.engine`; one
+/// whose organization was closed fails as without a connection.
+namespace teams.state
+
+/// What a call to an engine stands on: the engine's own services, and those of the requests that have no method there.
+pub bundle EnginesIo = {
+    Backends, teams.base.Locale, teams.core.EngineIo, teams.session.Io, teams.chatsvc.SessionCache, teams.chatsvc.OsNative, std.sys.Random,
+}
+
+priv fn not_connected() -> EngineError needs { teams.base.Locale } { EngineError { reason: teams.base.ui_locale.tr("conversation.notice.not_connected") } }
+
+priv fn engine_error(error: teams.core.Error) -> EngineError needs { teams.base.Locale } { EngineError { reason: describe_core(error), permanent: is_permanent_core(error), unknown_thread: error.is_missing_thread() } }
+
+priv fn running_engine(id: EngineId) -> teams.core.SyncEngine needs { Backends, teams.base.Locale } fails { EngineError } { Backends.engine(id) ?? fail not_connected() }
+
+/// The answer of a message that is on the server.
+priv fn delivered(record: teams.store.MessageRecord) -> Answer { .Delivered { conversation_id: record.conversation_id.clone(), message_id: record.message_id.clone() } }
+
+/// The same for a chat request made straight to the service.
+priv fn asked<T: ?Discard>(move result: Result<T, teams.chatsvc.Error>) -> T fails { teams.core.Error } {
+    match move result {
+        .Ok(value) => value,
+        .Err(error) => fail teams.core.Error.from_chatsvc(error),
+    }
+}
+
+/// Fetches the newest messages; a 1:1 chat Teams no longer knows is made again first.
+priv fn fetch_recovering(e: teams.core.SyncEngine, conversation_id: str) -> Answer needs { EnginesIo } fails { teams.core.Error } {
+    let fetched = try e.fetch_newer(conversation_id)
+    let .Err(error) = fetched else { return .Done }
+    let chat = e.recover_one_on_one(conversation_id, error)?
+    let _ = e.fetch_newer(chat.conversation_id)?
+    .Text { text: chat.conversation_id.clone() }
+}
+
+/// Success when Teams simply does not know the chat yet.
+fn ignore_missing_one_on_one(e: teams.core.SyncEngine, chat: teams.store.ChatRecord, done: Result<(), teams.core.Error>) needs { teams.store.Native } fails { teams.core.Error } {
+    let .Err(error) = done else { return }
+    if !e.is_missing_unconfirmed_one_on_one(chat, error)? { fail error.clone() }
+}
+
+/// A read mark that takes longer than `limit` counts as not answered, so the next one can go. Its failure goes to the log
+/// only, so it says no more than the kind.
+fn mark_read_within(e: teams.core.SyncEngine, conversation_id: str, limit: std.time.Duration) -> Answer needs { EnginesIo } fails { EngineError } {
+    let sent: Option<Result<(), teams.core.Error>> = try { .Some(with_timeout(limit) { try e.mark_read(conversation_id) }) } catch { _ => .None }
+    match sent {
+        .Some(.Ok(_)) => .Done,
+        .Some(.Err(error)) => {
+            if std.tasks.scope_cancelled() { return .Cancelled }
+            fail EngineError { reason: failure_kind(error), permanent: is_permanent_core(error) }
+        }
+        .None => .Cancelled,
+    }
+}
+
+/// The user id of whoever has this address in the directory; `None` when nobody has it or the lookup failed. Only a person
+/// whose mail or sign-in name is the address counts.
+priv fn address_owner(e: teams.core.SyncEngine, address: str) -> Option<str> needs { EnginesIo } {
+    for user in e.search_people(address) ?? [] {
+        if !user.id.is_empty() && teams.core.native.user_has_address(user.mail, user.user_principal_name, address) { return .Some(user.id.clone()) }
+    }
+    .None
+}
+
+priv fn read_language_settings(e: teams.core.SyncEngine, languages_stale: bool, fallback_locale: str) -> Answer needs { EnginesIo } {
+    let read = try e.language_settings()
+    let settings: Option<teams.chatsvc.LanguageSettings> = .None
+    let failure: Option<str> = .None
+    let locale = fallback_locale.clone()
+    match read {
+        .Ok(found) => {
+            settings = .Some(found.clone())
+            if found.display_locale is .Some(shown) { locale = shown.clone() }
+        }
+        .Err(error) => { failure = .Some(describe_core(error)) }
+    }
+    let languages: Vec<teams.chatsvc.Language> = if languages_stale { e.translation_languages(locale) ?? [] } else { [] }
+    .LanguageSettings { settings, languages, failure }
+}
+
+/// What a user does on a card, with the app that gets it.
+priv fn run_card_task(e: teams.core.SyncEngine, conversation_id: str, message_id: str, card_index: u64, known: Option<teams.core.CardRecipient>, task: CardTask) -> Answer needs { EnginesIo } fails { teams.core.Error } {
+    let recipient = if known is .Some(app) { app.clone() } else { e.card_app(conversation_id, message_id, card_index)? }
+    let outcome = match task {
+        .Action(action) => e.card_action_to(recipient, conversation_id, message_id, action)?,
+        .Submit(submit) => e.task_submit_to(recipient, conversation_id, message_id, submit.data)?,
+    }
+    .Card { outcome, recipient: .Some(recipient) }
+}
+
+priv fn window_answer(page: teams.core.WindowPage) -> Answer {
+    .Window { page: WindowPage { records: page.records.clone(), older_cursor: page.older_cursor.clone(), newer_cursor: page.newer_cursor.clone(), oldest: page.oldest, newest: page.newest } }
+}
+
+/// What the recap of a meeting asks. These requests have no method in `SyncEngine`.
+priv fn ask_recap(call: EngineCall) -> Answer needs { teams.chatsvc.SessionApi, teams.chatsvc.MessageTransport, teams.chatsvc.CsaTransport, std.Log } fails { teams.chatsvc.TranscriptError } {
+    let recap = teams.chatsvc.Recap.new()
+    match call {
+        .RecapOccurrences { conversation_id } => .Occurrences { occurrences: recap.occurrences(conversation_id)? },
+        .RecapDetails { occurrence } => .RecordingDetails { details: recap.details(occurrence)? },
+        .RecapTranscript { details } => .Transcript { transcript: teams.chatsvc.MeetingTranscript { meeting_thread_id: "", recording_name: .None, created_at: .None, turns: recap.transcript(details)? } },
+        .RecapTranscriptFile { details, format } => .Bytes { bytes: recap.transcript_file(details, format)? },
+        .RecapDeleteRecording { details } => { recap.delete_recording(details)?; .Done }
+        .RecapAttendance { conversation_id } => .Attendance { attendance: recap.attendance(conversation_id)? },
+        _ => .Done,
+    }
+}
+
+priv fn run_recap(e: teams.core.SyncEngine, call: EngineCall) -> Answer needs { EnginesIo } fails { EngineError } {
+    let session = running_session(e)?
+    provide {
+        teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(session.clone(), session.clone()),
+        teams.chatsvc.MessageTransport = teams.core.MessagesOf(session.clone()),
+        teams.chatsvc.CsaTransport = teams.core.AggregatorOf(session.clone(), teams.chatsvc.csa_scope()),
+    } {
+        try { ask_recap(call)? } catch { error => fail EngineError { reason: describe_transcript(error) } }
+    }
+}
+
+priv fn running_session(e: teams.core.SyncEngine) -> teams.session.Session needs { teams.base.Locale } fails { EngineError } {
+    if e.connection.graph is .Some(graph) { graph.session() } else { fail not_connected() }
+}
+
+/// The emoji of the organization. Without a token for them the list is empty.
+priv fn custom_emoji(e: teams.core.SyncEngine) -> Answer needs { EnginesIo } fails { EngineError } {
+    let session = running_session(e)?
+    provide { teams.chatsvc.CsaTransport = teams.core.AggregatorOf(session, teams.chatsvc.csa_scope()) } {
+        let found = try teams.chatsvc.custom_emojis_reaction_keys()
+        match found {
+            .Ok(keys) => .Texts { texts: keys.clone() },
+            .Err(error) => fail EngineError { reason: describe_chatsvc(error) },
+        }
+    }
+}
+
+/// Tells the organization of an engine how far a job is.
+priv fn send_progress(engine: EngineId, id: u64, percent: u8) needs { Backends } {
+    for backend in Backends.all() {
+        let mine = false
+        Backends.look(backend) { mut s => if s.engine is .Some(running) { mine = engine_id(running) == engine } }
+        if mine { backend.send(.Progress { id, percent }) }
+    }
+}
+
+/// One call. The variants stand in the order of [[EngineCall]].
+priv fn run_call(id: EngineId, e: teams.core.SyncEngine, call: EngineCall) -> Answer needs { EnginesIo } fails { teams.core.Error, EngineError } {
+    match call {
+        // `PersonalEngines` answers these; a work account has no such request.
+        .PersonalEdit { .. } | .PersonalSearch { .. } | .PersonalSend { .. } | .PersonalReadHorizon { .. } => fail EngineError { reason: "only a personal account can do this", permanent: true },
+        .AckUrgentMessages { chat_id, message_ids } => {
+            // The sender hears from each one, whatever happens to the others.
+            for message_id in message_ids { let _ = try e.ack_urgent_message(chat_id, message_id) }
+            .Done
+        }
+        .AllowPriorityMessages => .Flag { on: e.allow_priority_messages()? },
+        .ListCallLogs => .CallLogs { entries: e.list_call_logs()? },
+        .MeetingJoin { chat_id } => .ChatMeeting { meeting: e.meeting_join(chat_id)? },
+        .MyTenantId => .Text { text: e.my_tenant_id()? },
+        .RecordingPolicy => .RecordingPolicy { policy: e.recording_policy()? },
+        .AskCopilot { chat_id, prompt } => .Text { text: e.ask_copilot(chat_id, prompt)? },
+        .AttachCloudFile { conversation_id, file } => .FileReference { reference: e.attach_cloud_file(conversation_id, file)? },
+        .AttachLinkPreview { conversation_id, message_id, preview } => { e.attach_link_preview(conversation_id, message_id, preview)?; .Done }
+        .ChatPins { chat_id } => .Pins { pins: e.chat_pins(chat_id)? },
+        .FetchNewer { conversation_id } => { let _ = e.fetch_newer(conversation_id)?; .Done }
+        .FetchNewerRecovering { conversation_id } => fetch_recovering(e, conversation_id)?,
+        .LanguageSettings { languages_stale, fallback_locale } => read_language_settings(e, languages_stale, fallback_locale),
+        .LanguageStamps { conversation_id } => .LanguageStamps { found: e.language_stamps(conversation_id)?.map({ found => LanguageStamp { message_id: found.message_id.clone(), stamp: found.stamp.clone() } }) },
+        .ListSaved => .Saved { items: e.list_saved()? },
+        .MarkActivityRead { message_ids } => { for message_id in message_ids { e.mark_activity_read(message_id)? }; .Done }
+        .MarkAllActivityRead => { e.mark_all_activity_read()?; .Done }
+        .MentionCandidates { conversation_id, query, limit } => .MentionCandidates { candidates: e.mention_candidates(conversation_id, query, limit)? },
+        .MessageLink { conversation_id, message_id } => .Text { text: e.message_link(conversation_id, message_id)? },
+        .PatchLanguageSettings { patch } => { e.patch_language_settings(patch)?; .Done }
+        .PinMessage { chat_id, message_id } => { e.pin_message(chat_id, message_id)?; .Done }
+        .PostAnnouncement { channel_id, html, subject, mentions, extras, banner } => {
+            let posted = try e.post_announcement(channel_id, html, subject, mentions, extras, banner)
+            match posted {
+                .Ok(record) => delivered(record),
+                .Err(.PostedWithoutBanner) => .PostedWithoutBanner,
+                .Err(error) => fail error.clone(),
+            }
+        }
+        .PostToChannel { channel_id, html, subject, mentions, extras } => delivered(e.post_to_channel_with_extras(channel_id, html, subject, mentions, extras)?),
+        .ReplyInThread { conversation_id, message_id, thread_root_id, html, mentions, extras } => delivered(e.reply_in_thread_with_extras(conversation_id, message_id, thread_root_id, html, mentions, extras)?),
+        .ScheduleMessage { conversation_id, thread_root_id, html, send_at } => {
+            let sent = e.schedule_message_with_rekey(conversation_id, thread_root_id, html, send_at)?
+            .ScheduledDraft { draft: sent.draft.clone(), recovered: sent.recovered.map({ move chat => RecoveredChat { conversation_id: chat.conversation_id.clone(), kept_target_draft: chat.kept_target_draft } }) }
+        }
+        .ScheduledMessages => .Scheduled { drafts: e.scheduled_messages()? },
+        .SearchCloudFiles { session, text } => .CloudFiles { files: e.search_cloud_files(session, text)? },
+        .SearchGifs { query } => .Gifs { gifs: e.search_gifs(query)? },
+        .SearchPeople { query } => .Users { users: e.search_people(query)? },
+        .SendTyping { conversation_id, thread_root_id, active } => { e.send_typing(conversation_id, thread_root_id, active)?; .Done }
+        .ServerQuery { session, request } => .QueryResults { results: e.server_query(session, request)? },
+        .ServerSuggestions { session, text, email_lookup } => .Suggestions { suggestions: if email_lookup { e.server_suggestions(session, text)? } else { e.server_suggestions_without_email_lookup(session, text)? } },
+        .SendMessage { conversation_id, html, thread_root_id, mentions, extras } => delivered(e.send_message_with_rekey(conversation_id, html, thread_root_id, mentions, extras)?.record),
+        .SetSaved { conversation_id, message_id, root_id, saved } => { e.set_saved(conversation_id, message_id, root_id, saved)?; .Done }
+        .TranslateMessages { conversation_id, message_ids, target, trigger } => .Translations { translations: e.translate_messages(conversation_id, message_ids, target, trigger)? },
+        .UndoSoftDelete { conversation_id, message_id } => { e.undo_soft_delete_message(conversation_id, message_id)?; .Done }
+        .UnsetReaction { conversation_id, message_id, reaction_type } => { e.unset_reaction(conversation_id, message_id, reaction_type)?; .Done }
+        .UpdateScheduled { draft, html } => .ScheduledDraft { draft: e.update_scheduled(draft, html)?, recovered: .None },
+        .UploadAttachment { conversation_id, file_name, bytes, progress } => .Uploaded { file: e.upload_attachment_file(conversation_id, file_name, bytes, { percent => send_progress(id, progress, percent) })? },
+        .UploadToLibrary { folder, file_name, bytes, progress } => .Uploaded { file: e.upload_to_library(folder, file_name, bytes, { percent => send_progress(id, progress, percent) })? },
+        .UnpinMessage { chat_id, message_id, parent_id } => { e.unpin_message(chat_id, message_id, parent_id)?; .Done }
+        .AddChatMembers { chat_id, people, share } => { e.add_chat_members(chat_id, people, share)?; .Done }
+        .ChangeFolders { change } => { e.change_folders(change)?; .Done }
+        .CancelScheduled { draft_id } => { e.cancel_scheduled(draft_id)?; .Done }
+        .CardTask { conversation_id, message_id, card_index, recipient, task } => run_card_task(e, conversation_id, message_id, card_index, recipient, task)?,
+        .CardRefresh { conversation_id, message_id, card_index, action, trigger } => .Card { outcome: e.card_refresh(conversation_id, message_id, card_index, action, trigger)?, recipient: .None },
+        .CardSearch { conversation_id, message_id, card_index, query, query_text } => .Choices { choices: e.card_search(conversation_id, message_id, card_index, query, query_text)? },
+        .ChatApps { conversation_id } => .Apps { apps: e.chat_apps(conversation_id)? },
+        .DialogIdentity => .Identity { identity: e.dialog_identity()? },
+        .UserApps => .Apps { apps: e.user_apps()? },
+        // One entry: the root itself, whose `folder()` lists the library.
+        .ChannelLibraryRoot { channel_id } => .Entries { entries: [e.channel_library_root(channel_id)?] },
+        .ChannelMemberCount { channel_id } => .Count { count: e.channel_member_count(channel_id)? },
+        .ChannelTabWebUrl { channel_id, tab_id } => .MaybeText { text: e.channel_tab_web_url(channel_id, tab_id)? },
+        .ChannelDescription { channel_id } => .Text { text: e.channel_description(channel_id)? },
+        .ChannelLink { channel_id } => .Text { text: e.channel_link(channel_id)? },
+        .CreateChannel { team_id, name, description, privacy } => { e.create_channel(team_id, name, description, privacy)?; .Done }
+        .CreateGroup { user_ids, topic } => .Text { text: e.create_group(user_ids, topic)? },
+        .CreateLibraryFolder { parent, name } => .Entries { entries: [e.create_library_folder(parent, name)?] },
+        .CreateOneOnOne { user_id } => .Text { text: e.create_one_on_one(user_id)? },
+        .CustomEmoji => custom_emoji(e)?,
+        .DeleteChannel { channel_id } => { e.delete_channel(channel_id)?; .Done }
+        .DiscardAttachment { uploaded } => { e.discard_attachment(uploaded)?; .Done }
+        .EditPostConfirmed { conversation_id, message_id, html, mentions, subject } => { e.edit_post_confirmed(conversation_id, message_id, html, mentions, subject)?; .Done }
+        .EditPostHtml { conversation_id, message_id, html, mentions, subject } => { e.edit_post_html(conversation_id, message_id, html, mentions, subject)?; .Done }
+        .EditChannel { channel_id, name, description } => { e.edit_channel(channel_id, name, description)?; .Done }
+        .FetchAvatars { user_ids } => { e.fetch_avatars(user_ids)?; .Done }
+        .FetchChatMessage { chat_id, message_id } => .Message { record: e.fetch_chat_message(chat_id, message_id)? },
+        .ForwardMessages { source_conversation_id, target_conversation_id, message_ids, comment_markdown } => .Forwarded { result: e.forward_messages(source_conversation_id, target_conversation_id, message_ids, comment_markdown)? },
+        .FetchImage { image } => .MaybeText { text: e.fetch_image(image)? },
+        .FetchPublicImage { image } => .MaybeText { text: e.fetch_public_image(image)? },
+        .WarmChats { chat_ids } => {
+            for chat_id in chat_ids {
+                let cached = e.store.messages(chat_id, .None, 1) ?? []
+                if cached.is_empty() { let _ = try e.fetch_newer(chat_id) }
+            }
+            .Done
+        }
+        .HideChat { chat } => { ignore_missing_one_on_one(e, chat, try e.hide_chat(chat.id))?; .Done }
+        .UnhideChat { chat } => {
+            let done = try e.unhide_chat(chat.id)
+            if done is .Err(error) {
+                ignore_missing_one_on_one(e, chat, .Err(error.clone()))?
+                let restored = try restore_missing_chat(e.store, chat)
+                if restored is .Err(store_error) { fail teams.core.Error.Store { error: store_error.clone() } }
+            }
+            .Done
+        }
+        .RemoveChatHistory { chat } => { ignore_missing_one_on_one(e, chat, try e.remove_chat_history(chat.id))?; .Done }
+        .LeaveChat { chat_id } => { e.leave_chat(chat_id)?; .Done }
+        .LibraryChildren { folder } => .Entries { entries: e.library_children(folder)? },
+        .LinkPreviewFor { url } => .LinkPreview { preview: e.link_preview_for(url)? },
+        .LoadOlder { conversation_id } => .Messages { records: e.load_older(conversation_id)? },
+        .LoadOlderChats => .Count { count: e.load_older_chats()? },
+        .LoadWindow { chat_id, anchor_id } => window_answer(e.load_window(chat_id, anchor_id)?),
+        .LoadWindowPage { chat_id, cursor, direction } => window_answer(e.load_window_page(chat_id, cursor, direction)?),
+        .MarkAllChannelsRead => { e.mark_all_channels_read()?; .Done }
+        .MarkRead { conversation_id } => mark_read_within(e, conversation_id, ANSWER_WITHIN)?,
+        .MarkUnread { chat_id } => { e.mark_unread(chat_id)?; .Done }
+        .MarkUnreadFrom { chat_id, created_at } => { e.mark_unread_from(chat_id, created_at)?; .Done }
+        .MoveToFolder { conversation_id, folder_id, index } => { e.move_to_folder(conversation_id, folder_id, index)?; .Done }
+        .OpenChannelThread { conversation_id, root_id } => { e.open_channel_thread(conversation_id, root_id)?; .Done }
+        .OpenPost { conversation_id, message_id } => {
+            if e.open_post(conversation_id, message_id)? is .Some(post) { .OpenedPost { record: .Some(post.record.clone()), replies_loaded: post.replies_loaded } } else { .OpenedPost { record: .None, replies_loaded: false } }
+        }
+        .PastedImage { src } => .Bytes { bytes: e.pasted_image(src)? },
+        .PickerFolder { folder } => .Entries { entries: e.picker_folder(folder)? },
+        .PickerRecent => .OwnedCloudFiles { files: e.picker_recent()?.map({ found => OwnedCloudFile { file: found.file.clone(), owner: found.owner.clone() } }) },
+        .PickerRoot { site_id } => .Folder { folder: e.picker_root(site_id)? },
+        .PickerShared => .Entries { entries: e.picker_shared()? },
+        .PickerSites => .Sites { sites: e.picker_sites()? },
+        .PersonProfile { user_id } => .Profile { profile: e.person_profile(user_id)? },
+        .PostFollowStates { channel_id, root_ids } => .PostFollowStates { states: e.post_follow_states(channel_id, root_ids)?.entries_cloned() },
+        .RecentCloudFiles => .CloudFiles { files: e.recent_cloud_files()? },
+        .RecapAttendance { .. } | .RecapDeleteRecording { .. } | .RecapDetails { .. } | .RecapOccurrences { .. } | .RecapTranscript { .. } | .RecapTranscriptFile { .. } => run_recap(e, call)?,
+        .RefreshChatApps { chat_id } => .Flag { on: e.refresh_chat_apps(chat_id) },
+        .RefreshChatSettings => .ChatSettings { document: e.refresh_chat_settings()? },
+        // The status itself comes with `CoreEvent.PresenceStatusChanged`.
+        .RefreshOwnStatus => { let _ = e.refresh_own_status()?; .Done }
+        .RefreshReceipts { conversation_id } => { e.refresh_receipts(conversation_id)?; .Done }
+        .RefreshThread { conversation_id, root_id } => { let _ = e.refresh_thread(conversation_id, root_id)?; .Done }
+        .RefreshPresence { user_ids } => { e.refresh_presence(user_ids)?; .Done }
+        .RemoveChatMember { chat_id, user_id } => { e.remove_chat_member(chat_id, user_id)?; .Done }
+        .RemoveFromFolder { conversation_id, folder_id } => { e.remove_from_folder(conversation_id, folder_id)?; .Done }
+        .RenameChat { chat_id, topic } => { e.rename_chat(chat_id, topic)?; .Done }
+        .ReplyTo { conversation_id, message_id, markdown } => delivered(e.reply_to(conversation_id, message_id, markdown)?),
+        .RewriteDraft { chat_id, user_html, action } => .Text { text: e.rewrite_draft(chat_id, user_html, action)? },
+        .RetryDiscardedAttachments => { e.retry_discarded_attachments()?; .Done }
+        .SaveChatSetting { change } => .ChatSettings { document: e.save_chat_setting(change)? },
+        .SaveSoundSettings { user_mri, previous, updated } => { e.save_sound_settings(user_mri, previous, updated)?; .Done }
+        .LookupAddresses { addresses } => .Addresses { found: std.tasks.par_map(addresses, { address => (address.clone(), address_owner(e, address)) }) },
+        .SetChannelNotifications { channel_id, notifications } => { e.set_channel_notifications(channel_id, notifications)?; .Done }
+        .SetChannelPinned { channel_id, pinned } => { e.set_channel_pinned(channel_id, pinned)?; .Done }
+        .SetChannelShown { channel_id, shown } => { e.set_channel_shown(channel_id, shown)?; .Done }
+        .SetChatMuted { chat_id, muted } => { e.set_chat_muted(chat_id, muted)?; .Done }
+        .SetChatNotifications { chat_id, mode, desktop } => { e.set_chat_notifications(chat_id, mode, desktop)?; .Done }
+        .SetChatPicture { chat_id, jpeg } => { e.set_chat_picture(chat_id, teams.core.GroupPicture { jpeg: jpeg.clone() })?; .Done }
+        .SetDefaultReactions { reaction_ids } => { e.set_default_reactions(reaction_ids)?; .Done }
+        .SetFolderExpanded { folder_id, expanded } => { e.set_folder_expanded(folder_id, expanded)?; .Done }
+        .SetOwnAvailability { forced } => { e.set_own_availability(forced)?; .Done }
+        .SetOwnStatusNote { note } => { e.set_own_status_note(note)?; .Done }
+        .SetOwnWorkLocation { kind, until } => { e.set_own_work_location(kind.map({ move place => (place, until) }))?; .Done }
+        .SetPostFollowed { channel_id, root_id, followed } => {
+            // The follow counts; only its mark on the post is missing.
+            if e.set_post_followed(channel_id, root_id, followed)? is .Some(failure) { std.Log.warn("post follow annotation not written: $failure") }
+            .Done
+        }
+        .SetReaction { conversation_id, message_id, reaction_type } => { e.set_reaction(conversation_id, message_id, reaction_type)?; .Done }
+        .SetSectionEnabled { section, enabled } => { e.set_section_enabled(section, enabled)?; .Done }
+        .SetSkinTone { tone } => { e.set_skin_tone(tone)?; .Done }
+        .SetTeamShown { team_id, shown } => { e.set_team_shown(team_id, shown)?; .Done }
+        .ShareAttachment { conversation_id, uploaded } => {
+            let shared = try e.share_attachment(conversation_id, uploaded)
+            match shared {
+                .Ok(text) => .MaybeText { text: text.clone() },
+                // `permanent` tells the composer that the owner of the file does not allow it.
+                .Err(error) => {
+                    let denied = error is .Graph { error: .SharingDenied { .. } }
+                    fail EngineError { permanent: denied, ..engine_error(error) }
+                }
+            }
+        }
+        .SoftDelete { conversation_id, message_id } => { e.soft_delete_confirmed(conversation_id, message_id)?; .Done }
+        .SoundSettings => .SoundSettings { settings: e.sound_settings()? },
+        .TeamLink { team_id } => .Text { text: e.team_link(team_id)? },
+        .TeamMembers { team_id } => .Members { members: e.team_members(team_id)?.map({ member => team_member(member) }) },
+        .WatchPresence { user_ids } => { e.watch_presence(user_ids)?; .Done }
+    }
+}
+
+priv fn image_ref(key: str) -> teams.core.ImageRef { teams.core.ImageRef { id: "", url: key.clone(), width: .None, height: .None, alt: .None } }
+
+pub layer Engines.Live(): Engines needs { EnginesIo } {
+    fn call(engine: EngineId, call: EngineCall) -> Answer fails { EngineError } {
+        let running = running_engine(engine)?
+        try { run_call(engine, running, call)? } catch {
+            EngineError { reason, permanent } => fail EngineError { reason: reason.clone(), permanent },
+            error => {
+                // The job was dropped: what its request says about that is no failure to show.
+                if std.tasks.scope_cancelled() { return .Cancelled }
+                fail engine_error(error)
+            }
+        }
+    }
+    fn presence(engine: EngineId, user_id: str) -> Option<teams.core.Presence> { if Backends.engine(engine) is .Some(e) { e.presence(user_id) } else { .None } }
+    fn older_chats(engine: EngineId) -> OlderChats {
+        if Backends.engine(engine) is .Some(e) { OlderChats { has_more: e.has_older_chats(), loading: e.is_loading_older_chats() || e.is_first_sync() } } else { OlderChats { has_more: false, loading: false } }
+    }
+    fn unread_count(engine: EngineId, conversation_id: str) -> u32 { if Backends.engine(engine) is .Some(e) { e.unread_count(conversation_id) } else { 0 } }
+    fn unread_importance(engine: EngineId, conversation_id: str) -> teams.store.MessageImportance { if Backends.engine(engine) is .Some(e) { e.unread_importance(conversation_id) } else { .Normal } }
+    fn has_image_dir(engine: EngineId) -> bool { if Backends.engine(engine) is .Some(e) { e.has_image_dir() } else { false } }
+    fn image_path(engine: EngineId, key: str) -> Option<str> { if Backends.engine(engine) is .Some(e) { e.image_path(image_ref(key)) } else { .None } }
+    fn receipt_state_for(engine: EngineId, record: teams.store.MessageRecord) -> teams.core.ReceiptState { if Backends.engine(engine) is .Some(e) { e.receipt_state_for(record) } else { .Unknown } }
+    fn image(engine: EngineId, key: str) -> Option<teams.core.StoredImage> { if Backends.engine(engine) is .Some(e) { e.image(key) } else { .None } }
+    fn download(engine: EngineId, open_url: str, source: DownloadSource, write: |[u8]| -> Option<str>, progress: |u8| -> ()) fails { EngineError } {
+        let running = running_engine(engine)?
+        let outcome: Result<teams.graph.SharedFile, teams.core.Error> = match source {
+            .Share => try running.download_file(open_url, write, progress),
+            .Library { file } => try running.download_library_file(teams.core.LibraryFile { drive_id: file.drive_id.clone(), item_id: file.item_id.clone(), name: file.name.clone(), size: file.size, cached_url: file.cached_url.clone() }, write, progress),
+        }
+        if outcome is .Err(error) { fail engine_error(error) }
+    }
+    fn progress(engine: EngineId, id: u64, percent: u8) { send_progress(engine, id, percent) }
+    fn chat_desktop_notifications(engine: EngineId, chat_id: str) -> teams.chatsvc.DesktopNotifications {
+        if Backends.engine(engine) is .Some(e) { e.chat_desktop_notifications(chat_id) } else { std.Default.default() }
+    }
+}

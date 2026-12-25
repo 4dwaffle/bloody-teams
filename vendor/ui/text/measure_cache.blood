@@ -4,16 +4,18 @@
 namespace ui.engine
 
 /// Maximum distinct `(size_pt, slot, features, text)` entries retained in a `TextMeasureCache`.
-const MAX_MEASURE_ENTRIES: u64 = 1024u64
+const MAX_MEASURE_ENTRIES: u64 = 16384u64
 /// Maximum total UTF-8 bytes stored across all retained `TextMeasureCache` entries.
-const MAX_MEASURE_BYTES: u64 = 65536u64
+const MAX_MEASURE_BYTES: u64 = 1048576u64
 /// Maximum byte length of a single string admitted into `TextMeasureCache` (longer strings
 /// bypass the cache and return the deterministic fallback width without queuing a host lookup).
 const MAX_MEASURE_SINGLE_STR: u64 = 4096u64
 /// Maximum unique cache misses queued for host resolution during a single `draw` pass.
-const MAX_MEASURE_PENDING: u64 = 256u64
+const MAX_MEASURE_PENDING: u64 = 4096u64
 /// Maximum total UTF-8 bytes queued in `pending_bytes` during a single `draw` pass.
-const MAX_MEASURE_PENDING_BYTES: u64 = 65536u64
+const MAX_MEASURE_PENDING_BYTES: u64 = 524288u64
+/// Lines whose caret stops are kept.
+priv const MAX_STOPS: u64 = 64u64
 /// Maximum total `draw` passes per frame (1 initial draw plus up to 3 resolve-and-redraw passes).
 const MAX_MEASURE_PASSES: u8 = 4u8
 /// Sentinel stored in open-addressed hash buckets for an empty slot.
@@ -27,6 +29,8 @@ priv const DEFAULT_MEASURE_FALLBACK: f32 = 7.8
 /// `face` packs the low-byte `ui.FACE_*` slot with `Font.feature_bits` in `face >> 8`.
 service MeasureTextHost {
     fn measure(handle: u64, text: [u8], size_pt: f32, face: u32) -> f32
+    /// Caret stops before each ascending byte offset `at`; `false` when the host has none.
+    fn stops(handle: u64, text: [u8], size_pt: f32, face: u8, at: [u64], mut out: [f32]) -> bool
 }
 
 /// Calls `ui.WindowHost.measure_text` with an empty family slice so the host resolves the packed
@@ -41,6 +45,9 @@ priv fn measure_host_text(handle: u64, text: [u8], size_pt: f32, face: u32) -> f
 layer LiveMeasureTextHost: MeasureTextHost needs { ui.WindowHost } {
     fn measure(handle: u64, text: [u8], size_pt: f32, face: u32) -> f32 {
         measure_host_text(handle, text, size_pt, face)
+    }
+    fn stops(handle: u64, text: [u8], size_pt: f32, face: u8, at: [u64], mut out: [f32]) -> bool {
+        ui.WindowHost.field_offsets(handle, text, size_pt, face.to_u64(), at, mut out) == at.len()
     }
 }
 
@@ -83,6 +90,69 @@ struct TextMeasureCache {
     priv pending: Vec<MeasurePending> = []
     priv pending_buckets: Vec<u32> = []
     priv pending_bytes: Vec<u8> = []
+    priv lines: Vec<StopsEntry> = []
+    priv lines_waiting: u64 = 0u64
+}
+
+/// One line's caret stops for `View.text_stops`.
+priv struct StopsEntry {
+    text: Vec<u8>
+    at: Vec<u64>
+    x: Vec<f32>
+    size_pt: f32
+    face: u8
+    ready: bool
+    used: u32
+}
+
+/// The stops, and whether they are only a guess until the host has answered.
+fn TextMeasureCache.stops(mut c: TextMeasureCache, text: [u8], size_pt: f32, sc: f32, face: u8, at: Vec<u64>) -> (Vec<f32>, bool) {
+    if c.handle != 0u64 {
+        for i in 0u64..c.lines.len() {
+            if c.lines[i].size_pt == size_pt && c.lines[i].face == face && c.lines[i].at == at && std.bytes.eq(c.lines[i].text.view_of(), text) {
+                c.lines[i].used = c.frame_id
+                return (c.lines[i].x.clone(), !c.lines[i].ready)
+            }
+        }
+    }
+    let x: Vec<f32> = []
+    for a in at { x.push(host_fallback_width(c.fallback_adv, sc, text[0u64..std.num.min<u64>(a, text.len())])) }
+    if c.handle == 0u64 || at.is_empty() { return (x, false) }
+    if c.lines.len() >= MAX_STOPS {
+        let oldest: u64 = 0u64
+        for i in 0u64..c.lines.len() { if c.lines[i].used < c.lines[oldest].used { oldest = i } }
+        if !c.lines[oldest].ready { c.lines_waiting = c.lines_waiting - 1u64 }
+        drop_line(mut c.lines, oldest)
+    }
+    c.lines.push(StopsEntry { text: bytes_copy(text), at: at.clone(), x: x.clone(), size_pt, face, ready: false, used: c.frame_id })
+    c.lines_waiting = c.lines_waiting + 1u64
+    bump_seq(mut c)
+    (x, true)
+}
+
+priv fn bytes_copy(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b)
+    out
+}
+
+priv fn drop_line(mut lines: Vec<StopsEntry>, ix: u64) { let _ = lines.swap_remove(ix) catch { std.NotFound {} => return } }
+
+priv fn resolve_stops(mut c: TextMeasureCache) -> u64 needs { MeasureTextHost } {
+    if c.lines_waiting == 0u64 { return 0u64 }
+    let n: u64 = 0u64
+    let handle = c.handle
+    for l in mut c.lines {
+        if l.ready { continue }
+        l.ready = true
+        let got = Vec.filled<f32>(l.at.len(), 0.0)
+        if MeasureTextHost.stops(handle, l.text.view_of(), l.size_pt, l.face, l.at.view_of(), mut got.items.slice_mut(0u64, l.at.len())) { l.x = move got }
+        n = n + 1u64
+    }
+    c.lines_waiting = 0u64
+    c.fill_rev = c.fill_rev.wrapping_add(1u64)
+    bump_seq(mut c)
+    n
 }
 
 @inline(always)
@@ -226,7 +296,7 @@ priv fn compact_stale_entries(mut c: TextMeasureCache) {
 @inline(always)
 @budget(max_heap_allocs: 0)
 fn TextMeasureCache.pending_len(c: TextMeasureCache) -> u64 {
-    c.pending.len()
+    c.pending.len() + c.lines_waiting
 }
 
 @inline(always)
@@ -244,6 +314,16 @@ priv fn reset_pending_buffers(mut c: TextMeasureCache) {
 @inline(always)
 @budget(max_heap_allocs: 0)
 fn TextMeasureCache.clear_pending(mut c: TextMeasureCache) {
+    if c.lines_waiting > 0u64 {
+        let i = c.lines.len()
+        while i > 0u64 {
+            i = i - 1u64
+            if !c.lines[i].ready { drop_line(mut c.lines, i) }
+        }
+        c.lines_waiting = 0u64
+        c.drop_rev = c.drop_rev.wrapping_add(1u64)
+        bump_seq(mut c)
+    }
     if c.pending.len() == 0u64 && c.pending_bytes.len() == 0u64 { return }
     if c.pending.len() > 0u64 {
         c.drop_rev = c.drop_rev.wrapping_add(1u64)
@@ -283,6 +363,7 @@ fn TextMeasureCache.sync_host(mut c: TextMeasureCache, text: HostText) {
     c.fallback_adv = adv
     clear_entries(mut c)
     c.clear_pending()
+    c.lines.clear()
     c.font_epoch = c.font_epoch.wrapping_add(1u64)
     bump_seq(mut c)
 }
@@ -375,8 +456,9 @@ priv fn insert_resolved(
 /// host replies as the deterministic fallback width (so they never miss again), clears the pending
 /// queue, increments `fill_rev` when at least one entry was inserted, and returns that count.
 fn TextMeasureCache.resolve_pending(mut c: TextMeasureCache) -> u64 needs { MeasureTextHost } {
+    let lines = resolve_stops(mut c)
     let pn = c.pending.len()
-    if pn == 0u64 { return 0u64 }
+    if pn == 0u64 { return lines }
     let handle = c.handle
     if handle == 0u64 {
         c.clear_pending()
@@ -435,7 +517,7 @@ fn TextMeasureCache.resolve_pending(mut c: TextMeasureCache) -> u64 needs { Meas
         c.drop_rev = c.drop_rev.wrapping_add(1u64)
         bump_seq(mut c)
     }
-    inserted
+    inserted + lines
 }
 
 namespace ui

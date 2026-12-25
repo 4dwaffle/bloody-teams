@@ -1,0 +1,135 @@
+/// Dialogs over the window and the cards of apps: forwarding, adding people, what a card asks its app for.
+namespace teams.chat_pane
+
+// ---- forwarding ----
+
+/// Where a message can go, as the search in the title bar lists it.
+priv fn forward_targets(app: teams.state.AppState) -> Vec<(str, teams.conversation.forward.Candidate)> needs { teams.state.Ui } {
+    let out: Vec<(str, teams.conversation.forward.Candidate)> = []
+    for one in teams.people.candidates_from(app.sidebar, app.directory.me) {
+        let c = one.1
+        let h = teams.conversation.Head { title: c.title.clone(), is_notes: teams.core.is_notes_chat(c.selection.conversation_id()) }
+        if c.avatar is .Team { name, key } { h.lead = .Team { name: name.clone(), key: key.clone(), photo: picture_of(app.directory, teams.core.team_avatar_key(key)) } }
+        else if app.chat_record(c.selection.conversation_id()) is .Some(chat) { chat_head(mut h, app, chat) }
+        out.push((one.0.clone(), teams.conversation.forward.Candidate { title: c.title.clone(), subtitle: c.subtitle.clone(), lead: h.lead.clone(), selection: c.selection.clone() }))
+    }
+    out
+}
+
+/// Opens the dialog for what the app state was asked to forward.
+fn State.open_forward(mut s: State, mut app: teams.state.AppState) needs { teams.state.Ui } {
+    let request = app.take_forward_request()
+    if move request is .Some(source) { s.forward = .Some(teams.conversation.forward.State.new(move source, forward_targets(app))) }
+}
+
+fn State.on_forward(mut s: State, mut app: teams.state.AppState, move msg: teams.conversation.forward.Msg, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { teams.state.Ui } {
+    let taken = std.mem.replace(mut s.forward, .None)
+    let .Some(dialog) = move taken else { return }
+    let action = teams.conversation.forward.Action.None
+    fx.scope({ move m => Msg.Forward { msg: m } }, { move _j: () => Job.Nothing }) { mut inner => action = teams.conversation.forward.on(mut dialog, move msg, mut inner) }
+    if action is .Close { return }
+    if action is .Send { target, title, comment } {
+        let source = dialog.source.clone()
+        let request: Option<teams.state.RequestId> = if app.mode.read_only || app.mode.demo { .None } else { app.request(.ForwardMessages { source_conversation_id: source.conversation_id.clone(), target_conversation_id: target.conversation_id(), message_ids: source.message_ids(), comment_markdown: comment.clone() }, mut cx) }
+        if request.is_some() { s.expect(request, .Forwarded { target: target.clone(), title: title.clone() }) }
+        else if app.mode.demo && !app.mode.read_only {
+            app.forward_locally(source, target, comment, mut cx)
+            return s.forwarded(mut app, target, title, mut cx)
+        } else { fx.send(Msg.Forward { msg: .Failed { reason: teams.base.ui_locale.tr(if app.mode.read_only { "forward.read_only" } else { "forward.not_connected" }) } }) }
+    }
+    s.forward = .Some(move dialog)
+}
+
+priv fn State.forwarded(mut s: State, mut app: teams.state.AppState, target: teams.state.Selection, title: str, mut cx: teams.state.Cx) needs { teams.base.Locale } {
+    s.forward = .None
+    app.cancel_forward_selection(mut cx)
+    let open = teams.state.NoticeAction { label: teams.base.ui_locale.tr("common.open"), run: .Open { selection: target.clone() } }
+    app.raise_notice(teams.base.ui_locale.tr_with("forward.sent_to", [("title", title.clone())]), .Some(open), mut cx)
+}
+
+fn State.finish_forward(mut s: State, mut app: teams.state.AppState, target: teams.state.Selection, title: str, move answer: teams.state.Answer, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { teams.base.Locale } {
+    if trouble(answer) is .Some(reason) { fx.send(Msg.Forward { msg: .Failed { reason: reason.clone() } }) } else { s.forwarded(mut app, target, title, mut cx) }
+}
+
+// ---- adding people ----
+
+fn State.open_add_people(mut s: State, app: teams.state.AppState, mut fx: teams.ui_kit.Fx<Msg, Job>) {
+    let .Some(id) = s.chat_id() else { return }
+    let .Some(chat) = app.chat_record(id) else { return }
+    let dialog = teams.people.AddPeople.new(chat, teams.state.is_one_on_one(chat), s.over.child("add-people"))
+    fx.focus(dialog.people.query_id())
+    s.adding = .Some(move dialog)
+}
+
+fn State.on_add_people(mut s: State, mut app: teams.state.AppState, move msg: teams.people.AddPeopleMsg, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { teams.state.Ui } {
+    let taken = std.mem.replace(mut s.adding, .None)
+    let .Some(dialog) = move taken else { return }
+    let asked: Vec<teams.people.AddPeopleAction> = []
+    let data = people_data(app)
+    fx.scope({ move m => Msg.AddPeople { msg: m } }, { move _j: () => Job.Nothing }) { mut inner => asked = dialog.on(data, move msg, mut inner) }
+    let open = true
+    for one in move asked {
+        let left = teams.people.apply_add_people(mut app, move one, mut cx)
+        if left is .Some(.Close) { open = false }
+        if left is .Some(.People { action: .Search { generation, query } }) { s.search_people(mut app, true, generation, query, mut cx, mut fx) }
+    }
+    if open { s.adding = .Some(move dialog) }
+}
+
+// ---- cards ----
+
+/// An action of a card that waits for its app. `before` is what the message showed until then.
+struct CardRun { scope: teams.state.CardScope, key: str, before: Option<teams.state.CardOverride> }
+
+priv fn override_of(app: teams.state.AppState, scope: teams.state.CardScope) -> Option<teams.state.CardOverride> { app.cards.overrides_for(scope.conversation_id).get_cloned(scope.message_id) }
+
+/// Sends what the user did on a card. The inputs are in it already: `teams.cards` has checked and collected them.
+fn State.run_card(mut s: State, mut app: teams.state.AppState, scope: teams.state.CardScope, key: str, task: teams.cards.Task, mut cx: teams.state.Cx) needs { teams.state.Ui } {
+    let action = match task {
+        .Action { action } => action.clone()
+        .Submit { data } => teams.core.CardAction { id: .None, title: "", kind: .Submit(teams.core.SubmitAction { data: data.clone() }), enabled: true, visible: true, collects_inputs: false, icon: .None, secondary: false, tooltip: .None }
+    }
+    action.collects_inputs = false
+    s.card_runs.push(CardRun { scope: scope.clone(), key: key.clone(), before: override_of(app, scope) })
+    app.run_card_action(scope, key, action, [], mut cx)
+}
+
+/// Tells the cards how their actions ended, once the app state knows.
+fn State.follow_cards(mut s: State, mut app: teams.state.AppState, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    let runs = std.mem.replace(mut s.card_runs, [])
+    for run in move runs {
+        let answer: Option<teams.cards.Answer> = match app.cards.phase(run.key) {
+            .Some(.Busy) => .None
+            .Some(.Failed { reason }) => .Some(.Failed { reason: reason.clone() })
+            _ => if app.cards.note(run.scope.card_key()) is .Some(text) { .Some(.Message { text: text.clone() }) }
+                else if run.scope.surface is .Message && override_of(app, run.scope) != run.before { .Some(.Replaced) } else { .Some(.Sent) }
+        }
+        if answer is .Some(ended) { let _ = s.on_chat(mut app, .Card { msg: .Answered { scope: run.scope.clone(), key: run.key.clone(), answer: ended.clone() } }, turn, mut cx, mut fx) } else { s.card_runs.push(move run) }
+    }
+}
+
+/// Shows or closes the dialog an app opened from a card of this conversation.
+fn State.follow_task_dialog(mut s: State, app: teams.state.AppState) {
+    if app.task_dialog is .Some(open) && open.scope.conversation_id == (s.conversation_id() ?? "") { s.chat.open_card_dialog(teams.cards.Dialog { title: open.title.clone(), card: open.card.clone(), scope: open.scope.clone(), width: open.width }) }
+    else { s.chat.card_dialog = .None }
+}
+
+fn State.search_card(mut s: State, mut app: teams.state.AppState, scope: teams.state.CardScope, key: str, query: teams.core.ChoiceQuery, text: str, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) {
+    let found: Option<Vec<teams.core.InputChoice>> = .None
+    if app.mode.demo { found = .Some([teams.core.InputChoice { title: one.title.clone(), value: one.value.clone() } for one in teams.demo.search(query.dataset, text)]) }
+    else if !app.mode.read_only {
+        let request = app.request(.CardSearch { conversation_id: scope.conversation_id.clone(), message_id: scope.message_id.clone(), card_index: scope.card_index, query: query.clone(), query_text: text.clone() }, mut cx)
+        if request.is_some() { return s.expect(request, .CardChoices { key: key.clone(), text: text.clone() }) }
+    }
+    fx.send(Msg.Chat { msg: .Card { msg: .Found { key: key.clone(), text: text.clone(), choices: found } } })
+}
+
+/// Cards may show themselves anew when they come into the chat, and their pictures have to be fetched.
+fn State.ready_cards(s: State, mut app: teams.state.AppState, rows: Vec<teams.conversation.ShownRow>, mut cx: teams.state.Cx) needs { teams.state.Ui } {
+    teams.conversation.each_message(rows) { m =>
+        if !m.adaptive_cards.is_empty() && m.is_real() {
+            app.request_card_refreshes(m.conversation_id, m.key, m.adaptive_cards, mut cx)
+            app.request_card_images(m.adaptive_cards.view_of(), mut cx)
+        }
+    }
+}

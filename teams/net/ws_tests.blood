@@ -1,0 +1,161 @@
+namespace teams.net
+
+priv fn text_of(frame: Frame) -> str {
+    match frame { .Text { text } => text.clone(), .Binary { bytes } => "binary ${bytes.len()}", .Closed { code } => "closed $code", .Idle => "idle" }
+}
+
+/// Accepts one connection and upgrades it. Gives back the handshake request.
+priv fn take_socket(listener: std.os.Fd) -> (loopback.Peer, str) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let peer = loopback.accept(listener)?
+    errdefer peer.close()
+    let handshake = peer.read_request()?
+    peer.upgrade(handshake)?
+    (peer, handshake)
+}
+
+test "ws: messages go both ways, headers travel, and close says goodbye" {
+    provide { Live, std.sys.Host, std.tasks.PoolTasks } {
+        let listener = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "ws://127.0.0.1:${std.sys.Net.local_port(listener)?}/chat?x=1"
+        let (answers, seen) = all {
+            {
+                let id = Ws.open(url, [Header { name: "Origin", value: "https://a.example" }])?
+                let answers: Vec<str> = [text_of(Ws.recv(id, 20)?)]
+                Ws.send(id, .Text { text: "ahoj č" })?
+                Ws.send(id, .Binary { bytes: [1, 2, 3] })?
+                Ws.send(id, .Text { text: "" })?
+                for _ in 0..3 { answers.push(text_of(Ws.recv(id, 5_000)?)) }
+                Ws.close(id)
+                assert try { Ws.recv(id, 10)?; false } catch { error => error is .Closed }
+                assert try { Ws.send(id, .Text { text: "late" })?; false } catch { error => error is .Closed }
+                answers
+            },
+            {
+                let (peer, handshake) = take_socket(listener)?
+                defer peer.close()
+                let seen: Vec<str> = [handshake]
+                while peer.recv_frame()? is .Some(frame) {
+                    seen.push(text_of(frame))
+                    if frame is .Closed { .. } { break }
+                    peer.send_frame(frame)?
+                }
+                seen
+            },
+        }
+        assert answers == ["idle", "ahoj č", "binary 3", ""]
+        assert seen[0].starts_with("GET /chat?x=1 HTTP/1.1\r\n") && seen[0].contains("Origin: https://a.example\r\n")
+        assert seen.slice(1, seen.len()) == ["ahoj č", "binary 3", "", "closed 1000"]
+    }
+}
+
+test "ws: a message of 27 MiB and one in pieces arrive whole" {
+    provide { Live, std.sys.Host, std.tasks.PoolTasks } {
+        let listener = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "ws://127.0.0.1:${std.sys.Net.local_port(listener)?}/"
+        let big = "A".repeat(27 * 1024 * 1024)
+        let (ok, _) = all {
+            {
+                let id = Ws.open(url, [])?
+                defer Ws.close(id)
+                let first = Ws.recv(id, 20_000)?
+                let second = Ws.recv(id, 5_000)?
+                Ws.send(id, first)?
+                let echoed = Ws.recv(id, 20_000)?
+                first is .Text { text } && text.len() == 27 * 1024 * 1024 && second == .Text { text: "one two" } && text_of(echoed) == "whole"
+            },
+            {
+                let (peer, _) = take_socket(listener)?
+                defer peer.close()
+                peer.send_raw(true, 1, big)?
+                peer.send_raw(false, 1, "one ")?
+                peer.send_raw(true, 9, "ping")?
+                peer.send_raw(true, 0, "two")?
+                let back = peer.recv_frame()?
+                let whole = back is .Some(frame) && frame is .Text { text } && text.len() == big.len()
+                peer.send_frame(.Text { text: if whole { "whole" } else { "broken" } })?
+                peer.recv_frame()?
+            },
+        }
+        assert ok
+    }
+}
+
+test "ws: the peer's close code is told, a lost connection is an error" {
+    provide { Live, std.sys.Host, std.tasks.PoolTasks } {
+        let listener = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "ws://127.0.0.1:${std.sys.Net.local_port(listener)?}/"
+        for polite in [true, false] {
+            let (frames, _) = all {
+                {
+                    let id = Ws.open(url, [])?
+                    defer Ws.close(id)
+                    let frames: Vec<str> = [text_of(Ws.recv(id, 5_000)?)]
+                    for _ in 0..2 {
+                        frames.push(try { text_of(Ws.recv(id, 5_000)?) } catch { error => "$error" })
+                    }
+                    frames
+                },
+                {
+                    let (peer, _) = take_socket(listener)?
+                    defer peer.close()
+                    peer.send_frame(.Text { text: "last" })?
+                    if polite { peer.send_frame(.Closed { code: 4001 })?; let _ = peer.recv_frame()? }
+                },
+            }
+            assert frames == if polite { ["last", "closed 4001", "closed 4001"] } else { ["last", "Error.Closed", "Error.Closed"] }
+        }
+    }
+}
+
+test "ws: an answer other than an upgrade fails the open" {
+    provide { Live, std.sys.Host, std.tasks.PoolTasks } {
+        let listener = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "ws://127.0.0.1:${std.sys.Net.local_port(listener)?}/"
+        let (text, _) = all {
+            try { Ws.open(url, [])?; "opened" } catch { error => "$error" },
+            { let peer = loopback.accept(listener)?; defer peer.close(); let _ = peer.read_request()?; peer.reply("401 Unauthorized", "", "no")? },
+        }
+        assert text.contains("401")
+        let gone = loopback.closed_port()?
+        assert try { Ws.open("ws${gone[4..gone.len()]}/", [])?; false } catch { error => error is .Connect }
+        assert try { Ws.open("file:///x", [])?; false } catch { error => error is .BadUrl }
+    }
+}
+
+test "ws: one task receives while another sends, and a cancelled wait ends" {
+    provide { Live, std.sys.Host, std.tasks.PoolTasks } {
+        let listener = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "ws://127.0.0.1:${std.sys.Net.local_port(listener)?}/"
+        let (got, _) = all {
+            {
+                let id = Ws.open(url, [])?
+                defer Ws.close(id)
+                let (count, _) = all {
+                    { let count: u64 = 0; while count < 200 { if Ws.recv(id, 5_000)? is .Text { .. } { count += 1 } }; count },
+                    { for i in 0..200 { Ws.send(id, .Text { text: "message $i" })? } },
+                }
+                let started = std.sys.Clock.now()
+                let ended = try { with_timeout(std.time.millis(100)) { Ws.recv(id, 60_000)?; false } } catch { std.tasks.Timeout {} => true, Error.Cancelled => false, _ => ? }
+                assert ended && std.sys.Clock.now() - started < 3_000_000_000
+                count
+            },
+            {
+                let (peer, _) = take_socket(listener)?
+                defer peer.close()
+                let next: u64 = 0
+                while peer.recv_frame()? is .Some(frame) {
+                    if frame is .Closed { .. } { break }
+                    assert text_of(frame) == "message $next"
+                    next += 1
+                    peer.send_frame(frame)?
+                }
+            },
+        }
+        assert got == 200
+    }
+}

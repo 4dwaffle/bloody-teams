@@ -1,0 +1,281 @@
+/// The real answers to the jobs of a box: files, pictures, links, people and drafts through the engine of the open
+/// organization and its store.
+///
+/// `Job.Spell` and `Job.Suggest` have no answer here: `SpellcheckState` of `teams.state` has the dictionaries.
+namespace teams.composer
+
+const LOOK_AGAIN_MS: i64 = 20
+
+/// What the answers of one box go through. A plain value; make a new one when the organization or the writer changes.
+pub struct LiveWork {
+    /// Names the box among all of the app: uploads and writes of two boxes can have the same numbers.
+    pub owner: u64
+    pub store: teams.store.Store
+    /// None while the organization is offline: what needs a server fails.
+    pub engine: Option<teams.core.SyncEngine> = .None
+    /// The local agent that rewrites drafts instead of Copilot.
+    pub writer: Option<teams.agents.AgentProfile> = .None
+}
+
+/// What the jobs of all boxes share.
+pub struct BoxData {
+    /// Uploads that were removed, by owner and id. An id never comes back.
+    cancelled: Vec<(u64, u64)> = []
+    /// The newest draft write of each box that began, and the boxes that write now.
+    landed: Map<u64, u64> = Map.new()
+    writing: Vec<u64> = []
+    /// The search session of the file menu, by owner.
+    searches: Map<u64, teams.chatsvc.SearchSession> = Map.new()
+}
+pub shareable service BoxWork {
+    /// Runs `body` alone on the shared data. It must not wait.
+    fn with(body: |mut BoxData| -> ()) -> ()
+}
+pub layer BoxWork.Live(): BoxWork {
+    let data: std.sync.Shared<std.sync.Mutex<BoxData>> = std.sync.Shared.new_mutex(BoxData {})
+    fn with(body: |mut BoxData| -> ()) -> () { std.sync.Shared.with_mutex(data, body) }
+}
+
+/// Where the messages for the boxes go.
+pub shareable service Answers { fn tell(owner: u64, move msg: Msg) -> () }
+/// Into a channel that the loop of the window empties. The window wakes for each.
+pub layer Answers.Into(told: std.sync.Channel<(u64, Msg)>): Answers needs { ui.Waker } {
+    fn tell(owner: u64, move msg: Msg) -> () {
+        let _ = told.send((owner, msg))
+        let _ = ui.Waker.wake()
+    }
+}
+
+/// Services around `LiveWork.answer`.
+pub bundle Answering = { BoxWork, Answers, teams.core.EngineIo, teams.chatsvc.OsNative, teams.net.Http, std.sys.Random, teams.base.Locale }
+
+fn LiveWork.tell(w: LiveWork, move msg: Msg) needs { Answers } { Answers.tell(w.owner, msg) }
+
+/// Does one job on a background thread. The messages for the box come through [[Answers]], each at its time. An upload
+/// keeps its thread until it ends, so `CancelUpload` needs another one.
+pub fn LiveWork.answer(w: LiveWork, job: Job) needs { Answering } {
+    if w.answer_draft(job) { return }
+    match job {
+        .Mentions { conversation_id, query, lookup } => w.find_people(conversation_id, query, lookup)
+        .ReadFiles { files } => for (id, path) in files { w.tell(.Read { id, loaded: read_attachment(path) }) }
+        .PreparePicture { id, png, destination } => w.tell(.Read { id, loaded: prepare_pasted_image(png, destination) })
+        .FetchPicture { id, source, destination } => w.tell(.Read { id, loaded: w.fetch_picture(source, destination) })
+        .Upload { conversation_id, upload } => w.upload(conversation_id, upload)
+        .CancelUpload { id } => BoxWork.with { mut d => d.cancelled.push((w.owner, id)) }
+        // A failed one is stored and tried again when the app starts (`retry_discarded_attachments`).
+        .Discard { files } => if w.engine is .Some(engine) { for f in files { let _ = try engine.discard_attachment(f) } }
+        .LinkPreview { url } => if w.engine is .Some(engine) && (try engine.link_preview_for(url)) is .Ok(preview) { w.tell(.LinkFound { url: url.clone(), preview: preview.clone() }) }
+        .Audience { conversation_id } => if w.engine is .Some(engine) && (try engine.channel_member_count(conversation_id)) is .Ok(count) { w.tell(.AudienceFound { conversation_id: conversation_id.clone(), count }) }
+        .Rewrite { generation, chat_id, html, action, instruction, .. } => w.tell(.Rewritten { generation, answer: w.rewrite(chat_id, html, action, instruction) })
+        .RecentFiles => {
+            let files: Option<Vec<teams.graph.CloudFile>> = .None
+            if w.engine is .Some(engine) && (try engine.recent_cloud_files()) is .Ok(found) { files = .Some(found.clone()) }
+            w.tell(.Files { generation: 0, files })
+        }
+        .SearchFiles { generation, text } => w.tell(.Files { generation, files: w.search_files(text) })
+        .AttachCloudFile { conversation_id, file } => {
+            let reference: Option<teams.graph.FileReference> = .None
+            if w.engine is .Some(engine) && (try engine.attach_cloud_file(conversation_id, file)) is .Ok(found) { reference = .Some(found.clone()) }
+            w.tell(.CloudFile { conversation_id: conversation_id.clone(), file: file.clone(), reference })
+        }
+        .CloudSites => if w.engine is .Some(engine) && (try engine.picker_sites()) is .Ok(sites) { w.tell(.Cloud { msg: .Sites { sites: sites.clone() } }) }
+        .CloudPlace { generation, place, site } => {
+            let (root, entries) = w.open_place(place, site)
+            w.tell(.Cloud { msg: .Listed { generation, root, entries } })
+        }
+        .CloudFolder { generation, folder } => w.tell(.Cloud { msg: .Listed { generation, root: .None, entries: w.list_folder(folder) } })
+        .Gifs { generation, query } => w.tell(.Gifs { generation, found: w.search_gifs(query) })
+        .LoadDraft { .. } | .SaveDraft { .. } | .DeleteDraft { .. } | .Spell { .. } | .Suggest { .. } => ()
+    }
+}
+
+// ---- people ----
+
+fn LiveWork.find_people(w: LiveWork, conversation_id: str, query: str, lookup: u64) needs { Answering } {
+    let .Some(engine) = w.engine else { return }
+    if (try engine.mention_candidates(conversation_id, query, MENTION_LIMIT)) is .Ok(candidates) { w.tell(.Found { lookup, query: query.clone(), candidates: candidates.clone() }) }
+    // The list shows the agents known by now; when others came, the box asks again for what it looks for then.
+    if engine.refresh_chat_apps(conversation_id) { w.tell(.MentionsChanged { conversation_id: conversation_id.clone() }) }
+}
+
+// ---- drafts ----
+
+/// Does a job about a stored draft, which needs no engine. False for any other job.
+pub fn LiveWork.answer_draft(w: LiveWork, job: Job) -> bool needs { BoxWork, Answers, teams.store.Native, std.sys.Clock } {
+    match job {
+        .LoadDraft { key } => {
+            let found: Option<teams.state.Outgoing> = .None
+            if (w.store.draft(key) ?? .None) is .Some(record) { found = teams.state.decode_outgoing(record.payload, record.images) }
+            w.tell(.DraftLoaded { key: key.clone(), found })
+        }
+        .SaveDraft { key, outgoing, preview, sequence, text_only } => {
+            let stored = teams.state.encode_outgoing(outgoing)
+            let record = teams.store.DraftRecord { conversation_id: key.clone(), payload: stored.payload.clone(), preview: preview.clone(), images: stored.images.clone(), updated_at: std.sys.Clock.wall() }
+            if !w.may_write(sequence) { return true }
+            let saved = if text_only { (try w.store.save_draft_text(record)) is .Ok(_) } else { (try w.store.save_draft(record)) is .Ok(_) }
+            w.written()
+            w.tell(.DraftStored { sequence, saved })
+        }
+        .DeleteDraft { key, sequence } => {
+            if !w.may_write(sequence) { return true }
+            let saved = (try w.store.delete_draft(key)) is .Ok(_)
+            w.written()
+            w.tell(.DraftStored { sequence, saved })
+        }
+        _ => return false
+    }
+    true
+}
+
+/// False when a newer write of this box landed: a late save never brings back a sent draft. Until `written` no other
+/// write of the box begins.
+fn LiveWork.may_write(w: LiveWork, sequence: u64) -> bool needs { BoxWork, std.sys.Clock } {
+    loop {
+        let (busy, newer) = (false, false)
+        BoxWork.with { mut d =>
+            busy = d.writing.contains(w.owner)
+            newer = (d.landed.get_cloned(w.owner) ?? 0) >= sequence
+            if !busy && !newer {
+                d.writing.push(w.owner)
+                d.landed.insert(w.owner, sequence)
+            }
+        }
+        if newer { return false }
+        if !busy { return true }
+        std.time.sleep(std.time.millis(1))
+    }
+}
+fn LiveWork.written(w: LiveWork) needs { BoxWork } { BoxWork.with { mut d => for i in 0..d.writing.len() { if d.writing[i] == w.owner { let _ = d.writing.try_remove(i); break } } } }
+
+// ---- files ----
+
+fn LiveWork.is_cancelled(w: LiveWork, id: u64) -> bool needs { BoxWork } {
+    let found = false
+    BoxWork.with { mut d => found = d.cancelled.contains((w.owner, id)) }
+    found
+}
+/// Returns when the user removed the file.
+fn LiveWork.wait_for_cancel(w: LiveWork, id: u64) -> Option<Option<teams.graph.UploadedFile>> needs { BoxWork, std.sys.Clock, std.tasks.Tasks } {
+    while !w.is_cancelled(id) && !teams.net.cancelled() { std.time.sleep(std.time.millis(LOOK_AGAIN_MS)) }
+    .None
+}
+/// The inner option is empty when it failed.
+fn LiveWork.send_file(w: LiveWork, engine: teams.core.SyncEngine, conversation_id: str, job: UploadJob) -> Option<Option<teams.graph.UploadedFile>> needs { Answers, teams.core.EngineIo } {
+    match (try engine.upload_attachment_file(conversation_id, job.name, job.bytes, { percent => w.tell(.Progress { id: job.id, percent }) })) {
+        .Ok(file) => .Some(.Some(file.clone()))
+        .Err(_) => .Some(.None)
+    }
+}
+
+fn LiveWork.upload(w: LiveWork, conversation_id: str, job: UploadJob) needs { Answering } {
+    let .Some(engine) = w.engine else {
+        w.tell(.UploadDone { id: job.id, result: .Failed })
+        return
+    }
+    if w.is_cancelled(job.id) { return }
+    let uploaded = match job.kind {
+        .Share { file } => file.clone()
+        .Upload => {
+            // Reading a file and removing it at once must not leave a copy in the cloud.
+            let sent: Option<Option<teams.graph.UploadedFile>> = race {
+                w.send_file(engine, conversation_id, job),
+                w.wait_for_cancel(job.id),
+            }
+            let .Some(answer) = sent else { return }
+            let .Some(file) = answer else {
+                w.tell(.UploadDone { id: job.id, result: .Failed })
+                return
+            }
+            // The box hands a file back that was removed meanwhile, as `Job.Discard`.
+            w.tell(.Uploaded { id: job.id, file: file.clone() })
+            file.clone()
+        }
+    }
+    if w.is_cancelled(job.id) { return }
+    let .Some(reference) = uploaded.reference() else {
+        w.tell(.UploadDone { id: job.id, result: .Failed })
+        return
+    }
+    let end: ShareEnd = match (try engine.share_attachment(conversation_id, uploaded)) {
+        .Ok(url) => .Linked { url: url.clone() }
+        .Err(error) => if error is .Graph { error: .SharingDenied { .. } } { .Denied } else { .Failed }
+    }
+    w.tell(.UploadDone { id: job.id, result: result_of_share(uploaded, reference, end) })
+}
+
+/// A picture that came with pasted content: in the text itself, or from where it links to.
+fn LiveWork.fetch_picture(w: LiveWork, source: str, destination: Destination) -> Result<LoadedFile, str> needs { Answering } {
+    if teams.core.data_url_image(source) is .Some(bytes) { return prepare_fetched_image(bytes, destination) }
+    if w.engine is .Some(engine) && (try engine.pasted_image(source)) is .Ok(bytes) { return prepare_fetched_image(bytes, destination) }
+    .Err(teams.base.ui_locale.tr_with("composer.upload.paste_failed", [("name", pasted_image_name())]))
+}
+
+// ---- files in the cloud ----
+
+fn LiveWork.search_files(w: LiveWork, text: str) -> Option<Vec<teams.graph.CloudFile>> needs { Answering } {
+    let .Some(engine) = w.engine else { return .None }
+    // One session for all searches of a box, as Teams sends the same id with every key.
+    let session: Option<teams.chatsvc.SearchSession> = .None
+    BoxWork.with { mut d => session = d.searches.get_cloned(w.owner) }
+    if session.is_none() {
+        let .Ok(made) = (try teams.chatsvc.SearchSession.new()) else { return .None }
+        session = .Some(made.clone())
+        BoxWork.with { mut d => d.searches.insert(w.owner, made.clone()) }
+    }
+    let .Some(one) = session else { return .None }
+    (try engine.search_cloud_files(one, text)).ok()
+}
+
+fn recent_row(f: teams.core.OwnedCloudFile) -> Option<teams.graph.DriveEntry> {
+    let drive_id: str = f.file.drive_id.clone()?
+    let id: str = f.file.item_id.clone()?
+    .Some(teams.graph.DriveEntry { drive_id, id, name: f.file.name.clone(), web_url: f.file.web_url.clone(), size: f.file.size, modified_at: f.file.last_opened, modified_by: f.owner.clone(), child_count: .None, download_url: .None })
+}
+
+/// The rows of a place, with its root where it has folders. No rows when it failed.
+fn LiveWork.open_place(w: LiveWork, place: Place, site: Option<str>) -> (Option<teams.graph.DriveFolder>, Option<Vec<teams.graph.DriveEntry>>) needs { Answering } {
+    let .Some(engine) = w.engine else { return (.None, .None) }
+    match place {
+        .Home => {
+            let .Ok(files) = (try engine.picker_recent()) else { return (.None, .None) }
+            let rows: Vec<teams.graph.DriveEntry> = []
+            for f in files { if recent_row(f) is .Some(row) { rows.push(row.clone()) } }
+            (.None, .Some(rows))
+        }
+        .Shared => (.None, (try engine.picker_shared()).ok())
+        .MyFiles | .Site { .. } => {
+            let .Ok(root) = (try engine.picker_root(site)) else { return (.None, .None) }
+            let rows = w.list_folder(root)
+            if rows.is_some() { (.Some(root.clone()), rows) } else { (.None, .None) }
+        }
+    }
+}
+fn LiveWork.list_folder(w: LiveWork, folder: teams.graph.DriveFolder) -> Option<Vec<teams.graph.DriveEntry>> needs { Answering } {
+    if w.engine is .Some(engine) { (try engine.picker_folder(folder)).ok() } else { .None }
+}
+
+// ---- GIFs and rewriting ----
+
+/// An empty query asks for the trending ones.
+fn LiveWork.search_gifs(w: LiveWork, query: str) -> GifState needs { Answering } {
+    let .Some(engine) = w.engine else { return .Failed }
+    match (try engine.search_gifs(query)) {
+        .Ok(gifs) => .Ready { gifs: gifs.clone() }
+        .Err(error) => if error is .GifsDisabled { .Disabled } else { .Failed }
+    }
+}
+
+fn LiveWork.rewrite(w: LiveWork, chat_id: str, html: str, action: teams.chatsvc.ComposeAction, instruction: str) -> RewriteAnswer needs { Answering } {
+    if w.writer is .Some(profile) {
+        return match teams.agents.complete_text(profile, REWRITE_SYSTEM, instruction) {
+            .Ok(text) => .Ready { draft: teams.core.Draft.from_markdown(text) }
+            .Err(error) => .Failed { reason: failed_rewrite(.Some(profile.name.clone()), error) }
+        }
+    }
+    // The button shows only with a writer or an engine; this happens when the organization was signed out meanwhile.
+    let .Some(engine) = w.engine else { return .Failed { reason: failed_rewrite(.None, "") } }
+    match (try engine.rewrite_draft(chat_id, html, action)) {
+        .Ok(answer) => .Ready { draft: teams.core.Draft.from_spans(teams.core.html_to_spans(answer)).trimmed() }
+        .Err(error) => .Failed { reason: failed_rewrite(.None, "$error") }
+    }
+}

@@ -1,0 +1,463 @@
+/// The pictures on screen: which are decoded, under which id each window has them, and which to free
+/// again. A picture is named by a key: an asset path (`fluent-emoji/1f600.png`), a file path or a url.
+///
+/// `draw` asks with `Env.picture`, which leaves the key as a note of the frame. The app loop calls
+/// `Images.follow` after each turn: it loads the pictures the frame lacks into the windows, moves
+/// animations on and answers the keys to load now. The app turns those into jobs; `decode` runs in the
+/// job, and `on` hands the result to `put`.
+///
+/// Only a few keys are given out at a time, so what the user scrolls away from before its turn is never
+/// loaded, and what is on screen then does not wait behind it.
+namespace teams.ui_kit.image_memory
+
+pub const MEGABYTE: u64 = 1048576
+priv const BUDGET_BYTES: u64 = 48 * MEGABYTE
+priv const KEEP_RECENT_MS: i64 = 10000
+/// The longer side of a photo's thumbnail.
+pub const PREVIEW_EDGE: u32 = 720
+/// Pictures being loaded at the same time.
+priv const MAX_LOADING: u64 = 16
+/// A job that has not answered for so long no longer keeps others back.
+priv const LOADING_GIVEN_UP_MS: i64 = 30000
+/// How long one turn of the window's loop may hand new pictures to the graphics card. The rest follows in the next turn.
+priv const UPLOAD_NS: u64 = 4000000
+priv const TRIM_EVERY_MS: i64 = 1000
+/// The longer side of a picture inside a message or a card, which is 360 points wide at most: sharp on every display, and a
+/// photo of a phone takes 3 MB instead of 48.
+pub const MESSAGE_EDGE: u32 = 1080
+/// Image ids a window has (`MAX_IMAGES` in d3d12_win.c).
+priv const LAST_ID: u32 = 1024
+/// In front of a file path, the picture is decoded scaled down to at most `PREVIEW_EDGE`.
+pub const PREVIEW_PREFIX: str = "preview:"
+/// `square:72:<key>` is the middle square of the picture `<key>`, 72 pixels wide.
+pub const SQUARE_PREFIX: str = "square:"
+/// `fit:960:<key>` is the picture `<key>`, its longer side at most 960 pixels. It tells the size of the original.
+pub const FIT_PREFIX: str = "fit:"
+
+pub shareable extern service Decoder {
+    fn open(data: [u8], edge: u64) -> u64 = "rt_ui_kit_image_open"
+    fn info(picture: u64, mut out: [u32]) = "rt_ui_kit_image_info"
+    fn frame(picture: u64, ix: u64, mut out: [u8]) -> u64 = "rt_ui_kit_image_frame"
+    fn close(picture: u64) = "rt_ui_kit_image_close"
+    fn png(rgba: [u8], w: u64, h: u64, mut out: [u8]) -> u64 = "rt_ui_kit_png"
+}
+
+@derive(Eq)
+pub struct Frame { pub rgba: Vec<u8>, pub delay_ms: u64 }
+
+/// A picture in memory: straight-alpha RGBA8, one frame or an animation. `original` is its size before it was scaled down.
+@derive(Eq)
+pub struct Decoded { pub w: u32, pub h: u32, pub frames: Vec<Frame>, pub original: Option<(u32, u32)> = .None }
+
+fn Decoded.bytes(d: Decoded) -> u64 { std.num.max<u64>(d.w.to_u64() * d.h.to_u64() * 4 * d.frames.len(), 1) }
+
+/// Reads PNG, JPEG, BMP, GIF, WebP and whatever else Windows has a codec for. With `edge`, a still picture is
+/// scaled down so its longer side fits; an animation keeps its size. Slow: call it from a job.
+pub fn decode(data: Vec<u8>, edge: Option<u32> = .None) -> Option<Decoded> needs { Decoder } {
+    let p = Decoder.open(data.view_of(), (edge ?? 0).to_u64())
+    if p == 0 { return .None }
+    let info: [u32; 6] = [0, 0, 0, 0, 0, 0]
+    Decoder.info(p, mut info)
+    let size = info[0].to_u64() * info[1].to_u64() * 4
+    let frames: Vec<Frame> = []
+    for ix in 0..info[2].to_u64() {
+        let rgba = Vec.filled<u8>(size, 0)
+        let delay_ms = Decoder.frame(p, ix, mut rgba.items.slice_mut(0, size))
+        frames.push(Frame { rgba, delay_ms })
+    }
+    Decoder.close(p)
+    .Some(Decoded { w: info[0], h: info[1], frames, original: if (info[4], info[5]) == (info[0], info[1]) { .None } else { .Some((info[4], info[5])) } })
+}
+
+/// The PNG file of a still picture, for the clipboard or a file.
+pub fn encode_png(rgba: Vec<u8>, w: u32, h: u32) -> Option<Vec<u8>> needs { Decoder } {
+    let out = Vec.filled<u8>(rgba.len() + 65536, 0)
+    let cap = out.len()
+    let n = Decoder.png(rgba.view_of(), w.to_u64(), h.to_u64(), mut out.items.slice_mut(0, cap))
+    if n == 0 || n > cap { return .None }
+    out.truncate(n)
+    .Some(out)
+}
+
+/// The key of the middle square of the picture `source`, for a place of `side` points. It has twice as many
+/// pixels, which is enough for a scaled display and still smooth on a plain one.
+pub fn square_key(source: str, side: f32) -> str { "${SQUARE_PREFIX}${(side * 2.0).ceil().to_u32()}:${source}" }
+
+/// The key of the picture `source` scaled down to `edge` pixels, for a place much smaller than a photo.
+pub fn fit_key(source: str, edge: u32) -> str { "${FIT_PREFIX}${edge}:${source}" }
+
+/// The picture a key means, without what it asks for: the asset, file or url.
+pub fn source_of(key: str) -> str {
+    if key.starts_with(PREVIEW_PREFIX) { return "${key[PREVIEW_PREFIX.len()..key.len()]}" }
+    for prefix in [SQUARE_PREFIX, FIT_PREFIX] {
+        if number_after(prefix, key) is .Some(_) { return "${key[(key.find_from(":", prefix.len()) ?? 0) + 1..key.len()]}" }
+    }
+    key.clone()
+}
+
+priv fn number_after(prefix: str, key: str) -> Option<u32> {
+    if !key.starts_with(prefix) { return .None }
+    let end = key.find_from(":", prefix.len()) catch { std.NotFound {} => return .None }
+    let side = std.num.parse_u64("${key[prefix.len()..end]}") catch { _ => return .None }
+    if side == 0 || side > 4096 { .None } else { .Some(side.to_u32()) }
+}
+
+/// The bytes a key stands for, when it is an asset or a file. A url is the app's to fetch.
+pub fn read(key: str) -> Option<Vec<u8>> needs { teams.ui_kit.assets.Embedded, std.sys.Fs } {
+    let source = source_of(key)
+    if source.starts_with(teams.ui_kit.emoji.NOTO_PREFIX) { return teams.ui_kit.emoji.noto_bytes(source) }
+    if source.starts_with(teams.ui_kit.emoji.PREFIX) || source.starts_with(teams.ui_kit.assets.ICON_PREFIX) { return teams.ui_kit.assets.bytes(source) }
+    .Some(std.sys.Fs.read(source) catch { _ => return .None })
+}
+
+/// `decode` as the key asks: scaled down for `PREVIEW_PREFIX` and `FIT_PREFIX`, cut to a square for `SQUARE_PREFIX`.
+pub fn decode_for(key: str, data: Vec<u8>) -> Option<Decoded> needs { Decoder } {
+    if number_after(SQUARE_PREFIX, key) is .Some(side) { return .Some(square(decode(data)?, side)) }
+    decode(data, if key.starts_with(PREVIEW_PREFIX) { .Some(PREVIEW_EDGE) } else { number_after(FIT_PREFIX, key) })
+}
+
+/// The middle square of the first frame, `side` pixels wide. Every pixel is the mean of what it covers, so a
+/// small avatar of a large photo is not jagged.
+pub fn square(d: Decoded, side: u32) -> Decoded {
+    let edge = std.num.min<u32>(d.w, d.h).to_u64()
+    let left = (d.w.to_u64() - edge) / 2
+    let top = (d.h.to_u64() - edge) / 2
+    let out: Vec<u8> = []
+    if d.frames.is_empty() || edge == 0 { return Decoded { w: 0, h: 0, frames: [] } }
+    let from = d.frames[0].rgba.view_of()
+    let n = side.to_u64()
+    for y in 0..n {
+        let y0 = y * edge / n
+        let y1 = std.num.max<u64>((y + 1) * edge / n, y0 + 1)
+        for x in 0..n {
+            let x0 = x * edge / n
+            let x1 = std.num.max<u64>((x + 1) * edge / n, x0 + 1)
+            let sum: [u64; 4] = [0, 0, 0, 0]
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let at = ((top + sy) * d.w.to_u64() + left + sx) * 4
+                    // A clear pixel has no color of its own to add.
+                    let a = from[at + 3].to_u64()
+                    sum[0] = sum[0] + from[at].to_u64() * a
+                    sum[1] = sum[1] + from[at + 1].to_u64() * a
+                    sum[2] = sum[2] + from[at + 2].to_u64() * a
+                    sum[3] = sum[3] + a
+                }
+            }
+            let count = (y1 - y0) * (x1 - x0)
+            let weight = std.num.max<u64>(sum[3], 1)
+            out.push((sum[0] / weight).to_u8())
+            out.push((sum[1] / weight).to_u8())
+            out.push((sum[2] / weight).to_u8())
+            out.push((sum[3] / count).to_u8())
+        }
+    }
+    Decoded { w: side, h: side, frames: [Frame { rgba: out, delay_ms: 0 }] }
+}
+
+/// A picture ready to draw with `View.image`.
+@derive(Copy, Eq, Show)
+pub struct Picture { pub id: ui.ImageId, pub w: f32, pub h: f32 }
+
+struct Entry {
+    key: str
+    id: u32
+    image: Option<Decoded>
+    /// It could not be read. It is not asked for again until `forget`.
+    failed: bool = false
+    /// It waits for its turn to be loaded.
+    waits: bool = false
+    /// When the app was asked to load it, until the answer is here.
+    loading_since: Option<i64> = .None
+    /// The picture behind the key is a new one. The old one shows until that is loaded.
+    stale: bool = false
+    /// A window has it, so `draw` may show it.
+    uploaded: bool = false
+    last_use: i64
+    bytes: u64
+    /// Per window handle, the frame it has under `id`.
+    windows: Vec<(u64, u64)> = []
+}
+
+@derive(std.Default)
+pub struct Images {
+    entries: Vec<Entry>
+    by_key: Map<str, u64>
+    /// When the screen last moved on for `widgets.keep_moving`.
+    moved_at: i64
+    /// Ids of freed pictures. A window may still show one, so `follow` releases it there first.
+    retired: Vec<u32>
+    free: Vec<u32>
+    /// How many at the start of `free` are taken again.
+    freed_from: u64
+    next_id: u32
+    /// Keys to load, in the order the screen asked for them.
+    waiting: Vec<str>
+    trimmed_at: i64
+    /// `follow` runs. Without it nothing brings a picture into a window, and `shown` does not wait for that.
+    follows: bool
+}
+
+/// The picture under `key` if it is loaded.
+pub fn Images.get(s: Images, key: str) -> Option<Picture> {
+    let .Some(ix) = s.by_key.lookup(key) else { return .None }
+    let e = s.entries[ix]
+    match e.image {
+        .Some(d) if !d.frames.is_empty() => {
+            let (w, h) = d.original ?? (d.w, d.h)
+            .Some(Picture { id: ui.ImageId { raw: e.id }, w: w.to_f32(), h: h.to_f32() })
+        }
+        _ => .None
+    }
+}
+
+/// What a frame may draw: a loaded picture that a window has. Between the two lies one frame, and to draw it then would show a hole
+/// in place of the initials or the icon that stands for the picture until it is there.
+pub fn Images.shown(s: Images, key: str) -> Option<Picture> {
+    let .Some(ix) = s.by_key.lookup(key) else { return .None }
+    if s.follows && !s.entries[ix].uploaded { return .None }
+    s.get(key)
+}
+
+/// The picture `source` as a message shows it: whole when that is loaded, else scaled down.
+pub fn Images.in_message(s: Images, source: str) -> Option<Picture> {
+    if s.get(source) is .Some(whole) { return .Some(whole) }
+    s.get(fit_key(source, MESSAGE_EDGE))
+}
+
+/// Whether `key` could not be read, whole or as a message shows it.
+pub fn Images.has_failed(s: Images, key: str) -> bool {
+    for one in [key.clone(), fit_key(key, MESSAGE_EDGE)] { if s.by_key.lookup(one) is .Some(ix) && s.entries[ix].failed { return true } }
+    false
+}
+
+/// Notes that `keys` are on screen and gives back those that must be loaded now. A key is given once: until
+/// `put` or `forget` it counts as loading.
+pub fn Images.touch(mut s: Images, keys: Vec<str>, now: i64) -> Vec<str> {
+    let missing: Vec<str> = []
+    for key in keys {
+        if s.by_key.lookup(key) is .Some(ix) {
+            s.entries[ix].last_use = now
+            if s.entries[ix].stale && !s.entries[ix].waits && s.entries[ix].loading_since.is_none() {
+                s.entries[ix].stale = false
+                s.entries[ix].waits = true
+                missing.push(key.clone())
+            }
+            continue
+        }
+        // A new id first, and of the freed ones the oldest: a frame on its way to the screen may still show the others.
+        let id = if s.free.is_empty() || s.next_id < LAST_ID / 2 { s.next_id = s.next_id + 1; s.next_id } else { s.take_freed() }
+        if id == 0 || id > LAST_ID { s.next_id = LAST_ID; continue }
+        s.by_key.insert(key.clone(), s.entries.len())
+        s.entries.push(Entry { key: key.clone(), id, image: .None, last_use: now, bytes: 0, waits: true })
+        missing.push(key.clone())
+    }
+    missing
+}
+
+/// Which of the waiting pictures to load now. What the screen no longer shows is dropped.
+fn Images.next_loads(mut s: Images, on_screen: Set<str>, now: i64) -> Vec<str> {
+    if s.waiting.is_empty() { return [] }
+    let loading: u64 = 0
+    for e in s.entries { if e.loading_since is .Some(since) && now - since < LOADING_GIVEN_UP_MS { loading = loading + 1 } }
+    let out: Vec<str> = []
+    let later: Vec<str> = []
+    for key in std.mem.replace(mut s.waiting, []) {
+        let .Some(ix) = s.by_key.lookup(key) else { continue }
+        if !s.entries[ix].waits { continue }
+        if !on_screen.contains(key) {
+            // A new picture for a key that has an old one: asked for again when it is back on screen.
+            if s.entries[ix].image.is_some() { s.entries[ix].waits = false; s.entries[ix].stale = true } else { s.drop_entry(ix) }
+        } else if loading < MAX_LOADING {
+            loading = loading + 1
+            s.entries[ix].waits = false
+            s.entries[ix].loading_since = .Some(now)
+            out.push(key.clone())
+        } else { later.push(key.clone()) }
+    }
+    s.waiting = move later
+    out
+}
+
+/// No job loads `key`: someone puts it when there is something to show, as a call does with its video.
+pub fn Images.comes_by_itself(mut s: Images, key: str) { if s.by_key.lookup(key) is .Some(ix) { s.entries[ix].loading_since = .None } }
+
+priv fn Images.take_freed(mut s: Images) -> u32 {
+    let id = s.free[s.freed_from]
+    s.freed_from = s.freed_from + 1
+    if s.freed_from == s.free.len() || s.freed_from >= 64 {
+        s.free = s.free.slice(s.freed_from, s.free.len())
+        s.freed_from = 0
+    }
+    id
+}
+
+/// The result of loading `key`; `None` when it cannot be read.
+pub fn Images.put(mut s: Images, key: str, move image: Option<Decoded>, now: i64) {
+    let .Some(ix) = s.by_key.lookup(key) else { return }
+    s.entries[ix].bytes = match image { .Some(d) => d.bytes(), .None => 0 }
+    s.entries[ix].failed = image is .None
+    s.entries[ix].image = move image
+    s.entries[ix].windows = []
+    s.entries[ix].waits = false
+    s.entries[ix].loading_since = .None
+    if s.entries[ix].failed { s.entries[ix].uploaded = false }
+    s.trim(now)
+}
+
+/// Drops `key`, so the next frame that shows it loads it again.
+pub fn Images.forget(mut s: Images, key: str) {
+    if s.by_key.lookup(key) is .Some(ix) { s.drop_entry(ix) }
+}
+
+/// Drops every size of the picture `source`.
+pub fn Images.forget_source(mut s: Images, source: str) {
+    for key in [e.key.clone() for e in s.entries if source_of(e.key) == source] { s.forget(key) }
+}
+
+/// There is a new picture for `source`: every size of it that is on screen is loaded again. The old one shows until then, so nothing
+/// flickers.
+pub fn Images.renew_source(mut s: Images, source: str) {
+    let at: u64 = 0
+    while at < s.entries.len() {
+        if source_of(s.entries[at].key) != source { at = at + 1; continue }
+        if s.entries[at].image.is_none() && s.entries[at].loading_since.is_none() { s.drop_entry(at); continue }
+        s.entries[at].stale = true
+        at = at + 1
+    }
+}
+
+fn Images.drop_entry(mut s: Images, ix: u64) {
+    let last = s.entries.len() - 1
+    s.retired.push(s.entries[ix].id)
+    let _ = s.by_key.remove(s.entries[ix].key)
+    if ix != last {
+        s.by_key.insert(s.entries[last].key.clone(), ix)
+    }
+    let _ = s.entries.swap_remove(ix) catch { std.NotFound {} => return }
+}
+
+/// Frees the pictures over budget that have not been on screen for a while, the oldest first.
+fn Images.trim(mut s: Images, now: i64) {
+    let total: u64 = 0
+    for e in s.entries { total = total + e.bytes }
+    if total > BUDGET_BYTES { for key in evictions(sizes_of(s), now) { s.forget(key) } }
+    // Ids run out before memory does when there are many small pictures.
+    if s.entries.len() > (LAST_ID - 64).to_u64() {
+        for key in oldest(sizes_of(s), now, 64) { s.forget(key) }
+    }
+}
+
+priv fn sizes_of(s: Images) -> Vec<(str, i64, u64)> { [(e.key.clone(), e.last_use, e.bytes) for e in s.entries] }
+
+priv fn oldest(sizes: Vec<(str, i64, u64)>, now: i64, count: u64) -> Vec<str> {
+    let sorted = sizes.clone()
+    sorted.sort_by_key({ e => e.1 })
+    let out = [e.0.clone() for e in sorted if now - e.1 >= KEEP_RECENT_MS]
+    if out.len() > count { out.truncate(count) }
+    out
+}
+
+fn evictions(sizes: Vec<(str, i64, u64)>, now: i64) -> Vec<str> {
+    let total: u64 = 0
+    for e in sizes { total = total + e.2 }
+    let sorted = sizes.clone()
+    sorted.sort_by_key({ e => e.1 })
+    let out: Vec<str> = []
+    for e in sorted {
+        if total <= BUDGET_BYTES || now - e.1 < KEEP_RECENT_MS { break }
+        total = total - e.2
+        out.push(e.0.clone())
+    }
+    out
+}
+
+/// Browsers, where Teams shows these GIFs, play a frame of 10 ms or less for 100 ms.
+fn played_delay(ms: u64) -> u64 { if ms <= 10 { 100 } else { ms } }
+
+/// The frame shown `elapsed` ms into a looping animation, and how long it stays. A still picture has one
+/// frame and nothing to wait for.
+fn shown_frame(delays: Vec<u64>, elapsed: u64) -> (u64, Option<u64>) {
+    let total: u64 = 0
+    for d in delays { total = total + d }
+    if delays.len() < 2 || total == 0 { return (0, .None) }
+    let into = elapsed % total
+    for ix in 0..delays.len() {
+        if into < delays[ix] { return (ix, .Some(delays[ix] - into)) }
+        into = into - delays[ix]
+    }
+    (0, .Some(delays[0]))
+}
+
+/// Brings every window's pictures up to date and gives back the keys to load. Animations of pictures on
+/// screen move on, by one clock for all, unless `still` (reduced motion). `wait_ms` is lowered to the time
+/// until the next frame is due.
+pub fn Images.follow<WinId, Msg>(mut s: Images, mut r: ui.app.Runner<WinId, Msg>, now: i64, still: bool, mut wait_ms: u64) -> Vec<str> needs { ui.WindowHost } {
+    let on_screen: Set<str> = Set.new()
+    s.follows = true
+    let begun = std.perf.now_ns()
+    for slot in 0..r.open_count() {
+        for id in s.retired { r.slot_release_image(slot, id) }
+        let handle = r.slot_handle(slot)
+        let notes = r.slot_notes(slot)
+        let slow = notes.contains(teams.ui_kit.widgets.MOVING_NOTE)
+        let fast = notes.contains(teams.ui_kit.widgets.MOVING_FAST_NOTE)
+        let waits = notes.contains(teams.ui_kit.widgets.WAITING_NOTE)
+        if waits { notes = [n.clone() for n in notes if n != teams.ui_kit.widgets.WAITING_NOTE] }
+        if slow || fast { notes = [n.clone() for n in notes if n != teams.ui_kit.widgets.MOVING_NOTE && n != teams.ui_kit.widgets.MOVING_FAST_NOTE] }
+        if (slow || fast) && !still || waits {
+            let step = if fast && !still { teams.ui_kit.widgets.FAST_STEP_MS } else if slow && !still { teams.ui_kit.widgets.SPIN_STEP_MS } else { teams.ui_kit.widgets.WAITING_STEP_MS }
+            let gone = std.num.max<i64>(now - s.moved_at, 0).to_u64()
+            if gone >= step { s.moved_at = now; r.invalidate_all() }
+            wait_ms = std.num.min<u64>(wait_ms, if gone >= step { step } else { step - gone })
+        }
+        for key in s.touch(notes, now) { s.waiting.push(key.clone()) }
+        for key in notes { let _ = on_screen.insert(key.clone()) }
+        if handle == 0 { continue }
+        for key in notes {
+            let .Some(ix) = s.by_key.lookup(key) else { continue }
+            let shown = s.entries[ix].frame_at(now, still)
+            let .Some((frame, stays)) = shown else { continue }
+            if stays is .Some(ms) { wait_ms = std.num.min<u64>(wait_ms, ms) }
+            if s.entries[ix].windows.contains((handle, frame)) { continue }
+            let e = s.entries[ix]
+            // A picture the window has takes new pixels at no cost. A new one waits for the graphics card.
+            if !e.uploaded && std.perf.now_ns() - begun > UPLOAD_NS { wait_ms = 0; continue }
+            if e.image is .Some(d) {
+                let _ = r.slot_image(slot, e.id, d.frames[frame].rgba.view_of(), d.w.to_u64(), d.h.to_u64())
+            }
+            s.entries[ix].windows = [w for w in s.entries[ix].windows if w.0 != handle]
+            s.entries[ix].windows.push((handle, frame))
+            s.entries[ix].uploaded = true
+        }
+    }
+    for id in s.retired { s.free.push(id) }
+    s.retired.clear()
+    // Pictures leave the screen without a new one that `put` makes room for.
+    if now - s.trimmed_at >= TRIM_EVERY_MS { s.trimmed_at = now; s.trim(now) }
+    s.next_loads(on_screen, now)
+}
+
+fn Entry.frame_at(e: Entry, now: i64, still: bool) -> Option<(u64, Option<u64>)> {
+    let .Some(d) = e.image else { return .None }
+    if d.frames.is_empty() { return .None }
+    if still { return .Some((0, .None)) }
+    let (frame, stays) = shown_frame([played_delay(f.delay_ms) for f in d.frames], now.to_u64())
+    .Some((frame, stays))
+}
+
+/// The frames of an emoticon strip, squares below each other, as Teams sends its animations. A still picture
+/// has one.
+pub fn split_strip(strip: Decoded, frame_ms: u64) -> Decoded {
+    let side = std.num.max<u32>(strip.w, 1)
+    let count = std.num.max<u32>(strip.h / side, 1)
+    let h = std.num.min<u32>(side, strip.h)
+    let one = side.to_u64() * h.to_u64() * 4
+    let frames: Vec<Frame> = []
+    for ix in 0..count.to_u64() {
+        let rgba: Vec<u8> = []
+        rgba.push_bytes(strip.frames[0].rgba.view_of()[ix * one..(ix + 1) * one])
+        frames.push(Frame { rgba, delay_ms: frame_ms })
+    }
+    Decoded { w: side, h, frames }
+}

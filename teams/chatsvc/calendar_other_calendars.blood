@@ -1,0 +1,248 @@
+// The mailbox's other calendars (holidays, shared, secondary) and the Microsoft 365 group
+// calendars, read through Graph. The Teams middle tier only serves the default calendar.
+namespace teams.chatsvc
+
+const GROUPS_SCOPE: str = "Group.Read.All"
+/// A colleague's calendar shared into the mailbox.
+const SHARED_SCOPE: str = "Calendars.Read.Shared"
+const CALENDAR_OTHER_CALENDARS_MAX_PAGES: u64 = 5
+/// Calendar views asked for at once. A user is in a group for every team, and Graph answers
+/// a burst of requests with 429.
+const MAX_PARALLEL: u64 = 4
+/// The token has no consent for the scope, or Graph refuses the calendar. Asking again gives
+/// the same answer, so the caller leaves the calendar out without an error banner.
+pub fn missing_permission(error: Error) -> bool {
+    match error {
+        .Session { error: .Api { status, .. } } => status == 401 || status == 403,
+        // The Teams web app has no grant for the scope at all.
+        .Session { error: .LoginRequired { detail } } => detail.contains("not granted"),
+        .Session { error: .NoFreshToken { detail, .. } } => {
+            let detail = std.text.ascii_lower_str(detail)
+            // "not granted" comes here too when the tab was reloading while the token was asked.
+            // The session asks every `App`, which holds only Teams today, so this
+            // is the one app refusing. If a second app joins, it should count only when all
+            // apps refused.
+            for mark in ["consent", "invalid_scope", "aadsts65001", "aadsts70011", "not granted"] {
+                if detail.contains(mark) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// A calendar other than the default one, as Graph lists it.
+@derive(Show, Eq) pub struct OtherCalendar {
+    /// Graph calendar id, or the group id for a group calendar.
+    pub id: str
+    pub name: str
+    /// A Microsoft 365 group calendar (Outlook lists it under "Groups").
+    pub group: bool
+    /// The user's own calendar, such as a holiday or birthday calendar. Not a colleague's
+    /// shared calendar and not a group.
+    pub owned: bool
+}
+
+fn owner_address(entry: std.json.Value) -> Option<str> {
+    text_at(entry, "owner/address").filter({ address => !address.is_empty() })
+}
+
+/// The mailbox calendars without the default one, which the Teams view already shows. A
+/// calendar is the user's own when its owner is the default calendar's owner.
+pub fn parse_mailbox_calendars(body: std.json.Value) -> Vec<OtherCalendar> {
+    let me: Option<str> = .None
+    for entry in items_at(body, "value") {
+        if calendar_flag(entry, "isDefaultCalendar") {
+            me = owner_address(entry)
+            break
+        }
+    }
+    let out: Vec<OtherCalendar> = []
+    for entry in items_at(body, "value") {
+        if calendar_flag(entry, "isDefaultCalendar") { continue }
+        out.push(OtherCalendar {
+            id: calendar_text(entry, "id") ?? continue,
+            name: calendar_text(entry, "name") ?? "",
+            group: false,
+            owned: if me is .Some(me) && owner_address(entry) is .Some(owner) { std.text.eq_ignore_ascii_case(owner, me) } else { true },
+        })
+    }
+    out
+}
+
+/// Microsoft 365 groups only: security and distribution groups have no calendar.
+pub fn parse_group_calendars(body: std.json.Value) -> Vec<OtherCalendar> {
+    let out: Vec<OtherCalendar> = []
+    for entry in items_at(body, "value") {
+        if !items_at(entry, "groupTypes").any({ kind => kind.as_str() == .Some("Unified") }) { continue }
+        out.push(OtherCalendar {
+            id: calendar_text(entry, "id") ?? continue,
+            name: calendar_text(entry, "displayName") ?? "",
+            group: true,
+            owned: false,
+        })
+    }
+    out
+}
+
+/// Events of a Graph `calendarView` page, asked for in UTC. `local_offset` is the user's UTC offset in
+/// seconds, which places all-day events on their day.
+pub fn parse_graph_events(body: std.json.Value, local_offset: i64) -> Vec<CalendarEvent> {
+    let out: Vec<CalendarEvent> = []
+    for entry in items_at(body, "value") { if parse_graph_event(entry, local_offset) is .Some(event) { out.push(event) } }
+    out
+}
+
+/// Graph moves an all-day event into the asked time zone, so an Italian holiday starts at 23:00
+/// UTC the day before. Read in the user's zone, where the mailbox's own all-day events start at
+/// midnight, the nearest midnight is the day it belongs to. It is kept as midnight UTC of that
+/// day, as Google all-day events are.
+fn day_start(time: std.time.Timestamp, local_offset: i64) -> std.time.Timestamp {
+    day_start_of(plus_seconds(time, local_offset + 43200) ?? time)
+}
+
+fn graph_response(entry: std.json.Value) -> ResponseType {
+    match text_at(entry, "responseStatus/response") {
+        .Some("organizer") => ResponseType.Organizer,
+        .Some("accepted") => ResponseType.Accepted,
+        .Some("tentativelyAccepted") => ResponseType.Tentative,
+        .Some("declined") => ResponseType.Declined,
+        _ => ResponseType.NotResponded,
+    }
+}
+
+fn graph_show_as(entry: std.json.Value) -> ShowAs {
+    match text_at(entry, "showAs") {
+        .Some("free") => ShowAs.Free,
+        .Some("tentative") => ShowAs.Tentative,
+        .Some("oof") => ShowAs.OutOfOffice,
+        .Some("workingElsewhere") => ShowAs.WorkingElsewhere,
+        _ => ShowAs.Busy,
+    }
+}
+
+fn parse_graph_event(entry: std.json.Value, local_offset: i64) -> Option<CalendarEvent> {
+    let all_day = bool_at(entry, "isAllDay") ?? false
+    let start = graph_utc_time(json_at(entry, "start")) ?? return .None
+    let end = graph_utc_time(json_at(entry, "end")) ?? return .None
+    if all_day {
+        start = day_start(start, local_offset)
+        end = later_of(day_start(end, local_offset), plus_seconds(start, DAY_SECS) ?? start)
+    }
+    let join_url = text_at(entry, "onlineMeeting/joinUrl").filter({ url => !url.is_empty() })
+    .Some(CalendarEvent {
+        object_id: calendar_text(entry, "id") ?? return .None,
+        subject: or_default(calendar_text(entry, "subject")),
+        start,
+        end,
+        all_day,
+        cancelled: bool_at(entry, "isCancelled") ?? false,
+        online: (bool_at(entry, "isOnlineMeeting") ?? false) || join_url.is_some(),
+        join_url,
+        organizer_name: text_at(entry, "organizer/emailAddress/name").filter({ name => !name.is_empty() }),
+        organizer_address: text_at(entry, "organizer/emailAddress/address").filter({ address => !address.is_empty() }),
+        ical_uid: calendar_text(entry, "iCalUId"),
+        response: graph_response(entry),
+        show_as: graph_show_as(entry),
+        source: CalendarSource.OutlookOther,
+        sources: [CalendarSource.OutlookOther],
+        location: location_text(entry),
+        body_preview: body_preview_text(entry),
+        body_html: body_html_text(entry),
+        series: series_flag(entry),
+        series_master_id: series_master_id(entry),
+        response_counts: response_counts_from_attendees(entry),
+        attendees: attendees_from_entry(entry),
+        web_link: calendar_text(entry, "webLink"),
+        ..CalendarEvent.default(),
+    })
+}
+
+fn calendar_view_url(calendar: OtherCalendar, start: std.time.Timestamp, end: std.time.Timestamp) -> str {
+    let base = if calendar.group {
+        "${teams.session.GRAPH}/v1.0/groups/${encode(calendar.id)}/calendar/calendarView"
+    } else {
+        "${teams.session.GRAPH}/v1.0/me/calendars/${encode(calendar.id)}/calendarView"
+    }
+    "${base}?startDateTime=${time_text(start)}Z&endDateTime=${time_text(end)}Z&$$top=100"
+}
+
+/// The mailbox calendars other than the default one.
+pub fn Calendar.mailbox_calendars(me: Calendar) -> Vec<OtherCalendar> needs { CardTransport, std.Log } fails { Error } {
+    let url = "${teams.session.GRAPH}/v1.0/me/calendars?$$select=id,name,isDefaultCalendar,owner&$$top=100"
+    let found: Vec<OtherCalendar> = []
+    for page in graph_pages(url, CALENDARS_SCOPE)? { found.append_move(parse_mailbox_calendars(page)) }
+    found
+}
+
+/// The Microsoft 365 groups the user belongs to. Each has a group calendar.
+pub fn Calendar.group_calendars(me: Calendar) -> Vec<OtherCalendar> needs { CardTransport, std.Log } fails { Error } {
+    let url = "${teams.session.GRAPH}/v1.0/me/memberOf/microsoft.graph.group?$$select=id,displayName,groupTypes&$$top=100"
+    let found: Vec<OtherCalendar> = []
+    for page in graph_pages(url, GROUPS_SCOPE)? { found.append_move(parse_group_calendars(page)) }
+    found.sort_by_key { calendar => std.text.lower(calendar.name) }
+    found
+}
+
+/// The events of one other calendar between `start` and `end`.
+pub fn Calendar.other_calendar_view(
+    me: Calendar,
+    calendar: OtherCalendar,
+    start: std.time.Timestamp,
+    end: std.time.Timestamp,
+) -> Vec<CalendarEvent> needs { CardTransport, std.Log, std.sys.Clock } fails { Error } {
+    let scope_ = if calendar.group { GROUPS_SCOPE } else if calendar.owned { CALENDARS_SCOPE } else { SHARED_SCOPE }
+    let local_offset = local_offset_seconds()
+    let events: Vec<CalendarEvent> = []
+    for page in graph_pages(calendar_view_url(calendar, start, end), scope_)? {
+        for event in parse_graph_events(page, local_offset) {
+            events.push(CalendarEvent {
+                account_id: .Some(if calendar.group { "group" } else { "mailbox" }),
+                calendar_id: .Some(calendar.id.clone()),
+                calendar_name: .Some(calendar.name.clone()),
+                ..event.clone(),
+            })
+        }
+    }
+    sort_events(mut events)
+    events
+}
+
+/// Seconds the computer's clock is ahead of UTC now, 0 when the system does not say.
+fn local_offset_seconds() -> i64 needs { std.sys.Clock } {
+    let at = now()
+    let local = (try std.time.local(at)).ok() ?? return 0
+    let seconds = local.time.hour.to_i64() * 3600 + local.time.minute.to_i64() * 60 + local.time.second.to_i64()
+    std.time.days_from_civil(local.date) * DAY_SECS + seconds - seconds_of(at)
+}
+
+/// The events of several calendars, `MAX_PARALLEL` calendars at a time. One result
+/// per calendar, in the same order.
+pub fn Calendar.other_calendar_views(
+    me: Calendar,
+    calendars: Vec<OtherCalendar>,
+    start: std.time.Timestamp,
+    end: std.time.Timestamp,
+) -> Vec<Result<Vec<CalendarEvent>, Error>> needs { CardTransport, std.Log, std.sys.Clock, std.tasks.Tasks } {
+    let results: Vec<Result<Vec<CalendarEvent>, Error>> = []
+    for batch in chunks(calendars, MAX_PARALLEL) {
+        results.append_move(std.tasks.par_map(batch, { calendar => (try me.other_calendar_view(calendar, start, end)) }))
+    }
+    results
+}
+
+/// The pages of a Graph list, following its next links.
+fn graph_pages(url: str, scope_: str) -> Vec<std.json.Value> needs { CardTransport, std.Log } fails { Error } {
+    let pages: Vec<std.json.Value> = []
+    let next = url.clone()
+    for _ in 0..CALENDAR_OTHER_CALENDARS_MAX_PAGES {
+        let request = teams.session.Request.get(next)
+        request.headers.push(("Prefer", UTC_PREFERENCE))
+        let answer = CardTransport.send(request, teams.session.Scope.graph(scope_))?
+        if !answer.is_success() { fail api_error(answer.status, next, answer.body) }
+        pages.push(answer.body.clone())
+        next = text_at(answer.body, "@odata.nextLink") ?? return pages
+    }
+    std.Log.warn("Graph list cut after ${CALENDAR_OTHER_CALENDARS_MAX_PAGES} pages")
+    pages
+}

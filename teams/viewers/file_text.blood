@@ -1,0 +1,135 @@
+/// The lines of a text file as the viewer shows them, and as they are copied.
+namespace teams.viewers
+
+/// A card without a size never fetches more than the first part of 4 MB.
+pub const TEXT_MAX_BYTES: u64 = 3 * 1024 * 1024
+priv const TAB: str = "    "
+priv const BIDI_SHOWN_AS: str = "\u{fffd}"
+
+/// Text after these is drawn in another order (Trojan Source), so they are shown as U+FFFD.
+priv fn is_bidi_control(c: u32) -> bool { c == 0x061c || c == 0x200e || c == 0x200f || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) }
+
+@derive(Eq)
+pub struct Line {
+    pub text: str
+    /// The line as in the file, when showing it changed it (tab, bidi control).
+    pub raw: Option<str>
+    pub tokens: Vec<teams.ui_kit.render.TokenRange>
+}
+
+/// A file ready to show, or why not.
+@derive(Eq)
+pub enum FileText { Ready { lines: Vec<Line> }, TooLarge, CantPreview, Failed { detail: str } }
+
+/// How many bytes the character at `at` of a line takes when shown.
+priv fn shown_width(c: u32, own: u64) -> u64 { if c == 9 { TAB.len() } else if is_bidi_control(c) { BIDI_SHOWN_AS.len() } else { own } }
+
+/// The byte offset in `raw` (the original line) of byte `column` in the line as shown.
+priv fn raw_column(raw: str, column: u64) -> u64 {
+    let shown: u64 = 0
+    let at: u64 = 0
+    while at < raw.len() {
+        let own = std.text.scalar_len(raw.byte(at))
+        let width = shown_width(std.text.scalar_at(raw, at), own)
+        // Inside an expanded tab: past its middle counts as including it.
+        if column < shown + width { return if (column - shown) * 2 > width { at + own } else { at } }
+        shown += width
+        at += own
+    }
+    raw.len()
+}
+
+/// The line as shown: tabs as spaces, controls that turn the text around as U+FFFD.
+priv fn shown_line(raw: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < raw.len() {
+        let own = std.text.scalar_len(raw.byte(at))
+        let c = std.text.scalar_at(raw, at)
+        if c == 9 || is_bidi_control(c) {
+            out.push(raw[from..at])
+            out.push(if c == 9 { TAB } else { BIDI_SHOWN_AS })
+            from = at + own
+        }
+        at += own
+    }
+    if from == 0 { return raw.clone() }
+    out.push(raw[from..raw.len()])
+    out
+}
+
+/// A spot in the file: line, byte in that line as shown.
+@derive(Copy, Eq, Show)
+pub struct Spot { pub line: u64, pub at: u64 }
+
+priv fn ordered_spots(from: Spot, to: Spot) -> (Spot, Spot) { if to.line < from.line || (to.line == from.line && to.at < from.at) { (to, from) } else { (from, to) } }
+
+fn all_spots(lines: Vec<Line>) -> (Spot, Spot) {
+    if lines.is_empty() { return (Spot { line: 0, at: 0 }, Spot { line: 0, at: 0 }) }
+    (Spot { line: 0, at: 0 }, Spot { line: lines.len() - 1, at: lines[lines.len() - 1].text.len() })
+}
+
+/// The marked text as it is in the file.
+fn selected_text(lines: Vec<Line>, a: Spot, b: Spot) -> str {
+    let (from, to) = ordered_spots(a, b)
+    let parts: Vec<str> = []
+    for ix in from.line..std.num.min<u64>(to.line + 1, lines.len()) {
+        let line = lines[ix]
+        let end = std.num.min<u64>(if ix == to.line { to.at } else { line.text.len() }, line.text.len())
+        let start = std.num.min<u64>(if ix == from.line { from.at } else { 0 }, end)
+        match line.raw {
+            .Some(raw) => parts.push("${raw[raw_column(raw, start)..raw_column(raw, end)]}")
+            .None => parts.push("${line.text[start..end]}")
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+/// The whole file as it was, joined from its lines.
+pub fn file_text(lines: Vec<Line>) -> str { std.text.join([(if line.raw is .Some(own) { own.clone() } else { line.text.clone() }) for line in lines], "\n") }
+
+/// Cuts `text` into lines, with the colors that fall inside each, counted from the start of the line. `tokens` are in order,
+/// as the highlighter returns them.
+fn split_lines(text: str, tokens: Vec<teams.ui_kit.render.TokenRange>) -> Vec<(str, Vec<teams.ui_kit.render.TokenRange>)> {
+    let whole = if text.ends_with("\n") { text.len() - 1 } else { text.len() }
+    let out: Vec<(str, Vec<teams.ui_kit.render.TokenRange>)> = []
+    let first: u64 = 0
+    let cursor: u64 = 0
+    loop {
+        let end = first
+        while end < whole && text.byte(end) != 10 { end += 1 }
+        while cursor < tokens.len() && tokens[cursor].end <= first { cursor += 1 }
+        let inside: Vec<teams.ui_kit.render.TokenRange> = []
+        let n = cursor
+        while n < tokens.len() && tokens[n].start < end {
+            let one = teams.ui_kit.render.TokenRange { start: std.num.max<u64>(tokens[n].start, first) - first, end: std.num.min<u64>(tokens[n].end, end) - first, token: tokens[n].token }
+            if one.start < one.end { inside.push(one) }
+            n += 1
+        }
+        out.push(("${text[first..end]}", inside))
+        if end >= whole { return out }
+        first = end + 1
+    }
+}
+
+/// Decodes and colors the downloaded file. Work for a job.
+pub fn read_file_text(data: Vec<u8>, language: str) -> FileText {
+    let .Some(text) = (try std.text.from_utf8(data)).ok() else { return .CantPreview }
+    // A zero byte means a binary file.
+    if text.contains("\0") { return .CantPreview }
+    let from: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    let original = "${text[from..text.len()]}".replace("\r\n", "\n").replace("\r", "\n").clone()
+    let raws: Vec<str> = []
+    for part in split_lines(original, []) { raws.push(part.0.clone()) }
+    let shown = "${std.text.join([shown_line(raw) for raw in raws], "\n")}\n"
+    let tokens = teams.ui_kit.render.highlight(shown, language) ?? []
+    // Same line breaks as the original, so line N is line N.
+    let lines: Vec<Line> = []
+    let ix: u64 = 0
+    for part in split_lines(shown, tokens) {
+        lines.push(Line { raw: if part.0 != raws[ix] { .Some(raws[ix].clone()) } else { .None }, text: part.0.clone(), tokens: part.1.clone() })
+        ix += 1
+    }
+    .Ready { lines }
+}

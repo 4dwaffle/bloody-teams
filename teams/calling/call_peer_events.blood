@@ -1,0 +1,344 @@
+namespace teams.calling
+
+// What the peers of a call report, and the switch to a new one: part.
+
+/// Starts what waited for media, when nothing else negotiates.
+priv fn start_queued_media(mut s: CallLoop) needs { CallIo } {
+    let possible = video_possible(s.remote_set, s.layout, s.negotiator.path)
+    // Whatever stopped the preview also turned the button off: drop the queued start.
+    s.start_camera_pending = queued_camera_holds(s.start_camera_pending, MediaEngine.local_video().camera_previewing)
+    if camera_may_start(s.start_camera_pending, s.next.is_some(), possible) {
+        s.start_camera_pending = false
+        s.control.put_off(.SetCamera(true))
+    }
+    if share_may_start(s.share_pending.is_some(), s.next.is_some(), s.change_running(), possible) {
+        if s.share_pending.take() is .Some(source) { s.control.put_off(.StartShare(source.clone())) }
+    }
+    if camera_may_start(s.portal_pending.is_some(), s.next.is_some(), possible) {
+        if s.portal_pending.take() is .Some(kind) { s.control.put_off(.StartPortalShare(kind)) }
+    }
+}
+
+/// Switches the call to the new peer once it is connected and the mixer moved with it.
+pub fn promote_escalation(mut s: CallLoop, signaling: Signaling) -> DriveStep needs { CallIo } {
+    start_queued_media(mut s)
+    let .Some(pending) = s.next.clone() else { return .Stay }
+    let ready = pending.connected && (pending.offered.is_some() || pending.retargeted) && (!pending.recovery || pending.session.connected())
+    if !ready { return .Stay }
+    // Both event queues can be ready in the same turn. The original's
+    // Connected notification may still be queued when the replacement wins.
+    if pending.recovery {
+        if s.current.connected() {
+            original_recovered(mut s)
+            return .Next
+        }
+        if is_past(s.reconnect_deadline, clock_now()) {
+            Timeline.record("callback recovery", "media recovery timed out")
+            CallRoutes.note_recovery("media recovery timed out")
+            advance(mut s.state, .ReconnectTimedOut)
+            return .Stop
+        }
+    }
+    s.next = .None
+    Timeline.record("escalation", "new peer connection connected, old one dropped")
+    s.deferred_changes = []
+    s.negotiator.server_escalation_done()
+    // Confirm the latest request on the replacement leg.
+    if s.is_meeting && s.local_hold { s.meeting_hold.on_new_peer() }
+    // New mixer leg starts sequence numbers from 1 and has not heard our send capabilities yet.
+    s.send_requests = RequestFilter {}
+    s.send_capabilities = SendCapabilityReporter {}
+    if s.remote_direct_share.take() is .Some(mid) {
+        s.video.route(mid, .None)
+        tell(.ScreenShare(.None))
+    }
+    // Detach local senders before closing: otherwise the close can hang
+    // while the camera/share capture threads still feed the old track.
+    MediaEngine.clear_lines()
+    replace_leg_media_links(mut s.media_links, pending.leg_links)
+    if pending.recovery_answer is .Some(sdp) && pending.offered is .Some(media) { negotiate_video_lines(mut s, sdp, media.signaled.lines, true) }
+    Timeline.record("leg links", link_names(pending.leg_links))
+    adopt_call_leg(mut s)
+    if pending.remote_audio is .Some(track) {
+        MediaEngine.set_track_enabled(track, s.playout_enabled())
+        s.remote_audio = .Some(track)
+    }
+    let old = s.current.peer
+    s.current = pending.session.clone()
+    MediaEngine.close_peer(old)
+    s.restart_requested = false
+    s.restart_attempted = false
+    s.restart_at = .None
+    s.reconnect_deadline = .None
+    if s.callee_gate.media_connected() { advance(mut s.state, .MediaConnected) }
+    carry_audio_over(mut s)
+    s.offered = pending.offered.clone()
+    if s.direct_video_mid.take() is .Some(mid) { s.video.route(mid, .None) }
+    if pending.offered is .Some(media) { adopt_offered_lines(mut s, media) }
+    else if pending.answered is .Some(answered) { adopt_answered_lines(mut s, answered) }
+    else { MediaEngine.clear_lines() }
+    s.remote_set = true
+    if s.layout == .OneToOne && s.negotiator.begin_conference_upgrade() { upgrade_for_video(mut s, signaling) }
+    .Stay
+}
+
+/// The mixer may have moved the call to another leg.
+pub fn adopt_call_leg(mut s: CallLoop) {
+    let .Some(url) = s.media_links.get_cloned("callLeg") else { return }
+    if holds(s.keep_alive_link, url) { return }
+    s.keep_alive_link = .Some(url.clone())
+    s.remember_call_leg(.Some(url))
+}
+
+priv fn carry_audio_over(mut s: CallLoop) needs { CallIo } {
+    if s.software is .Some(software) {
+        let swapped = try MediaEngine.swap_audio_track(s.current.peer, software.track)
+        if swapped is .Err(error) { Timeline.record("computer sound not carried over", error.text()) }
+    }
+    // A microphone that is not live yet starts in `settle_microphone`, with this new peer.
+    if s.remote_audio.is_some() && s.playout_enabled() && (s.software.is_some() || !s.mic.pending()) {
+        let wanted = software_wanted(s)
+        let muted = s.muted || s.local_hold
+        sync_software_audio(mut s, muted, wanted, true)
+    } else if s.software.is_none() {
+        let swapped = try MediaEngine.swap_audio_track(s.current.peer, s.audio.track)
+        if swapped is .Err(error) { Timeline.record("microphone track not carried over", error.text()) }
+    }
+}
+
+pub fn bind_call_lines(peer: u64, lines: VideoLines) needs { MediaEngine, Timeline } {
+    let bound = try MediaEngine.bind_lines(peer, lines)
+    if bound is .Err(error) { Timeline.record("video lines not attached", error.text()) }
+}
+
+priv fn adopt_offered_lines(mut s: CallLoop, media: OfferedMedia) needs { CallIo } {
+    s.layout = .Conference
+    s.layout_plan = media.plan.clone()
+    bind_call_lines(s.current.peer, media.video)
+    if s.share_carry != .Idle { stop_carried_share(mut s) }
+    tell_bound_camera(mut s)
+    tell_bound_share(mut s)
+}
+
+/// Server escalation answered on a new peer: drop the old peer's
+/// senders and bind the camera/share lines that stayed alive there.
+priv fn adopt_answered_lines(mut s: CallLoop, answered: AnsweredMedia) needs { CallIo } {
+    s.layout = .Conference
+    s.layout_plan = answered.remote.plan()
+    let share_live = MediaEngine.local_video().share_live
+    match video_lines_from_answer(s.current.peer, answered) {
+        .Some(found) => {
+            let lines = found
+            if share_live && !line_sends(s.current.peer, lines.share) {
+                lines.share = .None
+                s.share_carry = s.share_carry.lost_line(clock_now())
+            } else { s.share_carry = .Idle }
+            bind_call_lines(s.current.peer, lines)
+        },
+        .None => {
+            MediaEngine.clear_lines()
+            Timeline.record("video lines not attached", "no transceiver for the answered camera line")
+            if share_live { s.share_carry = s.share_carry.lost_line(clock_now()) }
+        },
+    }
+    negotiate_video_lines(mut s, answered.offer_sdp, answered.remote.lines, true)
+    tell_bound_camera(mut s)
+    tell_bound_share(mut s)
+}
+
+pub fn on_connection(mut s: CallLoop, connection: PeerConnectionState) -> DriveStep needs { CallIo } {
+    Timeline.record("PeerConnection state", bare(connection))
+    match connection {
+        .Connected => {
+            if s.current.connected() { original_recovered(mut s) }
+            else if s.callee_gate.media_connected() && s.state == .Connecting {
+                // Record a short-lived first connection, but don't announce
+                // a stale reconnect to the UI during an ongoing outage.
+                advance(mut s.state, .MediaConnected)
+            }
+            if s.report.peer_connected_ms.is_none() {
+                s.report.peer_connected_ms = .Some(Timeline.elapsed_ms())
+                if s.options.hold_after_connected is .Some(hold) {
+                    let until = after(clock_now(), hold)
+                    if s.hard_deadline is .Some(limit) && limit < until { until = limit }
+                    s.leave_at = .Some(until)
+                }
+            }
+        },
+        .Disconnected => {
+            // Planned mixer escalation: ignore old-peer death while the new peer is pending.
+            if s.next.is_none() && advance(mut s.state, .MediaDisconnected) { s.reconnect_deadline = .Some(after(clock_now(), s.options.reconnect_window)) }
+        },
+        .Failed => {
+            if s.next.is_some() && s.state.started_at().is_none() { return .Stay }
+            return on_peer_failed(mut s, clock_now())
+        },
+        _ => (),
+    }
+    .Stay
+}
+
+pub fn on_peer_failed(mut s: CallLoop, now: std.time.Instant) -> DriveStep needs { CallPipe, std.sys.Clock } {
+    if s.state.started_at().is_none() {
+        advance(mut s.state, .MediaFailed)
+        return .Stop
+    }
+    advance(mut s.state, .MediaDisconnected)
+    if s.reconnect_deadline.is_none() { s.reconnect_deadline = .Some(after(now, s.options.reconnect_window)) }
+    s.restart_requested = s.restart_requested || !s.restart_attempted
+    .Stay
+}
+
+/// Says whether a restart had been tried.
+pub fn clear_restart_after_connected(mut s: CallLoop) -> bool {
+    let attempted = s.restart_attempted
+    s.restart_requested = false
+    s.restart_attempted = false
+    s.reconnect_deadline = .None
+    attempted
+}
+
+pub fn original_recovered(mut s: CallLoop) needs { CallIo } {
+    // A planned mixer switch is independent of the route change.
+    let replaced = if s.next is .Some(pending) { pending.recovery } else { false }
+    if replaced && s.next.take() is .Some(pending) {
+        close_pending_peer(pending.session.peer)
+        s.negotiator.escalation_failed()
+        Timeline.record("ICE restart", "original peer recovered, replacement cancelled")
+    }
+    if clear_restart_after_connected(mut s) { Timeline.record("ICE restart", "peer reconnected") }
+    s.restart_at = .None
+    if s.callee_gate.media_connected() { let _ = advance(mut s.state, .MediaConnected) }
+}
+
+priv fn on_data(mut s: CallLoop, bytes: Vec<u8>) needs { CallIo } {
+    let .Some(message) = s.depacketizer.push(bytes[..]) else { return }
+    if message.data_id != CAPTIONS_DATA_ID { return }
+    for entry in parse_caption_message(message.payload[..]) {
+        if s.caption_flow.text_arrived() {
+            s.caption_deadline = .None
+            tell(.Captions(.On))
+        }
+        tell(.Caption(named_caption(entry, s.roster)))
+    }
+}
+
+priv fn on_audio_track(mut s: CallLoop, track: u64) needs { CallIo } {
+    Timeline.record("remote audio track", "receiving")
+    MediaEngine.set_track_enabled(track, s.playout_enabled())
+    let had_far_end = s.remote_audio.is_some()
+    s.remote_audio = .Some(track)
+    if !had_far_end && s.software.is_some() && s.playout_enabled() {
+        let wanted = software_wanted(s)
+        let muted = s.muted || s.local_hold
+        sync_software_audio(mut s, muted, wanted, true)
+    }
+}
+
+/// An event of the peer that waits to take over.
+priv fn on_next_connection(mut s: CallLoop, pending: NextPeer, connection: PeerConnectionState) -> DriveStep needs { CallIo } {
+    if connection == .Connected {
+        let next = pending.clone()
+        next.connected = true
+        if next.offered.is_none() && !next.retargeted {
+            next.deadline = .Some(after(clock_now(), RETARGET_COMPLETION_WAIT))
+            Timeline.record("escalation", "new peer connection up, waiting for retargetCompletion")
+        }
+        s.next = .Some(next)
+    }
+    if connection != .Failed { return .Stay }
+    s.negotiator.escalation_failed()
+    s.next = .None
+    close_failed_peer(mut s, pending)
+    if pending.recovery {
+        Timeline.record("ICE restart", "replacement connection failed")
+        return .Next
+    }
+    abandon_escalation(mut s, pending)
+    Timeline.record("escalation failed", "new peer connection failed, staying on the old one")
+    .Stay
+}
+
+/// Undoes what waited for a planned new peer that will not come.
+pub fn abandon_escalation(mut s: CallLoop, pending: NextPeer) needs { CallIo } {
+    drop_queued_share(mut s)
+    settle_failed_escalation(pending.offered.is_none(), s.layout, mut s.negotiator, mut s.deferred_changes)
+    let _ = share_carry_failed(mut s)
+}
+
+/// Which peer of the call an event is about.
+@derive(Copy, Eq, Show)
+priv enum PeerPlace { Current, Next, Old }
+
+priv fn peer_place_of(s: CallLoop, peer: u64) -> PeerPlace {
+    if peer == s.current.peer { return .Current }
+    if s.next is .Some(pending) && pending.session.peer == peer { return .Next }
+    .Old
+}
+
+pub fn on_media_event(mut s: CallLoop, event: MediaEvent) -> DriveStep needs { CallIo } {
+    match event {
+        .Ice { peer, state } => {
+            if peer_place_of(s, peer) != .Current { return .Stay }
+            Timeline.record("ICE state", bare(state))
+            if state == .Connected && s.report.ice_connected_ms.is_none() { s.report.ice_connected_ms = .Some(Timeline.elapsed_ms()) }
+        },
+        .Connection { peer, state } => {
+            match peer_place_of(s, peer) {
+                .Current => return on_connection(mut s, state),
+                .Next => {
+                    if s.next.clone() is .Some(pending) { return on_next_connection(mut s, pending, state) }
+                },
+                .Old => (),
+            }
+        },
+        .AudioTrack { peer, track } => {
+            match peer_place_of(s, peer) {
+                .Current => on_audio_track(mut s, track),
+                .Next => {
+                    Timeline.record("remote audio track", "receiving (new peer)")
+                    MediaEngine.set_track_enabled(track, s.playout_enabled())
+                    if s.next.take() is .Some(pending) {
+                        let next = pending.clone()
+                        next.remote_audio = .Some(track)
+                        s.next = .Some(next)
+                    }
+                },
+                .Old => (),
+            }
+        },
+        .VideoTrack { peer, mid, .. } => Timeline.record("remote video track", if peer_place_of(s, peer) == .Next { "mid $mid (new peer)" } else { "mid $mid" }),
+        .Data { peer, bytes } => {
+            if peer_place_of(s, peer) == .Current { on_data(mut s, bytes) }
+        },
+        .MicrophoneOpened(result) => s.mic.note_opened(result, clock_now()),
+        .DevicesChanged(device_id) => s.device_debounce.signal_device(clock_now(), device_id),
+        .Cameras(cameras) => {
+            Timeline.record("camera list", "${cameras.len()} camera(s)")
+            tell(.Cameras(cameras.clone()))
+        },
+        .ShareSources(sources) => tell(.ShareSources(sources.clone())),
+        .ShareThumbnail { source, picture } => tell(.ShareThumbnail { source: source.clone(), picture: picture.clone() }),
+        .PortalPicked { generation, source, notice } => {
+            if !notice.is_empty() { tell(.Notice(notice.clone())) }
+            match source {
+                .Some(picked) => s.control.put_off(.FinishPortalShare { source: picked.clone(), generation }),
+                .None => s.control.put_off(.AbandonPortalShare(generation)),
+            }
+        },
+        .CaptureStopped { source, reason } => {
+            // Without a reason the user ended it outside the app.
+            if !reason.is_empty() { tell(.Notice(notice_with_detail(if source == .Camera { CAMERA_STOPPED_NOTICE } else { SCREEN_SHARE_STOPPED_NOTICE }, reason))) }
+            s.control.put_off(if source == .Camera { .SetCamera(false) } else { .StopShare })
+        },
+        .VideoReady => tell(.VideoReady),
+        .VideoStopped(key) => tell(.VideoStopped(key.clone())),
+        .BackgroundReady(result) => {
+            if result is .Err(error) {
+                Timeline.record("background image failed", error.text())
+                tell(.Notice(BACKGROUND_IMAGE_FAILED_NOTICE))
+            }
+        },
+    }
+    .Stay
+}

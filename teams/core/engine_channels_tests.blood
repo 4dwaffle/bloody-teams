@@ -1,0 +1,430 @@
+namespace teams.core
+
+test "channel posts are published while the initial delta is pending" { provide { BusyWorld } {
+    let engine = channel_engine()?
+    hold("channel delta gate")
+    let events = engine.subscribe()
+    let fetched: Result<Delta, Error> = .Ok(Delta {})
+    scope {
+        let fetch = fork { engine.fetch_newer(CHANNEL)? }
+        wait_entered("channel delta gate")
+        assert events.try_recv() == .Some(CoreEvent.MessagesChanged { conversation_id: CHANNEL })
+        assert !(engine.open_conversation(CHANNEL) ?? []).is_empty()
+
+        release("channel delta gate")
+        fetched = std.tasks.Task.join(move fetch)
+    }
+    assert !fetched?.is_empty()
+} }
+
+fn reaction_calls() -> u64 needs { FakeTeams } { fake().calls.filter({ call => call == "message_emotions" }).len() }
+
+test "channel reaction requests run in parallel with a limit" { provide { BusyWorld } {
+    let engine = channel_engine()?
+    FakeTeams.with { mut f => f.channel_pages = [[thread(30, 30, 1), thread(20, 20, 1), thread(10, 10, 1)]] }
+    for _ in 0..4 { hold("emotions") }
+    let fetched: Result<Delta, Error> = .Ok(Delta {})
+    scope {
+        let fetch = fork { engine.fetch_newer(CHANNEL)? }
+        for _ in 0..50 {
+            if reaction_calls() == 3 { break }
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+        // Three wait for their answers; the fourth only starts after them.
+        std.sys.Clock.sleep(std.time.millis(50))
+        assert reaction_calls() == 3
+
+        for _ in 0..200 {
+            release("emotions")
+            if reaction_calls() == 4 && !fake().gates.any({ gate => gate.entered }) { break }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        fetched = std.tasks.Task.join(move fetch)
+    }
+    assert !fetched?.is_empty()
+    assert reaction_calls() == 4
+} }
+
+test "channel threads are flattened and paged by cursor" { provide { World } {
+    FakeTeams.with { mut f => f.teams = [squad()] }
+    FakeTeams.with { mut f => f.channel_pages = [
+        [thread(30, 30, 2), thread(20, 20, 0)],
+        [thread(10, 10, 1)],
+    ] }
+    let engine = engine_with(small_pages())?
+    let _ = engine.refresh_sidebar()?
+
+    let delta = engine.fetch_newer(CHANNEL)?
+    assert delta.added.len() == 4
+    let reply = delta.added.find({ record => record.message_id == "r0030-1" }).get()?
+    assert reply.reply_to_id == .Some("m0030")
+    let state = engine.store.sync_state(CHANNEL)?.get()?
+    assert state.older_cursor == .Some("page:1")
+    assert state.has_more
+
+    let older = engine.load_older(CHANNEL)?
+    assert older.len() == 2
+    assert !engine.store.sync_state(CHANNEL)?.get()?.has_more
+    assert engine.load_older(CHANNEL)?.is_empty()
+    assert engine.store.message_count(CHANNEL)? == 6
+
+    assert (try engine.send_message(CHANNEL, "x", .None)) is .Err(.Unsupported { .. })
+} }
+
+test "a flat send in a channel meeting chat goes to chatsvc not a new post" { provide { World } {
+    FakeTeams.with { mut f => f.teams = [squad()] }
+    let engine = engine_with(SyncConfig {})?
+    let _ = engine.refresh_sidebar()?
+    let meeting = "19:meeting_abc@thread.v2"
+    engine.store.upsert_channels([teams.store.ChannelRecord {
+            id: meeting.clone(),
+            team_id: "team-1",
+            name: "Standup",
+            membership_type: .None,
+            last_message_at: .None,
+            unread: false,
+        }])?
+
+    let _ = engine.send_message(meeting, "anchor test", .None)?
+
+    let posts = fake().chatsvc_posts
+    assert posts.len() == 1
+    assert posts[0].conversation_id == meeting
+    assert fake().calls.all({ call => !call.starts_with("post subject") })
+} }
+
+fn squad_channel(pages: Vec<Vec<teams.graph.Message>>) -> SyncEngine needs { EngineIo, FakeTeams } fails { Error, teams.store.Error, std.NotFound } {
+    FakeTeams.with { mut f => f.teams = [squad()] }
+    FakeTeams.with { mut f => f.channel_pages = pages.clone() }
+    let engine = engine_with(small_pages())?
+    let _ = engine.refresh_sidebar()?
+    let _ = engine.fetch_newer(CHANNEL)?
+    engine
+}
+
+test "older channel pages walk past empty pages a few at a time" { provide { World } {
+    let pages: Vec<Vec<teams.graph.Message>> = [[thread(30, 30, 0)]]
+    for _ in 0..6 { pages.push([]) }
+    pages.push([thread(10, 10, 0)])
+    let engine = squad_channel(pages)?
+
+    assert engine.load_older(CHANNEL)?.is_empty()
+    let state = engine.store.sync_state(CHANNEL)?.get()?
+    assert state.older_cursor == .Some("page:6")
+    assert state.has_more
+
+    let older = engine.load_older(CHANNEL)?
+    assert older[0].message_id == "m0010"
+    assert !engine.store.sync_state(CHANNEL)?.get()?.has_more
+} }
+
+test "a channel link back to the same page ends paging" { provide { World } {
+    let engine = squad_channel([[thread(30, 30, 0)], []])?
+    FakeTeams.with { mut f => f.channel_link_repeats = true }
+
+    assert engine.load_older(CHANNEL)?.is_empty()
+    let state = engine.store.sync_state(CHANNEL)?.get()?
+    assert !state.has_more
+    assert state.older_cursor.is_none()
+} }
+
+fn thread_reply(id: u64, minute: i64, root: str) -> teams.graph.Message {
+    let reply = fake_message(id, minute, "<p>reply $id</p>")
+    reply.reply_to_id = .Some(root.clone())
+    reply
+}
+
+test "refreshing a thread stores every reply of that root" { provide { World } {
+    let engine = channel_engine()?
+    let _ = engine.fetch_newer(CHANNEL)?
+    let root_id = engine.open_conversation(CHANNEL)?[0].message_id.clone()
+    FakeTeams.with { mut f => f.thread_replies = [
+        thread_reply(7001, 90, root_id),
+        thread_reply(7002, 91, root_id),
+        thread_reply(7003, 92, "other-root"),
+    ] }
+    let delta = engine.refresh_thread(CHANNEL, root_id)?
+    assert delta.added.len() == 2
+    let thread = engine.store.thread_messages(CHANNEL, root_id)?
+    assert thread.len() == 4
+} }
+
+test "opening an uncached post stores it with its replies in one go" { provide { World } {
+    let engine = channel_engine()?
+    let root_id = fake().channel_pages[0][0].id.clone()
+    FakeTeams.with { mut f => f.thread_replies = [thread_reply(7001, 90, root_id), thread_reply(7002, 91, root_id)] }
+    let post = engine.open_post(CHANNEL, root_id)?.get()?
+    assert post.record.message_id == root_id
+    assert post.replies_loaded
+    let thread = engine.store.thread_messages(CHANNEL, root_id)?
+    assert thread.len() == 3
+} }
+
+test "channel meeting opens an older root and refreshes its replies on reopen" { provide { World } {
+    let engine = channel_engine()?
+    FakeTeams.with { mut f => f.channel_pages.push([thread(10, 10, 0)]) }
+    let _ = engine.fetch_newer(CHANNEL)?
+    assert engine.store.thread_messages(CHANNEL, "m0010")?.is_empty()
+
+    engine.open_channel_thread(CHANNEL, "m0010")?
+    assert engine.store.thread_messages(CHANNEL, "m0010")?[0].message_id == "m0010"
+    let reply = fake_message(11, 11, "<p>hello</p>")
+    reply.reply_to_id = .Some("m0010")
+    FakeTeams.with { mut f => f.thread_replies.push(reply.clone()) }
+    engine.open_channel_thread(CHANNEL, "m0010")?
+    assert engine.store.thread_messages(CHANNEL, "m0010")?[1].message_id == "m0011"
+    assert fake().calls.filter({ call => call == "channel_message m0010" }).len() == 1
+} }
+
+test "channel meeting quotes cannot redirect a reply to a different thread" { provide { World } {
+    let engine = channel_engine()?
+    let _ = engine.fetch_newer(CHANNEL)?
+    let extras = teams.graph.MessageExtras {}
+    for quote in ["m0030", "r0030-0", "uncached"] {
+        let result = (try engine.reply_in_thread_with_extras(CHANNEL, quote, .Some("m0010"), "hello", [], extras))
+
+        assert result is .Err(.Unsupported { .. })
+    }
+    assert !fake().calls.any({ call => call.starts_with("chatsvc post") || call.starts_with("reply to") })
+    let _ = engine.reply_in_thread_with_extras(CHANNEL, "m0030", .Some("m0030"), "hello", [], extras)?
+    assert fake().calls.contains("chatsvc post ${CHANNEL};messageid=m0030")
+} }
+
+test "channel delta picks up new and edited posts and stores the link" { provide { World } {
+    let engine = channel_engine()?
+    let _ = engine.fetch_newer(CHANNEL)?
+    let state = engine.store.sync_state(CHANNEL)?.get()?
+    assert state.delta_link == .Some("delta:1")
+
+    let edited = thread(30, 30, 0)
+    edited.body = fake_message(30, 30, "<p>edited root</p>").body.clone()
+    FakeTeams.with { mut f => f.delta_items = [edited.clone(), thread(40, 40, 0)] }
+    let delta = engine.fetch_newer(CHANNEL)?
+    assert delta.added.map({ record => record.message_id.clone() }) == ["m0040"]
+    assert delta.updated.len() == 1
+    assert delta.updated[0].body_html == "<p>edited root</p>"
+    assert fake().calls.any({ call => call == "channel_delta_at delta:1" })
+    assert engine.store.sync_state(CHANNEL)?.get()?.delta_link == .Some("delta:2")
+} }
+
+test "channel delta preserves metadata from a reply before an unchanged copy" { provide { World } {
+    let engine = channel_engine()?
+    let _ = engine.fetch_newer(CHANNEL)?
+
+    let root = thread(30, 30, 1)
+    let unchanged = root.replies[0].clone()
+    let cached = engine.store.messages_by_id(CHANNEL, [unchanged.id.clone()])?
+    assert cached.get_cloned_str(unchanged.id).get()?.subject.is_none()
+    assert cached.get_cloned_str(unchanged.id).get()?.importance == teams.store.MessageImportance.Normal
+
+    let enriched = unchanged.clone()
+    enriched.subject = .Some("Important reply")
+    enriched.importance = .Some("high")
+
+    // The delta carries the richer reply, then fetching all replies of its root
+    // appends an otherwise identical copy without these optional properties.
+    FakeTeams.with { mut f => f.delta_items = [root.clone(), enriched.clone()] }
+    FakeTeams.with { mut f => f.thread_replies = [unchanged.clone()] }
+    let delta = engine.fetch_newer(CHANNEL)?
+    assert delta.added.is_empty()
+    assert delta.updated.len() == 1
+    assert delta.updated[0].subject == .Some("Important reply")
+    assert delta.updated[0].importance == teams.store.MessageImportance.High
+
+    let stored = engine.store.messages_by_id(CHANNEL, [unchanged.id.clone()])?
+    let record = stored.get_cloned_str(unchanged.id).get()?
+    assert record.subject == .Some("Important reply")
+    assert record.importance == teams.store.MessageImportance.High
+} }
+
+/// Post `id` is created and last changed `id` minutes after this time yesterday.
+fn dated_post(id: u64) -> teams.graph.Message needs { std.sys.Clock } {
+    let time = std.time.Timestamp { ns: std.sys.Clock.wall().ns - 86_400_000_000_000 + id.to_i64() * 60_000_000_000 }
+    let post = thread(id, 0, 0)
+    post.created_date_time = .Some(time)
+    post.last_modified_date_time = .Some(time)
+    post
+}
+
+/// A channel with only post 1 cached, then `backlog` more posts on the server while the delta fails.
+fn channel_behind_a_failed_delta(backlog: u64) -> SyncEngine needs { EngineIo, FakeTeams } fails { Error, teams.store.Error } {
+    let engine = channel_engine()?
+    let first = dated_post(1)
+    FakeTeams.with { mut f => f.channel_pages = [[first.clone()]] }
+    let _ = engine.fetch_newer(CHANNEL)?
+
+    let posts = [dated_post(backlog + 1 - i) for i in 0..backlog + 1]
+    let pages: Vec<Vec<teams.graph.Message>> = []
+    for i in 0..posts.len() {
+        if i % small_pages().page_size == 0 { pages.push([]) }
+        pages[pages.len() - 1].push(posts[i].clone())
+    }
+    FakeTeams.with { mut f =>
+        f.delta_items = posts.clone()
+        f.channel_pages = pages.clone()
+        f.delta_fails = true
+    }
+    let _ = engine.fetch_newer(CHANNEL)?
+    engine
+}
+
+test "posts beyond the first page arrive once a failed delta works again" { provide { World } {
+    let engine = channel_behind_a_failed_delta(25)?
+    // The first page shows at once, also while the delta keeps failing.
+    let _ = engine.fetch_newer(CHANNEL)?
+    assert engine.store.message_count(CHANNEL)? == 11
+
+    FakeTeams.with { mut f => f.delta_fails = false }
+    let _ = engine.fetch_newer(CHANNEL)?
+    assert engine.store.message_count(CHANNEL)? == 26
+} }
+
+test "an own post after a failed delta does not hide the missing posts" { provide { World } {
+    let engine = channel_behind_a_failed_delta(25)?
+    let now = std.sys.Clock.wall()
+    FakeTeams.with { mut f => f.sent_at = .Some(now) }
+    let _ = engine.post_to_channel(CHANNEL, "hello", .None)?
+
+    FakeTeams.with { mut f => f.delta_fails = false }
+    let _ = engine.fetch_newer(CHANNEL)?
+    assert engine.store.message_count(CHANNEL)? == 27
+} }
+
+test "a thread whose replies are refused does not stop the channel" { provide { World } {
+    // A refusal is skipped; a passing failure keeps the gap open for the next refresh.
+    let refusals: [(u32, u64); 4] = [(403, 26), (404, 26), (429, 11), (503, 11)]
+    for (status, expected) in refusals {
+        fresh_fake()
+        let engine = channel_behind_a_failed_delta(25)?
+        FakeTeams.with { mut f => f.delta_fails = false }
+        FakeTeams.with { mut f => f.failing_replies = .Some(("m0002", status)) }
+        let _ = engine.fetch_newer(CHANNEL)?
+        let count = engine.store.message_count(CHANNEL)?
+        assert count == expected
+
+        FakeTeams.with { mut f => f.failing_replies = .None }
+        let _ = engine.fetch_newer(CHANNEL)?
+        assert engine.store.message_count(CHANNEL)? == 26
+    }
+} }
+
+test "a delta cut off by the page limit resumes before its unread pages" { provide { World } {
+    let engine = channel_engine()?
+    let post_1 = dated_post(1)
+    FakeTeams.with { mut f => f.channel_pages = [[post_1.clone()]] }
+    let _ = engine.fetch_newer(CHANNEL)?
+    let known = engine.store.sync_state(CHANNEL)?.get()?.newest_seen
+
+    let post_30 = dated_post(30)
+    FakeTeams.with { mut f => f.delta_items = [post_30.clone()] }
+    FakeTeams.with { mut f => f.delta_next = .Some("delta:more") }
+    let _ = engine.fetch_newer(CHANNEL)?
+    let state = engine.store.sync_state(CHANNEL)?.get()?
+    assert state.delta_link == .Some("delta:more")
+    assert state.newest_seen == known
+
+    FakeTeams.with { mut f => f.delta_next = .None }
+    let _ = engine.fetch_newer(CHANNEL)?
+    let post_31 = dated_post(31)
+    FakeTeams.with { mut f => f.delta_items = [post_31.clone()] }
+    let _ = engine.fetch_newer(CHANNEL)?
+    let state = engine.store.sync_state(CHANNEL)?.get()?
+    assert state.newest_seen.get()?.ns > known.get()?.ns
+} }
+
+test "channel delta failure falls back to the first page" { provide { World } {
+    let engine = channel_engine()?
+    let _ = engine.fetch_newer(CHANNEL)?
+
+    FakeTeams.with { mut f => f.delta_fails = true }
+    FakeTeams.with { mut f => f.channel_pages = [[thread(50, 50, 0), thread(30, 30, 1)]] }
+    let delta = engine.fetch_newer(CHANNEL)?
+    assert delta.added.map({ record => record.message_id.clone() }) == ["m0050"]
+    assert engine.store.sync_state(CHANNEL)?.get()?.delta_link.is_none()
+} }
+
+test "an announcement posts through graph then adds the banner card" { provide { World } {
+    let engine = channel_engine()?
+    let folder = std.r#test.TempDir.with_prefix("teams-core")?
+    defer std.r#test.TempDir.close_quiet(move folder)
+    let path = std.path.join(folder.path(), "banner.png")
+    std.sys.Fs.write(path, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 'I', 'H', 'D', 'R', 0, 0, 5, 0x25, 0, 0, 1, 0x6e])?
+    let banner = AnnouncementBanner { title: "Ship it", background: .LocalImage(path) }
+    let record = engine.post_announcement(CHANNEL, "<p>hi</p>", .Some("Topic"), [], teams.graph.MessageExtras {}, banner)?
+    let calls: Vec<str> = fake().calls.filter({ call => !call.starts_with("channel_delta") })
+    assert calls.len() == 3
+    assert calls[0].starts_with("ams upload ${CHANNEL} MicrosoftTeams-image.png")
+    assert calls[1] == "post subject=Some(\"Topic\")"
+    assert calls[2].starts_with("cards ${CHANNEL} m9001 ")
+    assert calls[2].contains("\"imageHeight\":366")
+    let shown = AnnouncementBanner.from_attachments(attachments(record))
+    assert shown.get()?.background == BannerBackground.Image("https://de-prod.asyncgw.teams.microsoft.com/v1/objects/0-ams/views/imgpsh_fullsize")
+} }
+
+test "a refused banner card still keeps the post" { provide { World } {
+    FakeTeams.with { mut f => f.failing_cards = true }
+    let engine = channel_engine()?
+    let banner = AnnouncementBanner { title: "Ship it", background: BannerBackground.Color("rose") }
+    let posted = (try engine.post_announcement(CHANNEL, "<p>hi</p>", .None, [], teams.graph.MessageExtras {}, banner))
+
+    assert posted is .Err(.PostedWithoutBanner)
+    let tries = fake().calls.filter({ call => call.starts_with("cards ") }).len()
+    assert tries == 3
+    let cached = engine.store.messages(CHANNEL, .None, 10)?
+    assert cached.any({ record => record.message_id == "m9001" })
+} }
+
+test "channel sends post and reply through graph" { provide { World } {
+    let engine = channel_engine()?
+    let _ = engine.fetch_newer(CHANNEL)?
+
+    let _ = engine.post_to_channel(CHANNEL, "hello", .Some("Topic"))?
+    let reply = engine.send_message(CHANNEL, "answer", .Some("m0030"))?
+    assert reply.message_id == "m9002"
+    let sends: Vec<str> = fake().calls.filter({ call => !call.starts_with("channel_delta") })
+    assert sends == ["post subject=Some(\"Topic\")", "reply to m0030"]
+    assert (try engine.post_to_channel(CHAT, "x", .None)).is_err()
+} }
+
+test "create channel sends the team thread and own mailbox then refreshes" { provide { World } {
+    FakeTeams.with { mut f => f.folders = new_folders() }
+    let engine = engine_with(SyncConfig {})?.with_folder_source()
+    store_alpha_team(engine)?
+    engine.store.set_meta("me_home_tenant_id", "tenant-1")?
+    let events = engine.subscribe()
+
+    engine.create_channel("alpha", "  Planning ", " Roadmap ", teams.chatsvc.ChannelPrivacy.Private)?
+    let calls = fake().folders.calls
+    assert calls[0] == "create 19:general@thread.tacv2 alpha Planning 'Roadmap' Private ${ME}@tenant-1"
+    assert events.drain().contains(CoreEvent.SidebarChanged)
+    assert (try engine.create_channel("alpha", "   ", "", teams.chatsvc.ChannelPrivacy.Standard)).is_err()
+} }
+
+test "edit channel sends the trimmed name and keeps an unloaded description" { provide { World } {
+    FakeTeams.with { mut f => f.folders = new_folders() }
+    let engine = engine_with(SyncConfig {})?.with_folder_source()
+    store_alpha_team(engine)?
+    engine.store.set_meta("me_home_tenant_id", "tenant-1")?
+
+    engine.edit_channel("19:secret@thread.tacv2", " Renamed ", .None)?
+    let calls = fake().folders.calls
+    assert calls[0] == "edit 19:general@thread.tacv2 19:secret@thread.tacv2 None 'Renamed' None"
+    let renamed = engine.store.channel("19:secret@thread.tacv2")?.get()?
+    assert renamed.name == "Renamed"
+    assert (try engine.edit_channel("19:secret@thread.tacv2", "  ", .None)).is_err()
+} }
+
+test "a deleted channel stays gone while graph still lists it" { provide { World } {
+    FakeTeams.with { mut f => f.teams = [squad()] }
+    FakeTeams.with { mut f => f.folders = new_folders() }
+    let engine = engine_with(SyncConfig {})?.with_folder_source()
+    engine.store.set_meta("me_home_tenant_id", "tenant-1")?
+    let _ = engine.refresh_sidebar_full()?
+    assert engine.store.channel(CHANNEL)?.is_some()
+
+    engine.delete_channel(CHANNEL)?
+    assert last_of(fake().folders.calls).get()? == "delete ${CHANNEL} ${CHANNEL}"
+    assert engine.store.channel(CHANNEL)?.is_none()
+    let _ = engine.refresh_sidebar_full()?
+    assert engine.store.channel(CHANNEL)?.is_none()
+} }

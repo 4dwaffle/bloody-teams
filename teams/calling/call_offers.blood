@@ -1,0 +1,292 @@
+namespace teams.calling
+
+// Offers of the running call: on the same peer, on a new one, and what announces our lines to the mixer.
+
+pub const ICE_RESTART_ANSWER_LIMIT: std.time.Duration = std.time.Duration { ns: 8_000_000_000 }
+
+/// What the far side answers to a new offer: how long to wait, and whether the end of the meeting cuts in.
+@derive(Copy, Eq, Show)
+pub struct OfferTerms {
+    /// The POST can be interrupted by a hangup or an end of the meeting.
+    pub interruptible: bool = false
+    pub post_limit: Option<std.time.Duration> = .None
+    pub answer_limit: std.time.Duration = SAME_PEER_ANSWER_LIMIT
+}
+
+/// Posts a new offer on the running peer. A failed POST rolls the offer back.
+pub fn offer_same_peer(mut s: CallLoop, signaling: Signaling, wanted: Wanted, change: Change, terms: OfferTerms) needs { CallIo } fails { Error } {
+    let direct = s.layout == .OneToOne && s.negotiator.path == .Direct
+    let .Some(url) = s.media_links.get_cloned("mediaRenegotiation") else { fail .Signaling("this call has no mediaRenegotiation link") }
+    if !s.negotiator.begin_same_peer_offer() { fail .Signaling("another media negotiation is running") }
+    let own_share_mid = MediaEngine.local_video().share_mid
+    let camera_mid = s.camera_line_mid()
+    let built = try build_same_peer_offer(mut s.current, s.layout_plan, s.layout, wanted, camera_mid, own_share_mid, direct)
+    match built {
+        .Ok(offered) => {
+            let body = renegotiation_body(s.remote.participant, s.links, offered.1.sdp, s.media_leg_id, renegotiation_modalities(s.layout, wanted), false, direct)
+            let reply_tags = offer_reply_tags(body)
+            dispatch_offer(mut s, signaling, url, body, terms)?
+            if change != .IceRestart { Timeline.record_sdp("local offer", offered.1.sdp) }
+            s.same_peer = .Some(SamePeerOffer { browser_offer: offered.0.clone(), signaled: offered.1.clone(), change: change.clone(), reply_tags })
+            s.same_peer_deadline = .Some(after(clock_now(), terms.answer_limit))
+            s.same_peer_grace_until = .None
+        },
+        .Err(error) => {
+            s.negotiator.same_peer_offer_failed()
+            fail error.clone()
+        },
+    }
+}
+
+/// The answer deadline starts after the POST. Both terminal commands
+/// must interrupt it and roll back just like a failed dispatch.
+pub fn dispatch_offer(mut s: CallLoop, signaling: Signaling, url: str, body: std.json.Value, terms: OfferTerms) needs { CallIo } fails { Error } {
+    let posted: Option<Error> = .None
+    if terms.interruptible || terms.post_limit.is_some() {
+        let step: CallStep = if terms.interruptible { .MeetingOffer { url: url.clone(), body: body.clone() } } else { .Offer { label: "POST mediaRenegotiation (same peer)", url: url.clone(), body: body.clone() } }
+        let sent = try s.control.wait_step(signaling, step, StepLimit { meeting: terms.interruptible, limit: terms.post_limit })
+        if sent is .Err(error) { posted = .Some(error.clone()) }
+    } else {
+        let sent = try signaling.post_json("POST mediaRenegotiation (same peer)", url, body.clone())
+        if sent is .Err(error) { posted = .Some(error.clone()) }
+    }
+    if posted is .Some(error) {
+        s.negotiator.same_peer_offer_failed()
+        rollback_offer(s.current.peer)
+        fail error.clone()
+    }
+}
+
+/// `start_escalation`: a new conference peer with an offer of its own.
+pub fn start_escalation(mut s: CallLoop, signaling: Signaling, acceptance_links: StrMap<str>, with_data_channel: bool, post_limit: Option<std.time.Duration>) -> NextPeer needs { CallIo } fails { Error } {
+    let .Some(url) = acceptance_links.get_cloned("mediaRenegotiation") else { fail .Signaling("acceptance without a mediaRenegotiation link") }
+    let session = open_session(s.ice, with_data_channel)?
+    let created = try create_offer(mut session, s.outgoing_track(), .Conference, false)
+    match created {
+        .Ok(media) => {
+            let body = renegotiation_body(s.remote.participant, s.links, media.signaled.sdp, s.media_leg_id, media.modalities, true, false)
+            let reply_tags = offer_reply_tags(body)
+            let failure: Option<Error> = .None
+            if post_limit.is_some() {
+                let sent = try s.control.wait_step(signaling, .Offer { label: "POST mediaRenegotiation", url: url.clone(), body: body.clone() }, StepLimit { limit: post_limit })
+                if sent is .Err(error) { failure = .Some(error.clone()) }
+            } else {
+                let sent = try signaling.post_json("POST mediaRenegotiation", url, body.clone())
+                if sent is .Err(error) { failure = .Some(error.clone()) }
+            }
+            if failure is .Some(error) {
+                MediaEngine.close_peer(session.peer)
+                fail error.clone()
+            }
+            // Promotion overlays only links assigned to this peer. The live leg
+            // may receive newer controls while the replacement negotiates.
+            NextPeer { session: session.clone(), offered: .Some(media.clone()), reply_tags, deadline: .Some(after(clock_now(), NEXT_PEER_LIMIT)) }
+        },
+        .Err(error) => {
+            MediaEngine.close_peer(session.peer)
+            fail error.clone()
+        },
+    }
+}
+
+/// Upgrades the call to a conference peer. False when that failed; an escalation that already runs stays then.
+pub fn escalate(mut s: CallLoop, signaling: Signaling, acceptance_links: StrMap<str>) -> bool needs { CallIo } {
+    let started = try start_escalation(mut s, signaling, acceptance_links, false, .None)
+    match started {
+        .Ok(pending) => {
+            let next = pending.clone()
+            // The mixer may assign callLeg only in its acceptance. Recovery
+            // calls start_escalation directly with the original leg's links.
+            next.leg_links = acceptance_links.clone()
+            Timeline.record("escalation", "new peer connection, new offer sent")
+            if next.offered is .Some(media) { Timeline.record_sdp("local offer", media.signaled.sdp) }
+            s.peers.push(next.session.peer)
+            s.next = .Some(next)
+            true
+        },
+        .Err(error) => {
+            s.negotiator.escalation_failed()
+            Timeline.record("escalation failed", error.text())
+            false
+        },
+    }
+}
+
+/// `escalate` with the links the call has now.
+pub fn upgrade_call(mut s: CallLoop, signaling: Signaling) -> bool needs { CallIo } {
+    let links = s.media_links.clone()
+    escalate(mut s, signaling, links)
+}
+
+/// An upgrade the camera or the share needs. Without it they cannot stay on.
+pub fn upgrade_for_video(mut s: CallLoop, signaling: Signaling) needs { CallIo } {
+    if !upgrade_call(mut s, signaling) {
+        s.start_camera_pending = false
+        drop_local_media()
+    }
+}
+
+/// Keeps every video mid from the mixer offer (camera, gallery, share).
+/// Reject would stop them and leave set_track InvalidState after the new
+/// peer replaces the old one. When the camera is already on, answer sendrecv
+/// so the remote keeps receiving across the escalation.
+pub fn answer_on_new_peer(ice: IceServer, track: u64, teams_offer: str, hold: bool, video: LocalVideoState) -> (PeerSession, AnsweredMedia) needs { SdpIo } fails { Error } {
+    let session = open_session(ice, false)?
+    let wish = AnswerWish { track: .Some(track), camera_on: video.camera_on, keep_receive_slots: true, mixer: true, hold }
+    if video.camera_on { wish.camera = .Some(MediaEngine.local_track(.Camera)) }
+    if video.share_live { wish.share_track = .Some(MediaEngine.local_track(.Share)) }
+    let answered = try answer_offer_with(mut session, teams_offer, wish)
+    match answered {
+        .Ok(media) => (session.clone(), media.clone()),
+        .Err(error) => {
+            close_pending_peer(session.peer)
+            fail error.clone()
+        },
+    }
+}
+
+/// Posts our answer; the links and the body keys of the response come back. `session` remembers whose answer it was.
+pub fn send_media_answer(mut session: PeerSession, signaling: Signaling, s_participant: Participant, links: CallbackLinks, reply_links: StrMap<str>, answered: AnsweredMedia, media_leg_id: str, sharing: bool) -> (StrMap<str>, str) needs { SignalIo } fails { Error } {
+    let .Some(url) = reply_links.get_cloned("mediaAnswer") else { fail .Signaling("renegotiation without a mediaAnswer link") }
+    let body = escalation_answer_body(s_participant, links, answered.answer_sdp, media_leg_id, sharing)
+    let tag: Option<str> = match json_owned(body, "mediaAnswer/links/mediaAcknowledgement") {
+        .Some(link) => callback_tag(link),
+        .None => .None,
+    }
+    let response = try signaling.post_json_body("POST mediaAnswer", url, body.clone())
+    let rejected = if response is .Err(error) { error is .Signaling { .. } } else { false }
+    session.note_answer(tag, rejected)
+    match response {
+        .Ok(found) => (nested_links(found), object_keys(found)),
+        .Err(error) => fail error.clone(),
+    }
+}
+
+pub fn absorb_answered_links(mut into: StrMap<str>, extra: StrMap<str>, response_keys: str) needs { Timeline } {
+    if extra.is_empty() {
+        if !response_keys.is_empty() { Timeline.record("media answer links", "none, body keys $response_keys") }
+        return
+    }
+    Timeline.record("media answer links", std.text.join(extra.keys, ","))
+    into.extend(extra.clone())
+}
+
+/// Sends the source requests of a new selection and tells the app who shares.
+pub fn reselect_video(mut s: CallLoop) needs { MediaEngine, CallPipe, CallJobs } {
+    let queued: Vec<QueuedRequest> = []
+    let change = s.video.reselect(s.roster, mut queued)
+    for request in queued { CallJobs.start(.Source(request.clone())) }
+    if change.changed { tell(.ScreenShare(change.screen_sharer.clone())) }
+}
+
+priv fn request_link(links: StrMap<str>) -> Option<str> { if links.contains("applyChannelParameters") { links.get_cloned("applyChannelParameters") } else { links.get_cloned("controlVideoStreaming") } }
+
+pub fn negotiate_video_lines(mut s: CallLoop, teams_sdp: str, lines: Vec<SignaledLine>, from_mixer: bool) needs { MediaEngine, CallPipe, CallJobs, Timeline } {
+    let found = try stream_lines(teams_sdp, lines)
+    match found {
+        .Ok(streams) => {
+            let table = SlotTable.from_streams(streams)
+            let link = request_link(s.media_links)
+            Timeline.record("video slots", "${table.people.len()} receive slot(s), screen ${table.screen.is_some()}, fromMixer=$from_mixer, request link ${link.is_some()}")
+            s.video.negotiated(table, if from_mixer { link } else { .None })
+            CallJobs.keep_sources(s.video.requester_id())
+            reselect_video(mut s)
+        },
+        .Err(error) => Timeline.record("video slots unknown", error.text()),
+    }
+}
+
+/// The mixer gave another link for the source requests.
+pub fn replace_video_requester(mut s: CallLoop, url: str) needs { MediaEngine, CallPipe, CallJobs } {
+    s.video.replace_requester(url)
+    CallJobs.keep_sources(s.video.requester_id())
+    reselect_video(mut s)
+}
+
+pub fn send_media_description(mut s: CallLoop, description: MediaDescription, resends: u8) needs { CallJobs, Timeline } {
+    let .Some(url) = s.media_links.get_cloned("updateMediaDescriptions") else {
+        Timeline.record("updateMediaDescriptions skipped", "no link from the mixer")
+        return
+    }
+    let request_id = s.media_description_request.next_for(description.mid)
+    CallJobs.start(.Description { url, description: description.clone(), resends, request_id, retargets_before: s.media_description_request.retargets })
+}
+
+pub fn tell_bound_camera(mut s: CallLoop) needs { MediaEngine, CallJobs, Timeline } { send_media_description(mut s, bound_camera_description(MediaEngine.local_video()), 0) }
+
+pub fn tell_bound_share(mut s: CallLoop) needs { MediaEngine, CallJobs, Timeline } {
+    if MediaEngine.local_video().share_live { tell_mixer_share(mut s) }
+}
+
+/// Only a line we send on: Teams ends the call for a receive-only one.
+pub fn tell_mixer_share(mut s: CallLoop) needs { MediaEngine, CallJobs, Timeline } {
+    match mixer_share_update(MediaEngine.local_video()) {
+        .Some(description) => send_media_description(mut s, description, 0),
+        .None => Timeline.record("updateMediaDescriptions skipped", "the share line only receives"),
+    }
+}
+
+pub fn on_refusal(mut s: CallLoop, refusal: Refusal) needs { Timeline, std.sys.Clock } {
+    let named = "mid ${refusal.mid} request ${refusal.request_id}"
+    match s.description_resend.refused(refusal, s.media_description_request, clock_now()) {
+        .Waiting => Timeline.record("updateMediaDescriptions waits", "$named: sent again once the escalation is done"),
+        .Superseded => (),
+        .GaveUp => Timeline.record("updateMediaDescriptions given up", "$named: refused again after $MAX_RESENDS resends"),
+    }
+}
+
+/// Sends the line's state of now, not the refused one.
+pub fn resend_refused_descriptions(mut s: CallLoop) needs { MediaEngine, CallJobs, Timeline, std.sys.Clock } {
+    match s.description_resend.step(s.next.is_some() || s.change_running()) {
+        .Nothing => (),
+        .WaitAgain => s.description_resend.wait_again(clock_now()),
+        .Send => {
+            for refusal in s.description_resend.take_due(s.media_description_request) {
+                match current_description(MediaEngine.local_video(), refusal.mid) {
+                    .Some(description) => send_media_description(mut s, description, refusal.resends + 1),
+                    .None => Timeline.record("updateMediaDescriptions skipped", "mid ${refusal.mid} is no longer ours to announce"),
+                }
+            }
+        },
+    }
+}
+
+pub fn report_stopped_share(mut s: CallLoop, notice: str) needs { MediaEngine, CallPipe, Timeline } {
+    resync_audio(mut s)
+    clear_share()
+    tell(.Notice(notice.clone()))
+}
+
+pub fn stop_carried_share(mut s: CallLoop) needs { MediaEngine, CallPipe, Timeline } {
+    s.share_carry = .Idle
+    let video = MediaEngine.local_video()
+    if video.share_live && !video.share_sending {
+        MediaEngine.stop_share()
+        report_stopped_share(mut s, SHARE_STOPPED_GROUP_CALL_NOTICE)
+    }
+}
+
+/// Group-call sharing needs a line of our own; an upgrade to a new peer brings one.
+pub fn carry_share_to_own_line(mut s: CallLoop, signaling: Signaling) needs { CallIo } {
+    match s.share_carry.step(MediaEngine.local_video().share_live, s.local_hold, s.next.is_some() || s.change_running()) {
+        .Nothing => (),
+        .Forget => { s.share_carry = .Idle },
+        .GiveUp => stop_carried_share(mut s),
+        .WaitAgain => { s.share_carry = s.share_carry.wait_again(clock_now()) },
+        .Offer => {
+            if s.negotiator.begin_conference_upgrade() && upgrade_call(mut s, signaling) { s.share_carry = s.share_carry.offered() }
+            else {
+                s.share_carry = s.share_carry.after_failed_attempt(clock_now())
+                if s.share_carry.exhausted() { stop_carried_share(mut s) }
+            }
+        },
+    }
+}
+
+/// True when the failed upgrade was ours; it goes out again until it has failed too often.
+pub fn share_carry_failed(mut s: CallLoop) -> bool needs { MediaEngine, CallPipe, Timeline, std.sys.Clock } {
+    if !(s.share_carry is .Offered { .. }) { return false }
+    s.share_carry = s.share_carry.after_failed_attempt(clock_now())
+    if s.share_carry.exhausted() { stop_carried_share(mut s) }
+    true
+}

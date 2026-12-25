@@ -1,0 +1,334 @@
+/// The HTML tokenizer, and `parse_fragment`.
+namespace teams.core.html
+
+/// The tree of `text` inside a `<body>`. Its root is an `<html>` element. Never fails: every input
+/// has a tree.
+pub fn parse_fragment(text: str) -> Html {
+    let source = normalize(text)
+    let b = Builder.new()
+    let t = Tokens { at: 0 }
+    let last_start = ""
+    let raw: Option<RawKind> = .None
+    while t.at < source.len() {
+        if raw is .Some(kind) {
+            let end = raw_end(source, t.at, last_start, kind == .Script)
+            emit_raw(mut b, source[t.at..end].clone(), kind == .Rcdata)
+            t.at = end
+            raw = .None
+            if end == source.len() { break }
+        }
+        let step = t.next(source, mut b, mut last_start)
+        match step {
+            .Raw(kind) => { raw = .Some(kind) }
+            .Plaintext => {
+                emit_raw(mut b, source[t.at..].clone(), false)
+                break
+            }
+            _ => {}
+        }
+    }
+    let _ = b.process(.Eof)
+    let Builder { h, .. } = move b
+    h
+}
+
+struct Tokens { at: u64 }
+
+/// Line ends as `\n`, without a leading byte order mark.
+priv fn normalize(text: str) -> str {
+    let body: str = if text.starts_with("\u{feff}") { text[3..].clone() } else { text.clone() }
+    if !body.contains("\r") { return body }
+    let joined = body.replace("\r\n", "\n")
+    joined.replace("\r", "\n")
+}
+
+/// Reads up to and including the next tag or comment.
+fn Tokens.next(mut t: Tokens, source: str, mut b: Builder, mut last_start: str) -> Step {
+    let n = source.len()
+    let lt = source.find_from("<", t.at) ?? n
+    if lt > t.at {
+        emit_data(mut b, source[t.at..lt].clone(), false)
+        t.at = lt
+        return .Done
+    }
+    let after: u8 = if lt + 1 < n { source.byte(lt + 1) } else { 0 }
+    if std.text.is_ascii_alpha(after) { return t.tag(source, lt + 1, false, mut b, mut last_start) }
+    if after == '/' {
+        if lt + 2 >= n {
+            t.at = n
+            return b.process(.Chars("</"))
+        }
+        let first = source.byte(lt + 2)
+        if std.text.is_ascii_alpha(first) { return t.tag(source, lt + 2, true, mut b, mut last_start) }
+        if first == '>' {
+            t.at = lt + 3
+            return .Done
+        }
+        return t.bogus_comment(source, lt + 2, mut b)
+    }
+    if after == '!' { return t.declaration(source, lt + 2, mut b) }
+    if after == '?' { return t.bogus_comment(source, lt + 1, mut b) }
+    t.at = lt + 1
+    b.process(.Chars("<"))
+}
+
+fn Tokens.bogus_comment(mut t: Tokens, source: str, from: u64, mut b: Builder) -> Step {
+    let end = source.find_from(">", from) ?? source.len()
+    t.at = std.num.min(end + 1, source.len())
+    b.process(.Comment(without_nul(source[from..end].clone())))
+}
+
+/// What follows `<!`: a comment, a doctype, which a fragment ignores, or CDATA inside SVG and MathML.
+fn Tokens.declaration(mut t: Tokens, source: str, from: u64, mut b: Builder) -> Step {
+    let n = source.len()
+    if std.text.matches_at(source, from, "--") {
+        let start = from + 2
+        // `<!-->` and `<!--->` are empty comments.
+        if std.text.matches_at(source, start, ">") || std.text.matches_at(source, start, "->") {
+            t.at = start + (if std.text.matches_at(source, start, ">") { 1 } else { 2 })
+            return b.process(.Comment(""))
+        }
+        let at = start
+        while at < n {
+            let dash = source.find_from("--", at) ?? n
+            if std.text.matches_at(source, dash, "-->") || std.text.matches_at(source, dash, "--!>") {
+                t.at = dash + (if source.byte(dash + 2) == '>' { 3 } else { 4 })
+                return b.process(.Comment(without_nul(source[start..dash].clone())))
+            }
+            at = dash + 1
+        }
+        t.at = n
+        return b.process(.Comment(without_nul(unfinished_comment(source, start).to_owned())))
+    }
+    if n - from >= 7 && std.text.eq_ignore_ascii_case(source.get_view(from, from + 7) ?? "", "doctype") {
+        let end = source.find_from(">", from) ?? n
+        t.at = std.num.min(end + 1, n)
+        b.ignore_lf = false
+        return .Done
+    }
+    if std.text.matches_at(source, from, "[CDATA[") && b.open.len() > 1 && b.h.nodes[b.current()].ns != .Html {
+        let end = source.find_from("]]>", from + 7) ?? n
+        t.at = std.num.min(end + 3, n)
+        emit_raw(mut b, source[from + 7..end].clone(), false)
+        return .Done
+    }
+    t.bogus_comment(source, from, mut b)
+}
+
+/// The text of a comment the input ends in: the dashes of an unfinished end do not count.
+priv fn unfinished_comment(source: str, start: u64) -> view str {
+    let n = source.len()
+    let end = n
+    if source.ends_with("--!") && n - start >= 3 {
+        end = n - 3
+    } else if source.ends_with("--") && n - start >= 2 {
+        end = n - 2
+    } else if source.ends_with("-") && n > start {
+        end = n - 1
+    }
+    source[start..end]
+}
+
+/// Reads the tag whose name starts at `from`. A tag the input ends in is dropped.
+fn Tokens.tag(mut t: Tokens, source: str, from: u64, end_tag: bool, mut b: Builder, mut last_start: str) -> Step {
+    let n = source.len()
+    let at = source.skip_bytes(from) { c => !is_space(c) && c != '/' && c != '>' }
+    let tag = Tag { name: std.text.ascii_lower_str(without_nul(source[from..at].clone())) }
+    loop {
+        at = source.skip_bytes(at) { c => is_space(c) }
+        if at >= n {
+            t.at = n
+            return .Done
+        }
+        let c = source.byte(at)
+        if c == '>' { break }
+        if c == '/' {
+            at += 1
+            if at < n && source.byte(at) == '>' {
+                tag.self_closing = true
+                break
+            }
+            continue
+        }
+        // An `=` before a name belongs to the name.
+        let name_end = source.skip_bytes(at + 1) { d => !is_space(d) && d != '/' && d != '>' && d != '=' }
+        let name = std.text.ascii_lower_str(without_nul(source[at..name_end].clone()))
+        at = source.skip_bytes(name_end) { d => is_space(d) }
+        let value = ""
+        if at < n && source.byte(at) == '=' {
+            at = source.skip_bytes(at + 1) { d => is_space(d) }
+            if at >= n {
+                t.at = n
+                return .Done
+            }
+            let quote = source.byte(at)
+            if quote == '"' || quote == '\'' {
+                let close = source.skip_bytes(at + 1) { d => d != quote }
+                if close >= n {
+                    t.at = n
+                    return .Done
+                }
+                value = decode(source[at + 1..close].clone(), true)
+                at = close + 1
+            } else {
+                let close = source.skip_bytes(at) { d => !is_space(d) && d != '>' }
+                value = decode(source[at..close].clone(), true)
+                at = close
+            }
+        }
+        if !tag.attrs.any({ a => a.name == name }) { tag.attrs.push(Attr { name, value }) }
+    }
+    t.at = at + 1
+    if end_tag { return b.process(.End(tag)) }
+    last_start = tag.name.clone()
+    b.process(.Start(tag))
+}
+
+priv fn without_nul(text: str) -> str { if text.contains("\0") { text.replace("\0", "\u{fffd}") } else { text.clone() } }
+
+/// Text between tags, with its character references resolved.
+priv fn emit_data(mut b: Builder, text: str, rcdata: bool) {
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.skip_bytes(at) { c => c != '&' && c != 0 }
+        if end > at {
+            let _ = b.process(.Chars(text[at..end].clone()))
+            at = end
+            continue
+        }
+        if text.byte(at) == 0 {
+            let _ = if rcdata { b.process(.Chars("\u{fffd}")) } else { b.process(.Null) }
+            at += 1
+            continue
+        }
+        let found = reference(text, at, false)
+        let _ = b.process(.Chars(found.text))
+        at = found.next
+    }
+}
+
+/// The content of an element that holds text only; `rcdata` still resolves references.
+priv fn emit_raw(mut b: Builder, text: str, rcdata: bool) {
+    if rcdata {
+        emit_data(mut b, text, true)
+    } else if !text.is_empty() {
+        let _ = b.process(.Chars(without_nul(text)))
+    }
+}
+
+/// Where the end tag of the text-only element `name` starts, or the end of the input.
+priv fn raw_end(source: str, from: u64, name: str, script: bool) -> u64 {
+    let n = source.len()
+    // A script may hold `<!-- <script> </script> -->`, whose inner end tag does not end it.
+    let in_comment = false
+    let nested = false
+    let at = from
+    while at < n {
+        let c = source.byte(at)
+        if script && in_comment && c == '-' && std.text.matches_at(source, at, "--") {
+            let end = source.skip_bytes(at) { d => d == '-' }
+            if end < n && source.byte(end) == '>' {
+                in_comment = false
+                nested = false
+            }
+            at = end
+            continue
+        }
+        if c != '<' {
+            at += 1
+            continue
+        }
+        if tag_at(source, at + 1, "/", name) {
+            if !nested { return at }
+            nested = false
+        } else if script && in_comment && !nested && tag_at(source, at + 1, "", "script") {
+            nested = true
+        } else if script && !in_comment && std.text.matches_at(source, at, "<!--") {
+            in_comment = true
+            // The dashes of `<!-->` also end the comment.
+            at += 2
+            continue
+        }
+        at += 1
+    }
+    n
+}
+
+/// Whether `prefix` and `name`, in any case, stand at `at` with a character that ends a tag name.
+priv fn tag_at(source: str, at: u64, prefix: str, name: str) -> bool {
+    if !std.text.matches_at(source, at, prefix) { return false }
+    let start = at + prefix.len()
+    let end = start + name.len()
+    if end >= source.len() || !source.is_char_boundary(end) { return false }
+    let after = source.byte(end)
+    std.text.eq_ignore_ascii_case(source[start..end], name) && (is_space(after) || after == '/' || after == '>')
+}
+
+// Character references.
+
+struct Reference { text: str, next: u64 }
+
+/// `text` with its character references resolved.
+pub fn decode(text: str, attribute: bool) -> str {
+    if !text.contains("&") { return without_nul(text) }
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.skip_bytes(at) { c => c != '&' }
+        out.push(text[at..end])
+        at = end
+        if at < text.len() {
+            let found = reference(text, at, attribute)
+            out.push(found.text)
+            at = found.next
+        }
+    }
+    without_nul(out)
+}
+
+/// The reference at the `&` at `at`, or that `&` itself.
+priv fn reference(text: str, at: u64, attribute: bool) -> Reference {
+    let n = text.len()
+    let none = Reference { text: "&", next: at + 1 }
+    let start = at + 1
+    if start < n && text.byte(start) == '#' {
+        let hex = start + 1 < n && (text.byte(start + 1) == 'x' || text.byte(start + 1) == 'X')
+        let digits = if hex { start + 2 } else { start + 1 }
+        let end = if hex {
+            text.skip_bytes(digits) { c => std.text.is_ascii_hexdigit(c) }
+        } else {
+            text.skip_bytes(digits) { c => std.text.is_ascii_digit(c) }
+        }
+        if end == digits { return none }
+        let next = if end < n && text.byte(end) == ';' { end + 1 } else { end }
+        return Reference { text: scalar_text(text[digits..end], if hex { 16 } else { 10 }), next }
+    }
+    let end = text.skip_bytes(start) { c => std.text.is_ascii_alnum(c) }
+    if end < n && text.byte(end) == ';' { end += 1 }
+    end = std.num.min(end, start + 32)
+    while end > start {
+        if entity(text[start..end]) is .Some(value) {
+            let after: u8 = if end < n { text.byte(end) } else { 0 }
+            let whole = text.byte(end - 1) == ';'
+            // `?a=1&copy=2` in an attribute is no copyright sign.
+            if attribute && !whole && (after == '=' || std.text.is_ascii_alnum(after)) { return none }
+            return Reference { text: value, next: end }
+        }
+        end -= 1
+    }
+    none
+}
+
+priv fn scalar_text(digits: str, base: u32) -> str {
+    let value: u32 = 0
+    for i in 0..digits.len() {
+        let c = digits.byte(i)
+        let digit: u8 = if c <= '9' { c - '0' } else { std.text.ascii_lower(c) - 'a' + 10 }
+        value = value * base + digit.to_u32()
+        if value > 0x10ffff { return "\u{fffd}" }
+    }
+    if value == 0 || (value >= 0xd800 && value <= 0xdfff) { return "\u{fffd}" }
+    // The controls stand for what Windows-1252 has there.
+    if value >= 0x80 && value <= 0x9f { return std.text.from_scalar(std.text.windows_1252_char(value.to_u8())) }
+    std.text.from_scalar(value)
+}

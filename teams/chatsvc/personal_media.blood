@@ -1,0 +1,185 @@
+// Personal Teams Free AMS image upload and AMS / link-proxy image download (page-fetch with
+// `skype_token`).
+namespace teams.chatsvc
+
+const PROFILE_PICTURE_BASE: str = "https://teams.live.com/api/mt/beta/users/"
+/// Extra allowance for personal file downloads over the default page-script timeout.
+const FILE_DOWNLOAD_ALLOWANCE: std.time.Duration = std.time.Duration { ns: 120000000000 }
+/// Upper bound for page-fetched binary attachments buffered over CDP.
+const FILE_DOWNLOAD_MAX_BYTES: u64 = 50 * 1024 * 1024
+fn is_safe_ams_segment(segment: str) -> bool {
+    if segment.is_empty() || segment == "." || segment == ".." {
+        return false
+    }
+    let lower = std.text.ascii_lower_str(segment)
+    !lower.contains("%2f") && !lower.contains("%5c") && !lower.contains("%2e")
+}
+
+/// Resolves a personal file attachment URL to a canonical, trusted AMS object URL that accepts
+/// `Authorization: skype_token …` in the personal tab. A bare `/v1/objects/{id}` URL is
+/// normalized to its `/views/original` view; otherwise only `/v1/objects/{id}/{views,content}/{name}`
+/// paths are accepted.
+pub fn personal_file_url(url: str) -> Option<str> {
+    if !is_ams_object_url(url) { return .None }
+    let raw_lower = std.text.ascii_lower_str(url)
+    if raw_lower.contains("%2e") || raw_lower.contains("%2f") || raw_lower.contains("%5c") { return .None }
+    let parsed = std.url.parse(url) ?? return .None
+    let segments = (strip_prefix(parsed.path, "/v1/objects/") ?? return .None).split("/")
+    if !is_safe_ams_segment(segments[0]) { return .None }
+    if segments.len() == 1 || (segments.len() == 2 && segments[1].is_empty()) {
+        let query = if parsed.query is .Some(q) { "?${q}" } else { "" }
+        let fragment = if parsed.fragment is .Some(f) { "#${f}" } else { "" }
+        return .Some("https://${parsed.host}/v1/objects/${segments[0]}/views/original${query}${fragment}")
+    }
+    if segments.len() == 3 && (segments[1] == "views" || segments[1] == "content") && is_safe_ams_segment(segments[2]) { .Some(parsed.href()) } else { .None }
+}
+
+/// Resolves an inline or group-picture URL to a canonical, trusted AMS/link-proxy URL that accepts
+/// `Authorization: skype_token …` in the personal tab.
+pub fn personal_image_url(url: str) -> Option<str> {
+    let candidate = hosted_content_image_url(url) ?? url.clone()
+    if !is_ams_object_url(candidate) && !is_link_image_url(candidate) { return .None }
+    .Some((std.url.parse(candidate) ?? return .None).href())
+}
+
+fn user_url(mri: str) -> str {
+    let out = PROFILE_PICTURE_BASE
+    std.enc.push_percent(mut out, mri, .Component)
+    out
+}
+
+/// Builds the personal middle-tier profile picture URL for an MRI (`8:live:…` or legacy `8:…`).
+/// `image_uri` comes from the person's profile; without it the service answers 404 for most
+/// people, also when they have a picture.
+pub fn personal_avatar_url(mri: str, image_uri: Option<str>) -> str {
+    let picture = "${user_url(mri)}/profilepicturev2?size=HR64x64"
+    if image_uri is .Some(uri) {
+        picture.push("&imageUri=")
+        std.enc.push_percent(mut picture, uri, .Component)
+        picture
+    } else {
+        "${picture}&fetchSkypeAvatar=true"
+    }
+}
+
+/// Downloads a personal user's profile picture via cookie-authenticated `profilepicturev2`.
+/// For bare user ids (without an MRI prefix), tries `8:live:{id}` first and falls back to
+/// legacy Skype `8:{id}`: only the right one has a profile with a picture address.
+pub fn download_avatar(user_id: str) -> LinkImage needs { SessionApi, KnownMris, std.sys.Clock } fails { Error } {
+    let mris: Vec<str> = [mri_for_user_id(user_id)]
+    if !user_id.contains(":") && mris[0] != "8:${user_id}" { mris.push("8:${user_id}") }
+    let empty_image: Option<LinkImage> = .None
+    let refusal: Option<Error> = .None
+    let profile_error: Option<Error> = .None
+    for mri in mris {
+        // Without the profile the picture may still load. If it does not, the profile's error is
+        // returned: a passing failure must not be saved as "no picture".
+        let image_uri: Option<str> = match (try profile_image_uri(mri)) {
+            .Ok(image_uri) => image_uri.clone(),
+            .Err(error) => {
+                if profile_error is .None { profile_error = .Some(error) }
+                .None
+            },
+        }
+        match (try download_avatar_mri(mri, image_uri)) {
+            .Ok(image) => {
+                if !image.bytes.is_empty() { return image }
+                if empty_image is .None && refusal is .None { empty_image = .Some(image) }
+            },
+            .Err(error) => {
+                let status = error_status(error) ?? 0
+                if status != 400 && status != 404 { fail error }
+                if empty_image is .None && refusal is .None { refusal = .Some(error) }
+            },
+        }
+    }
+    if profile_error is .Some(error) { fail error.clone() }
+    if refusal is .Some(error) { fail error.clone() }
+    must(empty_image)
+}
+
+/// The picture address in the person's profile. `None` without a profile or picture.
+fn profile_image_uri(mri: str) -> Option<str> needs { SessionApi } fails { Error } {
+    let args = json_object([("url", json_text("${user_url(mri)}/")), ("method", json_text("GET")), ("headers", json_object([]))])
+    let answer = skype_fetch_answer(personal_script(args, NO_ALLOWANCE, false)?)
+    if answer.status == 400 || answer.status == 404 { return .None }
+    ensure_success(answer)?
+    image_uri_of(answer.body)
+}
+
+fn image_uri_of(body: std.json.Value) -> Option<str> {
+    text_at(body, "value/imageUri").filter({ uri => !uri.is_empty() })
+}
+
+/// Arguments for a binary download of `url`, signed in the way `auth_mode` says.
+fn binary_args(url: str, auth_mode: str) -> std.json.Value {
+    json_object([
+        ("url", json_text(url)),
+        ("method", json_text("GET")),
+        ("headers", json_object([])),
+        ("binary", json_bool(true)),
+        ("authMode", json_text(auth_mode)),
+    ])
+}
+
+fn download_avatar_mri(mri: str, image_uri: Option<str>) -> LinkImage needs { SessionApi, std.sys.Clock } fails { Error } {
+    let target = personal_avatar_url(mri, image_uri)
+    let args = binary_args(target, "cookie")
+    fetch_image_view(target, { => skype_fetch_answer(personal_script(args, NO_ALLOWANCE, false)?) })?
+}
+
+/// Downloads an AMS or link-proxy image inside the personal tab using the page's consumer
+/// SkypeToken, which is never handed to the app.
+pub fn download_image(url: str) -> LinkImage needs { SessionApi, std.sys.Clock } fails { Error } {
+    let target = personal_image_url(url) ?? fail Error.UnexpectedAnswer("not a personal AMS or link image url: ${url}")
+    let args = binary_args(target, "skype_token")
+    fetch_image_view(target, { => skype_fetch_answer(personal_script(args, NO_ALLOWANCE, false)?) })?
+}
+
+/// Downloads a personal AMS file attachment inside the personal tab using the page's consumer
+/// SkypeToken, which is never handed to the app. Runs on an independent page queue so a large download
+/// does not hold up sync.
+pub fn download_file(url: str) -> Vec<u8> needs { SessionApi } fails { Error } {
+    let target = personal_file_url(url) ?? fail Error.UnexpectedAnswer("personal account file download is only supported for Teams/AMS file links")
+    let args = json_with(binary_args(target, "skype_token"), "maxBytes", json_uint(FILE_DOWNLOAD_MAX_BYTES))
+    args = json_with(args, "timeoutMs", json_int(FILE_DOWNLOAD_ALLOWANCE.ns / 1000000 - 5000))
+    let answer = skype_fetch_answer(personal_script(args, FILE_DOWNLOAD_ALLOWANCE, false)?)
+    ensure_success(answer)?
+    decode_file_bytes(answer.body)?
+}
+
+fn decode_file_bytes(body: std.json.Value) -> Vec<u8> fails { Error } {
+    let encoded = text_at(body, "base64") ?? fail Error.UnexpectedAnswer("missing file payload")
+    base64_decode(encoded) ?? fail Error.UnexpectedAnswer("the file is not valid base64")
+}
+
+/// Uploads an inline image that the members of `conversation_id` can read. The page script takes
+/// the AMS host from the account's authz answer and keeps the SkypeToken in the page.
+pub fn upload_image(
+    conversation_id: str,
+    bytes: Vec<u8>,
+    filename: str,
+) -> AmsImage needs { SessionApi } fails { Error } {
+    require_researched(.UploadChatMedia)?
+    let args = json_object([
+        ("upload", json_object([
+            ("conversationId", jv(conversation_id)),
+            ("filename", jv(filename)),
+            ("base64", jv(base64_of(bytes))),
+        ])),
+    ])
+    // A large upload can take minutes; on the shared queue it would hold up sync.
+    let answer = personal_script(args, upload_allowance(bytes), true)?
+    let answer = skype_fetch_answer(answer)
+    ensure_success(answer)?
+    personal_media_uploaded_image(answer.body)?
+}
+
+/// Personal messages point at the `imgo` view on the account's own AMS host.
+fn personal_media_uploaded_image(body: std.json.Value) -> AmsImage fails { Error } {
+    let object_id = uploaded_object_id(body)?
+    let base = text_at(body, "base") ?? ""
+    let url = trusted_ams_image_url("${base}/v1/objects/${object_id}/views/imgo") ?? fail Error.UnexpectedAnswer("ams upload has no trusted host")
+    AmsImage { object_id, url: url.href() }
+}
+

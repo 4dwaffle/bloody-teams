@@ -1,0 +1,251 @@
+namespace teams.calling
+
+fn any_device() -> DeviceChoice { .SystemDefault }
+
+fn mic_opening() -> MicStart { MicStart.opening(moment()) }
+
+fn mic_opened() -> MicStart needs { Timeline } {
+    let mic = mic_opening()
+    mic.note_opened(.Ok(0), moment())
+    mic
+}
+
+/// Fails the open, and goes on to a moment that allows the next try.
+fn mic_fails(mut mic: MicStart, error: str, now: std.time.Instant) -> std.time.Instant needs { Timeline } {
+    mic.note_opened(.Err(if error.is_empty() { Error.MicrophoneDenied } else { Error.Audio(error.clone()) }), now)
+    later(now, 5000)
+}
+
+test "the microphone goes live only when open and not muted" {
+    provide { std.sys.Clock.Fixed, Timeline.Live(0) } {
+        assert mic_opening().step(false, .None) == .Wait
+        assert mic_opening().step(true, .None) == .Wait
+        assert mic_opened().step(false, .None) == .GoLive
+    }
+}
+
+test "a call that starts muted opens nothing until the first unmute" {
+    provide { MediaEngine.Fake() } {
+        let mic = MicStart.released(moment())
+        assert mic.step(true, .None) == .Wait
+        mic.reopen(any_device(), moment())
+        // Picking a device while muted opens nothing.
+        assert mic.phase == .Released
+        assert MediaScript.calls().is_empty()
+        assert mic.step(false, .None) == .Reopen
+        mic.open(any_device(), moment())
+        assert mic.step(false, .None) == .Wait
+    }
+}
+
+test "a short unmute does not lose the opened device" {
+    provide { std.sys.Clock.Fixed, Timeline.Live(0) } {
+        assert mic_opened().step(true, .None) == .Wait
+        assert mic_opened().step(false, .None) == .GoLive
+    }
+}
+
+test "a failed microphone is tried again on the next unmute" {
+    provide { std.sys.Clock.Fixed, Timeline.Live(0) } {
+        let mic = mic_opening()
+        mic_fails(mut mic, "access denied", moment())
+        assert mic.step(false, .None) == .Wait
+        assert mic.step(true, .None) == .Release
+        mic.phase = .Released
+        assert mic.step(false, .None) == .Reopen
+    }
+}
+
+test "shared recording is checked when the call is heard again" {
+    let mic = MicStart.settled(moment())
+    let now = moment()
+    assert mic.recheck(false, .None, now)
+    // Nothing changed.
+    assert !mic.recheck(false, .None, now)
+    // Held for a consult call, then resumed.
+    assert !mic.recheck(true, .None, now)
+    assert mic.recheck(false, .None, now)
+    assert mic.recheck(false, .Some(true), now)
+    // Our own capture ended.
+    assert mic.recheck(false, .None, now)
+    // Another call can switch it off.
+    assert mic.recheck(false, .None, later(now, 1000))
+    assert !mic.recheck(true, .None, later(now, 2000))
+}
+
+test "a device that keeps failing is not opened forever" {
+    provide { MediaEngine.Fake(), std.sys.Clock.Fixed, Timeline.Live(0) } {
+        let mic = mic_opening()
+        mic_fails(mut mic, "busy", moment())
+        MediaScript.set_microphone(MicrophoneState {}, true, true)
+        mic.retry_failed(any_device(), moment())
+        // Not while the last open still runs.
+        assert mic.phase == .Failed
+        MediaScript.set_microphone(MicrophoneState {}, true, false)
+        mic.retry_failed(any_device(), moment())
+        assert mic.phase == .Opening
+        // No second notice.
+        assert mic.status() == .Failed
+        mic_fails(mut mic, "busy", moment())
+        mic.retry_failed(any_device(), moment())
+        assert mic.phase == .Failed
+    }
+}
+
+test "a busy microphone is retried quietly and not forever" {
+    provide { MediaEngine.Fake(), std.sys.Clock.Fixed, Timeline.Live(0) } {
+        let mic = mic_opening()
+        let now = mic_fails(mut mic, "busy", moment())
+        for _ in 0..MIC_RETRIES {
+            assert mic.retry_due(false, .None, true, now)
+            mic.retry(any_device(), now)
+            assert mic.status() == .Failed
+            let next = mic_fails(mut mic, "busy", now)
+            // Not at once.
+            assert !mic.retry_due(false, .None, true, now)
+            now = next
+        }
+        assert !mic.retry_due(false, .None, true, now)
+    }
+}
+
+test "a headset that comes and goes is not opened forever" {
+    provide { MediaEngine.Fake(), std.sys.Clock.Fixed, Timeline.Live(0) } {
+        let mic = mic_opening()
+        let now = mic_fails(mut mic, "gone", moment())
+        let opens: u8 = 0
+        for _ in 0..50 {
+            mic.reopen_changed(any_device(), now)
+            if mic.phase != .Opening { break }
+            opens += 1
+            now = mic_fails(mut mic, "gone", now)
+        }
+        assert opens == OPENS_BY_ITSELF
+        assert !mic.retry_due(false, .None, true, now)
+        assert mic.status() == .Failed
+        now = after(now, QUIET_AFTER)
+        mic.reopen_changed(any_device(), now)
+        // Quiet for a while.
+        assert mic.phase == .Opening
+        mic.opens_by_itself = OPENS_BY_ITSELF
+        mic.reopen(any_device(), now)
+        // The user picked it.
+        assert mic.phase == .Opening
+    }
+}
+
+test "nothing is retried while muted not connected or denied" {
+    provide { MediaEngine.Fake(), std.sys.Clock.Fixed, Timeline.Live(0) } {
+        let mic = mic_opening()
+        let now = mic_fails(mut mic, "busy", moment())
+        assert !mic.retry_due(true, .None, true, now)
+        assert !mic.retry_due(false, .None, false, now)
+        let denied = mic_opening()
+        let next = mic_fails(mut denied, "", moment())
+        assert !denied.retry_due(false, .None, true, next)
+    }
+}
+
+test "muting ends a running retry" {
+    provide { MediaEngine.Fake(), std.sys.Clock.Fixed, Timeline.Live(0) } {
+        let mic = mic_opening()
+        let now = mic_fails(mut mic, "busy", moment())
+        mic.retry(any_device(), now)
+        assert mic.step(true, .None) == .Release
+        mic.note_opened(.Ok(0), now)
+        assert mic.step(true, .None) == .Release
+        assert mic.step(false, .None) == .GoLive
+    }
+}
+
+// The late device closes itself inside `teams.media`; here the open only has to fail in time.
+test "a hung open fails" {
+    provide { MediaEngine.Fake(), std.sys.Clock.Fixed, Timeline.Live(0) } {
+        let mic = mic_opening()
+        let deadline = later(moment(), 10_000)
+        assert mic.open_deadline() == .Some(deadline)
+        MediaScript.set_microphone(MicrophoneState {}, true, true)
+        let next = mic_fails(mut mic, "did not open in time", deadline)
+        assert mic.status() == .Failed
+        assert mic.open_deadline() == .None
+        // Not while the hung open still runs.
+        assert !mic.retry_due(false, .None, true, next)
+        assert mic.step(false, .None) == .Wait
+    }
+}
+
+test "a failed device switch is not shown as ready" {
+    let mic = MicStart.settled(moment())
+    mic.note_switch(true, moment())
+    assert mic.status() == .Ready
+    mic.note_switch(false, moment())
+    assert mic.status() == .Failed
+}
+
+test "our own capture replaces the pending start only with a microphone" {
+    provide { std.sys.Clock.Fixed, Timeline.Live(0) } {
+        assert mic_opening().step(false, .Some(true)) == .TakenOver
+        assert mic_opened().step(true, .Some(true)) == .TakenOver
+        assert mic_opened().step(false, .Some(false)) == .Wait
+        assert MicStart.settled(moment()).step(false, .Some(true)) == .Wait
+    }
+}
+
+test "audio switched off while opening never goes live" {
+    provide { MediaEngine.Fake(), std.sys.Clock.Fixed, Timeline.Live(0) } {
+        let mic = mic_opening()
+        mic.cancel()
+        mic.note_opened(.Ok(0), moment())
+        assert mic.step(false, .None) == .Wait
+        assert !mic.pending()
+    }
+}
+
+test "a device change while opening waits for the new device" {
+    provide { MediaEngine.Fake(), std.sys.Clock.Fixed, Timeline.Live(0) } {
+        let mic = mic_opened()
+        mic.reopen(any_device(), moment())
+        assert mic.step(false, .None) == .Wait
+        let live = MicStart.settled(moment())
+        live.reopen(any_device(), moment())
+        // A running microphone is not reopened here.
+        assert !live.pending()
+    }
+}
+
+test "nothing resolves while no device opens" {
+    assert MicStart.settled(moment()).open_deadline() == .None
+}
+
+fn sent() -> Vec<CallUpdate> needs { CallPipe } {
+    let updates: Vec<CallUpdate> = []
+    while CallPipe.try_recv_update() is .Some(update) { updates.push(update.clone()) }
+    updates
+}
+
+test "the user is told until the microphone records" {
+    provide { CallPipe.Live() } {
+        let mic = mic_opening()
+        let now = moment()
+        mic.report(false, .None, false, now)
+        assert sent() == [CallUpdate.Microphone(.Starting)]
+        mic.report(true, .None, true, now)
+        mic.report(false, .None, true, now)
+        // Neither a muted user nor a short start gets a notice.
+        assert sent().is_empty()
+        now = after(now, STARTING_NOTICE_AFTER)
+        mic.report(true, .None, true, now)
+        assert sent().is_empty()
+        mic.report(false, .None, true, now)
+        mic.report(false, .None, true, now)
+        assert sent() == [CallUpdate.Notice(MIC_STARTING_NOTICE)]
+        mic.phase = .Failed
+        mic.report(false, .None, true, now)
+        assert sent() == [CallUpdate.Microphone(.Failed), CallUpdate.Notice(MIC_START_FAILED_NOTICE)]
+        mic.phase = .Settled
+        mic.report(false, .None, true, now)
+        assert sent() == [CallUpdate.Microphone(.Ready)]
+        mic.report(false, .Some(false), true, now)
+        assert sent() == [CallUpdate.Microphone(.FailedWhileSharing)]
+    }
+}

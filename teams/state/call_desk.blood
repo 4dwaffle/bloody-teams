@@ -1,0 +1,267 @@
+/// What the call engine of the account and the window share: how the engine starts go, the calls that wait or run, and
+/// the rings the user answered.
+///
+/// It is a part of the home organization's `BackendState`. Calls of a guest organization run on the home engine too.
+namespace teams.state
+
+const START_RETRY_STEADY: std.time.Duration = std.time.seconds(10)
+const READY_WAIT: std.time.Duration = std.time.seconds(30)
+
+/// Why a call cannot start.
+@derive(Copy, Eq, Show) pub enum NotReady { Unreachable, SignInNeeded }
+
+pub fn NotReady.text(n: NotReady) -> str needs { teams.base.Locale } { match n { .Unreachable => not_ready(), .SignInNeeded => sign_in_needed() } }
+
+/// Microsoft refused the session at an engine start.
+@derive(Copy, Eq, Show)
+pub struct Refused {
+    /// Teams may still renew the session on its own (`renewal_wait`).
+    pub expired: bool
+    /// Teams web itself asks for the sign-in, so the sign-in window stays open until it is done.
+    pub teams_asks: bool
+}
+
+/// How the engine starts go, for the calls that wait for one.
+@derive(Copy, Eq, Show, std.Default)
+pub struct StartState {
+    /// Starts begun so far, and the number of the last one that failed.
+    pub begun: u64
+    pub failed: u64
+    pub refused: Option<Refused>
+    /// Since when the session counts as expired. Another failure keeps it: live updates can fail
+    /// before the start gets to the refused token.
+    pub expired_since: Option<std.time.Instant>
+    pub sign_in: bool
+}
+
+pub fn StartState.begin(mut s: StartState) { s.begun += 1 }
+
+pub fn StartState.fail_with(mut s: StartState, refused: Option<Refused>, now: std.time.Instant) {
+    s.failed = s.begun
+    s.refused = refused
+    let .Some(refusal) = refused else {
+        s.sign_in = false
+        return
+    }
+    if !refusal.expired {
+        s.expired_since = .None
+        s.sign_in = true
+        return
+    }
+    let since = s.expired_since ?? now
+    s.expired_since = .Some(since)
+    s.sign_in = std.time.since(since, now) >= RENEWAL_WAIT
+}
+
+/// What a wait for the engine that began `waited` ago and saw `begun` starts gives now, `.None` while it goes on.
+/// It goes by a start after its own beginning: an earlier refusal may be out of date, for example just after a sign-in.
+pub fn StartState.verdict(s: StartState, begun: u64, waited: std.time.Duration) -> Option<NotReady> {
+    if s.failed > begun && s.sign_in { return .Some(.SignInNeeded) }
+    if waited < READY_WAIT { return .None }
+    .Some(if s.failed > begun && s.refused.is_some() { .SignInNeeded } else { .Unreachable })
+}
+
+/// How long to wait after `failures` failed starts in a row.
+pub fn engine_retry(failures: u64) -> std.time.Duration {
+    match failures {
+        0 | 1 => std.time.seconds(1),
+        2 => std.time.seconds(2),
+        3 => std.time.seconds(5),
+        _ => START_RETRY_STEADY,
+    }
+}
+
+/// Why the engine did not start.
+pub enum StartError { Session { error: teams.session.Error }, Chat { error: teams.chatsvc.Error }, Calling { error: teams.calling.Error } }
+
+pub fn StartError.text(e: StartError) -> str {
+    match e {
+        .Session { error } => "$error",
+        .Chat { error } => "$error",
+        .Calling { error } => error.text(),
+    }
+}
+
+pub fn start_refused(error: StartError) -> Option<Refused> {
+    let refusal: teams.session.Error = .NoAppTab
+    match error {
+        .Session { error: inner } | .Chat { error: .Session { error: inner } } | .Calling { error: .Wire { error: .Session { error: inner } } } => refusal = inner.clone(),
+        .Chat { .. } | .Calling { .. } => return .None,
+    }
+    // A personal account has its own way out, see `run_calls`.
+    if teams.session.is_consumer_token_refused("$refusal") { return .None }
+    if !refusal.refresh_refused() && !(refusal is .LoginRequired { .. }) { return .None }
+    .Some(Refused { expired: refusal.teams_session_expired(), teams_asks: refusal.teams_asks_for_sign_in() })
+}
+
+/// A call that waits for the engine, or for its turn.
+struct QueuedCall { owner: BackendId, call_id: u64, start: CallStart, since: std.time.Instant, begun: u64 }
+
+/// The app's side of one call.
+struct CallLine {
+    owner: BackendId
+    call_id: u64
+    commands: Vec<teams.calling.CallCommand> = []
+    hangup: bool = false
+    ended: bool = false
+    /// The user picked a camera and the call has not heard of it yet, or the camera does not run yet.
+    pick_queued: bool = false
+    pick_pending: bool = false
+    /// The camera the call holds, for the menu and for a preview beside the call.
+    camera: teams.call_model.CallCamera = teams.call_model.CallCamera {}
+    /// The engine has pictures to fetch.
+    video_ready: bool = false
+    pictures: Vec<(teams.calling.VideoKey, teams.calling.VideoPicture)> = []
+}
+
+struct AcceptedRing { ring_id: u64, call: teams.calling.IncomingCall }
+
+struct WaitingRing { ring_id: u64, notification: teams.calling.CallNotification }
+
+/// The two sessions of the engine: one for its requests, one for the broker's long poll.
+@derive(Eq) struct CallSessions { main: teams.session.Session, poll: teams.session.Session }
+
+/// The coordinates behind a meeting id, asked for by a job and answered by the engine.
+struct MeetingQuestion { id: u64, data: std.json.Value }
+
+struct MeetingAnswer { id: u64, target: Result<teams.calling.MeetingTarget, str> }
+
+pub struct CallDesk {
+    pub starts: StartState = StartState { begun: 0, failed: 0, refused: .None, expired_since: .None, sign_in: false }
+    /// Cuts the pause before the next start short.
+    wake: bool = false
+    /// The sessions of the engine that runs.
+    ready: Option<CallSessions> = .None
+    default_camera: Option<teams.calling.DeviceChoice> = .None
+    default_mic: Option<teams.calling.MicSettings> = .None
+    queued: Vec<QueuedCall> = []
+    lines: Vec<CallLine> = []
+    rings: Vec<WaitingRing> = []
+    accepted: Vec<AcceptedRing> = []
+    questions: Vec<MeetingQuestion> = []
+    answers: Vec<MeetingAnswer> = []
+    last_question: u64 = 0
+    /// A call was started, so libwebrtc has something to say.
+    uses_media: bool = false
+}
+
+fn CallDesk.line_at(d: CallDesk, owner: BackendId, call_id: u64) -> Option<u64> { d.lines.find_index({ line => line.owner == owner && line.call_id == call_id }) }
+
+/// The newest call with this number.
+fn CallDesk.newest(d: CallDesk, call_id: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..d.lines.len() { if d.lines[i].call_id == call_id { found = .Some(i) } }
+    found
+}
+
+fn CallDesk.has_accepted(d: CallDesk, ring_id: u64) -> bool { d.accepted.any({ found => found.ring_id == ring_id }) }
+
+fn CallDesk.take_accepted(mut d: CallDesk, ring_id: u64) -> Option<teams.calling.IncomingCall> {
+    let at = d.accepted.find_index({ found => found.ring_id == ring_id }) ?? return .None
+    if d.accepted.try_remove(at) is .Some(found) { .Some(found.call.clone()) } else { .None }
+}
+
+fn CallDesk.take_answer(mut d: CallDesk, id: u64) -> Option<MeetingAnswer> {
+    let at = d.answers.find_index({ answer => answer.id == id }) ?? return .None
+    d.answers.try_remove(at)
+}
+
+fn CallLine.forget_picture(mut l: CallLine, key: teams.calling.VideoKey) { l.pictures.retain({ kept => kept.0 != key }) }
+
+fn CallDesk.start(mut d: CallDesk, owner: BackendId, call_id: u64, start: CallStart, now: std.time.Instant) {
+    d.lines.push(CallLine { owner, call_id })
+    d.queued.push(QueuedCall { owner, call_id, start: start.clone(), since: now, begun: d.starts.begun })
+    // Asks for a new start right away and goes by that one.
+    if d.ready.is_none() { d.wake = true }
+}
+
+fn CallDesk.command(mut d: CallDesk, owner: BackendId, call_id: u64, command: teams.calling.CallCommand) {
+    let at = d.line_at(owner, call_id) ?? return
+    if command is .Hangup { d.lines[at].hangup = true }
+    if command is .EndMeeting { d.lines[at].ended = true }
+    d.lines[at].commands.push(command.clone())
+}
+
+/// A call the engine can run now. The caller runs it.
+fn CallDesk.take_call(mut d: CallDesk) -> Option<QueuedCall> { if d.ready.is_some() { d.queued.try_remove(0) } else { .None } }
+
+/// How a call that never started ends: the user hung up, or the engine is not there.
+@derive(Eq, Show) enum GivenUp { Cancelled, NotReady { why: NotReady } }
+
+/// The next call that ends without an engine.
+fn CallDesk.take_given_up(mut d: CallDesk, now: std.time.Instant) -> Option<(QueuedCall, GivenUp)> {
+    for i in 0..d.queued.len() {
+        let call = d.queued[i].clone()
+        let hung_up = if d.line_at(call.owner, call.call_id) is .Some(at) { d.lines[at].hangup } else { true }
+        let end: Option<GivenUp> = if hung_up { .Some(.Cancelled) } else { .None }
+        if end.is_none() && d.ready.is_none() && d.starts.verdict(call.begun, std.time.since(call.since, now)) is .Some(why) { end = .Some(.NotReady { why }) }
+        if end is .Some(found) {
+            let _ = d.queued.try_remove(i)
+            return .Some((call, found.clone()))
+        }
+    }
+    .None
+}
+
+/// A call that still runs leaves the meeting before the program ends.
+fn CallDesk.hang_up_all(mut d: CallDesk) {
+    for i in 0..d.lines.len() {
+        d.lines[i].hangup = true
+        d.lines[i].commands.push(.Hangup)
+    }
+}
+
+fn CallDesk.close_line(mut d: CallDesk, owner: BackendId, call_id: u64) { d.lines.retain { line => !(line.owner == owner && line.call_id == call_id) } }
+
+/// Keeps the newest picture of each. True when the window has not been told of any yet.
+fn CallLine.keep_pictures(mut l: CallLine, move pictures: Vec<(teams.calling.VideoKey, teams.calling.VideoPicture)>) -> bool {
+    let first = l.pictures.is_empty()
+    for picture in move pictures {
+        let known = l.pictures.find_index({ kept => kept.0 == picture.0 })
+        if known is .Some(at) { l.pictures[at] = move picture } else { l.pictures.push(move picture) }
+    }
+    first && !l.pictures.is_empty()
+}
+
+/// The camera that a call of `id` holds: a preview must not open it a second time.
+pub fn call_camera(id: BackendId, call_id: u64) -> teams.call_model.CallCamera needs { Backends } {
+    let camera = teams.call_model.CallCamera {}
+    id.look_desk({ mut d => if d.line_at(id, call_id) is .Some(at) {
+        camera = d.lines[at].camera.clone()
+        camera.pick_pending = d.lines[at].pick_pending
+    } })
+    camera
+}
+
+/// The home organization whose engine runs the calls.
+fn calls_home() -> Option<BackendId> needs { Backends } {
+    let first = Backends.all().get_cloned(0) ?? return .None
+    .Some(first.home())
+}
+
+fn BackendId.desk(id: BackendId, change: |mut CallDesk| -> ()) needs { Backends } { Backends.with(id.home()) { mut s => change(mut s.desk) } }
+
+fn BackendId.look_desk(id: BackendId, look: |mut CallDesk| -> ()) needs { Backends } { Backends.look(id.home()) { mut s => look(mut s.desk) } }
+
+/// Waits for the engine and asks for a start of it right away.
+fn wait_until_ready(id: BackendId) -> CallSessions needs { Backends, std.sys.Clock, std.tasks.Tasks } fails { NotReady } {
+    let home = id.home()
+    let since = instant_now()
+    let begun: u64 = 0
+    home.desk { mut d =>
+        begun = d.starts.begun
+        if d.ready.is_none() { d.wake = true }
+    }
+    loop {
+        let found: Option<CallSessions> = .None
+        let why: Option<NotReady> = .None
+        let ended = home.wait_until(std.time.millis(500)) { mut s =>
+            found = s.desk.ready.clone()
+            why = s.desk.starts.verdict(begun, std.time.since(since, instant_now()))
+            found.is_some() || why.is_some()
+        }
+        if found is .Some(sessions) { return sessions.clone() }
+        if why is .Some(reason) { fail reason }
+        if ended is .Stopped { fail NotReady.Unreachable }
+    }
+}

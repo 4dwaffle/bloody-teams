@@ -1,0 +1,559 @@
+/// Personal Teams Free sync into the store.
+///
+/// Uses page-fetch chatsvc/CSA on `teams.live.com`. No Graph `SyncEngine`.
+namespace teams.state
+
+const PERSONAL_SYNC_INTERVAL: std.time.Duration = std.time.seconds(8)
+const FOLDERS_SYNC_INTERVAL: std.time.Duration = std.time.seconds(60)
+/// Same budget as the Linux/macOS browser start: a page that is not ready yet is not a logout.
+pub const PERSONAL_UNVERIFIED_WAIT: std.time.Duration = std.time.seconds(20)
+const UNVERIFIED_POLL: std.time.Duration = std.time.millis(250)
+const CONVERSATIONS_PAGE_SIZE: u64 = 200
+const MAX_CONVERSATION_PAGES: u64 = 10
+const MAX_READ_WAIT: std.time.Duration = std.time.seconds(60 * 60)
+/// How often chats are read again although their newest message is the same. Catches an edit or a
+/// reaction in the chats where the store cannot tell.
+const REREAD_INTERVAL: std.time.Duration = std.time.seconds(5 * 60)
+/// How many requests a pass has open at a time. Each lane is its own connection to the page, so
+/// the pass neither waits for calls, presence and sends nor holds them up.
+pub const PERSONAL_LANES: u64 = 4
+
+const NOT_VERIFIED: str = "personal sync: the Teams Free profile could not verify the expected Microsoft account"
+const OTHER_ACCOUNT: str = "personal sync: the Teams Free profile is signed in to a different Microsoft account"
+
+/// The requests of a pass, each on one of the `PERSONAL_LANES` connections to the page.
+pub shareable service PersonalServer {
+    fn updates(sync_token: Option<str>) -> std.json.Value fails { teams.chatsvc.Error }
+    fn folders() -> teams.chatsvc.Folders fails { teams.chatsvc.Error }
+    fn conversations_page(url: str) -> teams.chatsvc.ConversationPage fails { teams.chatsvc.Error }
+    fn thread(lane: u64, chat_id: str) -> std.json.Value fails { teams.chatsvc.Error }
+    fn messages(lane: u64, chat_id: str) -> Vec<std.json.Value> fails { teams.chatsvc.Error }
+}
+
+/// Teams Free through the page, one session with a queue of its own for each lane.
+layer PersonalServer.Live(move lanes: Vec<teams.session.Session>): PersonalServer needs { teams.session.Io } {
+    fn updates(sync_token: Option<str>) -> std.json.Value fails { teams.chatsvc.Error } {
+        provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(lanes[0].clone(), lanes[0].clone()) } { provide { teams.chatsvc.MessageTransport = teams.chatsvc.PersonalCookieTransport } { teams.chatsvc.fetch_updates(sync_token)? } }
+    }
+    fn folders() -> teams.chatsvc.Folders fails { teams.chatsvc.Error } {
+        provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(lanes[2].clone(), lanes[2].clone()) } { provide { teams.chatsvc.MessageTransport = teams.chatsvc.PersonalCookieTransport } { teams.chatsvc.fetch_folders()? } }
+    }
+    fn conversations_page(url: str) -> teams.chatsvc.ConversationPage fails { teams.chatsvc.Error } {
+        provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(lanes[1].clone(), lanes[1].clone()) } { provide { teams.chatsvc.MessageTransport = teams.chatsvc.PersonalCookieTransport } { teams.chatsvc.fetch_conversations_page(url)? } }
+    }
+    fn thread(lane: u64, chat_id: str) -> std.json.Value fails { teams.chatsvc.Error } {
+        provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(lanes[lane].clone(), lanes[lane].clone()) } { provide { teams.chatsvc.MessageTransport = teams.chatsvc.PersonalCookieTransport } { teams.chatsvc.fetch_thread(chat_id)? } }
+    }
+    fn messages(lane: u64, chat_id: str) -> Vec<std.json.Value> fails { teams.chatsvc.Error } {
+        provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(lanes[lane].clone(), lanes[lane].clone()) } { provide { teams.chatsvc.MessageTransport = teams.chatsvc.PersonalCookieTransport } { teams.chatsvc.fetch_messages(chat_id)? } }
+    }
+}
+
+/// Hands out the chats in order; each worker takes the next one when its own is done, so a slow request holds up only
+/// its own lane.
+fn next_of(queue: std.sync.Mutex<Vec<str>>) -> Option<str> { queue.with { mut ids => ids.try_remove(0) } }
+
+/// A chat whose messages could not be read: its newest message then, how often, and when last.
+@derive(Eq, Show) pub struct ReadFailure { pub last_message: LastMessage, pub times: u32, pub at: std.time.Instant }
+
+/// Doubles from one pass to an hour, so a chat that never answers is not asked on every pass.
+/// A newer message ends the wait.
+pub fn ReadFailure.waits(f: ReadFailure, last_message: LastMessage, elapsed: std.time.Duration) -> bool {
+    let wait = PERSONAL_SYNC_INTERVAL.ns
+    for _ in 0..std.num.min(f.times, 9u32) { wait = wait * 2 }
+    f.last_message == last_message && elapsed.ns < std.num.min(wait, MAX_READ_WAIT.ns)
+}
+
+pub struct SyncCache {
+    /// The newest message each chat had when its messages were read. The store words some
+    /// previews its own way and some chats have no messages, so comparing with the store alone
+    /// would read those chats again on every pass.
+    read_up_to: std.BTreeMap<str, LastMessage> = std.BTreeMap.new()
+    read_up_to_since: Option<std.time.Instant> = .None
+    read_failures: std.BTreeMap<str, ReadFailure> = std.BTreeMap.new()
+    rosters: std.BTreeMap<str, Roster> = std.BTreeMap.new()
+    full_conversations_synced: bool = false
+    last_folders_sync: Option<std.time.Instant> = .None
+}
+
+@derive(Copy, Eq, Show) pub enum ConnectPersonalCheck { Ready, Wait, LoginRequired }
+
+pub fn connect_personal_check(check: teams.session.PersonalAccountCheck, unverified_for: Option<std.time.Duration>) -> ConnectPersonalCheck {
+    match check {
+        .Match => .Ready,
+        .Mismatch => .LoginRequired,
+        .Unverified => if unverified_for is .Some(elapsed) && elapsed >= PERSONAL_UNVERIFIED_WAIT { .LoginRequired } else { .Wait }
+    }
+}
+
+@derive(Copy, Eq, Show) pub enum SyncPersonalCheck { Continue, Skip, LoginRequired }
+
+pub fn sync_personal_check(check: teams.session.PersonalAccountCheck) -> SyncPersonalCheck { match check { .Match => .Continue, .Mismatch => .LoginRequired, .Unverified => .Skip } }
+
+fn check_personal_session(session: teams.session.Session, expected: Option<str>) -> teams.session.PersonalAccountCheck needs { teams.session.Io, Diagnostics } {
+    if session.is_revoked() { return .Mismatch }
+    if expected.is_none() { return .Match }
+    match (try session.personal_sign_in()) {
+        .Ok(sign_in) => teams.session.check_personal_account(expected, sign_in),
+        .Err(error) => {
+            teams.base.diagnostics.record("personal sync: could not read the Teams Free account: $error")
+            .Unverified
+        }
+    }
+}
+
+pub bundle PersonalNeeds = {
+    Backends, Diagnostics, teams.session.Io, teams.store.Native, teams.chatsvc.KnownMris, teams.chatsvc.SessionCache, teams.chatsvc.RealtimeHub, teams.net.Ws, teams.core.LocalTime,
+    std.sys.Random,
+}
+
+/// Presence of the live connection. One start for each session: without it presence is only asked for.
+fn personal_realtime(id: BackendId, session: teams.session.Session, engine: EngineId) needs { PersonalNeeds } {
+    provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(session.clone(), session.clone()), teams.chatsvc.RealtimeTab = teams.chatsvc.RealtimeTab.Of(session.clone()) } {
+        let started = race {
+            Option<Result<teams.chatsvc.Realtime, teams.chatsvc.Error>>.Some(try teams.chatsvc.Realtime.start_with(teams.chatsvc.RealtimeConfig.personal())),
+            { wait_for_session_end(id); Option<Result<teams.chatsvc.Realtime, teams.chatsvc.Error>>.None },
+        }
+        match started {
+            .None => {}
+            .Some(.Err(error)) => teams.base.diagnostics.record("personal realtime: start failed: $error"),
+            .Some(.Ok(realtime)) => scope {
+                let running = fork { realtime.run() }
+                let ending = fork {
+                    wait_for_session_end(id)
+                    if !std.tasks.scope_cancelled() { realtime.stop() }
+                }
+                while realtime.recv() is .Some(event) {
+                    if event is .Presence { value: updates } { id.send(.PersonalPresence { engine, updates: updates.clone() }) }
+                    if event is .Status { value: status } && status.kind != .Connected { teams.base.diagnostics.record("personal realtime: ${debug_name("${status.kind}")} ${status.detail}") }
+                }
+                std.tasks.Task.join_ok(move running)
+                std.tasks.Task.cancel(move ending)
+            }
+        }
+    }
+}
+
+/// Returns when the personal session or the organization ended.
+fn wait_for_session_end(id: BackendId) needs { Backends, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        match id.wait_until(REQUEST_COUNT_INTERVAL, { mut s => s.session.is_none() }) {
+            .Ready | .Stopped => return,
+            .Resumed | .TimedOut => {}
+        }
+    }
+}
+
+/// Syncs a personal account into `store` until `stop_backend`: what `run_home` is for a work account. `pictures` is
+/// `BackendOptions.pictures`.
+pub fn run_personal(id: BackendId, store: teams.store.Store, pictures: Option<str>, expected_account: Option<str>, read_only: bool) needs { PersonalNeeds } {
+    let expected = nonempty(expected_account)
+    Backends.look(id) { mut s => s.pictures = pictures.clone() }
+    let cache = SyncCache { rosters: saved_rosters(store) }
+    loop {
+        let .Some(session) = connect_personal(id, expected, read_only) else { break }
+        remember_personal_cache_account(store, session, expected)
+        let engine = EngineId { raw: 0 }
+        // Lets the outbox send through the same page-fetch session once it is connected.
+        Backends.with(id) { mut s =>
+            s.session = .Some(session.clone())
+            s.personal_store = .Some(store)
+            s.personal_serial += 1
+            engine = personal_engine_id(id, s.personal_serial)
+            s.send(.PersonalSession { engine })
+        }
+        let lanes = [session.with_independent_page_queue() for _ in 0..PERSONAL_LANES]
+        let again = scope {
+            let live = fork { if !read_only { personal_realtime(id, session, engine) } }
+            let goes_on = provide { PersonalServer = PersonalServer.Live(lanes.clone()) } { personal_loop(id, session, store, expected, mut cache) }
+            Backends.with(id) { mut s => s.session = .None }
+            std.tasks.Task.join_ok(move live)
+            goes_on
+        }
+        for lane in lanes { lane.close() }
+        session.release()
+        if !again { break }
+    }
+    Backends.close(id)
+}
+
+/// The session once the page shows the expected account, `.None` when the organization stopped first.
+fn connect_personal(id: BackendId, expected: Option<str>, read_only: bool) -> Option<teams.session.Session> needs { PersonalNeeds } {
+    let unverified_since: Option<std.time.Instant> = .None
+    let logged = false
+    loop {
+        let wait = CONNECT_RETRY
+        match (try teams.session.Session.connect_with(teams.session.SessionConfig { read_only, ..teams.session.SessionConfig.for_personal() })) {
+            .Ok(session) => {
+                let check = check_personal_session(session, expected)
+                let unverified_for: Option<std.time.Duration> = if unverified_since is .Some(started) { .Some(std.time.since(started, instant_now())) } else { .None }
+                match connect_personal_check(check, unverified_for) {
+                    .Ready => return .Some(session),
+                    .Wait => {
+                        if !logged { teams.base.diagnostics.record(NOT_VERIFIED) }
+                        logged = true
+                        if unverified_since.is_none() { unverified_since = .Some(instant_now()) }
+                        id.send(.Connection { state: .Connecting })
+                        wait = UNVERIFIED_POLL
+                    }
+                    .LoginRequired => {
+                        teams.base.diagnostics.record(if check == .Mismatch { OTHER_ACCOUNT } else { NOT_VERIFIED })
+                        id.send(.Connection { state: .LoginRequired })
+                        unverified_since = .None
+                        logged = false
+                    }
+                }
+                session.release()
+            }
+            .Err(error) => {
+                unverified_since = .None
+                logged = false
+                id.send(.Connection { state: classify_session_error(error) })
+            }
+        }
+        if !id.pause(wait) { return .None }
+    }
+}
+
+/// The longest wait between two passes that fail.
+const PERSONAL_FAILING_INTERVAL: std.time.Duration = std.time.seconds(2 * 60)
+
+/// One pass every eight seconds; after failures in a row the wait doubles, until a pass works or the user retries.
+/// False when the organization stopped, true when the account changed under it.
+fn personal_loop(id: BackendId, session: teams.session.Session, store: teams.store.Store, expected: Option<str>, mut cache: SyncCache) -> bool needs { PersonalNeeds, PersonalServer } {
+    let connected_at = instant_now()
+    let first_pass = true
+    let logged = false
+    let failures: u32 = 0
+    loop {
+        match sync_personal_check(check_personal_session(session, expected)) {
+            .Continue => {
+                logged = false
+                match (try sync_once(id, store, mut cache)) {
+                    .Ok(_) => {
+                        if first_pass { teams.base.diagnostics.record("personal sync: first pass done ${std.time.since(connected_at, instant_now()).ns / 1_000_000} ms after the page answered") }
+                        first_pass = false
+                        failures = 0
+                        let at = std.sys.Clock.wall()
+                        Backends.with(id) { mut s =>
+                            s.send(.Connection { state: .Online })
+                            s.send(.Synced { at, full: false })
+                        }
+                    }
+                    .Err(error) => {
+                        teams.base.diagnostics.record("personal sync: $error")
+                        failures = std.u32.saturating_add(failures, 1)
+                        id.send(.Connection { state: .Failed { detail: shorten("$error").clone() } })
+                    }
+                }
+            }
+            .Skip => {
+                if !logged { teams.base.diagnostics.record(NOT_VERIFIED) }
+                logged = true
+            }
+            .LoginRequired => {
+                teams.base.diagnostics.record(OTHER_ACCOUNT)
+                // The session would keep sending through a tab that no longer matches the expected account.
+                session.revoke()
+                teams.chatsvc.forget_skype_tokens()
+                id.send(.Connection { state: .LoginRequired })
+                return id.pause(CONNECT_RETRY)
+            }
+        }
+        // The first failure waits as long as a pass that worked.
+        let wait = doubling(PERSONAL_SYNC_INTERVAL, PERSONAL_FAILING_INTERVAL, failures)
+        if id.wait_until(wait, { mut s => failures > 1 && std.mem.replace(mut s.reconnect, false) }) is .Stopped { return false }
+    }
+}
+
+/// Records which Microsoft account this personal cache belongs to. A different account signing
+/// into the same local slot leaves the previous owner in place, so its queued sends are not
+/// replayed under the new session.
+fn remember_personal_cache_account(store: teams.store.Store, session: teams.session.Session, expected: Option<str>) needs { PersonalNeeds } {
+    let live: Option<str> = .None
+    if (try session.personal_sign_in()) is .Ok(sign_in) { live = nonempty(teams.session.ready_personal_account(sign_in)) }
+    if live.is_none() { live = expected.clone() }
+    // Learns the signed-in Teams user before sync can overwrite the cache's previous `me_user_id`.
+    let user: Option<str> = .None
+    provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(session.clone(), session.clone()) } {
+        provide { teams.chatsvc.MessageTransport = teams.chatsvc.PersonalCookieTransport } { if (try teams.chatsvc.fetch_updates(.None)) is .Ok(updates) { user = user_id_from_updates(updates) } }
+    }
+    bind_personal_cache_identity(store, live, user)
+}
+
+/// The server will not give this chat, so asking again is no use.
+fn chat_refused(error: teams.chatsvc.Error) -> bool {
+    let status = teams.chatsvc.error_status(error)
+    error is .AccessDenied || status == .Some(403) || status == .Some(404)
+}
+
+fn is_past(last: Option<std.time.Instant>, every: std.time.Duration) -> bool needs { std.sys.Clock } { if last is .Some(at) { std.time.since(at, instant_now()) >= every } else { true } }
+
+fn csa_updates(store: teams.store.Store) -> std.json.Value needs { PersonalServer, teams.store.Native, std.Log } fails { teams.chatsvc.Error } {
+    let token = stored_meta(store, META_CSA_SYNC_TOKEN)
+    match (try PersonalServer.updates(token)) {
+        .Ok(updates) => updates.clone(),
+        .Err(error) => {
+            if token.is_none() { fail error.clone() }
+            // A stale token must not wedge the feed; fall back to the initial sync once.
+            std.Log.warn("personal CSA sync token was rejected: $error")
+            save_meta(store, META_CSA_SYNC_TOKEN, "0")
+            PersonalServer.updates(.None)?
+        }
+    }
+}
+
+fn fetch_all_conversations(max_pages: u64) -> Vec<std.json.Value> needs { PersonalServer } fails { teams.chatsvc.Error } {
+    let found: Vec<std.json.Value> = []
+    let next: Option<str> = .Some(teams.chatsvc.conversations_page_url(CONVERSATIONS_PAGE_SIZE))
+    for _ in 0..max_pages {
+        let .Some(url) = next else { break }
+        let page = PersonalServer.conversations_page(url)?
+        if page.conversations.is_empty() { break }
+        found.append_cloned(page.conversations)
+        next = page.next_url.clone()
+    }
+    found
+}
+
+fn wanted_folders(due: bool) -> Option<Result<teams.chatsvc.Folders, teams.chatsvc.Error>> needs { PersonalServer } { if due { .Some(try PersonalServer.folders()) } else { .None } }
+
+/// One pass over both lists, the sections and the chats that changed.
+fn sync_once(id: BackendId, store: teams.store.Store, mut cache: SyncCache) needs { PersonalNeeds, PersonalServer } fails { teams.chatsvc.Error } {
+    let folders_due = is_past(cache.last_folders_sync, FOLDERS_SYNC_INTERVAL)
+    let max_pages = if cache.full_conversations_synced { 1 } else { MAX_CONVERSATION_PAGES }
+    let (updates_read, conversations_read, folders_read) = all { try csa_updates(store), try fetch_all_conversations(max_pages), wanted_folders(folders_due) }
+    if folders_due { cache.last_folders_sync = .Some(instant_now()) }
+
+    let updates: Option<std.json.Value> = .None
+    let names: std.BTreeMap<str, str> = std.BTreeMap.new()
+    if updates_read is .Ok(found) {
+        remember_sync_token(store, found)
+        remember_me(store, found)
+        infer_me_from_chats(store, found)
+        names = name_hints_from_updates(found)
+        updates = .Some(found.clone())
+    }
+    let conversations: Vec<std.json.Value> = []
+    match conversations_read {
+        .Ok(found) => {
+            cache.full_conversations_synced = true
+            conversations = found.clone()
+        }
+        .Err(error) => {
+            if updates_read is .Err(csa_error) { fail csa_error.clone() }
+            std.Log.warn("personal chatsvc conversations failed, continuing with CSA: $error")
+        }
+    }
+    if updates_read is .Err(error) { std.Log.warn("personal CSA updates failed, continuing with chatsvc: $error") }
+    let folders_changed = false
+    if folders_read is .Some(answer) {
+        match answer {
+            .Ok(folders) => folders_changed = store_personal_folders(store, folders),
+            .Err(error) => teams.base.diagnostics.record("personal folders: not refreshed: $error"),
+        }
+    }
+    collect_name_hints_from_conversations(conversations, mut names)
+
+    let my_user_id = (stored_meta(store, PERSONAL_META_USER_ID) ?? "").clone()
+    let stored = StoredChats.load(store)
+    let csa_chats: Vec<teams.store.ChatRecord> = []
+    if updates is .Some(known) {
+        csa_chats = map_csa_chats(store, known, my_user_id, stored, names)
+        remember_listed_mris(known)
+    }
+    let with_members: std.BTreeSet<str> = std.BTreeSet.new()
+    for chat in csa_chats { if !chat.members.is_empty() { let _ = with_members.insert(chat.id.clone()) } }
+    let chatsvc_chats = map_chatsvc_conversations(store, conversations, my_user_id, stored, names, with_members, mut cache.rosters)
+
+    let hidden = collect_hidden_until(updates, conversations)
+    let chats: Vec<teams.store.ChatRecord> = []
+    let hidden_ids: Vec<str> = []
+    for chat in merge_chats(csa_chats, chatsvc_chats) { if is_hidden(chat, hidden) { hidden_ids.push(chat.id.clone()) } else { chats.push(chat.clone()) } }
+    let removed_hidden = if hidden_ids.is_empty() { 0 } else { store.remove_chats(hidden_ids) ?? 0 }
+    if is_past(cache.read_up_to_since, REREAD_INTERVAL) {
+        cache.read_up_to_since = .Some(instant_now())
+        cache.read_up_to = std.BTreeMap.new()
+    }
+
+    let to_read = chats_to_read(store)
+    let refresh = chats.filter({ chat => wants_reading(cache, to_read, stored, store, chat) })
+    for chat in refresh { let _ = to_read.insert(chat.id.clone()) }
+    set_chats_to_read(store, to_read)
+    let changed = chats.filter({ chat => chat_changed(stored.find(store, chat.id), chat) })
+    if !changed.is_empty() { let _ = try store.upsert_chats(changed) }
+    if !changed.is_empty() || folders_changed || removed_hidden > 0 { id.send(.Core { event: .SidebarChanged }) }
+
+    let read = fetch_changed_messages(id, store, refresh)
+    for chat in refresh {
+        let last_message = last_message_of(chat)
+        if read.contains(chat.id) {
+            let _ = cache.read_failures.remove(chat.id)
+            let _ = to_read.remove(chat.id)
+            cache.read_up_to.insert(chat.id.clone(), last_message)
+            continue
+        }
+        let times: u32 = if cache.read_failures.get_cloned(chat.id) is .Some(failure) && failure.last_message == last_message { failure.times + 1 } else { 0 }
+        cache.read_failures.insert(chat.id.clone(), ReadFailure { last_message, times, at: instant_now() })
+    }
+    set_chats_to_read(store, to_read)
+    // Names and previews come from stored messages. Run preview backfill on every pass where
+    // messages were fetched or when a chat still has a blank preview / deleted latest message.
+    let titles_changed = !read.is_empty() && enrich_titles_from_messages(store, my_user_id)
+    let previews_changed = backfill_missing_previews(store, to_read)
+    if titles_changed || previews_changed { id.send(.Core { event: .SidebarChanged }) }
+}
+
+fn wants_reading(cache: SyncCache, to_read: std.BTreeSet<str>, stored: StoredChats, store: teams.store.Store, chat: teams.store.ChatRecord) -> bool needs { teams.store.Native, std.sys.Clock } {
+    let last_message = last_message_of(chat)
+    if cache.read_failures.get_cloned(chat.id) is .Some(failure) && failure.waits(last_message, std.time.since(failure.at, instant_now())) { return false }
+    if to_read.contains(chat.id) { return true }
+    cache.read_up_to.get_cloned(chat.id) != .Some(last_message) && chat_needs_messages(stored.find(store, chat.id), store, chat)
+}
+
+/// Whether the thread of a listed chat has to be read for its members.
+fn needs_roster(conversation: std.json.Value, chat_id: str, store: teams.store.Store, stored: StoredChats, csa_ids_with_members: std.BTreeSet<str>, rosters: std.BTreeMap<str, Roster>, old: Vec<str>) -> bool needs { teams.store.Native } {
+    if !chat_id.starts_with("19:") || csa_ids_with_members.contains(chat_id) { return false }
+    let version = roster_version(conversation)
+    if !old.contains(chat_id) && rosters.get_cloned(chat_id) is .Some(roster) && roster.version == version { return false }
+    if version.is_empty() && stored.find(store, chat_id) is .Some(existing) && !existing.members.is_empty() { return false }
+    true
+}
+
+struct ReadThread { chat_id: str, thread: Result<std.json.Value, teams.chatsvc.Error> }
+
+fn read_threads(chat_ids: Vec<str>) -> std.BTreeMap<str, Result<std.json.Value, teams.chatsvc.Error>> needs { PersonalServer, std.tasks.Tasks } {
+    let threads: std.BTreeMap<str, Result<std.json.Value, teams.chatsvc.Error>> = std.BTreeMap.new()
+    if chat_ids.is_empty() { return threads }
+    let queue: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new(chat_ids.clone())
+    let found = std.tasks.run_workers(PERSONAL_LANES) { lane =>
+        let read: Vec<ReadThread> = []
+        while next_of(queue) is .Some(chat_id) { read.push(ReadThread { chat_id: chat_id.clone(), thread: try PersonalServer.thread(lane, chat_id) }) }
+        read
+    }
+    let _ = std.sync.Mutex.into_inner(move queue)
+    for lane in found { for read in lane { threads.insert(read.chat_id.clone(), read.thread.clone()) } }
+    threads
+}
+
+/// Turns consumer `chatsvc/consumer/v1/users/ME/conversations` rows into store rows, fetching
+/// `threads/{id}` rosters when a `19:…` thread is new or its `rosterVersion` changed.
+fn map_chatsvc_conversations(
+    store: teams.store.Store, conversations: Vec<std.json.Value>, my_user_id: str, stored: StoredChats, names: std.BTreeMap<str, str>, csa_ids_with_members: std.BTreeSet<str>,
+    mut rosters: std.BTreeMap<str, Roster>,
+) -> Vec<teams.store.ChatRecord> needs { PersonalNeeds, PersonalServer } {
+    let now = std.sys.Clock.wall()
+    let old = old_rosters(rosters, conversations, csa_ids_with_members, now)
+    let unknown: Vec<str> = []
+    for conversation in conversations {
+        let chat_id = json_text_at(conversation, ["id"]) ?? continue
+        if personal_chat_type(conversation, .None).is_some() && needs_roster(conversation, chat_id, store, stored, csa_ids_with_members, rosters, old) { push_new(mut unknown, chat_id) }
+    }
+    let threads = read_threads(unknown)
+    let records: Vec<teams.store.ChatRecord> = []
+    for conversation in conversations {
+        let chat_id = json_text_at(conversation, ["id"]) ?? continue
+        if personal_chat_type(conversation, .None).is_none() { continue }
+        let stored_chat = stored.find(store, chat_id)
+        let (members, properties) = conversation_members(conversation, chat_id, stored_chat, my_user_id, names, csa_ids_with_members, threads.get_cloned(chat_id), mut rosters, now)
+        if chat_record_from_conversation(conversation, properties, members, names, my_user_id, stored_chat) is .Some(record) { records.push(record.clone()) }
+    }
+    if !unknown.is_empty() { save_rosters(store, rosters) }
+    records
+}
+
+/// The members of a listed chat and what its thread adds to the row.
+fn conversation_members(
+    conversation: std.json.Value, chat_id: str, stored_chat: Option<teams.store.ChatRecord>, my_user_id: str, names: std.BTreeMap<str, str>, csa_ids_with_members: std.BTreeSet<str>,
+    thread: Option<Result<std.json.Value, teams.chatsvc.Error>>, mut rosters: std.BTreeMap<str, Roster>, now: std.time.Timestamp,
+) -> (Vec<teams.core.native.NativeMember>, Option<std.json.Value>) needs { teams.chatsvc.KnownMris, std.Log } {
+    if chat_id.starts_with("8:") { return (peer_members(chat_id, my_user_id, names), .None) }
+    if !chat_id.starts_with("19:") || csa_ids_with_members.contains(chat_id) { return ([], .None) }
+    let version = roster_version(conversation)
+    let known = rosters.get_cloned(chat_id)
+    let .Some(answer) = thread else {
+        if known is .Some(roster) && roster.version == version { return (roster.members.clone(), roster.properties.clone()) }
+        let reused: Vec<teams.core.native.NativeMember> = if stored_chat is .Some(existing) { stored_native_members(existing) } else { [] }
+        rosters.insert(chat_id.clone(), Roster { version, members: reused.clone(), properties: .None, read_at: now, refused: false })
+        return (reused, .None)
+    }
+    match answer {
+        .Ok(found) => {
+            let members = personal_thread_members(found)
+            let properties: Option<std.json.Value> = if has_field(found, "properties") { .Some(used_properties(found.get("properties") ?? .Null)) } else { .None }
+            rosters.insert(chat_id.clone(), Roster { version, members: members.clone(), properties: properties.clone(), read_at: now, refused: false })
+            (members, properties)
+        }
+        .Err(error) => {
+            std.Log.warn("personal thread roster for $chat_id: $error")
+            let members: Vec<teams.core.native.NativeMember> = if stored_chat is .Some(existing) { stored_native_members(existing) } else { [] }
+            let properties: Option<std.json.Value> = .None
+            if known is .Some(roster) {
+                members = roster.members.clone()
+                properties = roster.properties.clone()
+            }
+            if chat_refused(error) { rosters.insert(chat_id.clone(), Roster { version, members: members.clone(), properties: properties.clone(), read_at: now, refused: true }) }
+            else if known is .Some(roster) { rosters.insert(chat_id.clone(), Roster { read_at: now, ..roster.clone() }) }
+            (members, properties)
+        }
+    }
+}
+
+/// Me and the other person of a chat whose id is that person.
+fn peer_members(chat_id: str, my_user_id: str, names: std.BTreeMap<str, str>) -> Vec<teams.core.native.NativeMember> needs { teams.chatsvc.KnownMris } {
+    teams.chatsvc.remember_mri(chat_id)
+    let members: Vec<teams.core.native.NativeMember> = []
+    if !my_user_id.is_empty() { members.push(teams.core.native.NativeMember { user_id: my_user_id.clone(), owner: false, name: names.get_cloned(my_user_id) }) }
+    let peer_id = teams.chatsvc.user_id(chat_id)
+    if !peer_id.is_empty() && peer_id != my_user_id { members.push(teams.core.native.NativeMember { user_id: peer_id.clone(), owner: false, name: names.get_cloned(peer_id) }) }
+    members
+}
+
+/// Fetches and stores the messages of `wanted`, newest first. Returns the chats that were read,
+/// and those the server refuses for good.
+fn fetch_changed_messages(id: BackendId, store: teams.store.Store, wanted: Vec<teams.store.ChatRecord>) -> std.BTreeSet<str> needs { PersonalNeeds, PersonalServer } {
+    let read: std.BTreeSet<str> = std.BTreeSet.new()
+    if wanted.is_empty() { return read }
+    let ordered = wanted.clone()
+    ordered.sort_by { a, b => (optional_millis(b.last_message_at) ?? std.i64.MIN).cmp(optional_millis(a.last_message_at) ?? std.i64.MIN) }
+    let queue: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([chat.id.clone() for chat in ordered])
+    let found = std.tasks.run_workers(PERSONAL_LANES) { lane =>
+        let done: Vec<str> = []
+        while next_of(queue) is .Some(chat_id) { if read_chat_messages(id, store, lane, chat_id) { done.push(chat_id.clone()) } }
+        done
+    }
+    let _ = std.sync.Mutex.into_inner(move queue)
+    for lane in found { for chat_id in lane { let _ = read.insert(chat_id.clone()) } }
+    read
+}
+
+fn read_chat_messages(id: BackendId, store: teams.store.Store, lane: u64, chat_id: str) -> bool needs { PersonalNeeds, PersonalServer } {
+    match (try PersonalServer.messages(lane, chat_id)) {
+        .Ok(natives) => store_personal_messages(id, store, chat_id, natives),
+        .Err(error) => {
+            std.Log.warn("personal messages for $chat_id: $error")
+            chat_refused(error)
+        }
+    }
+}
+
+/// False when the messages could not be stored.
+fn store_personal_messages(id: BackendId, store: teams.store.Store, chat_id: str, natives: Vec<std.json.Value>) -> bool needs { Backends, teams.store.Native, teams.core.LocalTime, std.Log } {
+    let records = personal_records(chat_id, natives)
+    if records.is_empty() { return true }
+    if (try store.upsert_messages(records)) is .Err(error) {
+        std.Log.warn("personal messages for $chat_id not stored: ${error.to_string()}")
+        return false
+    }
+    id.send(.Core { event: .MessagesChanged { conversation_id: chat_id.clone() } })
+    true
+}
+
+pub fn personal_records(chat_id: str, natives: Vec<std.json.Value>) -> Vec<teams.store.MessageRecord> needs { teams.core.LocalTime } {
+    let records: Vec<teams.store.MessageRecord> = []
+    for native in natives {
+        let graph = teams.core.native.graph_message(chat_id, native) ?? continue
+        if teams.core.message_record(chat_id, graph) is .Some(record) { records.push(record.clone()) }
+    }
+    records
+}

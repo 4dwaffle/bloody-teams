@@ -1,0 +1,331 @@
+/// Files in OneDrive and SharePoint: uploading in parts, downloading in ranges, and sharing.
+namespace teams.graph
+
+const FILES_SCOPE: str = "Files.ReadWrite"
+const CHUNK_UNIT_BYTES: u64 = 327680
+pub const UPLOAD_CHUNK_BYTES: u64 = 1310720
+pub const DOWNLOAD_CHUNK_BYTES: u64 = 4194304
+const MAX_CHUNK_RETRIES: u64 = 3
+const MAX_NAME_ATTEMPTS: u64 = 50
+
+@derive(Eq, Show)
+pub struct DriveFolder { pub drive_id: str, pub item_id: str }
+
+@derive(Eq, Show)
+pub enum UploadDestination { ChatFiles, Folder { folder: DriveFolder } }
+
+@derive(Eq, Show)
+pub struct SharedFile { pub name: str, pub size: u64, pub download_url: str }
+
+@derive(Eq, Show, std.Json)
+pub struct UploadedFile {
+    pub drive_id: str,
+    pub item_id: str,
+    pub name: str,
+    pub web_url: str,
+    pub web_dav_url: Option<str> = .None,
+    pub etag: str,
+    /// Stored in the home tenant's OneDrive while a guest org is open.
+    pub home_drive: bool = false,
+}
+
+/// Who gets access to a shared file. A file in the home drive of a guest org takes emails,
+/// because the guest org's user ids do not exist in the home tenant.
+@derive(Eq, Show)
+pub enum Recipient { ObjectId { id: str }, Email { email: str } }
+
+/// What a message needs to carry the file; none when the eTag has no GUID.
+pub fn UploadedFile.reference(f: UploadedFile) -> Option<FileReference> {
+    let attachment_id = etag_guid(f.etag)?
+    .Some(FileReference { attachment_id, content_url: f.web_dav_url.clone() ?? f.web_url.clone(), name: f.name.clone() })
+}
+
+struct DriveItem { id: str, name: str, web_url: str, web_dav_url: Option<str>, e_tag: str, drive_id: Option<str> }
+
+impl Read for DriveItem {
+    fn read(value: std.json.Value) -> Self fails { Error } {
+        DriveItem {
+            id: need_text(value, "id")?,
+            name: need_text(value, "name")?,
+            web_url: text_or_empty(value, "webUrl")?,
+            web_dav_url: maybe_text(value, "webDavUrl")?,
+            e_tag: text_or_empty(value, "eTag")?,
+            drive_id: parent_drive(value)?,
+        }
+    }
+}
+
+/// The drive in `parentReference`.
+fn parent_drive(value: std.json.Value) -> Option<str> fails { Error } {
+    let parent = at(value, "parentReference")
+    if parent.is_null() { return .None }
+    need_object(parent, "parentReference")?
+    maybe_text(parent, "driveId")?
+}
+
+const DOWNLOAD_URL_KEY: str = "@microsoft.graph.downloadUrl"
+
+fn shared_file(body: std.json.Value) -> SharedFile fails { Error } {
+    let name = need_text(body, "name")?
+    let size = maybe_number(body, "size")?
+    let download_url = maybe_text(body, DOWNLOAD_URL_KEY)? ?? ""
+    if download_url.is_empty() { fail Error.Download { message: "the file has no download link" } }
+    SharedFile { name, size: size ?? fail Error.Download { message: "size unknown" }, download_url }
+}
+
+/// `"{GUID},3"` becomes `GUID`.
+pub fn etag_guid(etag: str) -> Option<str> {
+    let start = (etag.find("{") ?? return .None) + 1
+    let end = etag.find_from("}", start) ?? return .None
+    if start == end { .None } else { .Some(etag[start..end].clone()) }
+}
+
+fn smaller(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+/// Inclusive range of the chunk that starts at `start`; a multiple of 320 KiB long except at the end.
+pub fn chunk_range_at(start: u64, total: u64) -> (u64, u64) { (start, smaller(start + UPLOAD_CHUNK_BYTES, total) - 1) }
+
+pub fn chunk_ranges(total: u64) -> Vec<(u64, u64)> { download_ranges(total, UPLOAD_CHUNK_BYTES) }
+
+/// The `u!` sharing token for a file URL: base64url without padding.
+pub fn share_id(url: str) -> str { "u!${std.enc.base64_str(url, .UrlNoPad)}" }
+
+/// Inclusive ranges of at most `chunk` bytes that cover `total` bytes.
+pub fn download_ranges(total: u64, chunk: u64) -> Vec<(u64, u64)> {
+    let ranges: Vec<(u64, u64)> = []
+    let start = 0u64
+    while start < total {
+        let end = smaller(start + chunk, total) - 1
+        ranges.push((start, end))
+        start = end + 1
+    }
+    ranges
+}
+
+fn range_header(start: u64, end: Option<u64>) -> str {
+    match end {
+        .Some(last) => "bytes=$start-$last",
+        .None => "bytes=$start-",
+    }
+}
+
+/// First byte the server still wants, from `nextExpectedRanges` (`["1310720-"]`).
+pub fn next_expected_start(body: std.json.Value) -> Option<u64> {
+    let ranges = items_of(at(body, "nextExpectedRanges"))
+    if ranges.is_empty() { return .None }
+    let first = ranges[0].as_str()?
+    .Some(std.text.parse_u64(first[0..(first.find("-") ?? first.len())]) ?? return .None)
+}
+
+fn content_range(start: u64, end: u64, total: u64) -> str { "bytes $start-$end/$total" }
+
+pub fn percent_done(sent: u64, total: u64) -> u8 { if total == 0 { 100 } else { (smaller(sent, total) * 100 / total).to_u8() } }
+
+fn numbered_name(file_name: str, number: u64) -> str {
+    if number == 0 { return file_name.clone() }
+    let dot = std.text.rfind(file_name, ".") ?? 0
+    if dot > 0 { "${file_name[0..dot]} $number${file_name[dot..file_name.len()]}" } else { "$file_name $number" }
+}
+
+fn files_scope() -> teams.session.Scope { teams.session.Scope.graph(FILES_SCOPE) }
+
+/// conflictBehavior=rename was not honored on upload sessions: a same-named upload replaced the file.
+fn free_name(session: teams.session.Session, destination: UploadDestination, file_name: str) -> str needs { teams.session.Io } fails { Error } {
+    for number in 0..MAX_NAME_ATTEMPTS {
+        let candidate = numbered_name(file_name, number)
+        let url = match destination {
+            .ChatFiles => urls.chat_files_item(candidate),
+            .Folder { folder } => urls.folder_item(folder.drive_id, folder.item_id, candidate),
+        }
+        match (try session.request(.Get, url, files_scope(), .None)) {
+            .Ok { .. } => continue,
+            .Err { error } => {
+                if error is .Api { status, .. } && status == 404 { return candidate }
+                fail Error.Session { error }
+            },
+        }
+    }
+    fail Error.Upload { message: "no free name for $file_name" }
+}
+
+pub fn Graph.channel_files_folder(g: Graph, team_id: str, channel_id: str) -> DriveFolder needs { teams.session.Io } fails { Error } {
+    let item = DriveItem.read(g.get(urls.channel_files_folder(team_id, channel_id), FILES_SCOPE)?)?
+    DriveFolder { drive_id: item.drive_id ?? fail Error.Upload { message: "the channel folder has no drive" }, item_id: item.id }
+}
+
+/// Uploads in parts and tells the percentage done. An upload that fails is given up at the server.
+pub fn Graph.upload_file(g: Graph, destination: UploadDestination, file_name: str, bytes: [u8], progress: (u8) -> ()) -> UploadedFile needs { teams.session.Io } fails { Error } {
+    if bytes.is_empty() { fail Error.EmptyUpload }
+    let home_drive = destination is .ChatFiles && g.has_home_drive()
+    let session = g.drive_session(home_drive)?
+    let free = free_name(session, destination, file_name)?
+    let session_url = match destination {
+        .ChatFiles => urls.chat_files_upload_session(free),
+        .Folder { folder } => urls.folder_upload_session(folder.drive_id, folder.item_id, free),
+    }
+    let options = object([("item", object([("@microsoft.graph.conflictBehavior", text("fail"))]))])
+    let created = sent(try session.request(.Post, session_url, files_scope(), .Some(options)))?
+    let upload_url = text_at(created.body, "uploadUrl") ?? fail Error.Upload { message: "no upload URL in the answer" }
+    match (try send_parts(session, upload_url, bytes, { percent => progress(percent) })) {
+        .Ok { value } => {
+            progress(100)
+            let uploaded = finished_item(value)?
+            uploaded.name = file_name.clone()
+            uploaded.home_drive = home_drive
+            uploaded
+        },
+        .Err { error } => {
+            // Nobody finishes this upload. The server drops it by itself later when this fails too.
+            let cancel = teams.session.Request { method: .Delete, url: upload_url, anonymous: true }
+            let _: Option<teams.session.ApiResponse> = try session.send(cancel, files_scope())
+            fail error
+        },
+    }
+}
+
+/// Sends the parts and gives the answer to the last one, which describes the file.
+fn send_parts(session: teams.session.Session, upload_url: str, bytes: [u8], progress: (u8) -> ()) -> std.json.Value needs { teams.session.Io } fails { Error } {
+    let total = bytes.len
+    progress(0)
+    let offset = 0u64
+    let failures = 0u64
+    while offset < total {
+        let (start, end) = chunk_range_at(offset, total)
+        let encoded = std.enc.base64_str(bytes[start..end + 1], .Standard)
+        let request = teams.session.Request.anonymous_bytes(.Put, upload_url, [("Content-Range", content_range(start, end, total))], encoded)
+        match (try session.send(request, files_scope())) {
+            .Ok { value: answer } => {
+                if answer.status == 200 || answer.status == 201 { return answer.body.clone() }
+                failures = 0
+                offset = end + 1
+                let percent = percent_done(offset, total)
+                progress(if percent > 99 { 99 } else { percent })
+            },
+            .Err { error } => {
+                failures += 1
+                if failures > MAX_CHUNK_RETRIES { fail Error.Session { error } }
+                if resume_offset(session, upload_url) is .Some(next) { offset = smaller(next, total) }
+            },
+        }
+    }
+    fail Error.Upload { message: "the last chunk did not finish the upload" }
+}
+
+/// What the server still wants after a part failed.
+fn resume_offset(session: teams.session.Session, upload_url: str) -> Option<u64> needs { teams.session.Io } {
+    let request = teams.session.Request { url: upload_url.clone(), anonymous: true }
+    let answer: Option<teams.session.ApiResponse> = try session.send(request, files_scope())
+    match answer {
+        .Some(known) => next_expected_start(known.body),
+        .None => .None,
+    }
+}
+
+/// The file behind a link in a chat.
+pub fn Graph.resolve_share(g: Graph, open_url: str) -> SharedFile needs { teams.session.Io } fails { Error } { g.drive_item_request(urls.shared_drive_item(share_id(open_url)))? }
+
+pub fn Graph.resolve_drive_item(g: Graph, drive_id: str, item_id: str) -> SharedFile needs { teams.session.Io } fails { Error } {
+    g.drive_item_request(urls.drive_item(drive_id, item_id))?
+}
+
+/// A guest-org session cannot see a file that lives in the home OneDrive.
+/// A 401 there is retried with the home session.
+fn Graph.drive_item_request(g: Graph, url: str) -> SharedFile needs { teams.session.Io } fails { Error } {
+    match (try item_request(g.session, url)) {
+        .Ok { value } => value,
+        .Err { error } => {
+            if !unauthorized(error) || !g.has_home_drive() { fail error }
+            item_request(g.drive_session(true)?, url)?
+        },
+    }
+}
+
+fn item_request(session: teams.session.Session, url: str) -> SharedFile needs { teams.session.Io } fails { Error } {
+    shared_file(sent(try session.request(.Get, url, files_scope(), .None))?.body)?
+}
+
+pub fn Graph.download_range(g: Graph, download_url: str, start: u64, end: Option<u64>) -> Vec<u8> needs { teams.session.Io } fails { Error } {
+    let request = teams.session.Request.anonymous_binary_get(download_url, [("Range", range_header(start, end))])
+    let answer = sent(try g.session.send(request, files_scope()))?
+    // A server that ignores the range would send the start again.
+    if start > 0 && answer.status != 206 { fail Error.Download { message: "range ignored (HTTP ${answer.status})" } }
+    decode_binary(download_url, answer)?.bytes
+}
+
+pub fn Graph.delete_uploaded(g: Graph, drive_id: str, item_id: str, etag: str) needs { teams.session.Io } fails { Error } {
+    let _ = sent(try g.session.send(delete_request(drive_id, item_id, etag), files_scope()))?
+}
+
+/// `Some` is the sharing-link URL when Graph returned one. The chat message should
+/// carry that link: a specific-people grant is redeemed through it, not the item URL.
+pub fn Graph.share_item(g: Graph, file: UploadedFile, recipients: Vec<Recipient>) -> Option<str> needs { teams.session.Io } fails { Error } {
+    if recipients.is_empty() { return .None }
+    let (url, body) = share_request(file, recipients)
+    match (try g.drive_session(file.home_drive)?.request(.Post, url, files_scope(), .Some(body))) {
+        .Ok { value } => text_at(at(value.body, "link"), "webUrl"),
+        .Err { error } => fail share_error(error),
+    }
+}
+
+fn unauthorized(error: Error) -> bool { error is .Session { error: inner } && inner is .Api { status, .. } && status == 401 }
+
+/// Deletes the uploaded version only: not a file somebody changed since.
+fn delete_request(drive_id: str, item_id: str, etag: str) -> teams.session.Request {
+    let request = teams.session.Request.delete(urls.drive_item(drive_id, item_id))
+    if !etag.is_empty() { request.headers.push(("If-Match", etag.clone())) }
+    request
+}
+
+/// A file in the home drive gets a specific-people link like Teams creates for a guest's chat
+/// files: an invite fails there because the other org's people are not guests of the home tenant
+/// yet, while a link lets them in when they open it.
+fn share_request(file: UploadedFile, recipients: Vec<Recipient>) -> (str, std.json.Value) {
+    let people: Vec<std.json.Value> = []
+    for recipient in recipients {
+        people.push(match recipient {
+            .ObjectId { id } => object([("objectId", text(id))]),
+            .Email { email } => object([("email", text(email))]),
+        })
+    }
+    if file.home_drive {
+        return (
+            urls.drive_item_create_link(file.drive_id, file.item_id),
+            object([("type", text("view")), ("scope", text("users")), ("recipients", list(people))]),
+        )
+    }
+    (
+        urls.drive_item_invite(file.drive_id, file.item_id),
+        object([("recipients", list(people)), ("roles", list([text("read")])), ("requireSignIn", flag(true)), ("sendInvitation", flag(false))]),
+    )
+}
+
+/// Sharing errors carry a generic message; the code and inner error in the body name the cause.
+fn share_error(error: teams.session.Error) -> Error {
+    match error {
+        .Api { status, body, .. } => {
+            let answer = body.get().clone()
+            let inner = at(answer, "error")
+            let detail = "HTTP $status: ${(if has(answer, "error") { inner.clone() } else { answer.clone() }).encode()}"
+            // Only the organization's sharing policy. A 401 or a network error stays a failure
+            // the user can retry, instead of the "does not allow sharing" notice.
+            if std.text.eq_ignore_ascii_case(text_at(inner, "code") ?? "", "sharingFailed") {
+                .SharingDenied { message: detail }
+            } else {
+                .Upload { message: "sharing answered $detail" }
+            }
+        },
+        _ => .Session { error: error.clone() },
+    }
+}
+
+fn finished_item(body: std.json.Value) -> UploadedFile fails { Error } {
+    let item = DriveItem.read(body)?
+    UploadedFile {
+        drive_id: item.drive_id ?? fail Error.Upload { message: "the uploaded file has no drive" },
+        item_id: item.id,
+        name: item.name,
+        web_url: item.web_url,
+        web_dav_url: item.web_dav_url,
+        etag: item.e_tag,
+    }
+}

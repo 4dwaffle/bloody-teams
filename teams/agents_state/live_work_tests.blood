@@ -1,0 +1,115 @@
+/// Real work: small batch files instead of agent CLIs, and the server on a free port. Nothing leaves this computer.
+namespace teams.agents_state
+
+/// Answers to requests that are not under test.
+layer TeamsSource.Nothing(source: teams.store.Store): teams.mcp.TeamsSource {
+    fn store() -> teams.store.Store fails { teams.mcp.SourceError } { source }
+    fn me_id() -> Option<str> { .None }
+    fn message_extras(_message: teams.store.MessageRecord, _my_user_id: Option<str>) -> teams.mcp.MessageExtras { teams.mcp.MessageExtras {} }
+    fn image(_message: teams.store.MessageRecord, _image_id: str, _max_edge: u32) -> teams.mcp.EncodedImage fails { teams.mcp.SourceError } { fail .NotConnected }
+    fn reaction_supported(_emoji: str) -> bool { false }
+    fn image_dimensions(_bytes: Vec<u8>) -> Option<(u32, u32)> { .None }
+    fn rendered_text(markdown: str) -> str { markdown.clone() }
+    fn plain_mention_spans(_markdown: str, _names: Vec<str>, _ignore_case: bool) -> Vec<Vec<teams.mcp.Span>> { [] }
+    fn refresh_recent(_conversation_ids: Vec<str>) -> () fails { teams.mcp.SourceError } {}
+}
+
+bundle WorkTest = { RunsTest, teams.mcp.install.WslSys, teams.agents.ChildSys, teams.ui_kit.image_memory.Decoder, teams.image.Native, teams.mcp.Sessions.Live, teams.net.Http.Loopback }
+
+/// Writes `body` as a batch file and gives its path.
+priv fn fake_cli(directory: str, name: str, body: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(directory, "$name.cmd")
+    std.sys.write_text(path, "@echo off\r\n${body.replace("\n", "\r\n")}\r\n")?
+    path
+}
+
+/// Does the jobs of `cx` and applies what comes back until `done` says so, at most ten seconds.
+priv fn work_until(mut agents: Agents, mut cx: AgentsCx, done: |Agents| -> bool) -> bool needs { JobIo, AgentsIo } {
+    let jobs = std.sync.Channel.new<AgentsJob>(0)
+    let answers = std.sync.Channel.new<AgentsDone>(0)
+    let out = answers.sink()
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    let reached = false
+    scope {
+        let serving = fork { serve_jobs(jobs, out) }
+        while !reached && std.sys.Clock.now() < deadline {
+            for job in move cx.take_jobs() { let _ = jobs.try_send(move job) }
+            while answers.try_recv() is .Ok(answer) { agents.apply(answer, mut cx) }
+            reached = done(agents)
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        LiveWork.want_server(.None)
+        jobs.close()
+        std.tasks.Task.join_ok(move serving)
+    }
+    std.sync.Sink.release(move out)
+    std.sync.Channel.release(move answers)
+    std.sync.Channel.release(move jobs)
+    reached
+}
+
+priv fn work_store(command: str) -> teams.store.Store needs { teams.store.Native } fails { teams.store.Error } {
+    let store = teams.store.Store.open_in_memory()?
+    let action = teams.agents.AgentAction { id: "ask", label: "Ask", agent_id: "fake", working_dir: "", prompt_template: "{message}" }
+    save_settings(store, teams.agents.AgentSettings { agents: [teams.agents.AgentProfile { id: "fake", name: "Fake", command: command.clone(), output: .Text }], actions: [action] })
+    store
+}
+
+test "a fake cli runs through the worker and its answer ends the run" {
+    provide { WorkTest } {
+        let directory = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move directory)
+        let cli = fake_cli(directory.path(), "agent", "more > nul\necho The answer")?
+        let cx = new_cx()
+        let store = work_store("\"$cli\"")?
+        let agents = Agents.new(AgentsStart { store }, mut cx)
+        provide { std.sys.Env.Snapshot, TeamsSource.Nothing(store), teams.mcp.McpApp.Teams(agents.api.hub()) } {
+            agents.start_run(ask_request(), "", StartOptions {}, a_message(), mut cx)
+            assert work_until(mut agents, mut cx, { now => now.runs.running_count() == 0 })
+            let run = agents.runs.get(1) ?? fail std.NotFound {}
+            assert run.state is .Done
+            assert run.final_text.contains("The answer")
+        }
+    }
+}
+
+test "a run is stopped while its cli works" {
+    provide { WorkTest } {
+        let directory = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move directory)
+        let cli = fake_cli(directory.path(), "agent", ":again\nping -n 2 127.0.0.1 > nul\ngoto again")?
+        let cx = new_cx()
+        let store = work_store("\"$cli\"")?
+        let agents = Agents.new(AgentsStart { store }, mut cx)
+        provide { std.sys.Env.Snapshot, TeamsSource.Nothing(store), teams.mcp.McpApp.Teams(agents.api.hub()) } {
+            agents.start_run(ask_request(), "", StartOptions {}, a_message(), mut cx)
+            agents.runs.stop(1, mut cx)
+            assert work_until(mut agents, mut cx, { now => now.runs.running_count() == 0 })
+            assert agents.runs.get(1) is .Some(run) && run.state is .Stopped
+        }
+    }
+}
+
+test "the server starts answers a session of a run and stops" {
+    provide { WorkTest } {
+        let cx = new_cx()
+        let store = work_store("agent")?
+        teams.mcp.save_policy(store, teams.mcp.AgentPolicy { enabled: true, port: 0 })
+        let agents = Agents.new(AgentsStart { store }, mut cx)
+        provide { std.sys.Env.Snapshot, TeamsSource.Nothing(store), teams.mcp.McpApp.Teams(agents.api.hub()) } {
+            let answered = false
+            assert work_until(mut agents, mut cx, { now =>
+                if now.runs.mcp.session_endpoint("run-1") is .Some(endpoint) {
+                    let opened: Option<teams.mcp.ToolSession> = try teams.mcp.ToolSession.connect(teams.mcp.McpEndpoint { url: endpoint.url.clone(), token: endpoint.token.clone() })
+                    if opened is .Some(session) {
+                        let said: Option<str> = try session.call("list_chats", "")
+                        answered = said == .Some("{\"chats\":[]}")
+                        session.close()
+                    }
+                }
+                now.api.status() is .Running(_)
+            })
+            assert answered
+        }
+    }
+}

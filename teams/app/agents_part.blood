@@ -1,0 +1,209 @@
+/// The agents behind the window (`teams.agents_shell`): their list, the dialog that starts one, what they propose in the conversation,
+/// and their entries in the menu of a chat. The runs and the MCP server work in `serve_agents`, a task beside the loop.
+namespace teams.app
+
+/// What the agents hear or are asked. `State.settle` hands it over while every organization is among the loaded ones: agents work for
+/// the account, so they need the state of its home organization, whichever one is on screen.
+enum AgentsWork {
+    Msg { msg: teams.agents_shell.Msg }
+    /// The tasks found something out.
+    Found { done: teams.agents_state.AgentsDone }
+    Event { event: teams.state.AppEvent }
+    /// Answers of Teams. Without any it hands on what another method of the agents left.
+    Answers { answers: Vec<teams.state.ScreenAnswer> }
+    Ask { conversation_id: str, ask: teams.conversation.Ask }
+}
+
+fn agents_over_id() -> ui.Id { root_id().child("agents-over") }
+
+/// Where the agents of this run keep their settings. Only a run that signs in with the web views reaches the files of the user's agents;
+/// a demo, a trial and a test have a folder of their own for them.
+fn homes_of(session: teams.app_session.AccountSession, of_user: bool) -> teams.mcp.install.Homes needs { OnUi } {
+    if of_user && !session.mode.demo { return teams.agents_state.agent_homes(false, "") }
+    let own: Option<str> = if session.mode.demo { .None } else { session.account.data_local_dir() }
+    teams.agents_state.agent_homes(true, own ?? teams.base.temporary_folder() ?? "")
+}
+
+/// Opens the agents of an account. `app` is the state of its home organization.
+fn open_agents(app: teams.state.AppState, session: teams.app_session.AccountSession, of_user: bool, mut fx: teams.ui_kit.Fx<teams.agents_shell.Msg, teams.agents_shell.Job>) -> teams.agents_shell.State needs { OnUi, std.sys.Net } {
+    let start = teams.agents_shell.Start { homes: homes_of(session, of_user), overlay_at: agents_over_id() }
+    if session.mode.demo { start.demo_port = teams.agents_state.demo_port(std.sys.Env.var(teams.agents_state.DEMO_PORT_ENV)) }
+    else if session.account.data_local_dir() is .Some(folder) { start.config_dir = .Some(teams.agents_shell.mcp_config_folder(folder)) }
+    teams.agents_shell.State.open(app, start, mut fx)
+}
+
+/// Adds what the agents asked for to what the window does.
+fn agents_fx(mut fx: teams.ui_kit.Fx<Msg, Job>, move asked: teams.ui_kit.Fx<teams.agents_shell.Msg, teams.agents_shell.Job>) {
+    fx.scope({ move m: teams.agents_shell.Msg => Msg.Agents { msg: m } }, { move job: teams.agents_shell.Job => Job.Agents { job } }) { mut out => out = move asked }
+}
+
+// ---- in the loop ----
+
+/// Runs the agents, their server and the link to Teams until it is cancelled. Nothing for an account without agents.
+fn serve_agents(hub: Option<teams.mcp.AgentHub>, store: teams.store.Store, jobs: std.sync.Channel<teams.agents_state.AgentsJob>, found: std.sync.Channel<teams.agents_state.AgentsDone>) needs { teams.agents_shell.ServeIo } {
+    let .Some(of) = hub else { return }
+    let out = found.sink()
+    teams.agents_shell.serve(of, store, jobs, out)
+    std.sync.Sink.release(move out)
+}
+
+/// Asks the agents to hand on what a method left with them: timers, messages that go out, events.
+fn State.agents_left(mut s: State) { s.agents_work.push(.Answers { answers: [] }) }
+
+/// What the agents hear of organization `id`: only its session, its captions and the answers to what they sent.
+fn State.agents_hear(mut s: State, id: teams.state.StateId, events: Vec<teams.state.AppEvent>, answers: Vec<teams.state.ScreenAnswer>) {
+    if id != s.loaded.home_id() || !s.agents.is_there() { return }
+    for event in events { if event is .EngineReady | .Caption { .. } | .CaptionsEnded { .. } { s.agents_work.push(.Event { event: event.clone() }) } }
+    if !answers.is_empty() { s.agents_work.push(.Answers { answers: [one.clone() for one in answers] }) }
+}
+
+/// Does the waiting work with the state of the home organization. What comes back is for the window.
+fn do_agents_work(
+    mut loaded: teams.app_session.LoadedOrgs, mut agents: teams.agents_shell.State, strings: teams.ui_kit.Strings, mut work: Vec<AgentsWork>, mut out: teams.app_session.Outcome, mut fx: teams.ui_kit.Fx<Msg, Job>,
+) -> Vec<teams.agents_shell.Request> needs { OnUi } {
+    let left: Vec<teams.agents_shell.Request> = []
+    if work.is_empty() { return left }
+    let home = loaded.home_id()
+    let inner = teams.ui_kit.Fx.new<teams.agents_shell.Msg, teams.agents_shell.Job>()
+    loaded.with(home, mut out) { mut app, mut cx =>
+        for one in move std.mem.replace(mut work, []) {
+            let asked: Vec<teams.agents_shell.Request> = match move one {
+                .Msg { msg } => teams.agents_shell.on(mut agents, mut app, strings, move msg, mut cx, mut inner)
+                .Found { done } => agents.apply(mut app, done, mut cx, mut inner)
+                .Event { event } => agents.on_app_event(mut app, event, mut cx, mut inner)
+                .Answers { answers } => agents.answered(mut app, answers, mut cx, mut inner)
+                .Ask { conversation_id, ask } => agents.on_ask(mut app, conversation_id, ask, mut cx, mut inner) ?? []
+            }
+            for request in move asked { left.push(move request) }
+        }
+    }
+    agents_fx(mut fx, move inner)
+    left
+}
+
+fn State.agents_request(mut s: State, move request: teams.agents_shell.Request, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { OnUi } {
+    match move request {
+        .OpenMessage { conversation_id, message_id } => { let _ = s.open_message(conversation_id, message_id, mut cx) }
+        .LoadDraft { draft } => s.agent_drafts.push(draft)
+        .Finished { run } => s.ask_others(.RunEnded { run }, mut cx, mut fx)
+        .Changed => {
+            let _ = s.agents.take_dirty()
+            s.agents_stale = true
+            s.list_stale = true
+            s.reread_around()
+            // The last action was deleted in the settings while its tab was open.
+            if s.tab is .Some(.Agents) && !s.offers().has_tab(.Agents) { open_tab(mut s, .Chats, mut cx, mut fx) }
+        }
+    }
+}
+
+/// Puts the drafts the user wants to go on with into the message box where they asked for them, else into one that has the conversation.
+/// `State.app` is at home.
+fn State.load_agent_drafts(mut s: State, mut out: teams.app_session.Outcome, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { OnUi } {
+    let home = s.loaded.home_id()
+    for draft in move std.mem.replace(mut s.agent_drafts, []) {
+        let id = draft.conversation_id.clone()
+        let places: Vec<PaneAt> = [s.agents_asked, .Org { state: home }]
+        for one in s.pop_outs { if one.state == home { places.push(.Window { n: one.n }) } }
+        let .Some(at) = places.find({ one => s.org_of_pane(one) == .Some(home) && s.chat_of_pane(one) == .Some(id.clone()) }) else { continue }
+        if !s.trade_pane(at) { continue }
+        let text = teams.chat_pane.AgentText { text: draft.text.clone(), subject: draft.subject.clone(), mentions: draft.mentions.clone(), pictures: draft.pictures.clone() }
+        let loaded = false
+        if s.take_app(home) {
+            let cx = teams.state.Cx.new()
+            fx.scope({ move m => Msg.Pane { at, msg: m } }, { move j => Job.Pane { at, job: j } }) { mut inner =>
+                loaded = s.pane.load_agent_draft(mut s.app, text, draft.reply_to, teams.chat_pane.Turn { lib: s.library, now_ms: s.now_ms, language: s.emoji_names.clone() }, mut cx, mut inner)
+            }
+            s.return_app(home, move cx, mut out)
+        }
+        let _ = s.trade_pane(at)
+        if !loaded { continue }
+        s.agents.draft_loaded(draft)
+        s.agents_left()
+    }
+}
+
+/// Whether a chat window has not heard what the agents have in it now.
+fn State.windows_miss_agents(s: State) -> bool { s.pop_outs.any({ one => one.agents_stale }) }
+
+/// Tells the chats in windows of their own what the agents have there, as `refresh_agents` tells the conversation of the main window.
+/// `State.app` is at home.
+fn State.tell_windows_agents(mut s: State, mut out: teams.app_session.Outcome, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { OnUi } {
+    for ix in 0..s.pop_outs.len() {
+        // A chat that got another id, such as a new one with its first message, has other things of theirs.
+        let id = s.pop_outs[ix].pane.conversation_id() ?? ""
+        if !s.pop_outs[ix].agents_stale && s.pop_outs[ix].agents_of == id { continue }
+        s.pop_outs[ix].agents_stale = false
+        s.pop_outs[ix].agents_of = id.clone()
+        let state = s.pop_outs[ix].state
+        let at: PaneAt = .Window { n: s.pop_outs[ix].n }
+        let here = s.agents_in(state)
+        if !s.trade_pane(at) { continue }
+        s.pane.can_agents = here
+        if s.take_app(state) {
+            let cx = teams.state.Cx.new()
+            s.show_agents_in(at, id, here, mut cx, mut fx)
+            s.return_app(state, move cx, mut out)
+        }
+        let _ = s.trade_pane(at)
+    }
+}
+
+/// Tells `State.pane`, the one at `at`, what the agents have in its conversation. Its organization is in `State.app`.
+priv fn State.show_agents_in(mut s: State, at: PaneAt, id: str, here: bool, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { OnUi } {
+    let shown = teams.chat_pane.ShownAgents { conversation_id: id.clone() }
+    if here && !id.is_empty() {
+        let teams.agents_shell.InConversation { actions, runs, changes, draft, revision, free_writing } = s.agents.in_conversation(s.app, id, s.strings)
+        shown = teams.chat_pane.ShownAgents { conversation_id: id.clone(), actions, runs, changes, draft, revision, free_writing }
+    }
+    fx.scope({ move m => Msg.Pane { at, msg: m } }, { move j => Job.Pane { at, job: j } }) { mut inner =>
+        s.pane.show_agents(move shown, mut s.app, teams.chat_pane.Turn { lib: s.library, now_ms: s.now_ms, language: s.emoji_names.clone() }, mut cx, mut inner)
+    }
+}
+
+/// Whether the organization on screen is the one the agents work in. A guest organization shows nothing of them but the list of runs.
+fn State.agents_here(s: State) -> bool { s.agents_in(s.shown) }
+
+fn State.agents_in(s: State, state: teams.state.StateId) -> bool { s.features.agents && state == s.loaded.home_id() && s.agents.is_there() }
+
+/// What the agents propose now, for the cards, the number on the taskbar and the calendar.
+priv fn State.tell_proposals(mut s: State, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { OnUi } {
+    let home = s.loaded.home_id()
+    s.notes_proposals(s.agents.notified_proposals(s.app_of(home), s.strings), mut fx)
+    let unseen = s.agents.unseen_count()
+    if s.notes.unseen_proposals != unseen {
+        s.notes.unseen_proposals = unseen
+        s.notes.note_badge(s.app)
+    }
+    if parts_of(s.org_parts, home) is .Some(ix) { s.org_parts[ix].calendar.calendar.set_proposals(s.agents.meetings()) }
+}
+
+/// Tells the conversation what the agents have in it, when that changed or another one is open.
+fn State.refresh_agents(mut s: State, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { OnUi } {
+    let id = s.pane.conversation_id() ?? ""
+    let place: Option<(teams.state.StateId, str)> = .Some((s.shown, id.clone()))
+    if s.agents_stale {
+        s.tell_proposals(mut fx)
+        for one in mut s.pop_outs { one.agents_stale = true }
+    }
+    if !s.agents_stale && s.agents_place == place { return }
+    s.agents_stale = false
+    s.agents_place = place
+    let here = s.agents_here()
+    s.pane.can_agents = here
+    s.show_agents_in(.Org { state: s.shown }, id, here, mut cx, mut fx)
+}
+
+// ---- on the screen ----
+
+/// The height of `teams.ui_kit.widgets.page_header`.
+priv const PAGE_HEADER_HEIGHT: f32 = 52.0
+
+/// The list of runs, below the title that the list column draws.
+fn draw_agents_list(s: State, mut v: ui.View<Msg>, width: f32, e: teams.ui_kit.Env) {
+    let g = v.open_col("agents-list", ui.Box { w: .Fixed(width), h: .Fill, pad: ui.Insets { left: 0.0, right: 0.0, top: PAGE_HEADER_HEIGHT, bottom: 0.0 } })
+    v.scope("agents", { move msg: teams.agents_shell.Msg => Msg.Agents { msg } }) { mut v => teams.agents_shell.draw_panel(s.agents, width, e, mut v) }
+    v.end(move g)
+}
+
+fn draw_agents_over(s: State, mut v: ui.View<Msg>, e: teams.ui_kit.Env) { v.scope("agents-over", { move msg: teams.agents_shell.Msg => Msg.Agents { msg } }) { mut v => teams.agents_shell.overlay(s.agents, e, mut v) } }

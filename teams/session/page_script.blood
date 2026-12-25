@@ -1,0 +1,113 @@
+namespace teams.session
+
+const LOADING_DOCUMENT_WAIT: std.time.Duration = std.time.seconds(1)
+const TOKEN_MARKER: str = "if (!token) return {noToken: true, refreshError, page};"
+const ACQUIRE_CALL: str = "const {token, refreshError} = await acquire(resource, scope);"
+
+/// What of `FETCH_SCRIPT` stands before `marker`. Both markers are part of it: `page_script_tests` checks.
+priv fn script_before(marker: str) -> str {
+    let script = FETCH_SCRIPT()
+    let end = try { script.find(marker)? } catch { NotFound => 0 }
+    script[0..end].clone()
+}
+
+/// `script`, a JS function in brackets, for the pages of Teams only. The tab can stand on another page, such as the sign-in of a company; that
+/// page sees neither the script nor what it is called with, and the answer is the one of a page without a token.
+fn on_teams_only(script: str) -> str { on_teams_or(script, "(async () => ({noToken: true, refreshError: null, page: {visibility: document.visibilityState, plain: 0, sealed: 0, opened: 0}}))") }
+
+/// `script` on the pages of Teams, `elsewhere` on every other one.
+fn on_teams_or(script: str, elsewhere: str) -> str {
+    let here: Vec<str> = []
+    for app in [App.Teams, App.Personal] { for origin in app.origins() { here.push("location.origin === '$origin'"); here.push("location.origin === '$origin$MCAS_SUFFIX'") } }
+    "(${std.text.join(here, " || ")}) ? $script : $elsewhere"
+}
+
+/// A JS function expression: `(factory)({marginMs, forceRefresh})` resolves to `acquire(resource, scope)`, which answers `{token, refreshError}`.
+pub fn token_acquirer_script() -> str { "${script_before(ACQUIRE_CALL)}return acquire;})" }
+
+/// Reads the Teams Free page's ready token and account name. Bearers stay in the page.
+pub fn Session.personal_sign_in(session: Session) -> PersonalSignIn needs { Io } fails { Error } {
+    session.ensure_live()?
+    parse_personal_sign_in(session.run_page_script(.Personal, "return await $PERSONAL_SIGN_IN_EXPRESSION;", object([]), false)?)
+}
+
+/// Opens a dedicated connection to the app tab with the events of the tab. Close both ends when done.
+pub fn Session.subscribe(session: Session, app: App) -> (TabControl, TabEvents) needs { Io } fails { Error } {
+    if Transport.open(app, true)? is .Some(opened) {
+        if opened.events is .Some(events) { return (opened.control, events) }
+        opened.control.close()
+    }
+    fail session.no_app_tab()
+}
+
+/// No app tab. When the browser stands on the microsoft sign-in the session ran out
+/// (the daily timeout), that is a sign-in and not a missing tab.
+fn Session.no_app_tab(session: Session) -> Error needs { Io } {
+    let diagnosis: Diagnosis = Transport.diagnose(session.config.apps) ?? Diagnosis {}
+    if diagnosis.login_pending { .LoginRequired { detail: SIGN_IN_PENDING } } else { .NoAppTab }
+}
+
+/// Runs `body` inside the app tab after the token lookup of the fetch script.
+/// `body` is an async function body that sees `token` and `args`; the token never leaves the page.
+pub fn Session.run_with_token(
+    session: Session, app: App, scope: Scope, body: str, args: std.json.Value, force_refresh: bool, has_write: bool
+) -> std.json.Value needs { Io } fails { Error } {
+    session.run_with_token_allowing(app, scope, body, args, force_refresh, std.time.nanos(0), has_write)?
+}
+
+/// Like `run_with_token`, waiting `extra` beyond the evaluate timeout, e.g. for a large upload.
+pub fn Session.run_with_token_allowing(
+    session: Session, app: App, scope: Scope, body: str, args: std.json.Value, force_refresh: bool, extra: std.time.Duration, has_write: bool
+) -> std.json.Value needs { Io } fails { Error } {
+    session.ensure_reads(args, has_write)?
+    let payload = object([
+        ("requests", list([])),
+        ("resource", text(scope.resource)),
+        ("scope", text(scope.name)),
+        ("nestedApp", scope.nested_app_json()),
+        ("marginMs", std.json.Value.from_u64(millis_of(session.config.refresh_margin))),
+        ("concurrency", std.json.Value.from_u64(1)),
+        ("maxBytes", std.json.Value.from_u64(1)),
+        ("forceRefresh", .Bool { value: force_refresh }),
+        ("tenant", text_or_null(session.tenant)),
+    ])
+    let script = "${script_before(TOKEN_MARKER)}$TOKEN_MARKER\nconst args = ${args.encode()};\n$body\n})"
+    let .Some(outcome) = session.evaluate_settled(app, "(${on_teams_only(script)})(${payload.encode()})", extra, has_write)? else { fail session.no_app_tab() }
+    if at(outcome, "noToken").as_bool() != .Some(true) { return outcome }
+    let told = try { Outcome.read(outcome)? } catch { Unexpected { what } => fail .Cdp { reason: "unexpected page answer: $what" } }
+    let reason = told.refresh_error ?? ""
+    if reason.starts_with(NOT_GRANTED_PREFIX) { fail .LoginRequired { detail: "$app app is not granted $scope" } }
+    let detail = if reason.is_empty() { "" } else { " (token refresh failed in $app: $reason)" }
+    if told.page is .Some(page) { detail.push(" [$app: $page]") }
+    fail .NoFreshToken { scope: "$scope", detail }
+}
+
+/// Right after launch the app tab can still hold a document without storage access; it settles within a second.
+priv fn Session.evaluate_settled(
+    session: Session, app: App, expression: str, extra: std.time.Duration, has_write: bool
+) -> Option<std.json.Value> needs { Io } fails { Error } {
+    try { session.evaluate_in_allowing(app, expression, extra, has_write)? } catch {
+        error => {
+            if !error.is_loading_document_denial() || !pause(LOADING_DOCUMENT_WAIT) { fail error }
+            session.evaluate_in_allowing(app, expression, extra, has_write)?
+        }
+    }
+}
+
+/// Runs `body` inside the app tab directly on `args`, with no acquire-token gate first.
+/// For the personal path, where chatsvc/CSA calls carry only page cookies: no
+/// Graph scope, no consumer bearer, nothing held in this program.
+pub fn Session.run_page_script(session: Session, app: App, body: str, args: std.json.Value, has_write: bool) -> std.json.Value needs { Io } fails { Error } {
+    session.run_page_script_allowing(app, body, args, std.time.nanos(0), has_write)?
+}
+
+/// Like `run_page_script`, waiting `extra` beyond the evaluate timeout, e.g. for a large upload.
+pub fn Session.run_page_script_allowing(
+    session: Session, app: App, body: str, args: std.json.Value, extra: std.time.Duration, has_write: bool
+) -> std.json.Value needs { Io } fails { Error } {
+    session.ensure_live()?
+    session.ensure_reads(args, has_write)?
+    let expression = "((async () => {\nconst args = ${args.encode()};\n$body\n}))()"
+    if session.evaluate_settled(app, expression, extra, has_write)? is .Some(value) { return value }
+    fail .NoAppTab
+}

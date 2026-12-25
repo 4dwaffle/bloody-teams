@@ -1,0 +1,253 @@
+namespace teams.media.noise_stage
+
+fn next_noise(mut state: u32) -> f32 {
+    state = state ^ std.u32.wrapping_mul(state, 8192u32)
+    state = state ^ (state >> 17u32)
+    state = state ^ std.u32.wrapping_mul(state, 32u32)
+    (state.to_f32() / 4294967295.0f32 - 0.5f32) * 2.0f32
+}
+fn white_noise(len: u64, amplitude: f32, mut state: u32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(len)
+    for _ in 0..len { out.push(next_noise(mut state) * amplitude) }
+    out
+}
+fn energy(samples: [f32]) -> f64 {
+    let sum: f64 = 0.0
+    for s in samples { sum += s.to_f64() * s.to_f64() }
+    sum / samples.len().to_f64()
+}
+/// Energy that is left of white noise over the second of two seconds.
+fn left_of_noise(mut stage: NoiseStage, seed: u32) -> f64 needs { Native } {
+    let state = seed
+    let before: f64 = 0.0
+    let after: f64 = 0.0
+    for i in 0..200 {
+        let frame = white_noise(480, 3000.0f32, mut state)
+        if i >= 100 { before += energy(frame) }
+        let _ = stage.process(0u32, mut frame)
+        if i >= 100 { after += energy(frame) }
+    }
+    after / before
+}
+
+test "white noise loses most of its energy" {
+    provide { Native } {
+        assert prepare()
+        let stage = NoiseStage.new()
+        assert left_of_noise(mut stage, 0x2545f491u32) < 0.01
+        stage.close()
+    }
+}
+
+test "the attenuation limit caps what the model removes" {
+    provide { Native } {
+        assert prepare()
+        let stage = NoiseStage.new()
+        assert Native.noise_limit(stage.raw, 6.0f32) == 0i32
+        let ratio_db = 10.0 * std.f64.log10(left_of_noise(mut stage, 0x12345678u32))
+        assert ratio_db >= -7.5 && ratio_db <= -4.5
+        stage.close()
+    }
+}
+
+test "other frame lengths pass through unchanged" {
+    provide { Native } {
+        assert prepare()
+        let stage = NoiseStage.new()
+        let state: u32 = 7
+        for len in [160u64, 441, 960] {
+            let original = white_noise(len, 3000.0f32, mut state)
+            let frame = original.clone()
+            assert !stage.process(0u32, mut frame)
+            assert frame == original
+        }
+        stage.close()
+    }
+}
+
+test "deep filter keeps up with real time" {
+    provide { Native, teams.media.win_timer.Native } {
+        assert prepare()
+        let stage = NoiseStage.new()
+        let state: u32 = 11
+        // The best of three seconds, in processor time, so other work on the computer does not count.
+        let best: u64 = 1_000_000_000
+        for _ in 0..3u64 {
+            let frames: Vec<Vec<f32>> = []
+            for _ in 0..100u64 { frames.push(white_noise(480, 3000.0f32, mut state)) }
+            let started = teams.media.win_timer.cpu_time_ns()
+            for ix in 0..frames.len() { let _ = stage.process(0u32, mut frames[ix]) }
+            best = std.num.min(best, (teams.media.win_timer.cpu_time_ns() - started) / 100)
+        }
+        stage.close()
+        // At most 5 ms per frame. The C code is always optimised.
+        assert best > 0 && best < 5_000_000
+    }
+}
+
+test "a short slow stretch is tolerated and a long one trips the budget" {
+    provide { Native } {
+        let stage = NoiseStage.new()
+        for _ in 1..SLOW_FRAME_LIMIT { assert !stage.over_budget(FRAME_BUDGET_US * 2) }
+        assert !stage.over_budget(FRAME_BUDGET_US / 2)
+        for _ in 1..SLOW_FRAME_LIMIT { assert !stage.over_budget(FRAME_BUDGET_US * 2) }
+        assert stage.over_budget(FRAME_BUDGET_US * 2)
+        assert overloaded()
+        Native.noise_set_overloaded(0i32)
+        stage.close()
+    }
+}
+
+fn wanted(auto_gain: bool, noise_suppression: bool, music_mode: bool) -> HookWork {
+    HookWork.wanted(teams.media.mic_processing.MicSettings { auto_gain, noise_suppression, music_mode })
+}
+
+test "the hook follows the two mic switches on the outgoing device track" {
+    assert wanted(true, true, false) == HookWork { gain: true, noise: true }
+    assert wanted(true, false, false) == HookWork { gain: true, noise: false }
+    assert wanted(false, true, false) == HookWork { gain: false, noise: true }
+    assert wanted(false, false, false) == HookWork {}
+    assert wanted(true, true, true) == HookWork {}
+}
+
+const BOTH: HookWork = HookWork { gain: true, noise: true }
+const GAIN_ONLY: HookWork = HookWork { gain: true, noise: false }
+fn speech_floats(i: u64, len: u64) -> Vec<f32> { [s.to_f32() for s in teams.media.gain_stage.speech(i, len, -42.0f32)] }
+
+test "the hook lifts a quiet microphone with gain alone and leaves it with both off" {
+    provide { Native, teams.media.webrtc.Native } {
+        teams.media.webrtc.load_built()?
+        for len in [160u64, 480] {
+            let stage = Native.stage_new()
+            Native.stage_start_gain(stage, 0.0f32, 1i32)
+            let before: f64 = 0.0
+            let after: f64 = 0.0
+            for i in 0..800u64 {
+                let original = speech_floats(i, len)
+                let frame = original.clone()
+                Native.stage_process(stage, 0u32, mut frame, 0u32, 0i32)
+                assert frame == original
+                Native.stage_process(stage, 0u32, mut frame, GAIN_ONLY.bits(), 0i32)
+                assert Native.stage_before_noise(stage) == 0i32
+                if i >= 700 {
+                    before += energy(original)
+                    after += energy(frame)
+                }
+            }
+            assert 10.0 * std.f64.log10(after / before) > 10.0
+            Native.stage_free(stage)
+        }
+    }
+}
+
+test "with both switches on the hook lifts the voice before deep filter" {
+    provide { Native, teams.media.gain_stage.Native, teams.media.webrtc.Native } {
+        teams.media.webrtc.load_built()?
+        assert prepare()
+        let hook = Native.stage_new()
+        Native.stage_start_gain(hook, 12.0f32, 0i32)
+        let gain = teams.media.gain_stage.GainStage.starting_at(12.0f32, true)
+        let noise = NoiseStage.new()
+        for i in 0..50u64 {
+            let pcm = teams.media.gain_stage.speech(i, 480, -42.0f32)
+            let frame = [s.to_f32() for s in pcm]
+            gain.process(mut pcm)
+            let expected = [s.to_f32() for s in pcm]
+            assert noise.process(0u32, mut expected)
+            Native.stage_process(hook, 0u32, mut frame, BOTH.bits(), 0i32)
+            assert Native.stage_before_noise(hook) == 1i32
+            assert frame == expected
+        }
+        gain.close()
+        noise.close()
+        Native.stage_free(hook)
+    }
+}
+
+test "an overloaded hook uses webrtc noise suppression" {
+    provide { Native, teams.media.webrtc.Native } {
+        teams.media.webrtc.load_built()?
+        let hook = Native.stage_new()
+        let state: u32 = 5
+        let last: f64 = 0.0
+        for _ in 0..200 {
+            let frame = white_noise(480, 1000.0f32, mut state)
+            let before = energy(frame)
+            Native.stage_process(hook, 0u32, mut frame, 2u32, 1i32)
+            last = energy(frame) / before
+        }
+        assert last < 0.5
+        Native.stage_free(hook)
+    }
+}
+
+test "both stages are one value for the audio thread" {
+    for gain in [false, true] { for noise in [false, true] {
+        let work = HookWork { gain, noise }
+        assert HookWork.from_bits(work.bits()) == work
+    } }
+}
+
+test "the hook follows the call that started to send last" {
+    let calls = HookCalls {}
+    let first = calls.join(BOTH)
+    // A silent call leaves the hook alone.
+    assert calls.work().is_none()
+    calls.set_sending(first, true)
+    assert calls.work() == .Some(BOTH)
+    // A consult call with other settings, next to the first call on hold.
+    let consult = calls.join(GAIN_ONLY)
+    assert calls.work() == .Some(BOTH)
+    calls.set_sending(first, false)
+    calls.set_sending(consult, true)
+    assert calls.work() == .Some(GAIN_ONLY)
+    calls.set_work(first, HookWork {})
+    assert calls.work() == .Some(GAIN_ONLY)
+    calls.set_work(first, BOTH)
+    // The first call is back before the consult call has handled its hangup.
+    calls.set_sending(first, true)
+    calls.set_sending(consult, true)
+    calls.set_work(consult, GAIN_ONLY)
+    assert calls.work() == .Some(BOTH)
+    calls.leave(consult)
+    assert calls.work() == .Some(BOTH)
+}
+
+test "the hook goes back to the other call that sends" {
+    let calls = HookCalls {}
+    let first = calls.join(BOTH)
+    let second = calls.join(GAIN_ONLY)
+    calls.set_sending(first, true)
+    calls.set_sending(second, true)
+    assert calls.work() == .Some(GAIN_ONLY)
+    calls.set_sending(second, false)
+    assert calls.work() == .Some(BOTH)
+    calls.set_sending(second, true)
+    calls.leave(second)
+    assert calls.work() == .Some(BOTH)
+    calls.set_sending(first, false)
+    assert calls.work().is_none()
+    calls.leave(first)
+    assert calls.work() == .Some(HookWork {})
+}
+
+test "a call that sends sets the hook and keeps it while muted" {
+    provide { Native, teams.media.webrtc.Native } {
+        teams.media.webrtc.load_built()?
+        let calls = HookCalls {}
+        let auto = teams.media.mic_processing.MicSettings {}
+        let call = calls.join(HookWork.wanted(auto))
+        calls.set_sending(call, true)
+        calls.apply()
+        assert HookWork.armed() == BOTH
+        calls.set_work(call, HookWork.wanted(teams.media.mic_processing.MicSettings { noise_suppression: false, ..auto }))
+        calls.apply()
+        assert HookWork.armed() == GAIN_ONLY
+        calls.set_sending(call, false)
+        calls.apply()
+        assert HookWork.armed() == GAIN_ONLY
+        calls.leave(call)
+        calls.apply()
+        assert HookWork.armed() == HookWork {}
+    }
+}

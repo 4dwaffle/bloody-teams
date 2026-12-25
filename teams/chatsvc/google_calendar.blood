@@ -1,0 +1,152 @@
+/// Google Calendar OAuth + REST client for bloody-teams calendar accounts.
+namespace teams.chatsvc
+
+const CALENDAR_API: str = "https://www.googleapis.com/calendar/v3"
+const EVENTS_PAGE_SIZE: u32 = 2500
+const MAX_EVENT_PAGES: u64 = 20
+/// Covers the whole request.
+const GOOGLE_TIMEOUT_MS: u64 = 30000
+const GOOGLE_CONNECT_TIMEOUT_MS: u64 = 10000
+
+/// What a web service outside Microsoft answered, its body still as bytes.
+struct WebAnswer { status: u32, body: Vec<u8> }
+
+fn WebAnswer.is_success(me: WebAnswer) -> bool { me.status >= 200 && me.status < 300 }
+
+fn WebAnswer.json(me: WebAnswer) -> std.json.Value fails { Error } {
+    let text = (try me.body.to_str()).ok() ?? fail Error.UnexpectedAnswer { value: "the answer is not text" }
+    (try json_parse(text)).ok() ?? fail Error.UnexpectedAnswer { value: "the answer is not JSON" }
+}
+
+fn web_header(name: str, value: str) -> teams.net.Header { teams.net.Header { name: name.clone(), value: value.clone() } }
+
+/// One request to Google. A failed connection is an [[Error]], an HTTP error an answer.
+fn google_send(method: teams.net.Method, url: str, move headers: Vec<teams.net.Header>, body: str) -> WebAnswer needs { teams.net.Http } fails { Error } {
+    let request = teams.net.Request { method, url: url.clone(), headers, body: std.slice.to_vec(std.bytes.of_str(body)), timeout_ms: GOOGLE_TIMEOUT_MS, connect_timeout_ms: GOOGLE_CONNECT_TIMEOUT_MS, compressed: method is .Get }
+    match (try teams.net.Http.send(request)) {
+        .Ok(response) => WebAnswer { status: response.status, body: response.body.clone() },
+        .Err(error) => fail Error.UnexpectedAnswer { value: net_error_text(error) },
+    }
+}
+
+fn net_error_text(error: teams.net.Error) -> str {
+    match error {
+        .BadUrl => "bad address",
+        .Dns => "the server's name was not found",
+        .Connect => "no connection to the server",
+        .Tls => "the secure connection failed",
+        .Timeout => "the server took too long",
+        .Closed => "the server closed the connection",
+        .Cancelled => "the request was cancelled",
+        .Other { message } => message.clone(),
+    }
+}
+
+fn attendees_with_own_reply(event: std.json.Value, status: str) -> Option<Vec<std.json.Value>> {
+    let attendees = owned_list(items_at(event, "attendees"))
+    for i in 0..attendees.len() {
+        if bool_at(attendees[i], "self") != .Some(true) { continue }
+        attendees[i] = json_set(attendees[i], "responseStatus", json_text(status))
+        return .Some(attendees)
+    }
+    .None
+}
+
+pub struct GoogleCalendar { access_token: str }
+
+pub fn GoogleCalendar.new(access_token: str) -> GoogleCalendar { GoogleCalendar { access_token: access_token.clone() } }
+
+pub fn GoogleCalendar.list_calendars(me: GoogleCalendar) -> std.json.Value needs { teams.net.Http } fails { Error } {
+    me.get("${CALENDAR_API}/users/me/calendarList")?
+}
+
+pub fn GoogleCalendar.events(
+    me: GoogleCalendar,
+    calendar_id: str,
+    start: std.time.Timestamp,
+    end: std.time.Timestamp,
+) -> Vec<CalendarEvent> needs { teams.net.Http } fails { Error } {
+    let url = "${google_events_url(calendar_id)}?singleEvents=true&orderBy=startTime&maxResults=${EVENTS_PAGE_SIZE}&timeMin=${time_text(start)}Z&timeMax=${time_text(end)}Z"
+    let events: Vec<CalendarEvent> = []
+    let page_url = url.clone()
+    for _ in 0..MAX_EVENT_PAGES {
+        let body = me.get(page_url)?
+        events.append_move(parse_google_events(body, .None, .Some(calendar_id.clone())))
+        let token = text_at(body, "nextPageToken") ?? break
+        page_url = "${url}&pageToken=${encode_all(token)}"
+    }
+    sort_events(mut events)
+    events
+}
+
+fn google_events_url(calendar_id: str) -> str { "${CALENDAR_API}/calendars/${encode_all(calendar_id)}/events" }
+
+fn google_event_url(calendar_id: str, event_id: str) -> str { "${google_events_url(calendar_id)}/${encode_all(event_id)}" }
+
+/// Percent-encodes everything but ASCII letters and digits.
+fn encode_all(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if std.text.is_ascii_alnum(b) { std.text.push_byte(mut out, b & 127) } else { push_percent(mut out, b) }
+    }
+    out
+}
+
+fn push_percent(mut out: str, b: u8) {
+    out.push("%")
+    std.text.push_hex_u64_upper(mut out, b.to_u64(), 2)
+}
+
+pub fn GoogleCalendar.insert_event(
+    me: GoogleCalendar,
+    calendar_id: str,
+    draft: GoogleEventDraft,
+) -> std.json.Value needs { teams.net.Http } fails { Error } {
+    me.write(.Post, "${google_events_url(calendar_id)}?sendUpdates=all", google_event_body(draft))?
+}
+
+pub fn GoogleCalendar.respond(
+    me: GoogleCalendar,
+    calendar_id: str,
+    event_id: str,
+    status: str,
+    send_updates: bool,
+) needs { teams.net.Http } fails { Error } {
+    let event_url = google_event_url(calendar_id, event_id)
+    let event = me.get(event_url)?
+    let attendees = attendees_with_own_reply(event, status)
+        ?? fail Error.UnexpectedAnswer { value: "the event lists no attendee for this account" }
+    let _ = me.write(.Patch, "${event_url}?${google_rsvp_query(send_updates)}", json_object([("attendees", json_list(attendees))]))?
+}
+
+pub fn GoogleCalendar.delete_event(
+    me: GoogleCalendar,
+    calendar_id: str,
+    event_id: str,
+    send_updates: bool,
+) needs { teams.net.Http } fails { Error } {
+    let url = "${google_event_url(calendar_id, event_id)}?${google_rsvp_query(send_updates)}"
+    let answer = google_send(.Delete, url, me.headers(), "")?
+    if !answer.is_success() { fail api_error(answer.status, url, (try answer.json()).ok() ?? .Null) }
+}
+
+fn GoogleCalendar.headers(me: GoogleCalendar) -> Vec<teams.net.Header> { [web_header("Authorization", "Bearer ${me.access_token}")] }
+
+fn GoogleCalendar.get(me: GoogleCalendar, url: str) -> std.json.Value needs { teams.net.Http } fails { Error } {
+    google_json(url, google_send(.Get, url, me.headers(), "")?)?
+}
+
+/// A write Google accepted stays a success when its answer cannot be read.
+fn GoogleCalendar.write(me: GoogleCalendar, method: teams.net.Method, url: str, body: std.json.Value) -> std.json.Value needs { teams.net.Http } fails { Error } {
+    let headers = me.headers()
+    headers.push(web_header("Content-Type", "application/json"))
+    let answer = google_send(method, url, headers, body.encode())?
+    if answer.is_success() { return (try answer.json()).ok() ?? .Null }
+    google_json(url, answer)?
+}
+
+fn google_json(url: str, answer: WebAnswer) -> std.json.Value fails { Error } {
+    if !answer.is_success() { fail api_error(answer.status, url, (try answer.json()).ok() ?? .Null) }
+    answer.json()?
+}

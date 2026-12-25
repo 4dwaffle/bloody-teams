@@ -1,0 +1,410 @@
+/// Which browser signs in, where its profile lies and how the app talks to it.
+namespace teams.browser
+
+pub const PROFILE_NAME: str = "bloody-teams-chrome"
+pub const FIREFOX_PROFILE_NAME: str = "bloody-teams-firefox"
+/// Not 9222: the browser of another Teams client may listen there, and its profiles are named without `blood`. This app must reach neither.
+pub const DEFAULT_PORT: u16 = 9232
+/// Brings back the loopback debugging port of a Chromium sign-in browser for developer tools:
+/// `1` for `DEFAULT_PORT`, or a port number.
+pub const DEBUG_PORT_ENV: str = "TEAMS_DEBUG_PORT"
+priv const CHROME_RELATIVE: str = r"Google\Chrome\Application\chrome.exe"
+priv const WINDOWS_VARIABLES: [str; 4] = ["LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "TEMP"]
+
+priv const LINUX_CHROME_NAMES: [str; 21] = [
+    "google-chrome",
+    "google-chrome-stable",
+    "chromium",
+    "chromium-browser",
+    "chrome",
+    "microsoft-edge",
+    "microsoft-edge-stable",
+    "microsoft-edge-beta",
+    "microsoft-edge-dev",
+    "brave",
+    "brave-browser",
+    "brave-browser-stable",
+    "brave-browser-beta",
+    "brave-browser-nightly",
+    "brave-origin",
+    "brave-origin-stable",
+    "helium",
+    "helium-browser",
+    "vivaldi",
+    "vivaldi-stable",
+    "vivaldi-snapshot",
+]
+priv const MACOS_CHROME_NAMES: [str; 3] = ["google-chrome", "chromium", "chrome"]
+/// Chromium-based browsers in order of preference; each one gets its own profile, so the user's
+/// everyday browser stays untouched.
+priv const MACOS_CHROME_APP_PATHS: [str; 6] = [
+    "Google Chrome.app/Contents/MacOS/Google Chrome",
+    "Chromium.app/Contents/MacOS/Chromium",
+    "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "Brave Browser.app/Contents/MacOS/Brave Browser",
+    "Helium.app/Contents/MacOS/Helium",
+    "Vivaldi.app/Contents/MacOS/Vivaldi",
+]
+/// Firefox-based browsers, tried only when no Chromium browser is installed.
+priv const MACOS_FIREFOX_APP_PATHS: [str; 4] = [
+    "Firefox.app/Contents/MacOS/firefox",
+    "Zen.app/Contents/MacOS/zen",
+    "LibreWolf.app/Contents/MacOS/librewolf",
+    "Floorp.app/Contents/MacOS/floorp",
+]
+priv const LINUX_FIREFOX_NAMES: [str; 5] = ["firefox", "zen-browser", "zen", "librewolf", "floorp"]
+/// Flathub browsers by app ID. Their export in `exports/bin` is a script that runs
+/// `flatpak run <app ID> "$@"`, so outside the app's own Flatpak it starts like any other
+/// browser executable.
+priv const FLATPAK_CHROMIUM: [str; 5] = [
+    "org.chromium.Chromium",
+    "com.google.Chrome",
+    "com.brave.Browser",
+    "com.microsoft.Edge",
+    "com.vivaldi.Vivaldi",
+]
+priv const FLATPAK_FIREFOX: [str; 4] = [
+    "org.mozilla.firefox",
+    "io.gitlab.librewolf-community",
+    "app.zen_browser.zen",
+    "one.ablaze.floorp",
+]
+priv const FLATPAK_EXPORTS: str = "flatpak/exports/bin"
+priv const SYSTEM_FLATPAK_EXPORTS: str = "/var/lib/flatpak/exports/bin"
+
+/// Folders with Flatpak exports: the user installation in the host's `data_dir`
+/// (`$XDG_DATA_HOME`), then the system one.
+priv fn flatpak_export_dirs(data_dir: Option<str>) -> Vec<str> {
+    let folders: Vec<str> = []
+    if data_dir is .Some(data) { folders.push("$data/$FLATPAK_EXPORTS") }
+    folders.push(SYSTEM_FLATPAK_EXPORTS.clone())
+    folders
+}
+
+@derive(Eq, Show)
+priv struct FlatpakBrowser { app_id: str, engine: Engine }
+
+priv fn flatpak_browsers() -> Vec<FlatpakBrowser> {
+    let browsers: Vec<FlatpakBrowser> = []
+    for app_id in FLATPAK_CHROMIUM { browsers.push(FlatpakBrowser { app_id: app_id.clone(), engine: .Chromium }) }
+    for app_id in FLATPAK_FIREFOX { browsers.push(FlatpakBrowser { app_id: app_id.clone(), engine: .Firefox }) }
+    browsers
+}
+
+/// The app ID and engine of a Flatpak browser export such as
+/// `/var/lib/flatpak/exports/bin/org.mozilla.firefox`.
+priv fn flatpak_browser(path: str) -> Option<FlatpakBrowser> {
+    if !unix_parent(path).ends_with("/$FLATPAK_EXPORTS") { return .None }
+    let name = base_name(path)
+    flatpak_browsers().find { browser => browser.app_id == name }
+}
+
+/// NOTE: https://docs.flatpak.org/en/latest/conventions.html#xdg-base-directories: a Flatpak
+/// always keeps `~/.var/app/<app ID>`, while Flathub's Firefox cannot write `~/.local/share`.
+priv fn flatpak_data_dir(home_dir: str, app_id: str) -> str { "$home_dir/.var/app/$app_id/data" }
+
+/// The folders a Flatpak browser keeps the app's profiles in, one per known Flathub browser,
+/// whether or not it is installed.
+pub fn flatpak_profile_folders(home_dir: str) -> Vec<str> {
+    flatpak_browsers().map { browser => flatpak_data_dir(home_dir, browser.app_id) }
+}
+
+/// The protocol family of the sign-in browser: Chromium speaks CDP, Firefox WebDriver BiDi.
+@derive(Copy, Eq, Show)
+pub enum Engine { Chromium, Firefox }
+
+pub fn Engine.of_executable(path: str) -> Engine {
+    if flatpak_browser(path) is .Some(browser) { return browser.engine }
+    if is_firefox_image(path) { .Firefox } else { .Chromium }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Platform { Wsl, Windows, Linux, Macos }
+
+pub fn Platform.detect() -> Platform needs { std.sys.Fs } {
+    if std.os.windows() { return .Windows }
+    if std.os.target() is .MacOs { return .Macos }
+    Platform.from_proc_version((try std.sys.Fs.read_text("/proc/version")).ok())
+}
+
+pub fn Platform.from_proc_version(content: Option<str>) -> Platform {
+    if content is .Some(text) && std.text.ascii_lower_str(text).contains("microsoft") { .Wsl } else { .Linux }
+}
+
+pub fn Platform.uses_unix_paths(p: Platform) -> bool { p is .Linux | .Macos }
+
+/// Install paths first, then names on `PATH`; either list can be empty.
+@derive(Eq, Show)
+struct BrowserSearch { files: Vec<str> = [], names: Vec<str> = [], missing: str }
+
+priv fn search_files(files: Vec<str>) -> BrowserSearch {
+    BrowserSearch { files: files.clone(), missing: "not under Program Files or LocalAppData" }
+}
+
+priv fn search_names(names: Vec<str>) -> BrowserSearch {
+    BrowserSearch { names: names.clone(), missing: "none of ${std.text.join(names, ", ")} on PATH" }
+}
+
+priv fn search_applications(home_dir: Option<str>, relative: Vec<str>, names: Vec<str>) -> BrowserSearch {
+    let files: Vec<str> = []
+    for root in application_roots(home_dir) {
+        for path in relative { files.push("$root/$path") }
+    }
+    BrowserSearch {
+        files
+        names: names.clone()
+        missing: "no Chromium or Firefox browser under /Applications, ~/Applications, or PATH"
+    }
+}
+
+pub struct Config {
+    pub platform: Platform
+    pub engine: Engine
+    pub port: u16
+    pub profile: str
+    pub mode_file: str
+    profile_parent: str
+    mode_parent: str
+    search: BrowserSearch
+    /// Set by `with_debug_port`: a Chromium browser listens on `port` instead of the
+    /// private debugging pipe, for developer tools that attach to it.
+    debug_port_forced: bool = false
+}
+
+/// The way from a Windows path to one this system opens is a parameter of `Config.resolve`.
+pub struct ConfigInputs {
+    pub windows_variables: Map<str, str> = Map.new<str, str>()
+    pub linux_data_dir: Option<str> = .None
+    pub home_dir: Option<str> = .None
+}
+
+/// The port `DEBUG_PORT_ENV` asks for: `1` (or `true`, `yes`, `on`) is `DEFAULT_PORT`, a
+/// number from 1024 on is that port; anything else, or nothing, asks for none.
+pub fn requested_debug_port(value: Option<str>) -> Option<u16> {
+    let given = value.clone() ?? ""
+    let text = std.text.ascii_lower_str(given.trim())
+    if text == "1" || text == "true" || text == "yes" || text == "on" { return .Some(DEFAULT_PORT) }
+    let .Some(port) = (try std.num.parse_u64(text)).ok() else { return .None }
+    if port >= 1024 && port <= 65_535 { .Some(port.to_u16()) } else { .None }
+}
+
+pub fn Config.detect() -> Config needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { BrowserError } {
+    let platform = Platform.detect()
+    let windows_variables: Map<str, str> = Map.new()
+    if platform is .Windows {
+        for name in WINDOWS_VARIABLES {
+            if std.sys.Env.var(name) is .Some(value) { windows_variables.insert(name.clone(), value.clone()) }
+        }
+    } else if platform is .Wsl {
+        windows_variables = wsl_windows_variables()?
+    }
+    let inputs = ConfigInputs { windows_variables }
+    if base_dirs() is .Some(dirs) {
+        inputs.linux_data_dir = .Some(dirs.data_dir.clone())
+        inputs.home_dir = .Some(dirs.home_dir.clone())
+    }
+    let config = if platform is .Wsl {
+        Config.resolve(platform, DEFAULT_PORT, inputs, { path => windows_path_to_wsl(path) })?
+    } else {
+        Config.resolve(platform, DEFAULT_PORT, inputs, { path => path.clone() })?
+    }
+    let chosen = chosen_executable(platform)
+    // The app itself runs in a Flatpak only on Linux, which is not supported yet.
+    let selected = config.select_browser(chosen, inputs.home_dir, false, path_variable(), { path => is_file(path) })
+    if requested_debug_port(std.sys.Env.var(DEBUG_PORT_ENV)) is .Some(port) { selected.with_debug_port(port) } else { selected }
+}
+
+/// Same as `detect`, then overrides the Chromium or Firefox profile folder name.
+pub fn Config.detect_with_profile_names(chrome_profile: str, firefox_profile: str) -> Config needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { BrowserError } {
+    let config = Config.detect()?
+    config.with_profile_name(if config.engine is .Firefox { firefox_profile.clone() } else { chrome_profile.clone() })
+}
+
+/// Uses `chosen` as the sign-in browser, else the first Chromium browser, else the first
+/// Firefox-based one on Linux and macOS. A Firefox browser gets its own profile, and a
+/// Flatpak browser keeps its profiles in its own data folder. When the app runs in a Flatpak
+/// too, its sandbox cannot see that folder: the profile stays in the app's data folder and
+/// the browser is given that one folder when it starts. A snap Firefox keeps its profile
+/// under `~/snap/<name>/common`, which the snap can write.
+fn Config.select_browser(
+    given: Config,
+    chosen: Option<str>,
+    home_dir: Option<str>,
+    app_in_flatpak: bool,
+    path_variable: str,
+    exists: str -> bool,
+) -> Config needs { std.sys.Fs } {
+    let c = given.clone()
+    let usable = chosen.clone()
+    // Without a home folder a Flatpak browser has no profile folder that outlives it.
+    if usable is .Some(path) && home_dir is .None && flatpak_browser(path).is_some() { usable = .None }
+    if usable is .Some(path) {
+        c.engine = Engine.of_executable(path)
+        if !app_in_flatpak && home_dir is .Some(home) && flatpak_browser(path) is .Some(browser) {
+            c.profile_parent = flatpak_data_dir(home, browser.app_id)
+            c = c.with_profile_name(PROFILE_NAME)
+        }
+        c.search = search_files([path.clone()])
+    } else if (try find_browser(c.search, path_variable, exists)).is_err() {
+        if firefox_search(c.platform, home_dir) is .Some(search) && (try find_browser(search, path_variable, exists)).is_ok() {
+            c.engine = .Firefox
+            c.search = search.clone()
+        }
+    }
+    if c.engine is .Firefox {
+        c = c.with_profile_name(FIREFOX_PROFILE_NAME)
+        if (try find_browser(c.search, path_variable, exists)).ok() is .Some(executable) { c = c.with_snap_profile(executable, home_dir) }
+    }
+    c
+}
+
+/// Puts a snap Firefox profile where the snap can write it. Mode files stay in the app's
+/// data folder, as they do for a Flatpak browser.
+fn Config.with_snap_profile(c: Config, executable: str, home_dir: Option<str>) -> Config needs { std.sys.Fs } {
+    let .Some(home) = home_dir else { return c.clone() }
+    let .Some(snap) = snap_browser(executable) else { return c.clone() }
+    let name = base_name(c.profile)
+    let moved = Config { profile_parent: snap_data_dir(home, snap), ..c.clone() }
+    moved.with_profile_name(name)
+}
+
+pub fn Config.resolve(platform: Platform, port: u16, inputs: ConfigInputs, to_local: str -> str) -> Config fails { BrowserError } {
+    if platform is .Windows | .Wsl {
+        let .Some(local) = inputs.windows_variables.lookup("LOCALAPPDATA") else {
+            fail .Environment("%LOCALAPPDATA% is not set")
+        }
+        let candidates: Vec<str> = []
+        for name in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
+            if inputs.windows_variables.lookup(name) is .Some(root) { candidates.push(to_local("$root\\$CHROME_RELATIVE")) }
+        }
+        return Config {
+            platform
+            engine: .Chromium
+            port
+            profile: "$local\\$PROFILE_NAME"
+            mode_file: to_local("$local\\$PROFILE_NAME.mode")
+            mode_parent: to_local(local)
+            profile_parent: local
+            search: search_files(candidates)
+        }
+    }
+    let .Some(data_dir) = inputs.linux_data_dir else {
+        fail .Environment(if platform is .Macos { "no Application Support directory" } else { "no XDG data directory" })
+    }
+    let search = if platform is .Macos {
+        search_applications(inputs.home_dir, MACOS_CHROME_APP_PATHS[..].to_vec(), MACOS_CHROME_NAMES[..].to_vec())
+    } else {
+        search_names(LINUX_CHROME_NAMES[..].to_vec())
+    }
+    Config {
+        platform
+        engine: .Chromium
+        port
+        profile: "$data_dir/$PROFILE_NAME"
+        mode_file: "$data_dir/$PROFILE_NAME.mode"
+        profile_parent: data_dir.clone()
+        mode_parent: data_dir.clone()
+        search
+    }
+}
+
+pub fn Config.with_port(c: Config, port: u16) -> Config { Config { port, ..c.clone() } }
+
+/// A Chromium browser listens on the loopback `port` instead of the private debugging pipe.
+/// Any program on the computer can drive a browser through that port, so only a developer
+/// asks for it (`DEBUG_PORT_ENV`).
+pub fn Config.with_debug_port(c: Config, port: u16) -> Config { Config { port, debug_port_forced: true, ..c.clone() } }
+
+/// Whether DevTools runs over `--remote-debugging-pipe`: Chromium on Linux and macOS, unless
+/// a debug port was asked for. Firefox speaks WebDriver BiDi only over a port, and a Windows
+/// browser started from WSL cannot inherit the pipe's descriptors.
+pub fn Config.uses_pipe(c: Config) -> bool { c.engine is .Chromium && c.platform.uses_unix_paths() && !c.debug_port_forced }
+
+/// Whether a developer asked for the debugging port: its number is then theirs to choose, not the account's.
+pub fn Config.debug_port_requested(c: Config) -> bool { c.debug_port_forced }
+
+/// Whether the sign-in browser listens on a loopback port that other programs can use.
+pub fn Config.listens_on_port(c: Config) -> bool { !c.uses_pipe() }
+
+pub fn Config.with_profile_name(c: Config, name: str) -> Config {
+    let separator = if c.platform.uses_unix_paths() { "/" } else { "\\" }
+    // The app opens the mode file itself, so its path is a local one under WSL too.
+    let mode_separator = if c.mode_parent.contains("\\") { "\\" } else { "/" }
+    Config {
+        profile: "${c.profile_parent}$separator$name"
+        mode_file: "${c.mode_parent}$mode_separator$name.mode"
+        ..c.clone()
+    }
+}
+
+pub fn Config.executable(c: Config) -> str needs { std.sys.Env, std.sys.Fs } fails { BrowserError } {
+    c.executable_on(path_variable())?
+}
+
+/// The browser found with this value of `PATH`.
+fn Config.executable_on(c: Config, path_variable: str) -> str needs { std.sys.Fs } fails { BrowserError } {
+    find_browser(c.search, path_variable, { path => is_file(path) })?
+}
+
+priv fn firefox_search(platform: Platform, home_dir: Option<str>) -> Option<BrowserSearch> {
+    match platform {
+        .Linux => .Some(search_names(LINUX_FIREFOX_NAMES[..].to_vec())),
+        .Macos => .Some(search_applications(home_dir, MACOS_FIREFOX_APP_PATHS[..].to_vec(), LINUX_FIREFOX_NAMES[..].to_vec())),
+        .Windows | .Wsl => .None,
+    }
+}
+
+priv fn application_roots(home_dir: Option<str>) -> Vec<str> {
+    let roots: Vec<str> = ["/Applications"]
+    if home_dir is .Some(home) { roots.push("$home/Applications") }
+    roots
+}
+
+priv fn find_browser(search: BrowserSearch, path_variable: str, exists: str -> bool) -> str fails { BrowserError } {
+    for candidate in search.files {
+        if exists(candidate) { return candidate.clone() }
+    }
+    for directory in std.path.split_paths(path_variable) {
+        for name in search.names {
+            let candidate = "$directory/$name"
+            if exists(candidate) { return candidate }
+        }
+    }
+    fail .ChromeNotFound(search.missing.clone())
+}
+
+pub fn windows_path_to_wsl(windows_path: str) -> str {
+    let forward = windows_path.replace("\\", "/")
+    if forward.len() < 2 || forward.byte(1) != ':' { return forward }
+    let drive: str = forward[..1].clone()
+    "/mnt/${std.text.ascii_lower_str(drive)}${forward[2..]}"
+}
+
+priv fn parse_windows_variables(output: str) -> Option<Map<str, str>> {
+    let line = ""
+    for candidate in output.lines() {
+        if !candidate.trim().is_empty() { line = candidate.trim() }
+    }
+    let values = line.split(";")
+    if values.len() != WINDOWS_VARIABLES.len() { return .None }
+    let map: Map<str, str> = Map.new()
+    for i in 0..values.len() {
+        let name = WINDOWS_VARIABLES[i].clone()
+        if values[i] != "%$name%" { map.insert(name, values[i].clone()) }
+    }
+    if map.contains("LOCALAPPDATA") { .Some(map) } else { .None }
+}
+
+priv fn wsl_windows_variables() -> Map<str, str> needs { std.sys.Process } fails { BrowserError } {
+    let names: Vec<str> = []
+    for name in WINDOWS_VARIABLES { names.push("%$name%") }
+    let command = std.sys.command("/mnt/c/Windows/System32/cmd.exe")
+    std.sys.arg(mut command, "/c")
+    std.sys.arg(mut command, "echo ${std.text.join(names, ";")}")
+    std.sys.in_dir(mut command, "/mnt/c")
+    let output = try { std.sys.Process.run_status(command)?.stdout.clone() } catch {
+        std.sys.IoError { kind, path } => fail .Environment("cmd.exe: ${io_reason(kind, path)}")
+    }
+    let .Some(variables) = parse_windows_variables(output) else { fail .Environment("cmd.exe returned no %LOCALAPPDATA%") }
+    variables
+}

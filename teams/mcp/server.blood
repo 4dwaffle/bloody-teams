@@ -1,0 +1,348 @@
+/// The server agents on this computer connect to. It listens on 127.0.0.1 only.
+namespace teams.mcp
+
+@derive(Eq)
+pub enum ServerError { PortInUse { port: u16 }, Bind { port: u16, source: str } }
+
+impl Show for ServerError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .PortInUse(port) => s.push("port $port is already in use, choose another port in bloody-teams Settings > MCP"),
+            .Bind { port, source } => s.push("cannot start the MCP server on port $port: $source"),
+        }
+    }
+}
+
+/// How many requests run at once; one that waits for an event counts.
+priv const MAX_REQUESTS: u64 = 64
+/// How often an idle event stream says that it is still there.
+priv const KEEP_ALIVE_NS: u64 = 15_000_000_000
+
+/// A bound port that nobody serves yet.
+pub linear struct Server { priv listener: std.os.Fd, priv port: u16, priv token: str }
+
+/// Takes `port`, or any free one for 0. `token` is the app's own credential.
+pub fn Server.start(port: u16, token: str) -> Server needs { std.sys.Net } fails { ServerError } {
+    try {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+        errdefer std.sys.Net.close_quiet(move listener)
+        let bound = std.sys.Net.local_port(listener)?
+        Server { listener, port: bound, token: token.clone() }
+    } catch { std.sys.IoError { kind, .. } => fail bind_error(port, kind) }
+}
+
+priv fn bind_error(port: u16, kind: std.sys.IoKind) -> ServerError {
+    if kind is .Other(code) && code == std.os.EADDRINUSE { return .PortInUse(port) }
+    .Bind { port, source: if kind is .Denied { "access is denied" } else { "the system refused it" } }
+}
+
+pub fn Server.port(s: Server) -> u16 { s.port }
+
+pub fn Server.url(s: Server) -> str { "http://127.0.0.1:${s.port}/mcp" }
+
+pub fn Server.close(move s: Server) needs { std.sys.Net } {
+    let Server { listener, .. } = s
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// Everything a request needs around it.
+pub bundle ServerIo = { CryptoSys, McpApp, Sessions, std.sys.Clock, std.sys.Net, std.sys.Poll }
+
+/// Serves while `body` runs, then ends what is still open and frees the port.
+pub fn Server.serve_during<R>(move s: Server, body: || -> R) -> R needs { ServerIo, std.tasks.Tasks } {
+    let Server { listener, port, token } = s
+    defer std.sys.Net.close_quiet(move listener)
+    let auth = AuthState { port, token }
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    scope {
+        let serving = fork { serve_on(listener, auth, stop) }
+        let result = body()
+        stop.cancel()
+        std.tasks.Task.join_ok(move serving)
+        result
+    }
+}
+
+/// Serves until `stop` is cancelled. Open event streams end with it.
+priv fn serve_on(listener: std.os.Fd, auth: AuthState, stop: std.tasks.CancelSource) needs { ServerIo, std.tasks.Tasks } {
+    let finished = std.sync.Channel.new<u64>(0)
+    defer std.sync.Channel.release(move finished)
+    // A task cannot be handed a socket, so it takes one from here.
+    let accepted = std.sync.Channel.new<std.os.Fd>(0)
+    defer std.sync.Channel.close_drain(move accepted, { move socket => std.sys.Net.close_quiet(move socket) })
+    scope {
+        let running: Vec<Running> = Vec.new_linear<Running>()
+        let next_id: u64 = 0
+        while !stop.is_cancelled() {
+            while finished.try_recv() is .Ok(id) { join_finished(mut running, id) }
+            let ready = (try wait_readable(listener, STOP_CHECK_NS)).ok() ?? false
+            if !ready { continue }
+            if running.len_linear() >= MAX_REQUESTS {
+                // The next client waits in the listener's queue until one of the others is done.
+                std.sys.Clock.sleep(std.time.millis(20))
+                continue
+            }
+            if !accept_into(listener, accepted) { continue }
+            next_id += 1
+            let id = next_id
+            let task = fork { serve_next(accepted, auth, stop, finished, id) }
+            running.push_linear(Running { id, task })
+        }
+        for last in move running {
+            let Running { task, .. } = last
+            std.tasks.Task.join_ok(move task)
+        }
+    }
+}
+
+/// A connection being served.
+linear struct Running { id: u64, task: std.tasks.Task<(), std.tasks.NoError> }
+
+priv fn join_finished(mut running: Vec<Running>, id: u64) needs { std.tasks.Tasks } {
+    let at: Option<u64> = .None
+    for i in 0..running.len_linear() { if running.view_linear()[i].id == id { at = .Some(i) } }
+    let .Some(found) = at else { return }
+    let removed: Result<Running, std.NotFound> = try running.swap_remove(found)
+    if move removed is .Ok(done) {
+        let Running { task, .. } = done
+        std.tasks.Task.join_ok(move task)
+    }
+}
+
+/// Queues the next connection for a task.
+priv fn accept_into(listener: std.os.Fd, accepted: std.sync.Channel<std.os.Fd>) -> bool needs { std.sys.Net } {
+    let socket = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => return false }
+    match move accepted.try_send(move socket) {
+        .Ok(_) => true,
+        .Err(refused) => {
+            match move refused {
+                .Full { item } => std.sys.Net.close_quiet(move item),
+                .Closed { item } => std.sys.Net.close_quiet(move item),
+            }
+            false
+        }
+    }
+}
+
+priv fn serve_next(accepted: std.sync.Channel<std.os.Fd>, auth: AuthState, stop: std.tasks.CancelSource, finished: std.sync.Channel<u64>, id: u64) needs { ServerIo } {
+    match move accepted.try_recv() {
+        .Ok(socket) => serve_connection(move socket, auth, stop),
+        .Err(_) => {}
+    }
+    let _ = finished.try_send(id)
+}
+
+/// Answers the one request of a connection and closes it.
+priv fn serve_connection(move socket: std.os.Fd, auth: AuthState, stop: std.tasks.CancelSource) needs { ServerIo } {
+    defer std.sys.Net.close_quiet(move socket)
+    let refused: Option<HttpAnswer> = try {
+        serve_request(socket, auth, stop)?
+        .None
+    } catch {
+        HttpProblem { status, message } => .Some(answer_text(status, message))
+        // The client went away; there is nobody to tell.
+        std.sys.IoError { .. } => .None
+    }
+    if refused is .Some(answer) { let _ = (try send_answer(socket, answer)).ok() }
+}
+
+priv fn serve_request(socket: std.os.Fd, auth: AuthState, stop: std.tasks.CancelSource) needs { ServerIo } fails { HttpProblem, std.sys.IoError } {
+    let input = std.bytes.Bytes.new()
+    let .Some(head) = read_head(socket, mut input)? else { return }
+    if head.path == "/healthz" {
+        return send_answer(socket, if head.method == "GET" { HttpAnswer { status: 200, content_type: "text/plain; charset=utf-8", body: "ok" } } else { answer_text(405, "Method Not Allowed") })?
+    }
+    // Checked before a byte of the body is read.
+    let caller = match auth.admit(head.headers, { token => McpApp.authenticate_session(token) }) {
+        .Forbidden => fail problem(403, ""),
+        .Unauthorized => fail problem(401, ""),
+        .Admitted(admitted) => admitted.clone(),
+    }
+    if head.path != "/mcp" && head.path != "/mcp/" { fail problem(404, "") }
+    match head.method {
+        "POST" => serve_post(socket, head, move input, caller)?,
+        "GET" => serve_events(socket, head, stop)?,
+        "DELETE" => end_session(socket, head)?,
+        _ => {
+            let allow = HttpHeader { name: "Allow", value: "GET, POST, DELETE" }
+            send_answer(socket, HttpAnswer { headers: [allow], ..answer_text(405, "Method Not Allowed") })?
+        }
+    }
+}
+
+priv fn accepts(headers: Vec<HttpHeader>, kind: str) -> bool { (header_value(headers, "accept") ?? "").contains(kind) }
+
+priv fn rejection(rejected: Rejected, id: Option<std.json.Value>) -> HttpAnswer {
+    let .Some(code) = rejected.code else { return answer_text(rejected.status, rejected.message) }
+    HttpAnswer { status: rejected.status, content_type: "application/json", body: error_json(id, code, rejected.message, rejected.data) }
+}
+
+priv fn serve_post(socket: std.os.Fd, head: HttpHead, move input: std.bytes.Bytes, caller: Caller) needs { ServerIo } fails { HttpProblem, std.sys.IoError } {
+    if !accepts(head.headers, "application/json") || !accepts(head.headers, "text/event-stream") {
+        fail problem(406, "Not Acceptable: Client must accept both application/json and text/event-stream")
+    }
+    if !(header_value(head.headers, "content-type") ?? "").starts_with("application/json") {
+        fail problem(415, "Unsupported Media Type: Content-Type must be application/json")
+    }
+    let body = read_body(socket, head.headers, move input, MAX_BODY_BYTES)?
+    let message = try { parse_message(body)? } catch {
+        Rejected { status, message, .. } => fail problem(status, message)
+    }
+    let stateless = try { check_version(head.headers, message)? } catch {
+        Rejected { status, message: text, code, data } =>
+            return send_answer(socket, rejection(Rejected { status, message: text.clone(), code, data: data.clone() }, message.id))?
+    }
+    if stateless { return serve_stateless(socket, message, caller)? }
+    if message.method == "initialize" && message.id is .Some(id) && header_value(head.headers, "mcp-session-id") is .None {
+        let session_id = open_session(part_text(part(message.params, "clientInfo"), "name"))?
+        send_event_head(socket, [HttpHeader { name: "Mcp-Session-Id", value: session_id }])?
+        return send_event(socket, result_json(id, initialize_result(message.params)))?
+    }
+    let .Some(session_id) = header_value(head.headers, "mcp-session-id") else {
+        fail problem(422, "Unexpected message, expect initialize request")
+    }
+    let .Some(session) = use_session(session_id, true) else { fail problem(404, "Not Found: Session not found") }
+    defer release_session(session_id, session.connection_id)
+    let .Some(_) = message.id else { return send_answer(socket, answer_text(202, ""))? }
+    // An answer of the client to a request the server never makes.
+    if message.method.is_empty() { return send_answer(socket, answer_text(202, ""))? }
+    let context = RequestContext { connection_id: session.connection_id.clone(), caller: caller.clone(), client_name: session.client_name.clone(), stateless: false }
+    serve_call(socket, context, message)?
+}
+
+/// A request of a version without a handshake: a connection of its own.
+priv fn serve_stateless(socket: std.os.Fd, message: Incoming, caller: Caller) needs { ServerIo } fails { std.sys.IoError } {
+    let .Some(id) = message.id else { return send_answer(socket, answer_text(202, ""))? }
+    let client = part_text(part(part(message.params, "_meta"), META_CLIENT), "name")
+    let context = RequestContext {
+        connection_id: new_id()
+        caller: caller.clone()
+        client_name: if client.is_empty() { .None } else { .Some(client) }
+        stateless: true
+    }
+    defer McpApp.forget_connection(context.connection_id)
+    // Only a method nobody knows has a status of its own.
+    let known = ["tools/list", "tools/call", "resources/list", "resources/read", "resources/templates/list", "prompts/list", "server/discover", "skills/list", "skills/get"]
+    if !known[..].to_vec().contains(message.method) {
+        let body = error_json(.Some(id.clone()), jsonrpc.ERR_METHOD_NOT_FOUND, message.method, "")
+        return send_answer(socket, HttpAnswer { status: 404, content_type: "application/json", body })?
+    }
+    serve_call(socket, context, message)?
+}
+
+/// Runs a request and streams its answer, with a sign of life for a client that asked for progress.
+priv fn serve_call(socket: std.os.Fd, context: RequestContext, message: Incoming) needs { ServerIo } fails { std.sys.IoError } {
+    send_event_head(socket, [])?
+    let token = part(part(message.params, "_meta"), "progressToken")
+    let outcome = try answer_request(context, message) { progress =>
+        token.is_null() || (try send_event(socket, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":${token.encode()},$progress}}")).is_ok()
+    }
+    let id: std.json.Value = message.id.clone() ?? .Null
+    let answer = match outcome {
+        .Ok(result) => result_json(id, result),
+        .Err(error) => error_json(.Some(id), error.code, error.message, ""),
+    }
+    send_event(socket, answer)?
+}
+
+/// The stream a client with a session keeps open for messages of the server. This server has none to send on it,
+/// so it only stays there until the client, the session or the server ends.
+priv fn serve_events(socket: std.os.Fd, head: HttpHead, stop: std.tasks.CancelSource) needs { ServerIo } fails { HttpProblem, std.sys.IoError } {
+    if !accepts(head.headers, "text/event-stream") { fail problem(406, "Not Acceptable: Client must accept text/event-stream") }
+    let session_id = session_of(head)?
+    if use_session(session_id, false) is .None { fail problem(404, "Not Found: Session not found") }
+    send_event_head(socket, [])?
+    let next = std.sys.Clock.now() + KEEP_ALIVE_NS
+    while !stop.is_cancelled() && use_session(session_id, false).is_some() {
+        // A client sends nothing more on this connection: whatever is readable is its end.
+        if wait_readable(socket, STOP_CHECK_NS)? { return }
+        if std.sys.Clock.now() < next { continue }
+        std.sys.Net.send(socket, ":\n\n")?
+        next = std.sys.Clock.now() + KEEP_ALIVE_NS
+    }
+}
+
+/// The session a GET or DELETE names.
+priv fn session_of(head: HttpHead) -> str fails { HttpProblem } {
+    if header_value(head.headers, "mcp-protocol-version") is .Some(version) {
+        if version == STATELESS_VERSION { fail problem(405, "Method Not Allowed") }
+        if !KNOWN_VERSIONS[..].to_vec().contains(version) { fail problem(400, "Bad Request: Unsupported MCP-Protocol-Version: $version") }
+    }
+    let .Some(session_id) = header_value(head.headers, "mcp-session-id") else { fail problem(400, "Bad Request: Session ID is required") }
+    session_id
+}
+
+/// Ends the session; one that is gone already is no error.
+priv fn end_session(socket: std.os.Fd, head: HttpHead) needs { Sessions, McpApp, std.sys.Net } fails { HttpProblem, std.sys.IoError } {
+    let session_id = session_of(head)?
+    let ended: Option<Session> = .None
+    Sessions.with { mut sessions => ended = sessions.remove(session_id) }
+    if ended is .Some(session) { McpApp.forget_connection(session.connection_id) }
+    send_answer(socket, answer_text(202, ""))?
+}
+
+/// A random id nobody can guess.
+priv fn new_id() -> str needs { CryptoSys } { random_token()[..32].clone() }
+
+/// Drops the sessions nobody used for long and gives their connections.
+priv fn drop_idle(mut sessions: Map<str, Session>, now: u64) -> Vec<str> {
+    let gone: Vec<str> = []
+    sessions.for_each_mut { _id, mut session => if is_idle(session, now) { gone.push(session.connection_id.clone()) } }
+    sessions.retain { _id, session => !is_idle(session, now) }
+    gone
+}
+
+priv fn is_idle(session: Session, now: u64) -> bool { session.open_calls == 0 && now - session.last_used >= SESSION_IDLE_NS }
+
+priv fn forget_connections(gone: Vec<str>) needs { McpApp } { for connection_id in gone { McpApp.forget_connection(connection_id) } }
+
+priv fn open_session(client: str) -> str needs { CryptoSys, Sessions, McpApp, std.sys.Clock } fails { HttpProblem } {
+    let session_id = new_id()
+    let connection_id = new_id()
+    let now = std.sys.Clock.now()
+    let is_full = false
+    let gone: Vec<str> = []
+    Sessions.with { mut sessions =>
+        gone = drop_idle(mut sessions, now)
+        is_full = sessions.len() >= MAX_SESSIONS
+        if !is_full {
+            let client_name: Option<str> = if client.is_empty() { .None } else { .Some(client.clone()) }
+            sessions.insert(session_id.clone(), Session { connection_id: connection_id.clone(), client_name, last_used: now })
+        }
+    }
+    forget_connections(gone)
+    if is_full { fail problem(503, "Service Unavailable: too many sessions") }
+    session_id
+}
+
+/// The session called `session_id`, when it still lives. A call holds it until `release_session`.
+priv fn use_session(session_id: str, for_call: bool) -> Option<Session> needs { Sessions, McpApp, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let found: Option<Session> = .None
+    let gone: Vec<str> = []
+    Sessions.with { mut sessions =>
+        gone = drop_idle(mut sessions, now)
+        let _ = sessions.modify(session_id, { mut session =>
+            session.last_used = now
+            if for_call { session.open_calls += 1 }
+            found = .Some(session.clone())
+        })
+    }
+    forget_connections(gone)
+    found
+}
+
+/// A session that ended during its last call leaves nothing behind either.
+priv fn release_session(session_id: str, connection_id: str) needs { Sessions, McpApp, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let lives = false
+    Sessions.with { mut sessions =>
+        let _ = sessions.modify(session_id, { mut session =>
+            session.last_used = now
+            session.open_calls -= 1
+            lives = true
+        })
+    }
+    if !lives { McpApp.forget_connection(connection_id) }
+}

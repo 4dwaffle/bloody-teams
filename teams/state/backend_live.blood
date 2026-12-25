@@ -1,0 +1,291 @@
+/// The live connection of an organization and the work its events start.
+namespace teams.state
+
+/// Waits before a message that arrived without its text is read again.
+fn arrival_retry_delays() -> Vec<std.time.Duration> { [std.time.seconds(1), std.time.seconds(3), std.time.seconds(8)] }
+
+/// What a live connection needs besides the loops.
+pub bundle LiveNeeds = { BackendNeeds, teams.chatsvc.SessionApi, teams.chatsvc.RealtimeTab }
+
+fn run_live_updates(run: OrgRun) needs { BackendNeeds } {
+    let long_runs = run.session.with_independent_page_queue()
+    provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(run.session.clone(), long_runs.clone()), teams.chatsvc.RealtimeTab = teams.chatsvc.RealtimeTab.Of(run.session.clone()) } { realtime_loop(run) }
+    long_runs.close()
+}
+
+/// How a start ended. `woke` says the machine woke from sleep meanwhile, so the failures before it say little.
+struct LiveStart { outcome: Option<Result<teams.chatsvc.Realtime, teams.chatsvc.Error>>, woke: bool }
+
+/// Starts a live connection. No outcome when the organization stopped, or the watched one was opened, first.
+fn start_live(id: BackendId, config: teams.chatsvc.RealtimeConfig, watched: Option<str>) -> LiveStart needs { LiveNeeds } {
+    let before = resumes_of(id)
+    let outcome: Option<Result<teams.chatsvc.Realtime, teams.chatsvc.Error>> = race {
+        Option<Result<teams.chatsvc.Realtime, teams.chatsvc.Error>>.Some(try teams.chatsvc.Realtime.start_with(config)),
+        { wait_for_end(id, watched); Option<Result<teams.chatsvc.Realtime, teams.chatsvc.Error>>.None },
+    }
+    LiveStart { outcome: move outcome, woke: resumes_of(id) != before }
+}
+
+fn resumes_of(id: BackendId) -> u64 needs { Backends } {
+    let count: u64 = 0
+    Backends.look(id) { mut s => count = s.resumes }
+    count
+}
+
+/// Returns when the organization stops, or when the watched one is opened. Counts resumes from system sleep.
+fn wait_for_end(id: BackendId, watched: Option<str>) needs { Backends, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        match id.wait_until(REQUEST_COUNT_INTERVAL, { mut s => is_opened(s, watched) }) {
+            .Stopped | .Ready => return,
+            .Resumed => Backends.look(id) { mut s => s.resumes += 1 },
+            .TimedOut => {}
+        }
+    }
+}
+
+fn is_opened(s: BackendState, watched: Option<str>) -> bool { if watched is .Some(org_id) { s.opened_orgs.contains(org_id) } else { false } }
+
+/// Passes on to the connection what the window asks for, and ends it with the organization.
+fn steer_live(id: BackendId, realtime: teams.chatsvc.Realtime, active: bool) needs { LiveNeeds } {
+    let told = active
+    loop {
+        let wanted = told
+        let resend = false
+        let retry = false
+        let ended = id.wait_until(REQUEST_COUNT_INTERVAL) { mut s =>
+            wanted = s.active
+            resend = s.take_resend()
+            retry = s.take_live_retry()
+            wanted != told || resend || retry
+        }
+        if ended is .Stopped {
+            // Not when the connection itself ended: its scope is over then.
+            if !std.tasks.scope_cancelled() { realtime.stop() }
+            return
+        }
+        if wanted != told { realtime.set_activity(wanted) }
+        if resend { realtime.resend_activity() }
+        if retry { realtime.retry() }
+        told = wanted
+    }
+}
+
+/// What the loop remembers from one start to the next.
+struct LiveLoop {
+    run: OrgRun
+    gap: LiveGap
+    failed_starts: u32
+    /// Starts in a row that found the browser on the sign-in page.
+    pending_starts: u32
+    last_failure: Option<str>
+    last_forget: Option<std.time.Instant>
+}
+
+/// Keeps live updates running until the organization stops.
+fn realtime_loop(run: OrgRun) needs { LiveNeeds } {
+    let id = run.id
+    let l = LiveLoop { run: run.clone(), gap: std.Default.default(), failed_starts: 0, pending_starts: 0, last_failure: .None, last_forget: .None }
+    loop {
+        id.send(.Live { state: .Connecting })
+        let active = false
+        Backends.look(id) { mut s => active = s.active }
+        let LiveStart { outcome, woke } = start_live(id, teams.chatsvc.RealtimeConfig { initially_active: active, native: run.native, ..teams.chatsvc.RealtimeConfig.default() }, .None)
+        if woke { l.failed_starts = 0 }
+        match outcome {
+            .None => return,
+            .Some(.Ok(realtime)) => l.follow(realtime, active),
+            .Some(.Err(error)) => l.start_failed(error),
+        }
+        let back: u64 = 0
+        Backends.look(id) { mut s => back = s.network_back }
+        let ended = id.wait_until(jittered_now(realtime_retry(l.failed_starts))) { mut s => s.take_live_retry() || s.network_back != back }
+        match ended {
+            .Stopped => return,
+            // A Retry press, or a sync that works again after failing: the network is back.
+            .Ready | .Resumed => l.failed_starts = 0,
+            .TimedOut => {}
+        }
+    }
+}
+
+/// Works through the events of a connection until it ends.
+fn LiveLoop.follow(mut l: LiveLoop, realtime: teams.chatsvc.Realtime, active: bool) needs { LiveNeeds } {
+    let id = l.run.id
+    // A live connection needs a fresh chat token: the session works.
+    id.renewed()
+    l.pending_starts = 0
+    l.last_failure = .None
+    let started = instant_now()
+    let proven = false
+    Backends.with(id) { mut s =>
+        // Signed in again: sync now, so the app shows itself online without waiting.
+        if std.mem.replace(mut s.live_refused, false) { s.nudge(.Full) }
+    }
+    scope {
+        let running = fork { realtime.run() }
+        let steering = fork { steer_live(id, realtime, active) }
+        while realtime.recv() is .Some(event) {
+            if !proven && proves_live(event) {
+                proven = true
+                l.failed_starts = 0
+            }
+            take_live_event(id, l.run.engine, mut l.gap, event)
+        }
+        std.tasks.Task.join_ok(move running)
+        std.tasks.Task.cancel(move steering)
+    }
+    l.gap.lost()
+    Backends.with(id) { mut s =>
+        s.live = false
+        s.send(.Live { state: .Reconnecting })
+        s.signals.push(.Disconnected)
+    }
+    // A start that drops before it worked counts as a failed one, or it would loop at the base wait.
+    if start_worked(proven, std.time.since(started, instant_now())) { l.failed_starts = 0 }
+    else if !id.is_stopped() {
+        l.failed_starts = failures_after_error(l.failed_starts, false)
+        teams.base.diagnostics.record("live: ended right after start (try ${l.failed_starts}, next in ${whole_seconds(realtime_retry(l.failed_starts))} s)")
+    }
+}
+
+fn whole_seconds(span: std.time.Duration) -> i64 { span.ns / 1_000_000_000 }
+
+fn LiveLoop.start_failed(mut l: LiveLoop, error: teams.chatsvc.Error) needs { LiveNeeds } {
+    let id = l.run.id
+    l.gap.lost()
+    l.pending_starts = if live_start_waits_for_sign_in(error) { l.pending_starts + 1 } else { 0 }
+    let refused = l.run.guest_tenant.is_none() && (live_start_refused(error) || live_session_expired(error) || l.pending_starts >= SIGN_IN_PENDING_STARTS)
+    let awaits = awaits_sign_in(error)
+    l.failed_starts = failures_after_error(l.failed_starts, awaits)
+    // Waiting for a sign-in gives the same line every few seconds, once is enough.
+    let failure: Option<str> = .Some("$error")
+    if !awaits || l.last_failure != failure { teams.base.diagnostics.record("live: start failed (try ${l.failed_starts}, next in ${whole_seconds(realtime_retry(l.failed_starts))} s): $error") }
+    l.last_failure = failure
+    // Microsoft refused the session's renewal: retrying every few seconds cannot heal
+    // it, a sign-in can, so the app asks for one. An expired Teams session
+    // first waits for Teams to renew it. A guest org's refusal has its own path in
+    // the sync loop. Any other failure clears the mark.
+    Backends.with(id) { mut s =>
+        s.live = false
+        s.live_refused = refused
+    }
+    if refused {
+        let now = instant_now()
+        let state: ConnectionState = .LoginRequired
+        if error is .Session { error: inner } { state = id.renewal({ mut wait => session_error_state(inner, mut wait, now) }) }
+        id.send_connection(state)
+        if state is .LoginRequired { send_teams_to_sign_in(l.run.session, mut l.last_forget) }
+    }
+    if teams.session.is_consumer_token_refused("$error") {
+        id.send(.Connection { state: .UnsupportedAccount })
+        // The work path cannot recover while this account stays signed in.
+        refuse_consumer_token(id, l.run.account)
+    }
+    Backends.with(id) { mut s =>
+        s.send(.Live { state: .Failed })
+        s.signals.push(.Disconnected)
+    }
+}
+
+/// Windows has no sign-in window that the app opens: the hidden WebView shows itself once Teams
+/// goes to the Microsoft page. With a dead login Teams stays on its cached chats and never goes.
+fn send_teams_to_sign_in(session: teams.session.Session, mut last: Option<std.time.Instant>) needs { BackendNeeds } {
+    if !std.os.windows() || !may_forget_sign_in(last, instant_now()) { return }
+    match (try session.forget_dead_sign_in()) {
+        .Ok(true) => {
+            last = .Some(instant_now())
+            teams.base.diagnostics.record("live: Teams asked to sign in again, removed its old login")
+        }
+        .Ok(false) => {}
+        .Err(error) => teams.base.diagnostics.record("live: old login not removed: $error"),
+    }
+}
+
+/// Takes in one event of the live connection. What has to ask the server goes to the workers.
+fn take_live_event(id: BackendId, engine: teams.core.SyncEngine, mut gap: LiveGap, event: teams.chatsvc.RealtimeEvent) needs { Backends, Diagnostics, teams.core.EngineState, teams.store.Native } {
+    match event {
+        .Message { value: message } => {
+            engine.handle_pin_event(message)
+            Backends.with(id) { mut s =>
+                s.live = true
+                s.send(.Live { state: .Live })
+                if thread_signal(message) is .Some(conversation_id) { s.send(.ThreadChanged { conversation_id: conversation_id.clone() }) }
+                if message.conversation_id == .Some(teams.chatsvc.ACTIVITY_FEED_ID.clone()) { s.add_work(.Activity) }
+                if message.kind == .ReadReceipt { s.add_work(.Receipt { event: message.clone() }) }
+                s.add_work(.Message { event: message.clone() })
+            }
+        }
+        .Typing { value: typing } => id.send(.Typing { event: typing.clone() }),
+        .Status { value: status } => {
+            if status.kind != .Connected { teams.base.diagnostics.record("live: ${debug_name("${status.kind}")} ${status.detail}") }
+            Backends.with(id) { mut s =>
+                let was_live = s.live
+                s.live = live_after(status.kind, was_live)
+                if status.kind == .Connected && !was_live { s.add_work(.PresenceReconnected) }
+                if gap.resync_after(status.kind, s.first_read_started) is .Some(resync) { s.nudge(resync) }
+                s.send(.Live { state: live_state_for(status.kind) })
+                if link_signal_for(status.kind) is .Some(signal) { s.signals.push(signal.clone()) }
+                s.add_work(.ReceiptStatus { status: status.clone() })
+            }
+        }
+        .Presence { value: updates } => {
+            engine.apply_presence(updates)
+            if engine.concerns_me(updates) { Backends.with(id) { mut s => s.add_work(.OwnStatus) } }
+        }
+        .Endpoint { value: endpoint } => Backends.with(id) { mut s =>
+            s.signals.push(.Endpoint { id: endpoint.endpoint_id.clone() })
+            s.add_work(.PresenceEndpoint { endpoint: endpoint.clone() })
+        }
+    }
+}
+
+fn do_live_work(id: BackendId, engine: teams.core.SyncEngine, work: LiveWork) needs { Backends, Diagnostics, teams.core.EngineIo } {
+    match work {
+        .Message { event } => handle_message_event(id, engine, event),
+        .Receipt { event } => engine.handle_receipt_event(event),
+        .ReceiptStatus { status } => engine.handle_receipt_status(status),
+        .Activity => engine.refresh_activity(),
+        .PresenceReconnected => if (try engine.presence_reconnected()) is .Err(error) { teams.base.diagnostics.record("presence: refresh after reconnect failed: $error") }
+        .OwnStatus => { let _ = try engine.refresh_own_status() }
+        .PresenceEndpoint { endpoint } => { let _ = try engine.presence_endpoint(endpoint) }
+        .HealForwards => engine.heal_all_forwards(FORWARD_HEAL_PAUSE),
+        .Arrival { conversation_id, message_id, received_at } => warm_arrival(id, engine, conversation_id, message_id, received_at),
+        .FillLines => engine.fill_unknown_lines(LINE_FILL_PAUSE),
+    }
+}
+
+/// Reads what a live event is about.
+pub fn handle_message_event(id: BackendId, engine: teams.core.SyncEngine, event: teams.chatsvc.MessageEvent) needs { Backends, Diagnostics, teams.core.EngineIo } {
+    let .Some(plan) = refresh_plan(event) else {
+        if event_resync(event.kind, false) is .Some(resync) { Backends.with(id) { mut s => s.nudge(resync) } }
+        return
+    }
+    let failure: Option<teams.core.Error> = .None
+    match plan {
+        .Newer { conversation_id } | .Arrival { conversation_id, .. } => if (try engine.fetch_newer(conversation_id)) is .Err(error) { failure = .Some(error.clone()) }
+        .Message { conversation_id, message_id } => if (try engine.refresh_message(conversation_id, message_id)) is .Err(error) { failure = .Some(error.clone()) }
+    }
+    let unknown = if failure is .Some(error) { error is .UnknownConversation { .. } } else { false }
+    if event_resync(event.kind, unknown) is .Some(resync) { Backends.with(id) { mut s => s.nudge(resync) } }
+    if failure.is_none() && plan is .Arrival { conversation_id, message_id } {
+        // It may wait seconds for the text, so it does not keep the worker.
+        Backends.with(id) { mut s => s.add_work(.Arrival { conversation_id: conversation_id.clone(), message_id: message_id.clone(), received_at: event.received_at }) }
+    }
+}
+
+/// Waits for the text of a message that arrived and asks for its pictures.
+fn warm_arrival(id: BackendId, engine: teams.core.SyncEngine, conversation_id: str, message_id: str, received_at: std.time.Timestamp) needs { Backends, Diagnostics, teams.core.EngineIo } {
+    let _ = try engine.fetch_until_cached(conversation_id, message_id, arrival_retry_delays())
+    let found = try engine.store.messages_by_id(conversation_id, [message_id.clone()])
+    let .Ok(records) = found else { return }
+    let record = records.get_cloned(message_id) ?? return
+    let previews = arrival_previews(record)
+    if previews.is_empty() { return }
+    let ready_at = std.sys.Clock.wall()
+    if std.time.between(record.created_at, ready_at) >= std.time.seconds(5) {
+        let sent_ms = std.time.between(record.created_at, received_at).ns / 1_000_000
+        let asked_ms = std.time.between(received_at, ready_at).ns / 1_000_000
+        teams.base.diagnostics.record("images: slow arrival, sent to notification $sent_ms ms, notification to preview request $asked_ms ms")
+    }
+    id.send(.IncomingImages { images: previews })
+}

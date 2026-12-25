@@ -1,0 +1,508 @@
+/// One picture over the whole window, with the other pictures of the chat as a strip below it: zoom, turn, copy, save.
+namespace teams.viewers
+
+priv const FOOTER_HEIGHT: f32 = 120.0
+priv const NAV_ICON: f32 = 24.0
+priv const ZOOM_LABEL_WIDTH: f32 = 52.0
+priv const NAV_SIDE: f32 = 44.0
+priv const NAV_MARGIN: f32 = 16.0
+priv const THUMB_SIDE: f32 = 48.0
+priv const THUMB_GAP: f32 = 8.0
+priv const THUMB_RADIUS: f32 = 6.0
+priv const THUMB_BORDER: f32 = 2.0
+priv const CAPTION_MAX_WIDTH: f32 = 720.0
+priv const CAPTION_LINE: f32 = 22.0
+priv const STATUS_LINE: f32 = 18.0
+priv const NOTICE_MS: i64 = 2000
+
+/// How the download of a picture file went. The app downloads it with `PICTURE_MAX_BYTES` as the limit and passes it
+/// through `save_picture`.
+@derive(Eq, Show)
+pub enum FileAnswer { Ready { saved: SavedPicture }, TooLarge, NoPreview, Failed { detail: str } }
+
+/// What was on screen when a button was pressed: which picture, how large it is and how much room it has.
+@derive(Eq, Show)
+pub struct Seen { pub key: str, pub size: (f32, f32), pub stage: (f32, f32) }
+
+@derive(Copy, Eq, Show)
+pub enum ImageAct { Copy, Save, Share }
+
+@derive(Eq, Show)
+pub enum ImageMsg {
+    Close
+    Go { delta: i64 }
+    Jump { index: u64 }
+    Step { seen: Seen, direction: i32 }
+    Wheel { seen: Seen, dy: f32, at: (f32, f32) }
+    Toggle { seen: Seen, at: (f32, f32) }
+    Fit
+    Grab { at: (f32, f32) }
+    Drag { seen: Seen, at: (f32, f32) }
+    Drop
+    Turn
+    TurnFailed
+    Act { act: ImageAct, seen: Seen }
+    OpenMenu { seen: Seen, x: f32, y: f32 }
+    Menu { msg: teams.ui_kit.widgets.MenuMsg }
+    FullScreen
+    OpenExternally { seen: Seen }
+    OpenInBrowser
+    Download
+    /// The app answers: the picture is on the clipboard, or only its path is.
+    Copied { picture: bool }
+    /// The app answers a save: the name of the file, or none when it failed. A cancelled dialog answers nothing.
+    Saved { name: Option<str> }
+    File { answer: FileAnswer }
+    NoticeOver { serial: u64 }
+}
+
+/// What the app has to do. `key` names a picture as `Env.picture` does; for a picture file it is a path.
+@derive(Eq, Show)
+pub enum ImageRequest {
+    None
+    Close
+    Copy { key: str, quarter_turns: u8 }
+    /// Ask where to save it, then `write_picture`. The viewer may be closed while the dialog is open: remove the folder of
+    /// a picture file only afterwards.
+    Save { key: str, quarter_turns: u8 }
+    Forward { conversation_id: str, message_key: str }
+    OpenExternally { key: str }
+    /// Close the viewer and open the page of the file.
+    CloseAndBrowse { url: str }
+    /// Close the viewer and download the file as from its card.
+    CloseAndDownload { file: teams.core.FileCard }
+}
+
+priv enum FilePhase { Loading, Ready { saved: SavedPicture }, Refused { answer: FileAnswer } }
+
+/// A scale and the width it counts from. The full-size picture that replaces the inline one is wider, and must not jump.
+@derive(Copy)
+priv struct Scale { by: f32, width: f32 }
+
+pub struct ImageViewer {
+    pub request: teams.state.ViewerRequest
+    file: FilePhase
+    index: u64
+    zoom: Option<Scale>
+    pan: (f32, f32)
+    quarter_turns: u8
+    entered_fullscreen: bool = false
+    drag_from: Option<(f32, f32)> = .None
+    menu: Option<teams.ui_kit.widgets.Menu<ImageAct>> = .None
+    menu_seen: Option<Seen> = .None
+    notice: Option<(str, str)> = .None
+    notice_serial: u64 = 0
+    kept: bool = false
+    read_only: bool
+}
+
+/// When the request has a file, the app starts its download and answers with `ImageMsg.File`.
+pub fn ImageViewer.new(request: teams.state.ViewerRequest, read_only: bool) -> ImageViewer {
+    let last: u64 = if request.items.is_empty() { 0 } else { request.items.len() - 1 }
+    let too_large = request.file is .Some(card) && card.size is .Some(size) && size > PICTURE_MAX_BYTES
+    ImageViewer {
+        request: request.clone(), file: if too_large { .Refused { answer: .TooLarge } } else { .Loading }, index: std.num.min(request.index, last)
+        zoom: .None, pan: (0.0, 0.0), quarter_turns: 0, read_only
+    }
+}
+
+/// Whether the file has to be downloaded. A file that says it is too large is not.
+pub fn ImageViewer.wants_file(s: ImageViewer) -> bool { s.request.file.is_some() && s.file is .Loading }
+
+/// The folder of the picture file, to remove once the viewer is closed. None when another app got the file.
+pub fn ImageViewer.leftover(s: ImageViewer) -> Option<str> { if !s.kept && s.file is .Ready { saved } { .Some(saved.folder.clone()) } else { .None } }
+
+/// Whether `key` is the opened picture file or its smaller copy, and not a picture of a message.
+pub fn ImageViewer.is_own_file(s: ImageViewer, key: str) -> bool { s.file is .Ready { saved } && (saved.original == key || saved.drawn == key) }
+
+/// Who sent the picture on screen: the id, if there is one, and the name.
+pub fn ImageViewer.shown_sender(s: ImageViewer) -> (Option<str>, str) { if s.item() is .Some(item) { (item.sender_id.clone(), item.author.clone()) } else { (.None, "") } }
+
+/// The strip never shows more on one side.
+priv const NEAR: u64 = 12
+
+/// The pictures to have for what is on screen: the thumbnails of the strip and the full size of the one that is open. The app
+/// fetches those it does not have.
+pub fn ImageViewer.wanted_pictures(s: ImageViewer) -> Vec<teams.core.ImageRef> {
+    let out: Vec<teams.core.ImageRef> = []
+    let from = if s.index > NEAR { s.index - NEAR } else { 0 }
+    for ix in from..std.num.min<u64>(s.index + NEAR + 1, s.request.items.len()) { if !s.request.items[ix].image.url.is_empty() { out.push(s.request.items[ix].image.clone()) } }
+    if s.item() is .Some(item) && item.image.full_size() is .Some(full) { out.push(full.clone()) }
+    out
+}
+
+pub fn ImageViewer.is_fullscreen(s: ImageViewer) -> bool { s.entered_fullscreen }
+
+priv fn ImageViewer.item(s: ImageViewer) -> Option<view teams.state.GalleryItem> { if s.index < s.request.items.len() { .Some(s.request.items[s.index]) } else { .None } }
+
+/// Only the thumbnail of the picture file is there yet.
+priv fn ImageViewer.file_loading(s: ImageViewer) -> bool { s.wants_file() }
+
+@derive(Copy)
+struct Shape { source: (f32, f32), fit: f32, scale: f32, pan: (f32, f32) }
+
+fn ImageViewer.shape(s: ImageViewer, seen: Seen) -> Shape {
+    let source = teams.base.image_view_math.rotated_size(seen.size, s.quarter_turns)
+    let fit = teams.base.image_view_math.fit_scale(source, seen.stage)
+    let scale = match s.zoom { .Some(zoom) => teams.base.image_view_math.clamp_scale(zoom.by * zoom.width / std.f32.max(source.0, 1.0), fit), .None => fit }
+    Shape { source, fit, scale, pan: teams.base.image_view_math.clamp_pan(s.pan, teams.base.image_view_math.display_size(source, scale), seen.stage) }
+}
+
+priv fn ImageViewer.zoom_to(mut s: ImageViewer, seen: Seen, shape: Shape, wanted: f32, at: (f32, f32)) {
+    let view_ = teams.base.image_view_math.zoom_at(teams.base.image_view_math.View { scale: shape.scale, pan: shape.pan }, wanted, at, shape.source, seen.stage)
+    s.zoom = if view_.scale > shape.fit { .Some(Scale { by: view_.scale, width: shape.source.0 }) } else { .None }
+    s.pan = view_.pan
+}
+
+priv fn ImageViewer.reset_view(mut s: ImageViewer) {
+    s.zoom = .None
+    s.pan = (0.0, 0.0)
+}
+
+priv fn ImageViewer.jump(mut s: ImageViewer, index: u64) {
+    if index == s.index || index >= s.request.items.len() { return }
+    s.index = index
+    s.reset_view()
+    s.quarter_turns = 0
+    s.drag_from = .None
+}
+
+/// `text` is the key of a text and `name` what it says about.
+priv fn ImageViewer.say<Job>(mut s: ImageViewer, text: str, name: str, mut fx: teams.ui_kit.Fx<ImageMsg, Job>) {
+    s.notice_serial += 1
+    s.notice = .Some((text.clone(), name.clone()))
+    fx.after(std.time.millis(NOTICE_MS), ImageMsg.NoticeOver { serial: s.notice_serial })
+}
+
+/// The file to hand out: a picture file as it was downloaded, not the smaller copy that is drawn.
+priv fn ImageViewer.original(s: ImageViewer, seen: Seen) -> str { if s.file is .Ready { saved } { saved.original.clone() } else { seen.key.clone() } }
+
+priv fn ImageViewer.act<Job>(mut s: ImageViewer, act: ImageAct, seen: Seen, mut fx: teams.ui_kit.Fx<ImageMsg, Job>) -> ImageRequest {
+    if act == .Share {
+        let .Some(item) = s.item() else { return .None }
+        let message_key = item.message_key.clone()
+        if s.read_only {
+            s.say("image_viewer.forward_read_only", "", mut fx)
+            return .None
+        }
+        return .Forward { conversation_id: s.request.conversation_id.clone(), message_key }
+    }
+    if seen.key.is_empty() { return .None }
+    if s.file_loading() {
+        // Never the thumbnail.
+        s.say("image_viewer.loading", "", mut fx)
+        return .None
+    }
+    if act == .Copy { return .Copy { key: seen.key.clone(), quarter_turns: s.quarter_turns } }
+    .Save { key: if s.quarter_turns == 0 { s.original(seen) } else { seen.key.clone() }, quarter_turns: s.quarter_turns }
+}
+
+pub fn ImageViewer.on<Job>(mut s: ImageViewer, move msg: ImageMsg, mut fx: teams.ui_kit.Fx<ImageMsg, Job>) -> ImageRequest {
+    match move msg {
+        .Close => return s.close(mut fx)
+        .Go { delta } => s.jump(teams.base.image_view_math.step_index(s.index, s.request.items.len(), delta))
+        .Jump { index } => s.jump(index)
+        .Step { seen, direction } => {
+            let shape = s.shape(seen)
+            s.zoom_to(seen, shape, teams.base.image_view_math.step_scale(shape.scale, direction), (0.0, 0.0))
+        }
+        .Wheel { seen, dy, at } => {
+            let shape = s.shape(seen)
+            // The toolkit counts downwards, as a page scrolls.
+            s.zoom_to(seen, shape, teams.base.image_view_math.wheel_scale(shape.scale, -dy), at)
+        }
+        .Toggle { seen, at } => {
+            let shape = s.shape(seen)
+            s.drag_from = .None
+            s.zoom_to(seen, shape, teams.base.image_view_math.toggle_target(shape.scale, shape.fit), at)
+        }
+        .Fit => s.reset_view()
+        .Grab { at } => { s.drag_from = .Some(at) }
+        .Drag { seen, at } => if s.drag_from is .Some(from) {
+            let shape = s.shape(seen)
+            let moved = (shape.pan.0 + at.0 - from.0, shape.pan.1 + at.1 - from.1)
+            s.pan = teams.base.image_view_math.clamp_pan(moved, teams.base.image_view_math.display_size(shape.source, shape.scale), seen.stage)
+            s.drag_from = .Some(at)
+        }
+        .Drop => { s.drag_from = .None }
+        .Turn => {
+            s.quarter_turns = teams.base.image_view_math.next_rotation(s.quarter_turns)
+            s.reset_view()
+        }
+        .TurnFailed => {
+            s.quarter_turns = 0
+            s.say("image_viewer.rotate_failed", "", mut fx)
+        }
+        .Act { act, seen } => return s.act(act, seen, mut fx)
+        .OpenMenu { seen, x, y } => {
+            let can_share = !s.read_only && s.item() is .Some(item) && !item.message_key.is_empty()
+            s.menu = .Some(teams.ui_kit.widgets.Menu.at_point(image_menu(can_share), x, y))
+            s.menu_seen = .Some(seen)
+        }
+        .Menu { msg } => if teams.ui_kit.widgets.menu_on(mut s.menu, msg) is .Some(act) && s.menu_seen.clone() is .Some(seen) { return s.act(act, seen, mut fx) }
+        .FullScreen => {
+            s.entered_fullscreen = !s.entered_fullscreen
+            fx.cmds.fullscreen()
+        }
+        .OpenExternally { seen } => {
+            if s.file_loading() {
+                s.say("image_viewer.loading", "", mut fx)
+                return .None
+            }
+            // The other app may read the file after the viewer is closed. `remove_opened_pictures` cleans up.
+            s.kept = true
+            return .OpenExternally { key: s.original(seen) }
+        }
+        .OpenInBrowser => if s.request.file.clone() is .Some(card) {
+            let _ = s.close(mut fx)
+            return .CloseAndBrowse { url: card.open_url.clone() }
+        }
+        .Download => if s.request.file.clone() is .Some(card) {
+            let _ = s.close(mut fx)
+            return .CloseAndDownload { file: card.clone() }
+        }
+        .Copied { picture } => s.say(if picture { "image_viewer.image_copied" } else { "image_viewer.path_copied" }, "", mut fx)
+        .Saved { name } => if name is .Some(own) { s.say("image_viewer.saved", own, mut fx) } else { s.say("image_viewer.save_failed", "", mut fx) }
+        .File { answer } => { s.file = if answer is .Ready { saved } { .Ready { saved: saved.clone() } } else { .Refused { answer } } }
+        .NoticeOver { serial } => if serial == s.notice_serial { s.notice = .None }
+    }
+    .None
+}
+
+priv fn ImageViewer.close<Job>(mut s: ImageViewer, mut fx: teams.ui_kit.Fx<ImageMsg, Job>) -> ImageRequest {
+    if s.entered_fullscreen {
+        s.entered_fullscreen = false
+        fx.cmds.fullscreen()
+    }
+    .Close
+}
+
+/// The menu of a picture, here and in the messages. The labels are keys; whoever draws the menu translates them.
+pub fn image_menu(can_share: bool) -> Vec<teams.ui_kit.widgets.MenuItem<ImageAct>> {
+    let rows = [
+        teams.ui_kit.widgets.MenuItem.of("image_menu.copy", ImageAct.Copy).with_icon(teams.ui_kit.assets.IconName.Copy.path())
+        teams.ui_kit.widgets.MenuItem.of("image_menu.download", ImageAct.Save).with_icon(teams.ui_kit.assets.IconName.Download.path())
+    ]
+    if can_share { rows.push(teams.ui_kit.widgets.MenuItem.of("image_menu.share", ImageAct.Share).with_icon(teams.ui_kit.assets.IconName.Share.path())) }
+    rows
+}
+
+priv fn shown_picture(s: ImageViewer, e: teams.ui_kit.Env, mut v: ui.View<ImageMsg>) -> Option<(str, (f32, f32))> {
+    let .Some(item) = s.item() else { return .None }
+    if s.request.file.is_some() {
+        if s.file is .Refused { .. } { return .None }
+        if s.file is .Ready { saved } && e.picture(mut v, saved.drawn).is_some() { return .Some((saved.drawn.clone(), (saved.size.0.to_f32(), saved.size.1.to_f32()))) }
+    }
+    // The full-size picture once it is there, until then the inline one. A message carries a compressed one.
+    let inline = if item.image.url.is_empty() { Option<teams.ui_kit.image_memory.Picture>.None } else { e.picture(mut v, item.image.url) }
+    if item.image.full_size() is .Some(full) && e.picture(mut v, full.url) is .Some(picture) { return .Some((full.url.clone(), (picture.w, picture.h))) }
+    if inline is .Some(picture) { return .Some((item.image.url.clone(), (picture.w, picture.h))) }
+    // The message has it scaled down, which shows until the whole one is there.
+    let small = teams.ui_kit.image_memory.fit_key(item.image.url, teams.ui_kit.image_memory.MESSAGE_EDGE)
+    if e.images.get(small) is .Some(picture) { .Some((small, (picture.w, picture.h))) } else { .None }
+}
+
+/// Draws the viewer over a window of the size `window`. The parent calls it last, in the root stack.
+pub fn ImageViewer.draw(s: ImageViewer, sender: Sender, window: ui.Size, e: teams.ui_kit.Env, mut v: ui.View<ImageMsg>) {
+    let stage = (std.f32.max(window.w, 1.0), std.f32.max(window.h - HEADER_HEIGHT - FOOTER_HEIGHT, 1.0))
+    // The neighbours are asked for too, so that the next picture is there at once.
+    for near in [if s.index == 0 { 0u64 } else { s.index - 1 }, s.index + 1] {
+        if near < s.request.items.len() && !s.request.items[near].image.url.is_empty() { v.note(s.request.items[near].image.url) }
+    }
+    let shown = shown_picture(s, e, mut v)
+    let loaded = shown.is_some()
+    let (key, size) = shown ?? ("", stage)
+    let seen = Seen { key, size, stage }
+    let shape = s.shape(seen)
+    draw_backdrop(mut v, "image-viewer", window, ImageMsg.Close) { mut v =>
+        draw_header(s, sender, if loaded { .Some(shape) } else { .None }, seen, window.w, e, mut v)
+        let cut = v.style(ui.Style { clip_children: true })
+        let g = v.open_stack("stage", ui.Box { w: .Fixed(stage.0), h: .Fixed(stage.1), style: cut })
+        if loaded { draw_picture(s, seen, shape, e, mut v) } else { draw_waiting(s, stage, e, mut v) }
+        if s.index > 0 { nav_button(mut v, "previous", "chevron_left", NAV_MARGIN, stage.1, -1) }
+        if s.index + 1 < s.request.items.len() { nav_button(mut v, "next", "chevron_right", stage.0 - NAV_MARGIN - NAV_SIDE, stage.1, 1) }
+        v.end(move g)
+        draw_footer(s, window, e, mut v)
+        draw_keys(seen, loaded, mut v)
+    }
+}
+
+/// The open menu, over the viewer.
+pub fn ImageViewer.overlay(s: ImageViewer, e: teams.ui_kit.Env, mut v: ui.View<ImageMsg>) {
+    if s.menu is .Some(menu) {
+        let items: Vec<teams.ui_kit.widgets.MenuItem<ImageAct>> = []
+        for item in menu.items {
+            let named = item.clone()
+            named.label = "${e.tr(item.label)}"
+            items.push(named)
+        }
+        let shown = teams.ui_kit.widgets.Menu.at_point(items, menu.anchor.x, menu.anchor.y)
+        shown.at = menu.at
+        v.scope("image-viewer-menu", { move msg: teams.ui_kit.widgets.MenuMsg => ImageMsg.Menu { msg } }) { mut v => teams.ui_kit.widgets.draw_menu(shown, mut v, e) }
+    }
+}
+
+priv fn draw_keys(seen: Seen, loaded: bool, mut v: ui.View<ImageMsg>) {
+    let ctrl = ui.Mods { cmd: true }
+    let ctrl_shift = ui.Mods { cmd: true, shift: true }
+    v.key(.Escape, ui.Mods {}, ImageMsg.Close)
+    v.key(.Left, ui.Mods {}, ImageMsg.Go { delta: -1 })
+    v.key(.Right, ui.Mods {}, ImageMsg.Go { delta: 1 })
+    v.key(.F { n: 11 }, ui.Mods {}, ImageMsg.FullScreen)
+    v.key(.Char { ch: '0' }, ctrl, ImageMsg.Fit)
+    if !loaded { return }
+    v.key(.Char { ch: 'r' }, ui.Mods {}, ImageMsg.Turn)
+    v.key(.Char { ch: '=' }, ctrl, ImageMsg.Step { seen: seen.clone(), direction: 1 })
+    v.key(.Char { ch: '+' }, ctrl, ImageMsg.Step { seen: seen.clone(), direction: 1 })
+    v.key(.Char { ch: '+' }, ctrl_shift, ImageMsg.Step { seen: seen.clone(), direction: 1 })
+    v.key(.Char { ch: '-' }, ctrl, ImageMsg.Step { seen: seen.clone(), direction: -1 })
+    v.key(.Char { ch: 'c' }, ctrl, ImageMsg.Act { act: .Copy, seen: seen.clone() })
+    v.key(.Char { ch: 's' }, ctrl, ImageMsg.Act { act: .Save, seen: seen.clone() })
+}
+
+priv fn draw_header(s: ImageViewer, sender: Sender, shape: Option<Shape>, seen: Seen, width: f32, e: teams.ui_kit.Env, mut v: ui.View<ImageMsg>) {
+    let g = v.open_row("header", ui.Box { h: .Fixed(HEADER_HEIGHT), gap: 12.0, align: .Center, pad: ui.Insets.xy(SIDE_PADDING, 0.0) })
+    let has_message = s.item() is .Some(shown) && !shown.message_key.is_empty()
+    let buttons = (if has_message { 9.0 } else { 8.0 }) * (BUTTON_SIDE + 2.0) + ZOOM_LABEL_WIDTH
+    let author = match s.item() { .Some(item) => item.author.clone(), .None => "" }
+    let time = match s.item() { .Some(item) => item.time.clone(), .None => "" }
+    draw_sender(mut v, sender, author, subtitle_of(time, s.request.conversation_title), width - 2.0 * SIDE_PADDING - 12.0 - buttons, e)
+    let loaded = shape.is_some()
+    let complete = loaded && !s.file_loading()
+    let (scale, fit) = match shape { .Some(own) => (own.scale, own.fit), .None => (1.0f32, 1.0f32) }
+    let row = v.open_row("buttons", ui.Box { w: .Hug, gap: 2.0, align: .Center })
+    control_button(mut v, "zoom-out", "zoom_out", e.tr("image_viewer.zoom_out"), loaded && scale > fit, ImageMsg.Step { seen: seen.clone(), direction: -1 })
+    centered(mut v, "zoom", if loaded { teams.base.image_view_math.percent_label(scale) } else { "" }, 12.0, ZOOM_LABEL_WIDTH, BUTTON_SIDE, white(0.8))
+    control_button(mut v, "zoom-in", "zoom_in", e.tr("image_viewer.zoom_in"), loaded && scale < teams.base.image_view_math.MAX_ZOOM, ImageMsg.Step { seen: seen.clone(), direction: 1 })
+    control_button(mut v, "rotate", "rotate_right", e.tr("image_viewer.rotate"), loaded, ImageMsg.Turn)
+    control_button(mut v, "copy", "content_copy", e.tr("image_viewer.copy_image"), complete, ImageMsg.Act { act: .Copy, seen: seen.clone() })
+    control_button(mut v, "save", "download", e.tr("image_viewer.save_as"), complete, ImageMsg.Act { act: .Save, seen: seen.clone() })
+    if s.item() is .Some(item) && !item.message_key.is_empty() { control_button(mut v, "forward", "forward", e.tr("image_viewer.forward"), true, ImageMsg.Act { act: .Share, seen: seen.clone() }) }
+    control_button(mut v, "fullscreen", "fullscreen", e.tr("video_viewer.full_screen"), true, ImageMsg.FullScreen)
+    control_button(mut v, "open", "open_in_new", e.tr("image_viewer.open_photos"), complete, ImageMsg.OpenExternally { seen: seen.clone() })
+    control_button(mut v, "close", "close", e.tr("video_viewer.close"), true, ImageMsg.Close)
+    v.end(move row)
+    v.end(move g)
+    keep_clicks(mut v)
+}
+
+priv fn nav_button(mut v: ui.View<ImageMsg>, key: str, glyph: str, x: f32, height: f32, delta: i64) {
+    let place = v.style(ui.Style { nudge_x: x, nudge_y: std.f32.max((height - NAV_SIDE) / 2.0, 0.0) })
+    let g = v.open_stack(key, ui.Box { w: .Fixed(NAV_SIDE), h: .Fixed(NAV_SIDE), style: place })
+    teams.ui_kit.widgets.press(mut v, "button", ui.Box { w: .Fixed(NAV_SIDE), h: .Fixed(NAV_SIDE), align: .Center, justify: .Center }, ui.Style { radius: NAV_SIDE / 2.0, bg: .Some(white(0.1)), hover_bg: .Some(white(0.2)) }, key, ImageMsg.Go { delta }) { mut v =>
+        teams.ui_kit.widgets.symbol(mut v, "icon", glyph, NAV_ICON, white(1.0))
+    }
+    v.end(move g)
+}
+
+priv fn draw_picture(s: ImageViewer, seen: Seen, shape: Shape, e: teams.ui_kit.Env, mut v: ui.View<ImageMsg>) {
+    let display = teams.base.image_view_math.display_size(shape.source, shape.scale)
+    let origin = teams.base.image_view_math.image_origin(display, seen.stage, shape.pan)
+    let turned_to = turned_key(seen.key, s.quarter_turns)
+    let picture = e.picture(mut v, turned_to)
+    if picture.is_none() && s.quarter_turns != 0 && s.item() is .Some(item) {
+        // The turned inline picture stays until the turned full-size one is ready.
+        picture = e.images.get(turned_key(item.image.url, s.quarter_turns))
+    }
+    let .Some(own) = picture else {
+        status_text(e.tr("image_viewer.loading"), seen.stage, mut v)
+        if e.images.has_failed(turned_to) {
+            // A turn that failed goes back, which only a message can do.
+            let told = v.open_row("turn-failed", ui.Box { w: .Fixed(1.0), h: .Fixed(1.0), style: v.style(ui.Style { reports: true }) })
+            v.end(move told)
+            if v.next_input() is .Some(ev) { v.answer(match ev.kind { .Layout => .Send(ImageMsg.TurnFailed), _ => .Pass }) }
+        }
+        return
+    }
+    let place = v.style(ui.Style { nudge_x: origin.0, nudge_y: origin.1 })
+    let g = v.open_stack("picture", ui.Box { w: .Fixed(display.0), h: .Fixed(display.1), style: place })
+    v.image_styled("image", ui.Size { w: display.0, h: display.1 }, own.id, ui.StyleId.none())
+    v.end(move g)
+    if v.next_input() is .Some(ev) {
+        // Measured from the middle of the stage, whose top left corner is the picture's without its own shift.
+        let at = (ev.x + origin.0 - seen.stage.0 / 2.0, ev.y + origin.1 - seen.stage.1 / 2.0)
+        // The picture moves under the pointer, so the drag counts in the window.
+        let (x, y) = (ev.rect.x + ev.x, ev.rect.y + ev.y)
+        v.answer(match ev.kind {
+            .Down { button, clicks } if button == .Left && clicks == 2 => .Send(ImageMsg.Toggle { seen: seen.clone(), at })
+            .Down { button, .. } if button == .Left => .Send(ImageMsg.Grab { at: (x, y) })
+            .Down { button, .. } if button == .Right => .Send(ImageMsg.OpenMenu { seen: seen.clone(), x, y })
+            .Down { .. } => .Take
+            .Move if ev.held => .Send(ImageMsg.Drag { seen: seen.clone(), at: (x, y) })
+            .Up { .. } | .Cancel => .Send(ImageMsg.Drop)
+            .Wheel { dy, .. } => .Send(ImageMsg.Wheel { seen: seen.clone(), dy, at })
+            _ => .Pass
+        })
+    }
+}
+
+priv fn status_text(text: str, stage: (f32, f32), mut v: ui.View<ImageMsg>) {
+    let g = v.open_col("status", ui.Box { w: .Fixed(stage.0), h: .Fixed(stage.1), gap: 6.0, align: .Center, justify: .Center })
+    teams.ui_kit.widgets.symbol(mut v, "icon", "image", 28.0, white(0.5))
+    teams.ui_kit.widgets.label(mut v, "text", text, 12.0, teams.ui_kit.theme.FACE_REGULAR, white(0.6))
+    v.end(move g)
+}
+
+/// Why a file cannot be shown.
+fn refusal_text(answer: FileAnswer, limit: u64, e: teams.ui_kit.Env) -> str {
+    match answer {
+        .TooLarge => e.tr_with("text_viewer.too_large", [("size", "${limit / 1048576} MB")])
+        .Failed { detail } => e.tr_with("text_viewer.failed", [("detail", detail.clone())])
+        _ => "${e.tr("text_viewer.cant_preview")}"
+    }
+}
+
+priv fn draw_waiting(s: ImageViewer, stage: (f32, f32), e: teams.ui_kit.Env, mut v: ui.View<ImageMsg>) {
+    if s.request.file.is_some() && s.file is .Refused { answer } {
+        let g = v.open_col("refused", ui.Box { w: .Fixed(stage.0), h: .Fixed(stage.1), gap: 6.0, align: .Center, justify: .Center })
+        teams.ui_kit.widgets.symbol(mut v, "icon", "image", 28.0, white(0.5))
+        teams.ui_kit.widgets.label(mut v, "text", refusal_text(answer, PICTURE_MAX_BYTES, e), 12.0, teams.ui_kit.theme.FACE_REGULAR, white(0.6))
+        let ways = v.open_row("ways", ui.Box { w: .Hug, gap: 8.0, pad: ui.Insets { top: 6.0, ..ui.Insets.all(0.0) } })
+        teams.ui_kit.widgets.raised_button(mut v, "browser", e.tr("text_viewer.open_in_browser"), e.palette, ImageMsg.OpenInBrowser)
+        teams.ui_kit.widgets.raised_button(mut v, "download", e.tr("text_viewer.download"), e.palette, ImageMsg.Download)
+        v.end(move ways)
+        v.end(move g)
+        return
+    }
+    let failed = s.request.file.is_none() && s.item() is .Some(item) && e.images.has_failed(item.image.url)
+    status_text(e.tr(if failed { "image_viewer.unavailable" } else { "image_viewer.loading" }), stage, mut v)
+}
+
+priv fn draw_footer(s: ImageViewer, window: ui.Size, e: teams.ui_kit.Env, mut v: ui.View<ImageMsg>) {
+    let g = v.open_col("footer", ui.Box { h: .Fixed(FOOTER_HEIGHT), gap: 4.0, align: .Center, justify: .End, pad: ui.Insets { bottom: 12.0, ..ui.Insets.all(0.0) } })
+    let width = std.num.clamp(window.w - 2.0 * SIDE_PADDING, 0.0, CAPTION_MAX_WIDTH)
+    centered(mut v, "caption", match s.item() { .Some(item) => item.caption.clone(), .None => "" }, 13.0, width, CAPTION_LINE, white(0.9))
+    let status: str = if s.notice.clone() is .Some(notice) { "${e.tr_with(notice.0, [("name", notice.1.clone())])}" } else if s.file_loading() { "${e.tr("image_viewer.loading")}" } else { teams.base.image_view_math.counter_label(s.index, s.request.items.len()) }
+    centered(mut v, "status", status, 12.0, width, STATUS_LINE, white(0.6))
+    let strip = v.open_row("strip", ui.Box { w: .Hug, h: .Fixed(THUMB_SIDE + 2.0 * THUMB_BORDER), gap: THUMB_GAP, align: .Center })
+    let capacity = std.num.max<f32>(((window.w - 2.0 * SIDE_PADDING) / (THUMB_SIDE + 2.0 * THUMB_BORDER + THUMB_GAP)).floor(), 1.0).to_u64()
+    let (first, end) = teams.base.image_view_math.thumbnail_window(s.index, s.request.items.len(), capacity)
+    for ix in first..end { draw_thumbnail(s, ix, e, mut v) }
+    v.end(move strip)
+    v.end(move g)
+    keep_clicks(mut v)
+}
+
+priv fn draw_thumbnail(s: ImageViewer, ix: u64, e: teams.ui_kit.Env, mut v: ui.View<ImageMsg>) {
+    let current = ix == s.index
+    let url = s.request.items[ix].image.url
+    let small: Option<teams.ui_kit.image_memory.Picture> = if url.is_empty() { .None } else { e.picture(mut v, "${teams.ui_kit.image_memory.PREVIEW_PREFIX}$url") }
+    if small.is_none() && s.file is .Ready { saved } { small = e.picture(mut v, "${teams.ui_kit.image_memory.PREVIEW_PREFIX}${saved.drawn}") }
+    let side = THUMB_SIDE + 2.0 * THUMB_BORDER
+    let edge = if current { e.palette.accent() } else { ui.Color.clear() }
+    teams.ui_kit.widgets.press(mut v, "thumbnail-$ix", ui.Box { w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center }, ui.Style { radius: THUMB_RADIUS + THUMB_BORDER, border_w: THUMB_BORDER, border: .Some(edge) }, teams.base.image_view_math.counter_label(ix, s.request.items.len()), ImageMsg.Jump { index: ix }) { mut v =>
+        let frame = v.style(ui.Style { bg: .Some(white(0.08)), radius: THUMB_RADIUS, clip_children: true, opacity: if current { 1.0 } else { 0.7 } })
+        let g = v.open_stack("frame", ui.Box { w: .Fixed(THUMB_SIDE), h: .Fixed(THUMB_SIDE), style: frame })
+        if small is .Some(own) {
+            // Fills the square; what is over it is cut.
+            let scale = std.f32.max(THUMB_SIDE / std.f32.max(own.w, 1.0), THUMB_SIDE / std.f32.max(own.h, 1.0))
+            let (w, h) = (own.w * scale, own.h * scale)
+            v.image_styled("image", ui.Size { w, h }, own.id, v.style(ui.Style { nudge_x: (THUMB_SIDE - w) / 2.0, nudge_y: (THUMB_SIDE - h) / 2.0 }))
+        } else {
+            let middle = v.open_row("none", ui.Box { w: .Fixed(THUMB_SIDE), h: .Fixed(THUMB_SIDE), align: .Center, justify: .Center })
+            teams.ui_kit.widgets.symbol(mut v, "icon", "image", 18.0, white(0.5))
+            v.end(move middle)
+        }
+        v.end(move g)
+    }
+}

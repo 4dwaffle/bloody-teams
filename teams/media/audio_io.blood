@@ -1,0 +1,160 @@
+/// The audio of a call: WebRTC's own devices, or a generated sound for tests.
+namespace teams.media.audio_io
+
+const TONE_AMPLITUDE: f32 = 0.3f32
+const SOURCE_QUEUE_MS: u32 = 100u32
+const FRAME_PERIOD_NS: u64 = 10_000_000
+pub const AUDIO_MODE_ENV: str = "CALLING_AUDIO"
+pub const AUDIO_FILE_ENV: str = "CALLING_AUDIO_FILE"
+
+pub bundle Native = { teams.media.webrtc.Native, teams.media.host.MediaHost, teams.media.devices.Native, teams.media.win_timer.Native }
+
+@derive(Copy, Eq, Show) pub enum AudioMode { Platform, Tone, Silence, File }
+
+pub fn AudioMode.from_env() -> AudioMode needs { std.sys.Env } { AudioMode.parse(std.sys.Env.var(AUDIO_MODE_ENV)) }
+pub fn AudioMode.parse(value: Option<str>) -> AudioMode {
+    let text = if value is .Some(v) { std.text.ascii_lower_str(v) } else { "" }
+    if text == "tone" { .Tone } else if text == "silence" { .Silence } else if text == "file" { .File } else { .Platform }
+}
+
+/// Plays the clip when there is one.
+struct FrameGenerator { sine: teams.media.audio.SineGenerator, clips: Vec<teams.media.audio.ClipGenerator> }
+priv fn next_frame(mut g: FrameGenerator) -> Vec<i16> { if g.clips.is_empty() { g.sine.next_frame() } else { g.clips[0].next_frame() } }
+
+/// What feeds a track without a device: `run` it in a task, until another one takes over.
+pub struct Feeder { priv source: teams.media.webrtc.NativeAudioSource, priv generator: FrameGenerator }
+
+pub fn Feeder.run(mut f: Feeder, runs: std.sync.Shared<std.sync.Mutex<u64>>, run: u64) needs { teams.media.webrtc.Native, std.sys.Clock } {
+    let due = std.sys.Clock.now()
+    while teams.media.capture.is_current(runs, run) {
+        let now = std.sys.Clock.now()
+        due = std.num.max(due + FRAME_PERIOD_NS, now)
+        if due > now { teams.media.capture.pause(due - now) }
+        let sent = try { f.source.capture_frame(next_frame(mut f.generator), teams.media.audio.SAMPLE_RATE, 1u32)?; true } catch { teams.media.webrtc.RtcError { .. } => false }
+        if !sent { return }
+    }
+}
+
+pub struct AudioSetup {
+    priv factory: teams.media.webrtc.PeerConnectionFactory
+    pub track: teams.media.webrtc.MediaStreamTrack
+    pub listen_only: bool
+    /// The call still has to switch the microphone on.
+    pub microphone_pending: bool
+    priv platform_acquired: bool
+    pub adm_state: str
+    /// Set when no device records: the call runs it.
+    pub feeder: Option<Feeder>
+    priv hook: u64
+}
+
+/// `clip` is the content of the WAV file for `AudioMode.File`. The capture hook has the settings of
+/// this call before its first frame goes out.
+pub fn AudioSetup.start(factory: teams.media.webrtc.PeerConnectionFactory, mode: AudioMode, tone_hz: f32, input: teams.media.devices.DeviceChoice, output: teams.media.devices.DeviceChoice, mic: teams.media.mic_processing.MicSettings, clip: Option<Vec<u8>>) -> AudioSetup needs { Native } fails { teams.media.webrtc.RtcError } {
+    let platform_acquired = mode == .Platform && factory.acquire_platform_adm()
+    let recording_devices = if platform_acquired { factory.recording_devices() } else { 0i32 }
+    let playout_devices = if platform_acquired { factory.playout_devices() } else { 0i32 }
+    let has_input = recording_devices > 0i32
+    let has_output = playout_devices > 0i32
+    // Another call (a held one next to a consult call) already records.
+    let microphone_in_use = has_input && factory.platform_adm_ref_count() > 1i32 && factory.adm_recording_enabled() && factory.recording_is_initialized()
+    // A held call finds it switched off when it resumes, and opens its microphone again.
+    if platform_acquired && !microphone_in_use { factory.set_adm_recording_enabled(false) }
+    let adm_state = "acquired $platform_acquired, recording devices ${count_text(platform_acquired, recording_devices)}, playout devices ${count_text(platform_acquired, playout_devices)}, adm refs ${factory.platform_adm_ref_count()}"
+    if platform_acquired {
+        factory.set_adm_playout_enabled(has_output)
+        // Opening the microphone here would block WebRTC's worker thread, and with it the
+        // offer or answer. Only a call that already records (a consult call runs next to it)
+        // has the device open, so there it is selected at once.
+        if microphone_in_use {
+            microphone_in_use = teams.media.devices.select_input(factory, input)
+            if !microphone_in_use {
+                factory.stop_recording()
+                factory.set_adm_recording_enabled(false)
+            }
+        }
+        // A shared ADM can still point at the parked meeting's explicit speaker.
+        if has_output && (output != .SystemDefault || factory.platform_adm_ref_count() > 1i32) { let _ = teams.media.devices.select_output(factory, output) }
+    }
+    let hook = teams.media.host.MediaHost.join_hook(teams.media.noise_stage.HookWork.wanted(mic))
+    if has_input {
+        // WebRTC cancels the echo; its own noise suppression and gain control stay off, because
+        // the capture hook (`noise_stage`) runs both. Two noise suppressors in a row take the
+        // treble and consonants out of speech.
+        let track = factory.create_device_audio_track_with_options("microphone", false, false)?
+        return AudioSetup { factory, track, listen_only: false, microphone_pending: !microphone_in_use, platform_acquired, adm_state, feeder: .None, hook }
+    }
+    let generator = FrameGenerator { sine: teams.media.audio.SineGenerator.new(tone_hz, if mode == .Tone { TONE_AMPLITUDE } else { 0.0f32 }), clips: [] }
+    if mode == .File && clip is .Some(bytes) && teams.media.audio.ClipGenerator.from_wav(bytes) is .Some(found) { generator.clips.push(found.clone()) }
+    let source = teams.media.webrtc.NativeAudioSource.new(teams.media.webrtc.AudioSourceOptions {}, teams.media.audio.SAMPLE_RATE, 1u32, SOURCE_QUEUE_MS)?
+    let track = factory.create_audio_track("microphone", source)?
+    AudioSetup { factory, track, listen_only: mode == .Platform, microphone_pending: false, platform_acquired, adm_state, feeder: .Some(Feeder { source, generator }), hook }
+}
+
+priv fn count_text(known: bool, count: i32) -> str { if known { "$count" } else { "n/a" } }
+
+/// The only place that switches the microphone track on or off. The capture hook has this
+/// call's mic settings before the first frame goes out, and a silent call lets go of it.
+pub fn AudioSetup.set_track_enabled(a: AudioSetup, enabled: bool) needs { teams.media.webrtc.Native, teams.media.host.MediaHost } {
+    let sends = enabled && a.uses_devices()
+    if sends {
+        teams.media.host.MediaHost.hook_sending(a.hook, true)
+    }
+    a.track.set_enabled(enabled)
+    if !sends {
+        teams.media.host.MediaHost.hook_sending(a.hook, false)
+    }
+}
+pub fn AudioSetup.set_mic_settings(a: AudioSetup, mic: teams.media.mic_processing.MicSettings) needs { teams.media.host.MediaHost } {
+    teams.media.host.MediaHost.hook_work(a.hook, teams.media.noise_stage.HookWork.wanted(mic))
+}
+/// Opens the speaker before the answer arrives, so applying the answer does not wait for it.
+pub fn AudioSetup.open_playout(a: AudioSetup) needs { teams.media.webrtc.Native } {
+    if a.platform_acquired && a.factory.adm_playout_enabled() && !a.factory.playout_is_initialized() && a.factory.init_playout() { let _ = a.factory.start_playout() }
+}
+pub fn AudioSetup.uses_devices(a: AudioSetup) -> bool { a.platform_acquired && a.feeder.is_none() }
+pub fn AudioSetup.uses_platform_playout(a: AudioSetup) -> bool { a.platform_acquired }
+
+/// A call without audio lets the devices rest, unless another call uses them.
+pub fn AudioSetup.disable_devices(a: AudioSetup) needs { teams.media.webrtc.Native } {
+    if a.platform_acquired && a.factory.platform_adm_ref_count() <= 1i32 {
+        a.factory.set_adm_recording_enabled(false)
+        a.factory.set_adm_playout_enabled(false)
+    }
+}
+
+/// WebRTC's own recording: enabled, initialized, and whether another call holds the devices too.
+pub fn AudioSetup.microphone(a: AudioSetup) -> (bool, bool, bool) needs { teams.media.webrtc.Native } {
+    if !a.platform_acquired { return (false, false, false) }
+    (a.factory.adm_recording_enabled(), a.factory.recording_is_initialized(), a.factory.platform_adm_ref_count() > 1i32)
+}
+/// False when it does not record afterwards.
+pub fn AudioSetup.start_microphone(a: AudioSetup, input: teams.media.devices.DeviceChoice) -> bool needs { teams.media.webrtc.Native, teams.media.devices.Native, teams.media.win_timer.Native } {
+    if !a.platform_acquired { return false }
+    a.factory.set_adm_recording_enabled(true)
+    teams.media.devices.select_input(a.factory, input) && a.factory.recording_is_initialized()
+}
+pub fn AudioSetup.stop_microphone(a: AudioSetup) needs { teams.media.webrtc.Native } {
+    if !a.platform_acquired { return }
+    // Initialised but not started would look like recording later.
+    a.factory.stop_recording()
+    a.factory.set_adm_recording_enabled(false)
+}
+
+/// Ends the audio of the call. A running feeder has to be stopped before.
+pub fn AudioSetup.stop(a: AudioSetup) needs { teams.media.webrtc.Native, teams.media.host.MediaHost } {
+    // Another call may keep the shared device recording, and this call's connection stays open
+    // until the leave is through. Nothing more may go out on it.
+    a.set_track_enabled(false)
+    // A held call next to a consult call goes on with the same devices.
+    if a.platform_acquired {
+        if a.factory.platform_adm_ref_count() <= 1i32 {
+            a.factory.set_adm_recording_enabled(false)
+            a.factory.set_adm_playout_enabled(false)
+        }
+        a.factory.release_platform_adm()
+    }
+    teams.media.host.MediaHost.leave_hook(a.hook)
+    a.track.release()
+    if a.feeder is .Some(f) { f.source.release() }
+}

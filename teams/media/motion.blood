@@ -1,0 +1,301 @@
+/// Moves the mask of an older frame to where the person is now, by block matching on a small grid.
+namespace teams.media.motion
+
+pub const GRID_WIDTH: u64 = 160
+const BLOCK: u64 = 4
+const WINDOW: i64 = 8
+const COARSE_REACH: i64 = 4
+const FINE_REACH: i64 = 1
+const MOTION_COST: f32 = 0.4f32
+const PERSON_SHARE: f32 = 0.2f32
+
+/// Mean luma (0..255) on a grid about `GRID_WIDTH` cells wide; the frame a mask was made from and the frame it is shown on are compared on it.
+@derive(Eq) pub struct LumaGrid { pub width: u64, pub height: u64, pub values: Vec<f32> }
+
+pub fn LumaGrid.empty() -> LumaGrid { LumaGrid { width: 0, height: 0, values: [] } }
+pub fn LumaGrid.of(buffer: teams.media.webrtc.I420Buffer) -> LumaGrid { LumaGrid.of_plane(buffer.y, buffer.width.to_u64(), buffer.height.to_u64()) }
+
+pub fn LumaGrid.of_plane(plane: [u8], width: u64, height: u64) -> LumaGrid {
+    let factor = std.num.max(width / GRID_WIDTH, 1u64)
+    let gw = width / factor
+    let gh = height / factor
+    let values: Vec<f32> = Vec.with_capacity(gw * gh)
+    let sums = Vec.filled(gw, 0u32)
+    let scale = 1.0f32 / (factor * factor).to_f32()
+    for row in 0..gh {
+        for i in 0..gw { sums[i] = 0u32 }
+        for y in row * factor..(row + 1) * factor {
+            let line = plane[y * width..(y + 1) * width]
+            for i in 0..gw { for x in 0..factor { sums[i] = sums[i] + line[i * factor + x].to_u32() } }
+        }
+        for s in sums { values.push(s.to_f32() * scale) }
+    }
+    LumaGrid { width: gw, height: gh, values }
+}
+pub fn LumaGrid.is_empty(g: LumaGrid) -> bool { g.values.len() == 0 }
+
+priv fn halved(g: LumaGrid) -> LumaGrid {
+    let width = g.width / 2
+    let height = g.height / 2
+    let values: Vec<f32> = Vec.with_capacity(width * height)
+    for row in 0..height {
+        for column in 0..width {
+            let i = row * 2 * g.width + column * 2
+            values.push((g.values[i] + g.values[i + 1] + g.values[i + g.width] + g.values[i + g.width + 1]) / 4.0f32)
+        }
+    }
+    LumaGrid { width, height, values }
+}
+
+/// The nearest cell inside the grid.
+priv fn clamped(g: LumaGrid, column: i64, row: i64) -> u64 {
+    std.num.clamp(row, 0i64, g.height.to_i64() - 1).to_u64() * g.width + std.num.clamp(column, 0i64, g.width.to_i64() - 1).to_u64()
+}
+
+/// Where each block of the current frame was in the reference frame, in grid cells: across and down.
+@derive(Eq) pub struct Flow { pub columns: u64, pub rows: u64, pub grid_width: u64, pub grid_height: u64, pub offsets: Vec<(f32, f32)> }
+
+pub fn Flow.is_still(f: Flow) -> bool {
+    for (across, down) in f.offsets { if across != 0.0f32 || down != 0.0f32 { return false } }
+    true
+}
+
+/// One resolution of the search. An empty `person` stands for no mask.
+struct Level { reference: view LumaGrid, current: view LumaGrid, person: [f32] }
+
+priv fn fits(g: LumaGrid, left: i64, top: i64, size: i64) -> bool {
+    left >= 0 && top >= 0 && left + size <= g.width.to_i64() && top + size <= g.height.to_i64()
+}
+
+/// Mean difference; where the reference mask shows the person, only person pixels count, so blocks on the edge follow the person instead of the still background.
+priv fn cost(level: Level, left: i64, top: i64, size: i64, across: i64, down: i64) -> f32 {
+    let plain: f32 = 0.0f32
+    let weighted: f32 = 0.0f32
+    let weight: f32 = 0.0f32
+    let masked = level.person.len() > 0
+    if fits(level.current, left, top, size) && fits(level.reference, left + across, top + down, size) {
+        let n = size.to_u64()
+        for row in 0..size {
+            let at = (top + row).to_u64() * level.current.width + left.to_u64()
+            let from = (top + down + row).to_u64() * level.reference.width + (left + across).to_u64()
+            let now: [f32] = level.current.values.view_of()[at..at + n]
+            let before: [f32] = level.reference.values.view_of()[from..from + n]
+            if masked {
+                let shares = level.person[from..from + n]
+                for i in 0..n {
+                    let difference = std.f32.abs(now[i] - before[i])
+                    plain += difference
+                    weighted += difference * shares[i]
+                    weight += shares[i]
+                }
+            } else {
+                for i in 0..n { plain += std.f32.abs(now[i] - before[i]) }
+            }
+        }
+    } else {
+        for row in top..top + size {
+            for column in left..left + size {
+                let from = clamped(level.reference, column + across, row + down)
+                let difference = std.f32.abs(level.current.values[clamped(level.current, column, row)] - level.reference.values[from])
+                plain += difference
+                if masked {
+                    weighted += difference * level.person[from]
+                    weight += level.person[from]
+                }
+            }
+        }
+    }
+    let count = (size * size).to_f32()
+    let mean = if weight >= PERSON_SHARE * count { weighted / weight } else { plain / count }
+    mean + penalty(across, down)
+}
+@inline priv fn penalty(across: i64, down: i64) -> f32 { MOTION_COST * (std.i64.abs(across) + std.i64.abs(down)).to_f32() }
+
+/// The cheapest offset within `COARSE_REACH` of no motion.
+priv fn coarse_offset(level: Level, left: i64, top: i64, size: i64) -> (i64, i64) {
+    let best = (0i64, 0i64)
+    let best_cost = cost(level, left, top, size, 0, 0)
+    if best_cost <= MOTION_COST { return best }
+    for down in -COARSE_REACH..=COARSE_REACH {
+        for across in -COARSE_REACH..=COARSE_REACH {
+            if (across == 0 && down == 0) || penalty(across, down) >= best_cost { continue }
+            let value = cost(level, left, top, size, across, down)
+            if value < best_cost {
+                best = (across, down)
+                best_cost = value
+            }
+        }
+    }
+    best
+}
+
+/// Where between the neighbours the lowest cost lies.
+priv fn parabola(before: f32, at: f32, after: f32) -> f32 {
+    let curvature = before - 2.0f32 * at + after
+    if curvature <= std.f32.EPSILON { 0.0f32 } else { std.f32.clamp((before - after) / (2.0f32 * curvature), -0.5f32, 0.5f32) }
+}
+
+priv fn median(mut values: Vec<f32>) -> f32 {
+    values.sort_by { (a: f32, b: f32) -> std.Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    values[values.len() / 2]
+}
+
+priv fn median_filtered(offsets: Vec<(f32, f32)>, columns: u64, rows: u64) -> Vec<(f32, f32)> {
+    let output: Vec<(f32, f32)> = Vec.with_capacity(offsets.len())
+    let across: Vec<f32> = []
+    let down: Vec<f32> = []
+    for row in 0..rows {
+        for column in 0..columns {
+            across.clear()
+            down.clear()
+            for r in std.u64.saturating_sub(row, 1)..std.num.min(row + 2, rows) {
+                for c in std.u64.saturating_sub(column, 1)..std.num.min(column + 2, columns) {
+                    let (x, y) = offsets[r * columns + c]
+                    across.push(x)
+                    down.push(y)
+                }
+            }
+            output.push((median(mut across), median(mut down)))
+        }
+    }
+    output
+}
+
+priv fn rounded(offset: (f32, f32)) -> (i64, i64) { (std.f32.round(offset.0).to_i64(), std.f32.round(offset.1).to_i64()) }
+
+priv fn block_offsets(fine: Level, coarse: Level, columns: u64, rows: u64) -> Vec<(f32, f32)> {
+    let half = WINDOW / 2
+    let offsets: Vec<(f32, f32)> = Vec.with_capacity(columns * rows)
+    let starts: Vec<(i64, i64)> = []
+    for row in 0..rows {
+        for column in 0..columns {
+            let x = (column * BLOCK + BLOCK / 2).to_i64()
+            let y = (row * BLOCK + BLOCK / 2).to_i64()
+            let left = x - half
+            let top = y - half
+            let zero_cost = cost(fine, left, top, WINDOW, 0, 0)
+            if zero_cost <= MOTION_COST {
+                offsets.push((0.0f32, 0.0f32))
+                continue
+            }
+            let (coarse_across, coarse_down) = coarse_offset(coarse, x / 2 - half / 2, y / 2 - half / 2, half)
+            starts.clear()
+            starts.push((coarse_across * 2, coarse_down * 2))
+            if column > 0 { add_start(mut starts, rounded(offsets[offsets.len() - 1])) }
+            if row > 0 { add_start(mut starts, rounded(offsets[offsets.len() - columns])) }
+            let found = (0i64, 0i64)
+            let found_cost = zero_cost
+            for s in 0..starts.len() {
+                let start = starts[s]
+                for down in start.1 - FINE_REACH..=start.1 + FINE_REACH {
+                    for across in start.0 - FINE_REACH..=start.0 + FINE_REACH {
+                        if across == 0 && down == 0 { continue }
+                        let tried = false
+                        for p in 0..s {
+                            if std.i64.abs(across - starts[p].0) <= FINE_REACH && std.i64.abs(down - starts[p].1) <= FINE_REACH { tried = true }
+                        }
+                        if tried || penalty(across, down) >= found_cost { continue }
+                        let value = cost(fine, left, top, WINDOW, across, down)
+                        if value < found_cost {
+                            found = (across, down)
+                            found_cost = value
+                        }
+                    }
+                }
+            }
+            if found == (0i64, 0i64) {
+                offsets.push((0.0f32, 0.0f32))
+                continue
+            }
+            let (fx, fy) = found
+            let fine_across = parabola(cost(fine, left, top, WINDOW, fx - 1, fy), found_cost, cost(fine, left, top, WINDOW, fx + 1, fy))
+            let fine_down = parabola(cost(fine, left, top, WINDOW, fx, fy - 1), found_cost, cost(fine, left, top, WINDOW, fx, fy + 1))
+            offsets.push((fx.to_f32() + fine_across, fy.to_f32() + fine_down))
+        }
+    }
+    offsets
+}
+priv fn add_start(mut starts: Vec<(i64, i64)>, start: (i64, i64)) {
+    for s in starts { if s == start { return } }
+    starts.push(start)
+}
+
+/// Block matching, coarse to fine with a sub-cell fit; a small cost per cell of motion keeps flat and still areas at zero.
+/// `person` is the mask of the reference frame; it may be empty.
+pub fn estimate(reference: LumaGrid, current: LumaGrid, person: teams.media.mask.Mask) -> Option<Flow> {
+    if reference.is_empty() || reference.width != current.width || reference.height != current.height || current.width < 16 || current.height < 16 { return .None }
+    let shares = LumaGrid { width: reference.width, height: reference.height, values: if person.is_empty() { [] } else { person.resampled(reference.width, reference.height) } }
+    let coarse_shares = if shares.is_empty() { LumaGrid.empty() } else { halved(shares) }
+    let coarse_reference = halved(reference)
+    let coarse_current = halved(current)
+    let fine = Level { reference, current, person: shares.values }
+    let coarse = Level { reference: coarse_reference, current: coarse_current, person: coarse_shares.values }
+    let columns = teams.media.matte.div_ceil(current.width, BLOCK)
+    let rows = teams.media.matte.div_ceil(current.height, BLOCK)
+    let offsets = block_offsets(fine, coarse, columns, rows)
+    .Some(Flow { columns, rows, grid_width: current.width, grid_height: current.height, offsets: median_filtered(offsets, columns, rows) })
+}
+
+priv fn sample(mask: teams.media.mask.Mask, column_at: f32, row_at: f32) -> f32 {
+    let column = std.f32.clamp(column_at, 0.0f32, (mask.width - 1).to_f32())
+    let row = std.f32.clamp(row_at, 0.0f32, (mask.height - 1).to_f32())
+    let left = std.f32.floor(column).to_u64()
+    let top = std.f32.floor(row).to_u64()
+    let right = std.num.min(left + 1, mask.width - 1)
+    let bottom = std.num.min(top + 1, mask.height - 1)
+    let h = column - left.to_f32()
+    let v = row - top.to_f32()
+    let upper = mask.values[top * mask.width + left] * (1.0f32 - h) + mask.values[top * mask.width + right] * h
+    let lower = mask.values[bottom * mask.width + left] * (1.0f32 - h) + mask.values[bottom * mask.width + right] * h
+    upper * (1.0f32 - v) + lower * v
+}
+
+priv fn block_axis(cells: u64, blocks: u64, grid: u64) -> teams.media.mask.Axis {
+    let out = teams.media.mask.Axis { first: Vec.with_capacity(cells), second: Vec.with_capacity(cells), weight: Vec.with_capacity(cells) }
+    for i in 0..cells {
+        let grid_position = (i.to_f32() + 0.5f32) * grid.to_f32() / cells.to_f32() - 0.5f32
+        let position = std.f32.clamp((grid_position - 1.5f32) / BLOCK.to_f32(), 0.0f32, (blocks - 1).to_f32())
+        let first = std.f32.floor(position).to_u64()
+        out.first.push(first)
+        out.second.push(std.num.min(first + 1, blocks - 1))
+        out.weight.push(position - first.to_f32())
+    }
+    out
+}
+
+/// Moves the mask along `flow`: every cell takes the value from where its content was in the reference frame.
+pub fn warp(mask: teams.media.mask.Mask, flow: Flow) -> teams.media.mask.Mask {
+    if mask.is_empty() || flow.is_still() { return mask.clone() }
+    let across = block_axis(mask.width, flow.columns, flow.grid_width)
+    let down = block_axis(mask.height, flow.rows, flow.grid_height)
+    let scale_across = mask.width.to_f32() / flow.grid_width.to_f32()
+    let scale_down = mask.height.to_f32() / flow.grid_height.to_f32()
+    let values: Vec<f32> = Vec.with_capacity(mask.values.len())
+    for row in 0..mask.height {
+        let top = down.first[row] * flow.columns
+        let bottom = down.second[row] * flow.columns
+        let v = down.weight[row]
+        for column in 0..mask.width {
+            let l = across.first[column]
+            let r = across.second[column]
+            let h = across.weight[column]
+            let a = flow.offsets[top + l]
+            let b = flow.offsets[top + r]
+            let c = flow.offsets[bottom + l]
+            let d = flow.offsets[bottom + r]
+            let x = (a.0 * (1.0f32 - h) + b.0 * h) * (1.0f32 - v) + (c.0 * (1.0f32 - h) + d.0 * h) * v
+            let y = (a.1 * (1.0f32 - h) + b.1 * h) * (1.0f32 - v) + (c.1 * (1.0f32 - h) + d.1 * h) * v
+            values.push(sample(mask, column.to_f32() + x * scale_across, row.to_f32() + y * scale_down))
+        }
+    }
+    teams.media.mask.Mask { width: mask.width, height: mask.height, values, matte: mask.matte, tight: mask.tight }
+}
+
+/// The mask of `reference`, moved to where the person is in `current`.
+pub fn propagate(mask: teams.media.mask.Mask, reference: LumaGrid, current: LumaGrid) -> teams.media.mask.Mask { propagate_for_display(mask, reference, current).0 }
+
+/// Like `propagate`, and answers whether anything moved; a moved matte has lost its exact edges and wants the guided filter again.
+pub fn propagate_for_display(mask: teams.media.mask.Mask, reference: LumaGrid, current: LumaGrid) -> (teams.media.mask.Mask, bool) {
+    if estimate(reference, current, mask) is .Some(flow) && !flow.is_still() { return (warp(mask, flow), true) }
+    (mask.clone(), false)
+}

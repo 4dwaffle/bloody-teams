@@ -1,0 +1,521 @@
+/// Sending, replying, editing and attaching. Chat list actions are in `chat_actions.blood`.
+namespace teams.core
+
+@derive(Eq) pub struct SentMessage { pub record: teams.store.MessageRecord, pub kept_target_draft: bool }
+
+@derive(Eq, Show) pub struct RecoveredChat { pub conversation_id: str, pub kept_target_draft: bool }
+
+@derive(Eq) pub struct OpenedPost { pub record: teams.store.MessageRecord, pub replies_loaded: bool }
+
+const DISCARD_LOCK: str = "discard"
+
+/// The body and mentions of a message as they are sent to this conversation.
+fn outgoing(conversation: Conversation, html: str, all: Vec<MentionInput>) -> (str, Vec<teams.graph.OutgoingMention>) fails { Error } {
+    if conversation == .Chat && !allowed_in_chat(all) { fail .Unsupported { what: "a team, channel or tag mention in a chat" } }
+    apply_mentions(html, all)
+}
+
+priv fn chat_confirmed_by_server(chat: teams.store.ChatRecord) -> bool { chat.last_message_preview.is_some() || chat.last_message_deleted || chat.last_message_sender_id.is_some() }
+
+priv fn upload_error(message: str) -> Error { .Graph { error: .Upload { message: message.clone() } } }
+
+priv fn missing_attachment_id() -> Error { upload_error("the uploaded file has no attachment id") }
+
+pub fn SyncEngine.send_message(e: SyncEngine, conversation_id: str, markdown: str, thread_root_id: Option<str>) -> teams.store.MessageRecord needs { EngineIo } fails { Error } {
+    e.send_message_with_mentions(conversation_id, markdown, thread_root_id, [])?
+}
+
+pub fn SyncEngine.send_message_with_mentions(e: SyncEngine, conversation_id: str, markdown: str, thread_root_id: Option<str>, all: Vec<MentionInput>) -> teams.store.MessageRecord needs { EngineIo } fails { Error } {
+    e.send_message_with_extras(conversation_id, markdown_to_html(markdown), thread_root_id, all, teams.graph.MessageExtras {})?
+}
+
+/// `html` is the message body; mentions are matched as `@name` in it.
+pub fn SyncEngine.send_message_with_extras(e: SyncEngine, conversation_id: str, html: str, thread_root_id: Option<str>, all: Vec<MentionInput>, extras: teams.graph.MessageExtras) -> teams.store.MessageRecord needs { EngineIo } fails { Error } {
+    e.send_message_with_rekey(conversation_id, html, thread_root_id, all, extras)?.record
+}
+
+pub fn SyncEngine.send_message_with_rekey(e: SyncEngine, conversation_id: str, html: str, thread_root_id: Option<str>, all: Vec<MentionInput>, extras: teams.graph.MessageExtras) -> SentMessage needs { EngineIo } fails { Error } {
+    let unknown: Option<Error> = .None
+    let conversation: Conversation = match (try e.resolve(conversation_id)) {
+        // A flat send in a channel meeting's chat is sent to chatsvc under the meeting's
+        // thread id, as Teams sends it. It is not a new channel post.
+        .Ok(found) => if found is .Channel { .. } && thread_root_id.is_none() && is_meeting_thread(conversation_id) { Conversation.Chat } else { found },
+        .Err(error) => {
+            if !(error is .UnknownConversation { .. }) || thread_root_id.is_some() { fail error }
+            unknown = .Some(error)
+            Conversation.Chat
+        }
+    }
+    let known = if conversation == .Chat { e.with_bot_app_ids(conversation_id, all) } else { all.clone() }
+    let (body, sent_mentions) = outgoing(conversation, html, known)?
+    if conversation is .Channel { team_id } {
+        let .Some(root_id) = thread_root_id else { fail .Unsupported { what: "a channel send without a thread root; use post_to_channel" } }
+        let sent = Remote.reply_to_channel_message(e.connection, team_id, conversation_id, root_id, body, sent_mentions, extras)?
+        return SentMessage { record: e.cache_sent(conversation_id, sent, body, extras)?, kept_target_draft: false }
+    }
+    if thread_root_id.is_some() { fail .Unsupported { what: "a thread reply in a chat" } }
+    // AMS grants access to the upload by thread ID, before the message is posted.
+    let chat: Option<RecoveredChat> = .None
+    if unknown is .Some(error) {
+        chat = .Some(e.recover_one_on_one(conversation_id, error)?)
+    } else if !extras.images.is_empty() && e.unconfirmed_chat(conversation_id)? {
+        chat = e.ensure_one_on_one_for_send(conversation_id)?
+    }
+    if chat.is_none() {
+        match (try e.send_to_chat(conversation_id, body, sent_mentions, extras)) {
+            .Ok(record) => return SentMessage { record, kept_target_draft: false },
+            .Err(error) => chat = .Some(e.recover_one_on_one(conversation_id, error)?),
+        }
+    }
+    let .Some(target) = chat else { fail .UnknownConversation { id: conversation_id.clone() } }
+    SentMessage { record: e.send_to_chat(target.conversation_id, body, sent_mentions, extras)?, kept_target_draft: target.kept_target_draft }
+}
+
+priv fn SyncEngine.send_to_chat(e: SyncEngine, chat_id: str, html: str, sent_mentions: Vec<teams.graph.OutgoingMention>, extras: teams.graph.MessageExtras) -> teams.store.MessageRecord needs { EngineIo } fails { Error } {
+    let sent = e.send_via_chatsvc(teams.chatsvc.ConversationRef.chat(chat_id), .None, html, sent_mentions, extras, .None)?
+    e.cache_sent(chat_id, sent.message, html, extras)?
+}
+
+priv fn SyncEngine.unconfirmed_chat(e: SyncEngine, conversation_id: str) -> bool needs { teams.store.Native } fails { Error } {
+    // A local draft has a creation timestamp too.
+    if e.sync_state(conversation_id)?.is_some() || stored(try e.store.message_count(conversation_id))? != 0 { return false }
+    if stored(try e.store.chat(conversation_id))? is .Some(chat) { !chat_confirmed_by_server(chat) } else { true }
+}
+
+pub fn SyncEngine.is_missing_unconfirmed_one_on_one(e: SyncEngine, chat: teams.store.ChatRecord, error: Error) -> bool needs { teams.store.Native } fails { Error } {
+    !chat_confirmed_by_server(chat) && error.is_missing_thread() && teams.core.native.one_on_one_ids(chat.id).is_some() && e.unconfirmed_chat(chat.id)?
+}
+
+fn SyncEngine.is_missing_stored_unconfirmed_one_on_one(e: SyncEngine, chat_id: str, error: Error) -> bool needs { teams.store.Native } fails { Error } {
+    if stored(try e.store.chat(chat_id))? is .Some(chat) { e.is_missing_unconfirmed_one_on_one(chat, error)? } else { false }
+}
+
+/// Recover a missing 1:1 only on send, scheduling or the outbox's pre-resend check.
+pub fn SyncEngine.recover_one_on_one(e: SyncEngine, conversation_id: str, error: Error) -> RecoveredChat needs { EngineIo } fails { Error } {
+    if !error.is_missing_thread() && !(error is .UnknownConversation { .. }) { fail error.clone() }
+    e.ensure_one_on_one_for_send(conversation_id)? ?? fail error.clone()
+}
+
+priv fn SyncEngine.ensure_one_on_one_for_send(e: SyncEngine, conversation_id: str) -> Option<RecoveredChat> needs { EngineIo } fails { Error } {
+    let my_user_id = e.my_user_id()?
+    let .Some(partner) = one_on_one_partner(conversation_id, my_user_id) else { return .None }
+    let created = Remote.ensure_one_on_one(e.connection, my_user_id, partner)?
+    let target_id = created.id.clone()
+    if stored(try e.store.chat(target_id))?.is_none() {
+        let record = e.partner_chat_record(created, my_user_id)
+        if record.title.is_empty() {
+            if stored(try e.store.chat(conversation_id))? is .Some(old) { record.title = old.title.clone() }
+        }
+        stored(try e.store.upsert_chats([record]))?
+    }
+    if target_id == conversation_id {
+        e.emit(.SidebarChanged)
+        return .Some(RecoveredChat { conversation_id: target_id, kept_target_draft: false })
+    }
+    let kept_target_draft = stored(try e.store.rekey_chat(conversation_id, target_id))?
+    e.emit(.ChatRekeyed { old_id: conversation_id.clone(), new_id: target_id.clone(), kept_target_draft })
+    .Some(RecoveredChat { conversation_id: target_id, kept_target_draft })
+}
+
+/// Quoted reply in Teams' chatsvc shape; channels answer in the thread of `message_id`.
+pub fn SyncEngine.reply_to(e: SyncEngine, conversation_id: str, message_id: str, markdown: str) -> teams.store.MessageRecord needs { EngineIo } fails { Error } {
+    e.reply_to_with_mentions(conversation_id, message_id, markdown, [])?
+}
+
+pub fn SyncEngine.reply_to_with_mentions(e: SyncEngine, conversation_id: str, message_id: str, markdown: str, all: Vec<MentionInput>) -> teams.store.MessageRecord needs { EngineIo } fails { Error } {
+    e.reply_to_with_extras(conversation_id, message_id, markdown_to_html(markdown), all, teams.graph.MessageExtras {})?
+}
+
+pub fn SyncEngine.reply_to_with_extras(e: SyncEngine, conversation_id: str, message_id: str, html: str, all: Vec<MentionInput>, extras: teams.graph.MessageExtras) -> teams.store.MessageRecord needs { EngineIo } fails { Error } {
+    e.reply_in_thread_with_extras(conversation_id, message_id, .None, html, all, extras)?
+}
+
+pub fn SyncEngine.reply_in_thread_with_extras(e: SyncEngine, conversation_id: str, message_id: str, expected_root: Option<str>, html: str, all: Vec<MentionInput>, extras: teams.graph.MessageExtras) -> teams.store.MessageRecord needs { EngineIo } fails { Error } {
+    let conversation = e.resolve(conversation_id)?
+    let (body, sent_mentions) = outgoing(conversation, html, all)?
+    let quoted = e.message(conversation_id, message_id)?
+    let target = teams.chatsvc.ConversationRef.chat(conversation_id)
+    let root_id: Option<str> = .None
+    if conversation is .Channel { .. } {
+        let root = message_id.clone()
+        if quoted is .Some(record) { root = record.reply_to_id.clone() ?? message_id.clone() }
+        target = teams.chatsvc.ConversationRef.channel_reply(conversation_id, root)
+        root_id = .Some(root)
+    }
+    // A restored quote must not redirect a send or an outbox retry to another post.
+    if expected_root.is_some() && expected_root != root_id { fail .Unsupported { what: "a quote outside the selected thread" } }
+    if quoted is .Some(record) {
+        if e.quote_reply_via_chatsvc(target, root_id, record, body, sent_mentions, extras)? is .Some(sent) { return e.cache_sent(conversation_id, sent.message, sent.html, extras)? }
+    }
+    if conversation is .Channel { team_id } {
+        let sent = Remote.reply_to_channel_message(e.connection, team_id, conversation_id, root_id.clone() ?? message_id.clone(), body, sent_mentions, extras)?
+        return e.cache_sent(conversation_id, sent, body, extras)?
+    }
+    e.send_to_chat(conversation_id, body, sent_mentions, extras)?
+}
+
+/// `None` when Teams' shape cannot be written here (channel images or files, team mentions, no quote).
+priv fn SyncEngine.quote_reply_via_chatsvc(e: SyncEngine, conversation: teams.chatsvc.ConversationRef, root_id: Option<str>, quoted: teams.store.MessageRecord, html: str, all: Vec<teams.graph.OutgoingMention>, extras: teams.graph.MessageExtras) -> Option<ChatsvcSent> needs { EngineIo } fails { Error } {
+    if !(conversation is .Chat { .. }) && (!extras.images.is_empty() || !extras.files.is_empty()) { return .None }
+    let quote = teams_quote(quoted)
+    if quote.is_none() || mention_entries(all).is_none() { return .None }
+    .Some(e.send_via_chatsvc(conversation, root_id, html, all, extras, quote)?)
+}
+
+/// Own and not deleted. Chat messages, channel posts and channel replies alike.
+pub fn SyncEngine.can_edit(e: SyncEngine, record: teams.store.MessageRecord) -> bool needs { teams.store.Native } { teams.core.can_edit(record, e.known_meta(META_USER_ID) ?? "") }
+
+pub fn SyncEngine.can_delete(e: SyncEngine, record: teams.store.MessageRecord) -> bool needs { teams.store.Native } { e.can_edit(record) }
+
+pub fn SyncEngine.post_to_channel(e: SyncEngine, channel_id: str, markdown: str, subject: Option<str>) -> teams.store.MessageRecord needs { EngineIo } fails { Error } {
+    e.post_to_channel_with_mentions(channel_id, markdown, subject, [])?
+}
+
+pub fn SyncEngine.post_to_channel_with_mentions(e: SyncEngine, channel_id: str, markdown: str, subject: Option<str>, all: Vec<MentionInput>) -> teams.store.MessageRecord needs { EngineIo } fails { Error } {
+    e.post_to_channel_with_extras(channel_id, markdown_to_html(markdown), subject, all, teams.graph.MessageExtras {})?
+}
+
+pub fn SyncEngine.post_to_channel_with_extras(e: SyncEngine, channel_id: str, html: str, subject: Option<str>, all: Vec<MentionInput>, extras: teams.graph.MessageExtras) -> teams.store.MessageRecord needs { EngineIo } fails { Error } {
+    let conversation = e.resolve(channel_id)?
+    let .Channel { team_id } = conversation else { fail .Unsupported { what: "posting a root message to a chat" } }
+    let (body, sent_mentions) = outgoing(conversation, html, all)?
+    let sent = Remote.send_channel_message(e.connection, team_id, channel_id, body, subject, sent_mentions, extras)?
+    e.cache_sent(channel_id, sent, body, extras)?
+}
+
+/// Upload then share; the app uses the two steps apart so a failed share does not upload again.
+pub fn SyncEngine.upload_attachment(e: SyncEngine, conversation_id: str, file_name: str, bytes: Vec<u8>, progress: |u8| -> ()) -> teams.graph.FileReference needs { EngineIo } fails { Error } {
+    let uploaded = e.upload_attachment_file(conversation_id, file_name, bytes, progress)?
+    let link = e.share_attachment(conversation_id, uploaded)?
+    let reference = uploaded.reference() ?? fail missing_attachment_id()
+    if filled(link) is .Some(shared) { reference.content_url = shared.clone() }
+    reference
+}
+
+/// Chat files go to the sender's "Microsoft Teams Chat Files", channel files to the channel's folder.
+pub fn SyncEngine.upload_attachment_file(e: SyncEngine, conversation_id: str, file_name: str, bytes: Vec<u8>, progress: |u8| -> ()) -> teams.graph.UploadedFile needs { EngineIo } fails { Error } {
+    let destination: teams.graph.UploadDestination = match e.resolve(conversation_id)? {
+        .Chat => .ChatFiles,
+        .Channel { team_id } => .Folder { folder: e.channel_folder(team_id, conversation_id)? },
+    }
+    let uploaded = Remote.upload_file(e.connection, destination, file_name, bytes, progress)?
+    if uploaded.reference().is_none() {
+        let _ = try e.discard_attachment(uploaded)
+        fail missing_attachment_id()
+    }
+    uploaded
+}
+
+/// Read-only for the other chat members; channels need nothing.
+/// `Some` is a sharing link that the chat message should carry instead of the item URL.
+pub fn SyncEngine.share_attachment(e: SyncEngine, conversation_id: str, uploaded: teams.graph.UploadedFile) -> Option<str> needs { EngineIo } fails { Error } {
+    if e.resolve(conversation_id)? != .Chat { return .None }
+    let other_members = e.other_member_ids(conversation_id)?
+    let recipients: Vec<teams.graph.Recipient> = []
+    if uploaded.home_drive {
+        recipients = e.member_emails(conversation_id, other_members)?
+        // Bots and members Graph lists without an email cannot be invited in the home
+        // tenant. Sending then would post a file nobody can open, with no notice.
+        if recipients.is_empty() && !other_members.is_empty() { fail .Graph { error: .SharingDenied { message: "no chat member has an email the home tenant can invite" } } }
+    } else {
+        for id in other_members { recipients.push(.ObjectId { id: id.clone() }) }
+    }
+    Remote.share_file(e.connection, uploaded, recipients)?
+}
+
+/// The home tenant does not know the guest org's user ids, so a file there is shared by email.
+/// Members without an email, such as bots, cannot be invited and are left out.
+priv fn SyncEngine.member_emails(e: SyncEngine, chat_id: str, user_ids: Vec<str>) -> Vec<teams.graph.Recipient> needs { EngineIo } fails { Error } {
+    let recipients: Vec<teams.graph.Recipient> = []
+    for member in Remote.chat_members(e.connection, chat_id)? {
+        if member.user_id is .Some(user_id) && user_ids.contains(user_id) {
+            if member.email is .Some(email) { recipients.push(.Email { email: email.clone() }) }
+        }
+    }
+    recipients
+}
+
+pub fn SyncEngine.discard_attachment(e: SyncEngine, uploaded: teams.graph.UploadedFile) needs { EngineIo } fails { Error } {
+    let owner = e.clone()
+    if uploaded.home_drive {
+        let .Some(home) = e.home else { fail .Unsupported { what: "missing home drive" } }
+        owner = home.get().clone()
+    }
+    let file = teams.store.DiscardedUpload { drive_id: uploaded.drive_id.clone(), item_id: uploaded.item_id.clone(), etag: uploaded.etag.clone() }
+    // A malformed upload without a version can only be cleaned up immediately.
+    if one_of(trimmed(file.etag), ["", "*"]) {
+        Remote.delete_file(owner.connection, file)?
+        return ()
+    }
+    // Save before the first wait so closing the app during another request cannot lose it.
+    if (try owner.store.queue_discard(file)) is .Err(error) {
+        e.report("Could not save an attachment discard: ${error.to_string()}")
+        Remote.delete_file(owner.connection, file)?
+        return ()
+    }
+    owner.enter(DISCARD_LOCK)
+    defer owner.leave(DISCARD_LOCK)
+    owner.delete_discarded_upload(file)?
+}
+
+priv fn SyncEngine.delete_discarded_upload(e: SyncEngine, file: teams.store.DiscardedUpload) needs { EngineIo } fails { Error } {
+    // The cloud picker may have reclaimed this version while we waited.
+    if !stored(try e.store.discard_pending(file))? { return () }
+    // A lost response can leave the file already gone (404). A changed file (412)
+    // no longer belongs to the discarded draft.
+    if (try Remote.delete_file(e.connection, file)) is .Err(error) {
+        if error.status() != .Some(404) && error.status() != .Some(412) { fail error.clone() }
+    }
+    stored(try e.store.finish_discard(file.drive_id, file.item_id, file.etag))?
+}
+
+pub fn SyncEngine.retry_discarded_attachments(e: SyncEngine) needs { EngineIo } fails { Error } {
+    for file in stored(try e.store.pending_discards())? {
+        if !e.try_enter(DISCARD_LOCK) { break }
+        let deleted = try e.delete_discarded_upload(file)
+        e.leave(DISCARD_LOCK)
+        if deleted is .Err(error) {
+            // Stop on connection loss or throttling. One refused file must not block others.
+            let status = error.status() ?? 0
+            if status == 0 || status == 429 || status == 503 { fail error.clone() }
+        }
+    }
+}
+
+priv fn SyncEngine.channel_folder(e: SyncEngine, team_id: str, channel_id: str) -> teams.graph.DriveFolder needs { EngineIo } fails { Error } {
+    let cached: Option<teams.graph.DriveFolder> = .None
+    EngineState.with(e.id) { mut s => cached = s.channel_folders.get_cloned(channel_id) }
+    if cached is .Some(known) { return known.clone() }
+    let folder = Remote.channel_files_folder(e.connection, team_id, channel_id)?
+    EngineState.with(e.id) { mut s => s.channel_folders.insert(channel_id.clone(), folder.clone()) }
+    folder
+}
+
+priv fn SyncEngine.other_member_ids(e: SyncEngine, chat_id: str) -> Vec<str> needs { EngineIo } fails { Error } {
+    if chat_id == NOTES_CHAT_ID { return [] }
+    let my_user_id = e.my_user_id()?
+    let members: Vec<teams.store.MemberRecord> = []
+    if stored(try e.store.chat(chat_id))? is .Some(chat) { members = chat.members.clone() }
+    if members.is_empty() { fail upload_error("Chat members not loaded yet.") }
+    let others: Vec<str> = []
+    for member in members {
+        if member.user_id is .Some(user_id) && user_id != my_user_id { others.push(user_id.clone()) }
+    }
+    others
+}
+
+pub fn SyncEngine.refresh_message(e: SyncEngine, conversation_id: str, message_id: str) -> Option<teams.store.MessageRecord> needs { EngineIo } fails { Error } {
+    let fetched = match e.resolve(conversation_id)? {
+        .Chat => try Remote.chat_message(e.connection, conversation_id, message_id),
+        .Channel { team_id } => try e.fetch_channel_message(team_id, conversation_id, message_id),
+    }
+    if fetched is .Err(error) { e.report("cannot refresh a message: $error") }
+    let .Some(record) = message_record(conversation_id, fetched?) else { return .None }
+    .Some(e.keep_fetched(conversation_id, [record])?)
+}
+
+/// Stores freshly fetched messages with their reactions and links, tells the app, and answers the first.
+priv fn SyncEngine.keep_fetched(e: SyncEngine, conversation_id: str, records: Vec<teams.store.MessageRecord>) -> teams.store.MessageRecord needs { EngineIo } fails { Error } {
+    let changed = e.with_chat_emotions(conversation_id, records)
+    let shown: Vec<teams.store.MessageRecord> = [changed[0].clone()]
+    let delta = e.ingest(conversation_id, changed)?
+    e.announce_stored_late(conversation_id, delta)
+    let links_changed = e.attach_links(conversation_id, mut shown)
+    e.announce(conversation_id, !delta.is_empty() || links_changed)
+    shown[0].clone()
+}
+
+pub fn SyncEngine.open_post(e: SyncEngine, conversation_id: str, message_id: str) -> Option<OpenedPost> needs { EngineIo } fails { Error } {
+    let .Channel { team_id } = e.resolve(conversation_id)? else { fail .Unsupported { what: "opening a post of a chat" } }
+    let (fetched, replies) = all {
+        try e.fetch_channel_message(team_id, conversation_id, message_id), try Remote.channel_replies(e.connection, team_id, conversation_id, [message_id.clone()])
+    }
+    if fetched is .Err(error) { e.report("cannot open a post: $error") }
+    let .Some(record) = message_record(conversation_id, fetched?) else { return .None }
+    let replies_loaded = false
+    let records: Vec<teams.store.MessageRecord> = [record.clone()]
+    if replies is .Ok(listings) && record.reply_to_id.is_none() && listings.all({ listing => listing is .Ok(_) }) {
+        replies_loaded = true
+        for listing in listings {
+            if listing is .Ok(answers) {
+                for reply in answers {
+                    if message_record(conversation_id, reply) is .Some(answer) { records.push(answer.clone()) }
+                }
+            }
+        }
+    }
+    .Some(OpenedPost { record: e.keep_fetched(conversation_id, records)?, replies_loaded })
+}
+
+pub fn SyncEngine.attach_link_preview(e: SyncEngine, conversation_id: str, message_id: str, preview: LinkPreview) needs { EngineIo } fails { Error } {
+    let target = e.message_target(conversation_id, message_id)?
+    let links_json = preview.links_json()
+    if stored(try e.store.set_message_links(conversation_id, message_id, links_json))? { e.announce(conversation_id, true) }
+    Remote.set_message_links(e.connection, target, links_json)?
+}
+
+pub fn SyncEngine.send_typing(e: SyncEngine, conversation_id: str, thread_root_id: Option<str>, active: bool) needs { EngineIo } fails { Error } {
+    let conversation = if e.resolve(conversation_id)? == .Chat {
+        teams.chatsvc.ConversationRef.chat(conversation_id)
+    } else if thread_root_id is .Some(root_id) {
+        teams.chatsvc.ConversationRef.channel_reply(conversation_id, root_id)
+    } else {
+        teams.chatsvc.ConversationRef.channel_root(conversation_id)
+    }
+    Remote.send_typing(e.connection, conversation, active)?
+}
+
+pub fn SyncEngine.ack_urgent_message(e: SyncEngine, chat_id: str, message_id: str) needs { Remote } fails { Error } { Remote.ack_urgent_message(e.connection, chat_id, message_id)? }
+
+pub fn SyncEngine.set_reaction(e: SyncEngine, conversation_id: str, message_id: str, reaction_type: str) needs { EngineIo } fails { Error } {
+    Remote.set_reaction(e.connection, e.message_target(conversation_id, message_id)?, reaction_type)?
+    let _ = e.refresh_message(conversation_id, message_id)?
+}
+
+pub fn SyncEngine.unset_reaction(e: SyncEngine, conversation_id: str, message_id: str, reaction_type: str) needs { EngineIo } fails { Error } {
+    Remote.unset_reaction(e.connection, e.message_target(conversation_id, message_id)?, reaction_type)?
+    let _ = e.refresh_message(conversation_id, message_id)?
+}
+
+pub fn SyncEngine.edit_message(e: SyncEngine, conversation_id: str, message_id: str, markdown: str) needs { EngineIo } fails { Error } {
+    e.edit_message_with_mentions(conversation_id, message_id, markdown, [])?
+}
+
+pub fn SyncEngine.edit_message_with_mentions(e: SyncEngine, conversation_id: str, message_id: str, markdown: str, all: Vec<MentionInput>) needs { EngineIo } fails { Error } {
+    e.edit_message_html(conversation_id, message_id, markdown_to_html(markdown), all)?
+}
+
+pub fn SyncEngine.edit_message_html(e: SyncEngine, conversation_id: str, message_id: str, html: str, all: Vec<MentionInput>) needs { EngineIo } fails { Error } {
+    e.edit_post_html(conversation_id, message_id, html, all, .None)?
+}
+
+/// `subject` replaces the subject of a channel post, an empty one removes it; `None` keeps it.
+pub fn SyncEngine.edit_post_html(e: SyncEngine, conversation_id: str, message_id: str, html: str, all: Vec<MentionInput>, subject: Option<str>) needs { EngineIo } fails { Error } {
+    let clear_subject = e.write_edited_post(conversation_id, message_id, html, all, subject)?
+    e.refresh_edited_post(conversation_id, message_id, clear_subject)?
+}
+
+/// Reports whether Teams saved the edit. A later sync can repair a failed cache refresh.
+pub fn SyncEngine.edit_post_confirmed(e: SyncEngine, conversation_id: str, message_id: str, html: str, all: Vec<MentionInput>, subject: Option<str>) needs { EngineIo } fails { Error } {
+    let clear_subject = e.write_edited_post(conversation_id, message_id, html, all, subject)?
+    let _ = try e.refresh_edited_post(conversation_id, message_id, clear_subject)
+}
+
+/// Whether the edit took the subject away.
+priv fn SyncEngine.write_edited_post(e: SyncEngine, conversation_id: str, message_id: str, html: str, all: Vec<MentionInput>, subject: Option<str>) -> bool needs { EngineIo } fails { Error } {
+    let conversation = e.resolve(conversation_id)?
+    let known = if conversation == .Chat { e.with_bot_app_ids(conversation_id, all) } else { all.clone() }
+    let (body, sent_mentions) = outgoing(conversation, html, known)?
+    let target = e.message_target(conversation_id, message_id)?
+    let extras = teams.graph.MessageExtras {}
+    let stored_subject: Option<str> = .None
+    if e.message(conversation_id, message_id)? is .Some(record) {
+        let preserved = edit_preserved(record)
+        body = "${preserved.quote_html}$body${preserved.images_html}"
+        extras.files = preserved.files.clone()
+        extras.kept = preserved.kept.clone()
+        stored_subject = record.subject.clone()
+    }
+    let new_subject = edited_subject(subject, stored_subject)
+    Remote.edit_message(e.connection, target, body, sent_mentions, extras, new_subject)?
+    new_subject == .Some("")
+}
+
+priv fn SyncEngine.refresh_edited_post(e: SyncEngine, conversation_id: str, message_id: str, clear_subject: bool) needs { EngineIo } fails { Error } {
+    if clear_subject { stored(try e.store.clear_message_subject(conversation_id, message_id))? }
+    let _ = e.refresh_message(conversation_id, message_id)?
+}
+
+pub fn SyncEngine.soft_delete_message(e: SyncEngine, conversation_id: str, message_id: str) needs { EngineIo } fails { Error } {
+    e.write_soft_delete(conversation_id, message_id)?
+    let _ = e.refresh_message(conversation_id, message_id)?
+}
+
+pub fn SyncEngine.soft_delete_confirmed(e: SyncEngine, conversation_id: str, message_id: str) needs { EngineIo } fails { Error } {
+    e.write_soft_delete(conversation_id, message_id)?
+    let _ = try e.refresh_message(conversation_id, message_id)
+}
+
+priv fn SyncEngine.write_soft_delete(e: SyncEngine, conversation_id: str, message_id: str) needs { EngineIo } fails { Error } {
+    let target = e.message_target(conversation_id, message_id)?
+    Remote.soft_delete_message(e.connection, e.my_user_id()?, target)?
+}
+
+pub fn SyncEngine.undo_soft_delete_message(e: SyncEngine, conversation_id: str, message_id: str) needs { EngineIo } fails { Error } {
+    let target = e.message_target(conversation_id, message_id)?
+    Remote.undo_soft_delete_message(e.connection, e.my_user_id()?, target)?
+    let _ = e.refresh_message(conversation_id, message_id)?
+}
+
+priv fn SyncEngine.message_target(e: SyncEngine, conversation_id: str, message_id: str) -> teams.graph.MessageTarget needs { teams.store.Native } fails { Error } {
+    match e.resolve_stored(conversation_id)? {
+        .Chat => teams.graph.MessageTarget.chat(conversation_id, message_id),
+        .Channel { team_id } => {
+            let root_id: Option<str> = .None
+            if e.message(conversation_id, message_id)? is .Some(record) { root_id = record.reply_to_id.clone() }
+            teams.graph.MessageTarget.channel(team_id, conversation_id, message_id, root_id)
+        }
+    }
+}
+
+priv fn SyncEngine.fetch_channel_message(e: SyncEngine, team_id: str, channel_id: str, message_id: str) -> teams.graph.Message needs { EngineIo } fails { Error } {
+    if e.message(channel_id, message_id)? is .Some(known) {
+        if known.reply_to_id is .Some(root_id) { return Remote.channel_reply(e.connection, team_id, channel_id, root_id, message_id)? }
+    }
+    Remote.channel_message(e.connection, team_id, channel_id, message_id)?
+}
+
+fn SyncEngine.cache_sent(e: SyncEngine, conversation_id: str, sent_: teams.graph.Message, html: str, extras: teams.graph.MessageExtras) -> teams.store.MessageRecord needs { EngineIo } fails { Error } {
+    let record = message_record(conversation_id, sent_) ?? fail Error.Unsupported { what: "a send answer without a creation time" }
+    if extras.links_json is .Some(links_json) { record.links_json = links_json.clone() }
+    let _ = try e.seed_sent_images(record, html, extras)
+    stored(try e.store.upsert_messages([record.clone()]))?
+    e.update_chat_preview([record.clone()], false)?
+    // `newest_seen` stays: messages by others may be missing before this one, and the next sync
+    // reads only back to it.
+    e.announce(conversation_id, true)
+    record
+}
+
+priv fn SyncEngine.seed_sent_images(e: SyncEngine, record: teams.store.MessageRecord, html: str, extras: teams.graph.MessageExtras) needs { EngineIo } fails { Error } {
+    let uploaded = images(record).filter { image => external_image_url(image.url).is_none() }
+    let order = teams.graph.hosted_image_order(html, extras)
+    if uploaded.len() != order.len() { return () }
+    let seeds: Vec<(str, teams.graph.HostedImage)> = []
+    for i in 0..order.len() { seeds.push((uploaded[i].key().to_owned(), extras.images[order[i]].clone())) }
+    e.seed_images(seeds)?
+}
+
+/// What was posted, in Graph form for the cache, and the html the cache keeps.
+struct ChatsvcSent { message: teams.graph.Message, html: str }
+
+/// Posts like Teams web: mention spans, AMS images and the `files` property; `quote` puts a reply quote first.
+fn SyncEngine.send_via_chatsvc(e: SyncEngine, conversation: teams.chatsvc.ConversationRef, root_id: Option<str>, html: str, all: Vec<teams.graph.OutgoingMention>, extras: teams.graph.MessageExtras, quote: Option<TeamsQuote>) -> ChatsvcSent needs { EngineIo } fails { Error } {
+    let properties = message_properties(quote, all, extras.importance, files_property(extras.files)) ?? fail Error.Unsupported { what: "a team, channel or tag mention in a chat" }
+    e.ensure_display_name()?
+    let me = e.me() ?? fail Error.Unsupported { what: "sending before sign-in" }
+    let conversation_id = conversation.conversation_id()
+    let uploaded: Vec<teams.chatsvc.AmsImage> = []
+    for image in extras.images { uploaded.push(Remote.upload_ams_image(e.connection, conversation_id, image.bytes, image_file_name(image.content_type))?) }
+    let body = with_ams_images(html, uploaded)
+    let quote_html = if quote is .Some(shown) { shown.html.clone() } else { "" }
+    let message_id = Remote.post_chatsvc_message(e.connection, conversation, "$quote_html${chatsvc_mention_html(body, all)}", me.display_name, properties)?
+    let created_at = std.sys.Clock.wall()
+    if parse_signed(message_id) is .Some(millis) { created_at = time_from_millis(millis) }
+    let cached_html = "$quote_html$body"
+    let attached: Vec<std.json.Value> = extras.files.map { file =>
+        object_of([("id", json_str(file.attachment_id)), ("contentType", json_str("reference")), ("contentUrl", json_str(file.content_url)), ("name", json_str(file.name))])
+    }
+    let message = graph_message_of(object_of([
+        ("id", json_str(message_id)),
+        ("messageType", json_str("message")),
+        ("createdDateTime", json_str(std.time.format_rfc3339(created_at))),
+        ("replyToId", json_opt(root_id)),
+        ("importance", json_opt(extras.importance)),
+        ("from", object_of([("user", object_of([("id", json_str(me.user_id)), ("displayName", json_str(me.display_name))]))])),
+        ("body", object_of([("contentType", json_str("html")), ("content", json_str(cached_html))])),
+        ("mentions", json_list(all.map({ mention => mention.to_json() }))),
+        ("attachments", json_list(attached)),
+    ]))
+    ChatsvcSent { message: message ?? fail Error.Unsupported { what: "a chatsvc send without a message shape" }, html: cached_html }
+}

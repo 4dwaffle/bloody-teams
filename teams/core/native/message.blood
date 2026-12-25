@@ -1,0 +1,234 @@
+/// A chat service message as Graph would serve it, so the record mapping stays the same for both sources.
+namespace teams.core.native
+
+priv const BOT_PREFIX: str = "28:"
+priv const FORWARD_CONTEXT: str = "originalMessageContext"
+priv const ANNOTATION_KEYS: [str; 3] = ["follow", "star", "acks"]
+priv const SWIFT_MARKER: str = "<Swift b64=\""
+priv const ADAPTIVE_CARD_TYPE: str = "application/vnd.microsoft.card.adaptive"
+
+pub fn graph_message(conversation_id: str, native: std.json.Value) -> Option<teams.graph.Message> from {} { teams.core.graph_message_of(graph_message_json(conversation_id, native)?) }
+
+pub fn graph_message_json(conversation_id: str, native: std.json.Value) -> Option<std.json.Value> from {} {
+    let message_type = text_of(native, ["messagetype", "messageType"])?
+    let id = teams.chatsvc.id_text(teams.core.field(native, "id")?)?
+    let properties = teams.core.json_field(native, "properties")
+    let created = arrival_text(native)?
+    let content = text_of(native, ["content"]) ?? ""
+    let sender = sender_of(native)
+    let sender_user_id = teams.core.text_field(teams.core.json_field(sender, "user"), "id")
+    let shared: Vec<(str, std.json.Value)> = [
+        ("id", teams.core.json_str(id)),
+        ("createdDateTime", teams.core.json_str(created)),
+        ("lastModifiedDateTime", teams.core.json_str(millis_text(teams.core.json_field(native, "version")) ?? created.clone())),
+        ("lastEditedDateTime", teams.core.json_opt(millis_text(teams.core.json_field(properties, "edittime")))),
+        ("deletedDateTime", teams.core.json_opt(millis_text(teams.core.json_field(properties, "deletetime")))),
+        ("importance", teams.core.json_opt(text_of(properties, ["importance"]))),
+        ("subject", teams.core.json_opt(text_of(properties, ["subject"]))),
+        ("reactions", reactions_json(native)),
+    ]
+    if teams.chatsvc.is_event(message_type) {
+        shared.push(("eventDetail", teams.chatsvc.event_detail(message_type, content, conversation_id, sender_user_id)?))
+        shared.push(("messageType", teams.core.json_str("systemEventMessage")))
+        shared.push(("body", teams.core.object_of([("contentType", teams.core.json_str("html")), ("content", teams.core.json_str(""))])))
+        return .Some(teams.core.object_of(shared))
+    }
+    if message_type != "Text" && !message_type.starts_with("RichText") { return .None }
+    let is_media_card = message_type == "RichText/Media_Card"
+    let forwards = forward_contexts(properties)
+    let body = graph_body(content.replace("\r\n", "\n"), forwards.map({ context => context.id.clone() }))
+    let attachments = file_attachments(properties)
+    attachments.append_cloned(card_attachments(properties))
+    if is_media_card { attachments.append_cloned(swift_attachments(content)) }
+    for quote in body.quotes {
+        attachments.push(teams.core.object_of([("id", teams.core.json_str(quote.message_id)), ("contentType", teams.core.json_str("messageReference")), ("content", teams.core.json_str(quote.reference_content()))]))
+    }
+    for i in 0..std.num.min(forwards.len(), body.forwards.len()) { attachments.push(forwards[i].attachment(body.forwards[i])) }
+    let html = if is_media_card { "" } else { body.html.clone() }
+    for attached in attachments {
+        if teams.core.text_field(attached, "id") is .Some(attachment_id) {
+            let tag = "<attachment id=\"$attachment_id\"></attachment>"
+            if !html.contains(tag) { html.push(tag) }
+        }
+    }
+    shared.push(("messageType", teams.core.json_str("message")))
+    shared.push(("from", sender))
+    shared.push(("body", teams.core.object_of([("contentType", teams.core.json_str(if message_type == "Text" { "text" } else { "html" })), ("content", teams.core.json_str(html))])))
+    shared.push(("mentions", mentions_json(properties, body.mention_texts)))
+    shared.push(("attachments", teams.core.json_list(attachments)))
+    .Some(teams.core.object_of(shared))
+}
+
+fn QuotedMessage.reference_content(quote: QuotedMessage) -> str from {} {
+    let identity = teams.core.object_of([("id", teams.core.json_opt(quote.sender_mri)), ("displayName", teams.core.json_opt(quote.sender_name))])
+    let sender = std.json.Value.Null
+    if (quote.sender_mri.clone() ?? "").starts_with(BOT_PREFIX) {
+        sender = teams.core.object_of([("application", identity)])
+    } else if quote.sender_mri.is_some() || quote.sender_name.is_some() {
+        sender = teams.core.object_of([("user", identity)])
+    }
+    teams.core.object_of([("messageId", teams.core.json_str(quote.message_id)), ("messagePreview", teams.core.json_str(quote.preview)), ("messageSender", sender)]).encode()
+}
+
+priv fn identity(id: str, name: Option<str>) -> std.json.Value from {} { teams.core.object_of([("id", teams.core.json_str(id)), ("displayName", teams.core.json_opt(name))]) }
+
+priv fn sender_of(native: std.json.Value) -> std.json.Value from {} {
+    let .Some(from_) = text_of(native, ["from"]) else { return .Null }
+    let mri = from_.clone()
+    if teams.core.cut_last(from_, "/") is .Some(parts) { mri = parts.1.clone() }
+    let name = teams.core.filled(.Some(teams.core.trimmed(text_of(native, ["imdisplayname", "imDisplayName"]) ?? "")))
+    if teams.core.cut_prefix(mri, BOT_PREFIX) is .Some(bot_id) { return teams.core.object_of([("application", identity(bot_id, name))]) }
+    if mri.starts_with("8:") { teams.core.object_of([("user", identity(teams.chatsvc.user_id(mri), name))]) } else { .Null }
+}
+
+priv fn reactions_json(native: std.json.Value) -> std.json.Value from {} {
+    let reactions: Vec<std.json.Value> = []
+    for message in teams.chatsvc.parse_message_emotions(teams.core.object_of([("messages", teams.core.json_list([native.clone()]))])) {
+        for reaction in message.reactions {
+            if teams.core.one_of(reaction.key, ANNOTATION_KEYS) { continue }
+            let created: Option<str> = .None
+            if reaction.time_ms is .Some(millis) { created = .Some(std.time.format_rfc3339(teams.core.time_from_millis(millis))) }
+            let user = teams.core.object_of([("id", teams.core.json_opt(reaction.user_id)), ("displayName", std.json.Value.Null)])
+            reactions.push(teams.core.object_of([
+                ("reactionType", teams.core.json_str(teams.chatsvc.reaction_glyph_for_key(reaction.key) ?? reaction.key.clone())),
+                ("createdDateTime", teams.core.json_opt(created)),
+                ("user", teams.core.object_of([("user", user)])),
+            ]))
+        }
+    }
+    teams.core.json_list(reactions)
+}
+
+priv fn conversation_identity(mri: str, name: Option<str>, kind: str) -> std.json.Value from {} {
+    teams.core.object_of([("conversation", teams.core.object_of([("id", teams.core.json_str(mri)), ("displayName", teams.core.json_opt(name)), ("conversationIdentityType", teams.core.json_str(kind))]))])
+}
+
+priv fn mentioned_json(mri: str, name: Option<str>, kind: str) -> std.json.Value from {} {
+    if kind == "channel" || kind == "team" { return conversation_identity(mri, name, kind) }
+    if mri.starts_with("19:") { return conversation_identity(mri, name, "chat") }
+    if kind == "tag" { return teams.core.object_of([("tag", identity(teams.chatsvc.user_id(mri), name))]) }
+    if teams.core.cut_prefix(mri, BOT_PREFIX) is .Some(bot_id) { return teams.core.object_of([("application", identity(bot_id, name))]) }
+    teams.core.object_of([("user", identity(teams.chatsvc.user_id(mri), name))])
+}
+
+priv fn mentions_json(properties: std.json.Value, texts: Vec<(str, str)>) -> std.json.Value from {} {
+    let all: Vec<std.json.Value> = []
+    for mention in list_or_text(teams.core.json_field(properties, "mentions")) {
+        let .Some(item_id) = teams.chatsvc.id_text(teams.core.json_field(mention, "itemid")) else { continue }
+        let .Some(number) = teams.core.parse_signed(item_id) else { continue }
+        let name = teams.core.text_field(mention, "displayName")
+        let shown = name.clone()
+        for entry in texts {
+            if entry.0 == item_id { shown = .Some(entry.1.clone()) }
+        }
+        all.push(teams.core.object_of([
+            ("id", std.json.Value.from_i64(number)),
+            ("mentionText", teams.core.json_opt(shown)),
+            ("mentioned", mentioned_json(teams.core.text_field(mention, "mri") ?? "", name, teams.core.text_field(mention, "mentionType") ?? "person")),
+        ]))
+    }
+    teams.core.json_list(all)
+}
+
+priv fn file_attachments(properties: std.json.Value) -> Vec<std.json.Value> from {} {
+    let attachments: Vec<std.json.Value> = []
+    for file in list_or_text(teams.core.json_field(properties, "files")) {
+        let .Some(id) = text_of(file, ["itemid", "id"]) else { continue }
+        let url = teams.core.text_field(teams.core.json_field(file, "fileInfo"), "fileUrl")
+        if url.is_none() { url = text_of(file, ["objectUrl"]) }
+        if url.is_none() { continue }
+        attachments.push(teams.core.object_of([
+            ("id", teams.core.json_str(id)), ("contentType", teams.core.json_str("reference")), ("contentUrl", teams.core.json_opt(url)), ("name", teams.core.json_opt(text_of(file, ["fileName", "title"]))),
+        ]))
+    }
+    attachments
+}
+
+/// A card's content as text, `None` without one.
+priv fn card_content(card: std.json.Value) -> Option<str> from {} {
+    let content = teams.core.json_field(card, "content")
+    if content.is_null() { return .None }
+    .Some(content.as_str() ?? content.encode())
+}
+
+priv fn card_attachments(properties: std.json.Value) -> Vec<std.json.Value> from {} {
+    let attachments: Vec<std.json.Value> = []
+    for card in list_or_text(teams.core.json_field(properties, "cards")) {
+        let .Some(content) = card_content(card) else { continue }
+        attachments.push(teams.core.object_of([
+            ("id", teams.core.json_opt(text_of(card, ["cardClientId"]))), ("contentType", teams.core.json_str(text_of(card, ["contentType"]) ?? ADAPTIVE_CARD_TYPE)),
+            ("content", teams.core.json_str(content)), ("teamsAppId", teams.core.json_opt(text_of(card, ["appId"]))),
+        ]))
+    }
+    attachments
+}
+
+priv fn swift_attachments(content: str) -> Vec<std.json.Value> from {} {
+    let attachments: Vec<std.json.Value> = []
+    let .Some(marker) = teams.core.find_in(content, SWIFT_MARKER, 0) else { return attachments }
+    let start = marker + SWIFT_MARKER.len()
+    let end = teams.core.find_in(content, "\"", start) ?? content.len()
+    let .Some(swift) = teams.core.parse_json(teams.core.base64_text(content[start..end].clone()) ?? "") else { return attachments }
+    let cards = teams.core.list_field(swift, "attachments")
+    for i in 0..cards.len() {
+        let .Some(card) = card_content(cards[i]) else { continue }
+        attachments.push(teams.core.object_of([("id", teams.core.json_str("swift-$i")), ("contentType", teams.core.json_opt(text_of(cards[i], ["contentType"]))), ("content", teams.core.json_str(card))]))
+    }
+    attachments
+}
+
+priv struct ForwardContext { id: str, conversation_id: Option<str>, sender_id: Option<str>, sent_at: Option<str> }
+
+priv fn ForwardContext.attachment(context: ForwardContext, inner_html: str) -> std.json.Value from {} {
+    let sender = std.json.Value.Null
+    if context.sender_id is .Some(id) { sender = teams.core.object_of([("user", identity(id, .None))]) }
+    let content = teams.core.object_of([
+        ("originalMessageId", teams.core.json_str(context.id)),
+        ("originalMessageContent", teams.core.json_str(inner_html)),
+        ("originalConversationId", teams.core.json_opt(context.conversation_id)),
+        ("originalSentDateTime", teams.core.json_opt(context.sent_at)),
+        ("originalMessageSender", sender),
+    ])
+    teams.core.object_of([("id", teams.core.json_str(context.id)), ("contentType", teams.core.json_str(teams.core.FORWARDED_CONTENT_TYPE)), ("content", teams.core.json_str(content.encode()))])
+}
+
+priv fn forward_contexts(properties: std.json.Value) -> Vec<ForwardContext> from {} {
+    let contexts: Vec<ForwardContext> = []
+    let index: u64 = 0
+    loop {
+        let context = teams.core.json_field(properties, if index == 0 { FORWARD_CONTEXT } else { "$FORWARD_CONTEXT$index" })
+        if !(context is .Object { .. }) { return contexts }
+        index += 1
+        let .Some(id) = teams.chatsvc.id_text(teams.core.json_field(context, "messageId")) else { continue }
+        let sender_id: Option<str> = .None
+        if text_of(context, ["originalSender"]) is .Some(mri) { sender_id = .Some(teams.chatsvc.user_id(mri)) }
+        contexts.push(ForwardContext { id, conversation_id: text_of(context, ["originalThreadId"]), sender_id, sent_at: text_of(context, ["originalSentTime"]) })
+    }
+    contexts
+}
+
+/// Chat service properties carry lists either as JSON text or as arrays.
+priv fn list_or_text(value: std.json.Value) -> Vec<std.json.Value> from {} {
+    if value.as_str() is .Some(text) { return teams.core.items_of(teams.core.parse_json(text) ?? std.json.Value.Null) }
+    teams.core.items_of(value)
+}
+
+/// The first of `keys` that holds a text; `None` when that one is empty.
+fn text_of(value: std.json.Value, keys: [str]) -> Option<str> from {} {
+    for key in keys {
+        if teams.core.text_field(value, key) is .Some(text) { return teams.core.filled(.Some(text.clone())) }
+    }
+    .None
+}
+
+/// When the message arrived, as an RFC 3339 text in UTC.
+fn arrival_text(message: std.json.Value) -> Option<str> from {} { utc_text(text_of(message, ["originalarrivaltime", "originalArrivalTime", "composetime", "composeTime"])?) }
+
+fn utc_text(text: str) -> Option<str> from {} { .Some(std.time.format_rfc3339(teams.core.parse_time(text)?)) }
+
+/// A positive number of milliseconds, given as a number or a text, as an RFC 3339 text.
+fn millis_text(value: std.json.Value) -> Option<str> from {} {
+    let millis = value.as_i64()
+    if millis.is_none() { millis = teams.core.parse_signed(value.as_str() ?? "") }
+    if millis is .Some(given) && given > 0 { .Some(std.time.format_rfc3339(teams.core.time_from_millis(given))) } else { .None }
+}

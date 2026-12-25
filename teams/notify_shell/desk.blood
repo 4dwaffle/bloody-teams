@@ -1,0 +1,225 @@
+/// The part of the notifications that Windows shows: the windows of the cards, the tray icon, the badge and the flashing of the
+/// taskbar button, and the sounds. The app keeps one [[Desk]] beside its loop.
+namespace teams.notify_shell
+
+/// How often a card that slides in is placed.
+priv const SLIDE_WAIT_MS: u64 = 15
+
+pub linear struct Desk {
+    placer: teams.notify.Placer
+    speaker: teams.notify.Speaker
+    /// The icon, while there is one.
+    trays: Vec<teams.desktop.Tray>
+    shown_presence: Option<teams.desktop.TrayPresence>
+    icon: teams.base.app_icon.AppIcon
+    waker: teams.desktop.Waker
+    wakes: teams.desktop.Wakes
+    /// The main window whose taskbar button carries the badge.
+    main: i64
+    /// The windows of the cards.
+    handles: Vec<(teams.notify.CardKey, i64)>
+    badge: Option<teams.desktop.Badge>
+    /// Without it nothing is heard, as in the demo.
+    pub audible: bool
+    /// The demo has no icon in the tray unless someone asks for it.
+    pub with_tray: bool
+}
+
+/// `demo` shows the cards but no tray icon, and stays silent.
+pub fn Desk.open(demo: bool, icon: teams.base.app_icon.AppIcon) -> Desk needs { teams.desktop.Native } {
+    let (waker, wakes) = teams.desktop.wake_channel()
+    teams.desktop.wake_on_command(waker)
+    Desk { placer: teams.notify.Placer.new(), speaker: teams.notify.Speaker.new(), trays: Vec.new_linear<teams.desktop.Tray>(), shown_presence: .None, icon, waker, wakes, main: 0, handles: [], badge: .None, audible: !demo, with_tray: !demo }
+}
+
+/// Takes the icon out of the tray and ends every sound.
+pub fn Desk.close(move d: Desk) needs { teams.desktop.Native } {
+    let Desk { trays, speaker, wakes, .. } = move d
+    for tray in move trays { tray.close() }
+    speaker.stop_all()
+    wakes.close()
+}
+
+/// Declares the windows of the cards. Call it in the loop's `shell`; `id_of` gives the app's window id of a card.
+@inline
+pub fn State.declare<WinId: std.Copy + std.Eq, M>(s: State, mut sh: ui.app.Shell<WinId, M>, id_of: |teams.notify.CardKey| -> WinId) { for card in s.cards { sh.window_with(id_of(card.key), card.title, teams.notify.popup_spec(card, s.scale)) } }
+
+/// Draws the card of a window. A window that just lost its card stays empty for its last frame.
+pub fn State.draw(s: State, key: teams.notify.CardKey, directory: teams.state.Directory, mut v: ui.View<Msg>, e: teams.ui_kit.Env) {
+    if !s.cards.any({ card => card.key == key }) { return }
+    v.scope("card", { move msg: teams.notify.Msg => Msg.Card { msg } }) { mut v => teams.notify.draw_card(s.center, key, directory, mut v, e) }
+}
+
+/// Does on the screen what the center asked for since the last turn. Call it after each turn of the loop. `title` is the title of the main
+/// window, by which its handle is found. `wait` is how long the loop may sleep. Gives the sounds to play: run each with
+/// `teams.notify.run_sound` on a worker.
+@inline
+pub fn Desk.follow<WinId: std.Copy + std.Eq, M>(mut d: Desk, mut s: State, mut r: ui.app.Runner<WinId, M>, main: WinId, title: str, id_of: |teams.notify.CardKey| -> WinId, mut wait: u64) -> Vec<teams.notify.SoundJob>
+    needs { ui.WindowHost, teams.desktop.Native, teams.base.Native, teams.base.Locale, teams.store.Native, std.sys.Clock }
+{
+    let focused: Option<bool> = if r.window(main) is .Some(info) { .Some(info.focused) } else { .None }
+    let open: Vec<teams.notify.CardKey> = []
+    for card in s.cards { if r.is_open(id_of(card.key)) { open.push(card.key) } }
+    let sounds = d.turn(mut s, focused, title, open, mut wait)
+    if s.stirred { r.wake_now() }
+    s.stirred = false
+    sounds
+}
+
+priv fn handle_in(handles: Vec<(teams.notify.CardKey, i64)>, key: teams.notify.CardKey) -> i64 {
+    for known in handles { if known.0 == key { return known.1 } }
+    0
+}
+
+/// The turn itself. `focused` is none without a main window, `open` are the cards whose window is open.
+fn Desk.turn(mut d: Desk, mut s: State, focused: Option<bool>, title: str, open: Vec<teams.notify.CardKey>, mut wait: u64) -> Vec<teams.notify.SoundJob>
+    needs { teams.desktop.Native, teams.base.Native, teams.base.Locale, teams.store.Native, std.sys.Clock }
+{
+    d.find_windows(s.cards, focused.is_some(), title, open)
+    s.set_window_active(focused ?? false)
+    if d.area() is .Some(screen) { s.arrange(teams.notify.screen_area(screen)) }
+    let right = s.center.settings.corner is .TopRight | .BottomRight
+    let now = std.time.Instant { ns: std.sys.Clock.now() }
+    let handles = d.handles.clone()
+    d.placer.follow(s.cards, s.scale, right, s.center.animations, now, { key => handle_in(handles, key) })
+    if d.placer.sliding(now) { wait = std.num.min(wait, SLIDE_WAIT_MS) }
+    d.placer.check_pointer(mut s.center)
+    let sounds = d.carry_out(mut s)
+    d.keep_tray(s)
+    d.listen(mut s)
+    sounds
+}
+
+/// Finds the handles of the windows that opened, by their titles; of cards that say the same, the one that stands nearest.
+fn Desk.find_windows(mut d: Desk, cards: Vec<teams.notify.Card>, has_main: bool, title: str, open: Vec<teams.notify.CardKey>) needs { teams.desktop.Native, teams.base.Native, teams.base.Locale } {
+    if !has_main { d.main = 0 }
+    d.handles.retain({ known => open.contains(known.0) })
+    let missing = has_main && d.main == 0 || open.len() > d.handles.len()
+    if !missing { return }
+    let windows = teams.desktop.own_windows()
+    if d.main == 0 && windows.find({ one => one.title == title }) is .Some(main) { d.take_main(main.handle) }
+    for card in cards {
+        if !open.contains(card.key) || handle_in(d.handles, card.key) != 0 { continue }
+        let best: Option<teams.desktop.OwnWindow> = .None
+        for one in windows {
+            if one.title != card.title || one.handle == d.main || taken(d.handles, one.handle) { continue }
+            let nearer = if best is .Some(known) { (one.top - card.slot.y).abs() < (known.top - card.slot.y).abs() } else { true }
+            if nearer { best = .Some(one.clone()) }
+        }
+        if best is .Some(found) { d.handles.push((card.key, found.handle)) }
+    }
+}
+
+priv fn taken(handles: Vec<(teams.notify.CardKey, i64)>, handle: i64) -> bool { handles.any({ known => known.1 == handle }) }
+
+/// The monitor of the main window, or the first one.
+fn Desk.area(d: Desk) -> Option<teams.desktop.WorkArea> needs { teams.desktop.Native } {
+    let own: Option<teams.desktop.WorkArea> = if d.main != 0 { teams.desktop.work_area(d.main) } else { .None }
+    if own.is_some() { own } else { teams.desktop.work_area_at(0, 0) }
+}
+
+/// Another main window, or the first one: it gets the icon, the badge starts anew.
+fn Desk.take_main(mut d: Desk, handle: i64) needs { teams.desktop.Native, teams.base.Native, teams.base.Locale } {
+    if handle == 0 || handle == d.main { return }
+    d.main = handle
+    teams.desktop.set_window_icon(handle, d.icon.png())
+    if d.badge.is_some() { teams.desktop.set_badge(handle, d.badge) }
+}
+
+/// The user chose another icon of the app.
+pub fn Desk.set_icon(mut d: Desk, icon: teams.base.app_icon.AppIcon) needs { teams.desktop.Native, teams.base.Native, teams.base.Locale } {
+    if icon == d.icon { return }
+    d.icon = icon
+    if d.main != 0 { teams.desktop.set_window_icon(d.main, icon.png()) }
+    if d.shown_presence is .Some(presence) {
+        for tray in move std.mem.replace(mut d.trays, Vec.new_linear<teams.desktop.Tray>()) {
+            let changed = move tray
+            changed.set_app_icon(icon.png(), presence)
+            d.trays.push_linear(move changed)
+        }
+    }
+}
+
+/// Where the cards stand now.
+fn State.arrange(mut s: State, area: teams.state.ScreenArea) needs { teams.base.Locale } {
+    s.scale = area.scale
+    let cards = s.center.cards(area)
+    if cards == s.cards { return }
+    s.cards = cards
+    s.stirred = true
+}
+
+fn Desk.carry_out(mut d: Desk, mut s: State) -> Vec<teams.notify.SoundJob> needs { teams.desktop.Native, teams.base.Native, teams.base.Locale } {
+    let sounds: Vec<teams.notify.SoundJob> = []
+    for work in move std.mem.replace(mut s.desk, []) {
+        match move work {
+            .ShowMain => { if d.main != 0 { teams.desktop.restore_and_raise(d.main) } }
+            .HideMain => { if d.main != 0 { teams.desktop.hide_window(d.main) } }
+            .Flash => { if d.main != 0 { teams.desktop.flash(d.main) } }
+            .Badge { badge, calm } => {
+                d.badge = badge.clone()
+                if d.main != 0 {
+                    teams.desktop.set_badge(d.main, badge)
+                    if calm { teams.desktop.stop_flash(d.main) }
+                }
+            }
+            .SyncTray => d.shown_presence = .None
+            .Activate { key } => d.placer.activate(key)
+            .Sound { action } => { if d.audible && d.speaker.on(action, s.second_ringer) is .Some(job) { sounds.push(job.clone()) } }
+        }
+    }
+    sounds
+}
+
+/// Shows the icon, or takes it away, as the settings say, and keeps its menu up to date.
+fn Desk.keep_tray(mut d: Desk, s: State) needs { teams.desktop.Native, teams.base.Native, teams.base.Locale, teams.store.Native } {
+    let wanted = d.with_tray && s.center.settings.show_in_tray
+    let there = d.trays.len_linear() > 0
+    if !wanted {
+        if there { for tray in move std.mem.replace(mut d.trays, Vec.new_linear<teams.desktop.Tray>()) { tray.close() } }
+        d.shown_presence = .None
+        return
+    }
+    let .Some(presence) = s.presence else { return }
+    if d.shown_presence == .Some(presence.clone()) { return }
+    if there { for tray in d.trays.view_linear() { tray.sync(presence) } }
+    else if move teams.desktop.Tray.new(presence, d.icon.png(), d.waker) is .Some(tray) { d.trays.push_linear(move tray) }
+    d.shown_presence = .Some(presence.clone())
+}
+
+/// Clicks on the icon, and other starts of the program.
+fn Desk.listen(d: Desk, mut s: State) needs { teams.desktop.Native } {
+    for tray in d.trays.view_linear() { for command in tray.poll() { s.wish(.Tray { command }) } }
+    if teams.desktop.take_activation() { s.desk.push(.ShowMain); s.stirred = true }
+    for command in teams.desktop.take_commands() { s.hear_command(command) }
+}
+
+/// Another start of the program handed this over (`teams.state.RemoteCommand`).
+pub fn State.hear_command(mut s: State, command: str) { s.wish(.Remote { command: command.clone() }) }
+
+priv fn State.wish(mut s: State, move work: OrgWork) {
+    // A link or a mute key is for the org that holds the call, a status for the one in the window.
+    let org = if work is .Remote { .. } { s.calls } else { s.shown }
+    s.wishes.push(Wish { org, work })
+    s.stirred = true
+}
+
+/// True when closing the main window should only hide it, with [[State.hide_main]]: the icon in the tray brings it back.
+pub fn Desk.holds_window(d: Desk, s: State) -> bool { d.main != 0 && d.trays.len_linear() > 0 && s.center.settings.close_to_tray }
+
+/// The start in the background, once: only the icon shows. Ask again after the next turn while it gives `Wait`.
+pub fn Desk.start_hidden(d: Desk, mut s: State) -> HiddenStart {
+    if d.main == 0 { return .Wait }
+    if d.trays.len_linear() == 0 { return .NoTray }
+    s.hide_main()
+    .Hidden
+}
+
+@derive(Copy, Eq, Show)
+pub enum HiddenStart {
+    /// The main window has not opened yet.
+    Wait
+    Hidden
+    /// Without an icon in the tray nothing would bring the window back: minimize it.
+    NoTray
+}

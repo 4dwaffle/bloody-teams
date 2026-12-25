@@ -1,0 +1,400 @@
+namespace teams.state.personal_sync_tests
+
+fn store() -> teams.store.Store needs { teams.store.Native } fails { teams.store.Error } { teams.store.Store.open_in_memory()? }
+
+fn json(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+fn now() -> std.time.Timestamp { std.time.parse_rfc3339("2026-12-10T10:00:00.123Z") ?? std.time.Timestamp { ns: 0 } }
+
+fn later(seconds: i64) -> std.time.Timestamp { teams.state.time_after(now(), std.time.seconds(seconds)) }
+
+fn meta(s: teams.store.Store, key: str) -> Option<str> needs { teams.store.Native } { s.meta(key) ?? .None }
+
+fn ids(all: Vec<str>) -> std.BTreeSet<str> {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    for id in all { let _ = out.insert(id.clone()) }
+    out
+}
+
+fn owner(account: Option<str>, user: Option<str>) -> teams.state.CacheOwner { teams.state.CacheOwner { account: account.clone(), user: user.clone() } }
+
+test "a personal cache keeps the account that already owns it" {
+    provide { teams.store.Native } {
+        let s = store()?
+        teams.state.remember_cache_account_if_missing(s, "ada@example.test")
+        teams.state.remember_cache_account_if_missing(s, "other@example.test")
+        assert meta(s, "personal.account") == .Some("ada@example.test")
+    }
+}
+
+test "a foreign personal cache does not take the new account" {
+    provide { teams.store.Native } {
+        let s = store()?
+        s.set_meta("me_user_id", "user-ada")?
+        teams.state.bind_personal_cache_identity(s, .Some("other@example.test"), .Some("user-other"))
+        assert meta(s, "personal.user") == .Some("user-ada") && meta(s, "personal.account") == .None
+        assert !teams.state.personal_cache_belongs_to_session(owner(.None, meta(s, "personal.user")), meta(s, "me_user_id"), .Some("other@example.test"), owner(.Some("other@example.test"), .Some("user-other")))
+    }
+}
+
+test "a matching personal cache records the live account" {
+    provide { teams.store.Native } {
+        let s = store()?
+        s.set_meta("me_user_id", "user-ada")?
+        teams.state.bind_personal_cache_identity(s, .Some("ada@example.test"), .Some("user-ada"))
+        assert meta(s, "personal.account") == .Some("ada@example.test")
+        assert teams.state.personal_cache_belongs_to_session(owner(meta(s, "personal.account"), meta(s, "personal.user")), meta(s, "me_user_id"), .Some("ada@example.test"), owner(.Some("ada@example.test"), .Some("user-ada")))
+    }
+}
+
+test "members in the chat list keep their exact account" {
+    provide { teams.chatsvc.KnownMris.Memory } {
+        teams.state.remember_listed_mris(json(r#"{"chats": [{"id": "19:a", "members": [{"mri": "8:listed.skype.name"}]}, {"id": "19:b"}]}"#))
+        assert teams.chatsvc.mri_for_user_id("listed.skype.name") == "8:listed.skype.name"
+    }
+}
+
+fn roster(version: str, members: Vec<teams.core.native.NativeMember>, properties: Option<std.json.Value>) -> teams.state.Roster { teams.state.Roster { version: version.clone(), members: members.clone(), properties: properties.clone(), read_at: now(), refused: false } }
+
+test "read rosters survive a restart and refused ones are asked again" {
+    provide { teams.store.Native, teams.chatsvc.KnownMris.Memory } {
+        let s = store()?
+        assert teams.state.saved_rosters(s).is_empty()
+        teams.chatsvc.remember_mri("8:old.skype.ana")
+        let members: Vec<teams.core.native.NativeMember> = [teams.core.native.NativeMember { user_id: "old.skype.ana", owner: true, name: .Some("Ana") }]
+        let read = roster("1", members, .Some(teams.state.used_properties(json(r#"{"topic": "Trip", "creator": "8:live:ana"}"#))))
+        let rosters: std.BTreeMap<str, teams.state.Roster> = std.BTreeMap.new()
+        rosters.insert("19:read", read.clone())
+        rosters.insert("19:refused", teams.state.Roster { refused: true, ..read.clone() })
+        rosters.insert("19:unread", roster("1", members, .None))
+        rosters.insert("19:unversioned", roster("", members, .Some(json("{}"))))
+        teams.state.save_rosters(s, rosters)
+        let text = meta(s, "personal.rosters") ?? ""
+        assert text.contains(r#""accounts":["8:old.skype.ana"]"#)
+        assert text == r#"{"19:read":{"version":"1","members":[{"user_id":"old.skype.ana","owner":true,"name":"Ana"}],"accounts":["8:old.skype.ana"],"properties":{"topic":"Trip"},"read_at":"2026-12-10T10:00:00.123Z"}}"#
+        // A new run knows the account from the saved roster alone.
+        s.set_meta("personal.rosters", text.replace("old.skype.ana", "old.skype.bo"))?
+        let _ = teams.state.saved_rosters(s)
+        assert teams.chatsvc.mri_for_user_id("old.skype.bo") == "8:old.skype.bo"
+        s.set_meta("personal.rosters", text)?
+        let saved = teams.state.saved_rosters(s)
+        assert saved.len() == 1 && saved.get_cloned("19:read") == .Some(read)
+        s.set_meta("personal.rosters", "not json")?
+        assert teams.state.saved_rosters(s).is_empty()
+    }
+}
+
+test "the oldest rosters are read again a few at a time" {
+    let rosters: std.BTreeMap<str, teams.state.Roster> = std.BTreeMap.new()
+    let listed: Vec<std.json.Value> = []
+    for days in 0..8i64 {
+        rosters.insert("19:$days", teams.state.Roster { read_at: later(0 - days * 86_400 - 1), ..roster("1", [], .Some(json("{}"))) })
+        listed.push(json(r#"{"id": "19:NUMBER"}"#.replace("NUMBER", "$days")))
+    }
+    let none = ids([])
+    assert teams.state.old_rosters(rosters, listed, none, now()) == ["19:7", "19:6", "19:5", "19:4"]
+    assert teams.state.old_rosters(rosters, listed.slice(0, 3), none, now()).len() == 2
+    assert teams.state.old_rosters(rosters, listed.slice(0, 1), none, now()).is_empty()
+    assert !teams.state.old_rosters(rosters, listed, ids(["19:7"]), now()).contains("19:7")
+}
+
+fn seen(ms: i64) -> teams.state.LastMessage { teams.state.LastMessage { at_ms: .Some(ms), preview: .None, deleted: false } }
+
+fn waits(times: u32, seconds: i64, newest: teams.state.LastMessage) -> bool { teams.state.ReadFailure { last_message: seen(1), times, at: std.time.Instant { ns: 0 } }.waits(newest, std.time.seconds(seconds)) }
+
+test "a chat that cannot be read waits longer each time until it changes" {
+    assert waits(0, 1, seen(1)) && !waits(0, 9, seen(1)) && waits(3, 60, seen(1))
+    assert !waits(40, 60 * 60 + 1, seen(1)) && !waits(3, 1, seen(2))
+}
+
+fn listed_chat(version: u64, topic: str, picture: str) -> std.json.Value { json(r#"{"threadProperties": {"rosterVersion": VERSION, "topic": "TOPIC", "picture": PICTURE, "lastSequenceId": 7VERSION}}"#.replace("VERSION", "$version").replace("TOPIC", topic).replace("PICTURE", picture)) }
+
+test "a roster is read again when members name or picture change" {
+    let version = teams.state.roster_version(listed_chat(1, "Trip", r#""URL@a""#))
+    assert version == teams.state.roster_version(listed_chat(1, "Trip", r#""URL@a""#)) && !version.is_empty()
+    for changed in [listed_chat(2, "Trip", r#""URL@a""#), listed_chat(1, "Trips", r#""URL@a""#), listed_chat(1, "Trip", "null")] { assert teams.state.roster_version(changed) != version }
+    assert teams.state.roster_version(json(r#"{"threadProperties": {"topic": "x"}}"#)) == ""
+}
+
+test "chats still to read survive a restart" {
+    provide { teams.store.Native } {
+        let s = store()?
+        assert teams.state.chats_to_read(s).is_empty()
+        teams.state.set_chats_to_read(s, ids(["19:a", "19:b"]))
+        assert teams.state.chats_to_read(s) == ids(["19:a", "19:b"])
+        teams.state.set_chats_to_read(s, ids([]))
+        assert teams.state.chats_to_read(s).is_empty()
+    }
+}
+
+test "a chat counts as read until its newest message changes" {
+    let chat = teams.store.ChatRecord { id: "19:a", last_message_preview: .Some("hi") }
+    let read = teams.state.last_message_of(chat)
+    assert read == teams.state.last_message_of(chat)
+    assert read != teams.state.last_message_of(teams.store.ChatRecord { last_message_preview: .Some("hi!"), ..chat.clone() })
+    assert read != teams.state.last_message_of(teams.store.ChatRecord { last_message_at: .Some(now()), ..chat.clone() })
+    assert read != teams.state.last_message_of(teams.store.ChatRecord { last_message_deleted: true, ..chat.clone() })
+}
+
+test "remember me reads the users" {
+    provide { teams.store.Native } {
+        let s = store()?
+        teams.state.remember_me(s, json(r#"{"users": [{"mri": "8:live:example", "displayName": "Example", "isMe": true}], "metadata": {"tenantId": "9188040d-6c67-4c5b-b112-36a304b66dad"}}"#))
+        assert meta(s, "me_user_id") == .Some("example") && meta(s, "me_display_name") == .Some("Example")
+        assert meta(s, "me_home_tenant_id") == .Some("9188040d-6c67-4c5b-b112-36a304b66dad")
+    }
+}
+
+test "a returned csa token is remembered and a missing one keeps it" {
+    provide { teams.store.Native } {
+        let s = store()?
+        teams.state.remember_sync_token(s, json(r#"{"metadata": {"syncToken": "a+b/c="}}"#))
+        assert meta(s, "personal.csa_sync_token.v2") == .Some("a+b/c=")
+        teams.state.remember_sync_token(s, json(r#"{"metadata": {}}"#))
+        assert meta(s, "personal.csa_sync_token.v2") == .Some("a+b/c=")
+    }
+}
+
+test "the last message from me tells who I am" {
+    provide { teams.store.Native } {
+        let s = store()?
+        teams.state.infer_me_from_chats(s, json(r#"{"chats": [{"isLastMessageFromMe": true, "lastMessage": {"from": "8:live:joe_10690", "imDisplayName": "Joe Mild"}}]}"#))
+        assert meta(s, "me_user_id") == .Some("joe_10690") && meta(s, "me_display_name") == .Some("Joe Mild")
+    }
+}
+
+fn person(id: str, name: str) -> teams.store.MemberRecord { teams.store.MemberRecord { user_id: .Some(id.clone()), display_name: name.clone() } }
+
+test "a one on one chat gets its title from message names" {
+    provide { teams.store.Native } {
+        let s = store()?
+        let id = "19:uni01_example@thread.v2"
+        s.set_meta("me_user_id", "joe_10690")?
+        s.upsert_chats([teams.store.ChatRecord { id: id.clone(), kind: "oneOnOne", title: "Unknown User, Unknown User", member_summary: "Unknown User, Unknown User", members: [person("joe_10690", "Unknown User"), person("peer", "Unknown User")] }])?
+        s.upsert_messages([teams.store.MessageRecord { conversation_id: id.clone(), message_id: "1", sender_id: .Some("peer"), sender_name: .Some("Ada Example"), body_html: "<p>hi</p>", created_at: now() }])?
+        assert teams.state.enrich_titles_from_messages(s, "joe_10690")
+        assert s.chat(id)? is .Some(chat) && chat.title == "Ada Example" && chat.member_summary == "Ada Example"
+    }
+}
+
+test "a viewed chat stays read until a newer message arrives" {
+    provide { teams.store.Native } {
+        let s = store()?
+        let chat = teams.store.ChatRecord { id: "19:viewed@thread.v2", last_message_at: .Some(now()) }
+        s.upsert_chats([chat.clone()])?
+        // CSA has no viewpoint, so the mapper calls a chat with an incoming last message unread.
+        let incoming = teams.store.ChatRecord { id: chat.id.clone(), last_message_at: .Some(now()), unread: true }
+        teams.state.keep_local_read(.Some(chat.clone()), mut incoming)
+        assert incoming.unread
+        s.mark_chat_read(chat.id, later(5))?
+        let read = s.chat(chat.id)?
+        teams.state.keep_local_read(read, mut incoming)
+        assert !incoming.unread
+        let newer = teams.store.ChatRecord { last_message_at: .Some(later(30)), unread: true, ..incoming.clone() }
+        teams.state.keep_local_read(read, mut newer)
+        assert newer.unread
+    }
+}
+
+test "the chat snapshot answers known chats and reads unknown ones" {
+    provide { teams.store.Native } {
+        let s = store()?
+        s.upsert_chats([teams.store.ChatRecord { id: "19:snapshot@thread.v2", last_message_at: .Some(now()) }])?
+        let snapshot = teams.state.StoredChats.load(s)
+        assert snapshot.find(s, "19:snapshot@thread.v2").is_some() && snapshot.find(s, "19:absent@thread.v2").is_none()
+    }
+}
+
+test "an unchanged chat with messages skips a refetch" {
+    provide { teams.store.Native } {
+        let s = store()?
+        let chat = teams.store.ChatRecord { id: "19:steady@thread.v2", last_message_at: .Some(now()), last_message_preview: .Some("hi") }
+        s.upsert_chats([chat.clone()])?
+        assert teams.state.chat_needs_messages(.None, s, chat)
+        let known = s.chat(chat.id)?
+        assert teams.state.chat_needs_messages(known, s, chat)
+        s.upsert_messages([teams.store.MessageRecord { conversation_id: chat.id.clone(), message_id: "1", body_html: "<p>hi</p>", created_at: now() }])?
+        assert !teams.state.chat_needs_messages(known, s, chat)
+        assert teams.state.chat_needs_messages(known, s, teams.store.ChatRecord { last_message_preview: .Some("later"), ..chat.clone() })
+    }
+}
+
+fn kind(text: str) -> Option<str> { teams.state.personal_chat_type(json(text), .None) }
+
+test "the chat type keeps consumer chats and skips streams and channels" {
+    assert kind(r#"{"id": "48:notes"}"#) == .Some("oneOnOne")
+    assert kind(r#"{"id": "48:notifications"}"#) == .None
+    assert kind(r#"{"id": "19:chan@thread.tacv2"}"#) == .None
+    assert kind(r#"{"id": "19:c@thread.v2", "threadProperties": {"threadType": "topic"}}"#) == .None
+    assert kind(r#"{"id": "19:uni01_a@thread.v2", "threadProperties": {"productThreadType": "OneToOneChat"}}"#) == .Some("oneOnOne")
+    assert kind(r#"{"id": "19:uni01_b@thread.v2", "threadProperties": {"memberCount": "2"}}"#) == .Some("oneOnOne")
+    assert kind(r#"{"id": "19:uni01_c@thread.v2", "threadProperties": {"topic": "Trip", "memberCount": "4"}}"#) == .Some("group")
+    assert kind(r#"{"id": "8:live:peer_1"}"#) == .Some("oneOnOne")
+}
+
+test "thread members read legacy skype and live mris" {
+    provide { teams.chatsvc.KnownMris.Memory } {
+        let members = teams.state.personal_thread_members(json(r#"{"members": [{"id": "8:legacy_handle", "role": "Admin", "friendlyName": "Legacy Me"}, {"id": "8:live:.cid.abcd1234", "role": "User", "friendlyName": "Ada Peer"}, {"id": "28:bot-id", "role": "User"}]}"#))
+        assert members.len() == 2
+        assert members[0].user_id == "legacy_handle" && members[0].owner && members[0].name == .Some("Legacy Me")
+        assert members[1].user_id == ".cid.abcd1234" && members[1].name == .Some("Ada Peer")
+    }
+}
+
+const CONVERSATION: str = r#"{"id": "19:uni01_example@thread.v2", "properties": {"consumptionhorizon": "1734000000000;1734000000000;1"}, "threadProperties": {"productThreadType": "OneToOneChat", "rosterVersion": "3"}, "lastMessage": {"id": "1734000005000", "messagetype": "RichText/Html", "content": "<p>hello</p>", "from": "https://teams.live.com/api/chatsvc/consumer/v1/users/ME/contacts/8:live:.cid.peer", "imdisplayname": "Ada Peer", "originalarrivaltime": "2026-12-10T10:00:00.000Z"}}"#
+
+test "a consumer chatsvc conversation maps and merges with csa" {
+    provide { teams.core.LocalTime.Utc } {
+        let members: Vec<teams.core.native.NativeMember> = [
+            teams.core.native.NativeMember { user_id: "legacy_handle", owner: false, name: .Some("Legacy Me") }, teams.core.native.NativeMember { user_id: ".cid.peer", owner: false, name: .None },
+        ]
+        let names: std.BTreeMap<str, str> = std.BTreeMap.new()
+        teams.state.collect_name_hints_from_conversations([json(CONVERSATION)], mut names)
+        let .Some(chat) = teams.state.chat_record_from_conversation(json(CONVERSATION), .None, members, names, "legacy_handle", .None) else { assert false; return }
+        assert chat.kind == "oneOnOne" && chat.title == "Ada Peer" && chat.last_message_preview == .Some("hello")
+        let merged = teams.state.merge_chats([teams.store.ChatRecord { id: "48:notes", kind: "oneOnOne", title: "Notes" }], [chat])
+        assert [found.id.clone() for found in merged] == ["48:notes", "19:uni01_example@thread.v2"]
+    }
+}
+
+fn folder(id: str, name: str, kind: teams.chatsvc.FolderKind, expanded: bool, chats: Vec<str>) -> teams.chatsvc.Folder { teams.chatsvc.Folder { id: id.clone(), name: name.clone(), kind, expanded, conversation_ids: chats.clone() } }
+
+test "favorites and custom sections are stored and local toggles stay" {
+    provide { teams.store.Native, std.Log.Null } {
+        let s = store()?
+        let folders = teams.chatsvc.Folders {
+            hierarchy_version: 3, order: ["fav", "custom", "recent"],
+            folders: [folder("fav", "Favorites", .Favorites, true, ["19:fav-a@thread.v2", "48:notes"]), folder("custom", "Projects", .UserCreated, false, ["19:proj-a@thread.v2"]), folder("recent", "Recent", .Recent, true, [])],
+        }
+        assert teams.state.store_personal_folders(s, folders) && !teams.state.store_personal_folders(s, folders)
+        s.set_folder_expanded("fav", false)?
+        assert !teams.state.store_personal_folders(s, folders)
+        let stored = s.folders()?
+        assert [known.kind.clone() for known in stored] == ["Favorites", "UserCreated", "RecentChats"]
+        assert !stored[0].expanded && !stored[1].expanded
+        assert stored[0].conversation_ids == ["19:fav-a@thread.v2", "48:notes"]
+    }
+}
+
+test "connecting waits on an unverified account and stops on another one" {
+    let just_under = std.time.Duration { ns: teams.state.PERSONAL_UNVERIFIED_WAIT.ns - 1_000_000 }
+    assert teams.state.connect_personal_check(.Match, .None) == .Ready
+    assert teams.state.connect_personal_check(.Mismatch, .None) == .LoginRequired
+    assert teams.state.connect_personal_check(.Unverified, .None) == .Wait
+    assert teams.state.connect_personal_check(.Unverified, .Some(just_under)) == .Wait
+    assert teams.state.connect_personal_check(.Unverified, .Some(teams.state.PERSONAL_UNVERIFIED_WAIT)) == .LoginRequired
+}
+
+test "a running sync skips an unverified account without asking to sign in" {
+    assert teams.state.sync_personal_check(.Match) == .Continue
+    assert teams.state.sync_personal_check(.Unverified) == .Skip
+    assert teams.state.sync_personal_check(.Mismatch) == .LoginRequired
+}
+
+test "an unnamed peer gets the title of the chat" {
+    provide { teams.store.Native } {
+        let s = store()?
+        s.upsert_chats([teams.store.ChatRecord { id: "19:peer-a@thread.v2", kind: "oneOnOne", title: "Ada Example", members: [person("me-1", "Me"), person("peer-1", "Unknown User")] }])?
+        assert teams.state.enrich_titles_from_messages(s, "me-1")
+        assert s.chat("19:peer-a@thread.v2")? is .Some(chat) && chat.members[1].display_name == "Ada Example"
+    }
+}
+
+test "the notes chat is named after me" {
+    provide { teams.store.Native } {
+        let s = store()?
+        s.set_meta("me_display_name", "Ada Example")?
+        s.upsert_chats([teams.store.ChatRecord { id: "48:notes", kind: "oneOnOne", title: "(only you)", members: [person("me-1", "Ada Example")] }])?
+        assert teams.state.enrich_titles_from_messages(s, "me-1")
+        assert s.chat("48:notes")? is .Some(chat) && chat.title == "Ada Example (You)"
+    }
+}
+
+test "hidden and cleared times of both lists are read" {
+    let updates = json(r#"{"chats": [{"id": "19:hidden@thread.v2", "historyHiddenTime": "1700000005000"}, {"id": "19:visible@thread.v2"}]}"#)
+    let conversations: Vec<std.json.Value> = [
+        json(r#"{"id": "19:cleared@thread.v2", "properties": {"clearHistoryTime": "1700000009000"}}"#), json(r#"{"id": "19:hidden@thread.v2", "properties": {"historyHiddenTime": 1700000004000, "clearHistoryTime": 0}}"#),
+    ]
+    let hidden = teams.state.collect_hidden_until(.Some(updates), conversations)
+    assert hidden.get_cloned("19:hidden@thread.v2") == .Some(1_700_000_005_000) && hidden.get_cloned("19:cleared@thread.v2") == .Some(1_700_000_009_000)
+    assert !hidden.contains("19:visible@thread.v2")
+}
+
+// The lanes and a whole pass, against a server that notes what it is asked.
+
+struct Asked { started: Vec<str>, lanes: Vec<(str, u64)>, open: u64, most: u64 }
+
+shareable service AskedFor { fn asked() -> (Vec<str>, Vec<(str, u64)>, u64) }
+
+fn asked_state() -> std.sync.Shared<std.sync.Mutex<Asked>> { std.sync.Shared.new_mutex<Asked>(Asked { started: [], lanes: [], open: 0, most: 0 }) }
+
+/// `slow` is the chat whose messages take long.
+layer Teams(move conversations: str, move slow: str): teams.state.PersonalServer, AskedFor needs { std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<Asked>> = asked_state()
+    fn updates(sync_token: Option<str>) -> std.json.Value fails { teams.chatsvc.Error } { if sync_token == .Some("stale") { fail teams.chatsvc.Error.AccessDenied } else { json(r#"{"users": [{"mri": "8:live:me", "displayName": "Me", "isMe": true}], "chats": [], "metadata": {"syncToken": "next"}}"#) } }
+    fn folders() -> teams.chatsvc.Folders fails { teams.chatsvc.Error } { teams.chatsvc.Folders { hierarchy_version: 1, folders: [], order: [] } }
+    fn conversations_page(url: str) -> teams.chatsvc.ConversationPage fails { teams.chatsvc.Error } { teams.chatsvc.ConversationPage { conversations: [json(line) for line in conversations.split("\n") if !line.is_empty()], next_url: .None } }
+    fn thread(lane: u64, chat_id: str) -> std.json.Value fails { teams.chatsvc.Error } { json(r#"{"members": [{"id": "8:live:me"}, {"id": "8:live:ada", "friendlyName": "Ada"}], "properties": {"topic": ""}}"#) }
+    fn messages(lane: u64, chat_id: str) -> Vec<std.json.Value> fails { teams.chatsvc.Error } {
+        std.sync.Shared.with_mutex<Asked, ()>(state, { mut st: Asked =>
+            st.started.push(chat_id.clone())
+            st.lanes.push((chat_id.clone(), lane))
+            st.open += 1
+            st.most = std.num.max(st.most, st.open)
+        })
+        std.time.sleep(std.time.millis(if chat_id == slow { 200 } else { 5 }))
+        std.sync.Shared.with_mutex<Asked, ()>(state, { mut st: Asked => st.open -= 1 })
+        if chat_id.contains("gone") { fail teams.chatsvc.Error.AccessDenied }
+        [json(r#"{"id": "1734000005000", "messagetype": "RichText/Html", "content": "<p>hello</p>", "from": "8:live:ada", "imdisplayname": "Ada", "originalarrivaltime": "2026-12-10T10:00:00.000Z"}"#)]
+    }
+    fn asked() -> (Vec<str>, Vec<(str, u64)>, u64) { std.sync.Shared.with_mutex<Asked, (Vec<str>, Vec<(str, u64)>, u64)>(state, { (mut st: Asked) -> (Vec<str>, Vec<(str, u64)>, u64) => (st.started.clone(), st.lanes.clone(), st.most) }) }
+}
+
+bundle Around = {
+    std.sys.Host, std.tasks.PoolTasks, std.Log.Null, teams.base.Native, teams.store.Native, teams.core.LocalTime.Utc, teams.state.Backends.Live, teams.chatsvc.KnownMris.Memory, teams.session.State.Live, teams.state.testing_tests.NoServer,
+    teams.state.backend_run_tests.NoSocket, teams.chatsvc.SessionCache.Memory, teams.chatsvc.RealtimeHub.Memory,
+}
+
+/// Newest first is the order of the ids.
+fn many_chats(count: i64) -> Vec<teams.store.ChatRecord> { [teams.store.ChatRecord { id: "19:$i", last_message_at: .Some(later(100 - i)) } for i in 0..count] }
+
+test "lanes run side by side in order and never more" {
+    provide { teams.state.backend_run_tests.NoTab(true), Around, Teams("", "") } {
+        let id = teams.state.Backends.open(.None, true)
+        let read = teams.state.fetch_changed_messages(id, store()?, many_chats(10))
+        let (started, _, most) = AskedFor.asked()
+        assert most == 4 && read.len() == 10
+        // Four lanes take the first four at once, so only the order of the later ones is certain.
+        assert [chat.clone() for chat in started if chat == "19:0" || chat == "19:9"] == ["19:0", "19:9"] && started.len() == 10
+    }
+}
+
+test "a slow request holds up only its own lane" {
+    provide { teams.state.backend_run_tests.NoTab(true), Around, Teams("", "19:0") } {
+        let id = teams.state.Backends.open(.None, true)
+        let _ = teams.state.fetch_changed_messages(id, store()?, many_chats(12))
+        let (_, lanes, _) = AskedFor.asked()
+        let slow: u64 = 9
+        for entry in lanes { if entry.0 == "19:0" { slow = entry.1 } }
+        assert lanes.count({ entry => entry.1 == slow }) == 1
+    }
+}
+
+test "a pass stores chats with their members and messages and asks for nothing twice" {
+    let gone = r#"{"id": "19:gone@thread.v2", "threadProperties": {"productThreadType": "Chat", "topic": "Old", "rosterVersion": "1"}, "lastMessage": {"id": "2", "messagetype": "Text", "content": "bye", "from": "8:live:ada", "originalarrivaltime": "2026-12-09T10:00:00.000Z"}}"#
+    provide { teams.state.backend_run_tests.NoTab(true), Around, Teams("$CONVERSATION\n$gone", "") } {
+        let s = store()?
+        s.set_meta("personal.csa_sync_token.v2", "stale")?
+        let id = teams.state.Backends.open(.None, true)
+        let cache = teams.state.SyncCache {}
+        teams.state.sync_once(id, s, mut cache)?
+        assert s.chat("19:uni01_example@thread.v2")? is .Some(chat) && chat.title == "Ada" && chat.members.len() == 2 && chat.last_message_preview == .Some("hello")
+        assert s.messages("19:uni01_example@thread.v2", .None, 10)?.len() == 1
+        // The rejected token was dropped and the new one kept; a chat the server refuses counts as read.
+        assert meta(s, "personal.csa_sync_token.v2") == .Some("next") && teams.state.chats_to_read(s).is_empty()
+        let kinds = [event.kind() for event in teams.state.take_backend_events(id)]
+        assert kinds.contains("Core::SidebarChanged") && kinds.contains("Core::MessagesChanged")
+        teams.state.sync_once(id, s, mut cache)?
+        assert AskedFor.asked().0.len() == 2
+    }
+}

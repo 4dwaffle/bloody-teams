@@ -1,0 +1,216 @@
+/// Message links from outside the app, and changing the account with the relaunch it needs.
+namespace teams.state
+
+/// The Microsoft account whose chats the personal cache holds.
+const PERSONAL_CACHE_ACCOUNT: str = "personal.account"
+
+/// A message link waiting for its conversation to sync. `link` is kept as given, so a restart passes
+/// it on unchanged.
+@derive(Eq, Show) pub struct PendingLink { pub link: str, pub target: teams.core.MessageLinkTarget, pub since: std.time.Instant }
+
+/// Why `target`, whose conversation never synced, did not open. A channel link names its org; when
+/// that is another org of the account, the notice says to switch there.
+fn link_failure(target: teams.core.MessageLinkTarget, orgs: teams.base.orgs.Orgs) -> LinkFailure {
+    if target.tenant_id is .Some(tenant_id) {
+        for org in orgs.list { if std.text.eq_ignore_ascii_case(org.id, tenant_id) && !orgs.is_active(org) { return .OtherOrg { name: org.name.clone() } } }
+    }
+    .NotFound
+}
+
+/// Opens the chat or channel of a Teams message link at that message. A conversation the sidebar does
+/// not hold yet waits in `pending_link`; the shell retries it on every sidebar update, and a timer
+/// drops it after `LINK_WAIT` even when no update comes.
+pub fn AppState.open_message_link(mut s: AppState, link: str, mut cx: Cx) needs { Ui } {
+    let .Some(target) = teams.core.parse_message_link(link) else {
+        s.raise_notice(link_failure_notice(.Unreadable), .None, mut cx)
+        return
+    }
+    let since = instant_now()
+    s.pending_link = .Some(PendingLink { link: link.trim(), target, since })
+    // Only the link this timer was started for; a newer one has its own timer.
+    cx.after(LINK_WAIT, .LinkExpired { since })
+    s.open_pending_link(mut cx)
+}
+
+fn AppState.expire_pending_link(mut s: AppState, since: std.time.Instant, mut cx: Cx) needs { teams.base.Locale } { if s.pending_link is .Some(pending) && pending.since == since { s.drop_pending_link(mut cx) } }
+
+/// Jumps to the pending link once its conversation is in the sidebar. A link that waited longer than
+/// `LINK_WAIT` is dropped, so a late sync never pulls the user away from what they opened since.
+/// After the first finished sync a missing conversation is given up at once: a hidden chat or one
+/// beyond the chat list never arrives.
+/// A channel reply that is not in the cache opens at its root post: the post fetch loads root posts
+/// by id, not replies.
+pub fn AppState.open_pending_link(mut s: AppState, mut cx: Cx) needs { Ui } {
+    let .Some(pending) = s.pending_link.clone() else { return }
+    if std.time.since(pending.since, instant_now()) >= LINK_WAIT {
+        s.drop_pending_link(mut cx)
+        return
+    }
+    let .Some(selection) = selection_for(s.sidebar, pending.target.conversation_id) else {
+        if s.last_sync.is_some() { s.drop_pending_link(mut cx) }
+        return
+    }
+    s.pending_link = .None
+    let found = try s.store.messages_by_id(pending.target.conversation_id, [pending.target.message_id.clone()])
+    let cached = if found is .Ok(records) { records.contains(pending.target.message_id) } else { false }
+    let message_id = pending.target.message_id.clone()
+    if !cached && pending.target.parent_message_id is .Some(parent) { message_id = parent.clone() }
+    s.jump_to_message(selection, message_id, mut cx)
+}
+
+/// The link still waiting for its chat, for the next process of a restart (org switch, update).
+pub fn AppState.pending_link_to_keep(s: AppState) -> Option<str> needs { std.sys.Clock } {
+    if s.pending_link is .Some(pending) && std.time.since(pending.since, instant_now()) < LINK_WAIT { .Some(pending.link.clone()) } else { .None }
+}
+
+/// The conversation never showed up: the window stays where it is and says so.
+fn AppState.drop_pending_link(mut s: AppState, mut cx: Cx) needs { teams.base.Locale } {
+    let .Some(pending) = s.pending_link.clone() else { return }
+    s.pending_link = .None
+    s.raise_notice(link_failure_notice(link_failure(pending.target, s.orgs)), .None, mut cx)
+}
+
+pub fn TeamsContext.from_tenant_id(tenant_id: str) -> Option<TeamsContext> {
+    if std.text.eq_ignore_ascii_case(tenant_id, teams.session.CONSUMER_TENANT_ID) { return .Some(.Personal) }
+    if tenant_id.is_empty() { .None } else { .Some(.Work) }
+}
+
+pub fn AccountContext.path(account: teams.store.account.Account) -> Option<str> needs { teams.store.Native, std.sys.Fs } {
+    let .Some(root) = account.data_local_dir() else { return .None }
+    .Some(std.path.join(root, CONTEXT_FILE))
+}
+
+pub fn try_adopt_personal(account: teams.store.account.Account, account_key: str) -> AccountContext needs { teams.store.Native, std.sys.Fs } fails { std.sys.IoError } {
+    save_adopted(AccountContext.path(account), AccountContext { context: .Personal, account_key: account_key.clone(), personal_account: .None })?
+}
+
+/// The work sign-in turned out to be this personal account.
+pub fn try_adopt_personal_handoff(account: teams.store.account.Account, personal_account: str) -> AccountContext needs { teams.store.Native, std.sys.Fs } fails { std.sys.IoError } {
+    save_adopted(AccountContext.path(account), AccountContext { context: .Personal, account_key: "", personal_account: .Some(personal_account.clone()) })?
+}
+
+pub fn try_adopt_work(account: teams.store.account.Account, account_key: str) -> AccountContext needs { teams.store.Native, std.sys.Fs } fails { std.sys.IoError } {
+    save_adopted(AccountContext.path(account), AccountContext { context: .Work, account_key: account_key.clone(), personal_account: .None })?
+}
+
+/// Gives a line for the diagnostics log when it failed.
+pub fn clear_and_skip_profile_detection(account: teams.store.account.Account) -> Option<str> needs { teams.store.Native, std.sys.Fs } {
+    if AccountContext.path(account) is .Some(path) { clear_and_skip_profile_detection_in(path) } else { .None }
+}
+
+pub fn load_or_detect_existing(account: teams.store.account.Account) -> Option<AccountContext> needs { teams.store.Native, std.sys.Fs } {
+    let .Some(path) = AccountContext.path(account) else { return .None }
+    load_or_detect_existing_in(path, account.data_local_dir())
+}
+
+pub fn load_or_assume_work_for_external_endpoint(account: teams.store.account.Account) -> AccountContext needs { teams.store.Native, std.sys.Fs } {
+    if AccountContext.path(account) is .Some(path) { load_or_assume_work_in(path) } else { std.Default.default() }
+}
+
+pub fn os_sso_profile_dropped(account: teams.store.account.Account) -> bool needs { teams.store.Native, std.sys.Fs } { if account.data_local_dir() is .Some(root) { os_sso_profile_dropped_in(root) } else { false } }
+
+/// Returns false when the marker cannot be written: the caller must not retry forever.
+pub fn mark_os_sso_refused(account: teams.store.account.Account) -> bool needs { teams.store.Native, std.sys.Fs } { if account.data_local_dir() is .Some(root) { mark_os_sso_refused_in(root) } else { false } }
+
+pub fn mark_os_sso_profile_dropped(account: teams.store.account.Account) needs { teams.store.Native, std.sys.Fs } { if account.data_local_dir() is .Some(root) { mark_os_sso_profile_dropped_in(root) } }
+
+/// The personal account a slot last used, from the handoff name or the typed personal email.
+fn previous_personal_cache_owner(context: AccountContext) -> Option<str> {
+    let handed_over = (context.personal_account ?? "").trim()
+    if !handed_over.is_empty() { return .Some(handed_over) }
+    if context.context is .Personal { context.typed_email() } else { .None }
+}
+
+/// Records the personal cache owner before a handoff or account switch replaces the saved name.
+fn remember_personal_cache_owner(account: teams.store.account.Account, owner: str) needs { teams.store.Native, std.sys.Fs } {
+    let .Some(folder) = account.data_local_dir() else { return }
+    let personal: TeamsContext = .Personal
+    let path = std.path.join(folder, personal.database_file())
+    if !is_file(path) || owner.trim().is_empty() { return }
+    let store = teams.store.Store.open(path) ?? return
+    defer store.close()
+    if (stored_meta(store, PERSONAL_CACHE_ACCOUNT) ?? "").trim().is_empty() { save_meta(store, PERSONAL_CACHE_ACCOUNT, owner.trim()) }
+}
+
+/// The email prompt of a first start. The shell looks up whose address it is and calls
+/// `finish_cold_start_email` with the answer.
+pub fn AppState.submit_cold_start_email(s: AppState, email: str, mut cx: Cx) {
+    let typed = email.trim()
+    if !typed.is_empty() { cx.ask(.LookupRealm { email: typed }) }
+}
+
+/// Starts the app again on the path of this account. A lookup that failed (offline, DNS) is `Unknown` and
+/// lands on Work: the web client falls back the same way.
+pub fn AppState.finish_cold_start_email(mut s: AppState, email: str, realm: teams.session.RealmKind, mut cx: Cx) needs { Ui } {
+    if std.mem.replace(mut s.relaunching, true) { return }
+    let adopted = if realm is .Personal { try try_adopt_personal(s.account, email) } else { try try_adopt_work(s.account, email) }
+    if adopted.is_ok() { s.relaunch_process(teams.state.Relaunch { reason: "cold start email", keep_endpoint: true, drop_database: true }, mut cx) }
+    if adopted is .Err(error) { s.relaunch_failed("cold start email", "$error", mut cx) }
+}
+
+/// The same without another start: this program prepared the work path while the user typed, and goes on with it. False when the
+/// choice could not be saved, or something else already ends the program.
+pub fn AppState.stay_after_cold_start(mut s: AppState, email: str, mut cx: Cx) -> bool needs { Ui } {
+    if s.relaunching || (try try_adopt_work(s.account, email)).is_err() { return false }
+    s.mode.needs_email_prompt = false
+    cx.notify()
+    true
+}
+
+/// How to start again. Normal process flags (`--read-only`, and `--endpoint` on an automatic switch) are kept;
+/// `--personal` is not, because it would override the saved context. `--database` is dropped only when the
+/// relaunch changes the cache context.
+@derive(Eq, Show) pub struct Relaunch { pub reason: str, pub keep_endpoint: bool, pub drop_database: bool }
+
+fn AppState.relaunch_once(mut s: AppState, how: Relaunch, mut cx: Cx) needs { std.sys.Clock } { if !std.mem.replace(mut s.relaunching, true) { s.relaunch_process(how, mut cx) } }
+
+/// Switch account (banner and settings): clears the saved context and starts again
+/// at the email prompt, as a fresh install does.
+pub fn AppState.switch_account(mut s: AppState, mut cx: Cx) needs { Ui } {
+    if std.mem.replace(mut s.relaunching, true) { return }
+    teams.base.diagnostics.record("connection: switching account, back to the email prompt")
+    if AccountContext.path(s.account) is .Some(path) && previous_personal_cache_owner(AccountContext.load(path)) is .Some(previous) { remember_personal_cache_owner(s.account, previous) }
+    if clear_and_skip_profile_detection(s.account) is .Some(problem) { teams.base.diagnostics.record(problem) }
+    s.relaunch_process(Relaunch { reason: "switch account", keep_endpoint: false, drop_database: true }, mut cx)
+}
+
+/// Asks the shell to stop the managed browser, start this program again and quit. The next process reads the
+/// `AccountContext` that is on disk now.
+fn AppState.relaunch_process(s: AppState, how: Relaunch, mut cx: Cx) needs { std.sys.Clock } { cx.ask(.Relaunch { how: how.clone(), open_link: s.pending_link_to_keep() }) }
+
+/// The program could not be started again: the user sees why and may try once more.
+pub fn AppState.relaunch_failed(mut s: AppState, reason: str, error: str, mut cx: Cx) needs { Ui } {
+    s.relaunching = false
+    teams.base.diagnostics.record("could not relaunch for $reason: $error")
+    s.raise_notice(teams.base.ui_locale.tr_with("notice.generic_detail", [("detail", error.clone())]), .None, mut cx)
+}
+
+/// The work sign-in got a token of a personal account: starts again without the single sign-on of the system.
+fn AppState.retry_without_os_sso(mut s: AppState, mut cx: Cx) needs { Ui } {
+    if s.relaunching { return }
+    teams.base.diagnostics.record("connection: consumer token refused, retrying without OS single sign-on")
+    s.relaunch_once(Relaunch { reason: "os sso refused", keep_endpoint: true, drop_database: false }, mut cx)
+}
+
+/// Starts again on the path of Teams Free with the personal account the user signed in with.
+/// On Linux the shell first hands the browser's personal session on (`carry_personal_session`).
+fn AppState.switch_to_personal(mut s: AppState, account: str, mut cx: Cx) needs { Ui } {
+    if s.relaunching { return }
+    // Custom `--database` runs share the account-context file but skip the
+    // per-account instance claim. An automatic successor would then read another
+    // run's handoff, so leave the stop banner up instead of writing that file.
+    if s.database.is_some() {
+        teams.base.diagnostics.record("connection: personal account handoff skipped for a custom database")
+        return
+    }
+    teams.base.diagnostics.record("connection: switching to the personal Teams Free path")
+    let previous: Option<str> = if AccountContext.path(s.account) is .Some(path) { previous_personal_cache_owner(AccountContext.load(path)) } else { .None }
+    if (try try_adopt_personal_handoff(s.account, account)) is .Err(error) {
+        cx.ask(.PersonalHandoffFailed)
+        teams.base.diagnostics.record("connection: could not save the personal account context: $error")
+        s.raise_notice(teams.base.ui_locale.tr_with("notice.generic_detail", [("detail", "$error")]), .None, mut cx)
+        return
+    }
+    if previous is .Some(owner) && !teams.session.personal_accounts_match(owner, account) { remember_personal_cache_owner(s.account, owner) }
+    s.relaunch_once(Relaunch { reason: "personal path", keep_endpoint: true, drop_database: true }, mut cx)
+}

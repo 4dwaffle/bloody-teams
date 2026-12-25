@@ -1,0 +1,390 @@
+namespace teams.mcp
+
+priv const TOKEN: str = "test-token"
+
+/// An app with one tool that repeats what it was called with, and one that reports progress first.
+layer McpApp.Fake: McpApp {
+    fn authenticate_session(token: str) -> Option<str> { if token == "run-token" { .Some("run-1") } else { .None } }
+    fn tools() -> str { r#"[{"name":"echo","inputSchema":{"type":"object"}}]"# }
+    fn call_tool(call: ToolCall, progress: str -> bool) -> ToolResult fails { jsonrpc.RpcError } {
+        let session = call.caller.session_id() ?? "none"
+        match call.name {
+            "echo" => ToolResult.text("${call.client_name ?? "?"} $session ${call.arguments}"),
+            "connection" => ToolResult.text(call.connection_id),
+            "slow" => if progress("\"progress\":1.0,\"message\":\"waiting\"") { ToolResult.text("done") } else { ToolResult.failed("gone") },
+            "broken" => ToolResult.failed("no"),
+            _ => fail jsonrpc.RpcError.invalid_params("tool not found"),
+        }
+    }
+}
+
+/// Sends `request` as it is and reads the whole answer.
+priv fn raw_exchange(port: u16, request: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let socket = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.send(socket, request)?
+    let raw = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(socket, mut raw, 65_536)? > 0 {}
+    std.text.from_utf8_lossy(raw)
+}
+
+/// Starts a server, sends it these requests one after another and gives the answers. `PORT` stands for its port
+/// and `SESSION` for the session the last handshake opened.
+priv fn exchanges(requests: Vec<str>) -> Vec<str> needs { ServerIo, std.tasks.Tasks } fails { ServerError } {
+    let server = Server.start(0, TOKEN)?
+    let port = server.port()
+    Server.serve_during(move server) {
+        let answers: Vec<str> = []
+        let session = "none"
+        for request in requests {
+            let text = request.replace("PORT", "$port").replace("SESSION", session)
+            let answer = (try raw_exchange(port, text)).ok() ?? "no answer"
+            if between(answer, "Mcp-Session-Id: ", "\r\n") is .Some(id) { session = id.clone() }
+            answers.push(answer)
+        }
+        answers
+    }
+}
+
+priv fn between(text: str, before: str, after: str) -> Option<str> {
+    let .Some(at) = (try text.find(before)).ok() else { return .None }
+    let start = at + before.len()
+    let .Some(end) = (try text.find_from(after, start)).ok() else { return .None }
+    .Some(text[start..end].clone())
+}
+
+priv fn post_with(headers: str, body: str) -> str {
+    "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n$headers\r\n$body"
+}
+
+priv fn post(body: str) -> str { post_with("Authorization: Bearer $TOKEN\r\n", body) }
+
+/// A request inside the session the handshake opened.
+priv fn post_in_session(body: str) -> str { post_with("Authorization: Bearer $TOKEN\r\nMcp-Session-Id: SESSION\r\n", body.replace("SESSION", "")) }
+
+priv const HANDSHAKE: str = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"claude-code","version":"1"}}}"#
+
+priv fn request_json(method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"$method\",\"params\":$params}" }
+
+/// A request of protocol 2026-07-28, which names everything itself.
+priv fn stateless(method: str, params: str) -> str { stateless_with("", method, params) }
+
+priv fn stateless_with(headers: str, method: str, params: str) -> str {
+    let meta = "{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{},\"io.modelcontextprotocol/clientInfo\":{\"name\":\"new-client\",\"version\":\"1\"}}$params}"
+    post_with("Authorization: Bearer $TOKEN\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: $method\r\n$headers", request_json(method, meta))
+}
+
+priv fn status_of(answer: str) -> str { between(answer, "HTTP/1.1 ", " ") ?? answer.clone() }
+
+/// The last message of an event stream as JSON.
+priv fn answer_json(answer: str) -> std.json.Value {
+    let last = ""
+    for line in answer.lines() { if line.starts_with("data: {") { last = line[6..].clone() } }
+    std.json.Value.parse(last) ?? std.json.Value.Null
+}
+
+/// The text of the first content block of a tool's answer.
+priv fn tool_text(answer: str) -> str { part_text(item(part(part(answer_json(answer), "result"), "content"), 0), "text") }
+
+test "rejects missing token bad host and origin and serves healthz" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CryptoSys, Sessions.Live(), McpApp.Fake } {
+        let minimal = "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+        let answers = exchanges([
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\n$minimal",
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nAuthorization: Bearer wrong\r\n$minimal",
+            "POST /mcp HTTP/1.1\r\nHost: evil.example\r\nAuthorization: Bearer $TOKEN\r\n$minimal",
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nOrigin: http://evil.example\r\nAuthorization: Bearer $TOKEN\r\n$minimal",
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nHost: evil.example\r\nAuthorization: Bearer $TOKEN\r\n$minimal",
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nAuthorization: Bearer $TOKEN\r\n$minimal",
+            "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nConnection: close\r\n\r\n",
+            "GET /other HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nAuthorization: Bearer $TOKEN\r\n\r\n",
+            "PUT /mcp HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nAuthorization: Bearer $TOKEN\r\n\r\n",
+            "nonsense\r\n\r\n",
+        ])?
+        let statuses = std.text.join(answers.map({ answer => status_of(answer) }), " ")
+        assert statuses == "401 401 403 403 400 406 200 404 405 400"
+        assert answers[6].ends_with("\r\n\r\nok")
+    }
+}
+
+test "a session answers requests until it is deleted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CryptoSys, Sessions.Live(), McpApp.Fake } {
+        let answers = exchanges([
+            post(HANDSHAKE),
+            post_in_session(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#),
+            post_in_session(request_json("tools/list", "{}")),
+            post_in_session(request_json("tools/call", r#"{"name":"echo","arguments":{"text":"hi"}}"#)),
+            post_in_session(request_json("tools/call", r#"{"name":"slow","_meta":{"progressToken":"p1"}}"#)),
+            post_in_session(request_json("tools/call", r#"{"name":"broken"}"#)),
+            post_in_session(request_json("tools/call", r#"{"name":"nope"}"#)),
+            post_in_session(request_json("ping", "{}")),
+            post_in_session(request_json("skills/list", "{}")),
+            post_in_session(request_json("skills/unknown", "{}")),
+            "DELETE /mcp HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nAuthorization: Bearer $TOKEN\r\nMcp-Session-Id: SESSION\r\n\r\n",
+            post_in_session(request_json("ping", "{}")),
+            post(request_json("ping", "{}")),
+            "DELETE /mcp HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nAuthorization: Bearer $TOKEN\r\nMcp-Session-Id: SESSION\r\n\r\n",
+        ])?
+        let handshake = part(answer_json(answers[0]), "result")
+        assert part_text(handshake, "protocolVersion") == "2025-06-18"
+        assert part_text(part(handshake, "serverInfo"), "name") == "bloody-teams"
+        let capabilities = part(handshake, "capabilities")
+        assert part(capabilities, "tools").is_object() && part(capabilities, "resources").is_object()
+        assert part(part(capabilities, "extensions"), SKILLS_EXTENSION).encode() == "{}"
+        assert status_of(answers[1]) == "202"
+        assert part(part(answer_json(answers[2]), "result"), "tools").len() == 1
+        assert part(answer_json(answers[2]), "id").as_u64() == .Some(7)
+        assert tool_text(answers[3]) == r#"claude-code none {"text":"hi"}"#
+        assert answers[4].contains(r#"data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"p1","progress":1.0,"message":"waiting"}}"#)
+        assert tool_text(answers[4]) == "done"
+        assert part(part(answer_json(answers[5]), "result"), "isError").as_bool() == .Some(true)
+        assert part(part(answer_json(answers[6]), "error"), "code").as_i64() == .Some(-32602)
+        assert part(answer_json(answers[7]), "result").encode() == "{}"
+        assert part(part(answer_json(answers[8]), "result"), "resultType").is_null()
+        assert part(part(answer_json(answers[9]), "error"), "code").as_i64() == .Some(-32601)
+        assert status_of(answers[10]) == "202"
+        assert status_of(answers[11]) == "404"
+        assert status_of(answers[12]) == "422"
+        assert status_of(answers[13]) == "202"
+    }
+}
+
+test "each session is its own connection and a run is known by its credential" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CryptoSys, Sessions.Live(), McpApp.Fake } {
+        let ask = request_json("tools/call", r#"{"name":"connection"}"#)
+        let answers = exchanges([
+            post(HANDSHAKE),
+            post_in_session(ask),
+            post_in_session(ask),
+            post(HANDSHAKE),
+            post_in_session(ask),
+            post_with("Authorization: Bearer run-token\r\nMcp-Session-Id: SESSION\r\n", request_json("tools/call", r#"{"name":"echo"}"#)),
+        ])?
+        assert tool_text(answers[1]).len() == 32
+        assert tool_text(answers[1]) == tool_text(answers[2])
+        assert tool_text(answers[1]) != tool_text(answers[4])
+        assert tool_text(answers[5]) == "claude-code run-1 {}"
+    }
+}
+
+test "the version without a handshake needs its metadata and gets cache hints" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CryptoSys, Sessions.Live(), McpApp.Fake } {
+        let bearer = "Authorization: Bearer $TOKEN\r\n"
+        let answers = exchanges([
+            stateless("server/discover", ""),
+            stateless("skills/list", ""),
+            stateless("resources/list", ""),
+            stateless_with("Mcp-Name: echo\r\n", "tools/call", r#","name":"echo","arguments":{}"#),
+            stateless("ping", ""),
+            post_with("${bearer}MCP-Protocol-Version: 2026-07-28\r\n", request_json("tools/list", "{}")),
+            post_with("${bearer}MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/list\r\n", request_json("skills/list", "{\"_meta\":{\"$META_VERSION\":\"2026-07-28\",\"$META_CAPABILITIES\":{}}}")),
+            post_with("${bearer}MCP-Protocol-Version: 1999-01-01\r\n", request_json("tools/list", "{}")),
+            post_with("${bearer}MCP-Protocol-Version: 2025-03-26\r\n", HANDSHAKE),
+        ])?
+        let discovered = part(answer_json(answers[0]), "result")
+        assert part(discovered, "supportedVersions").len() == 5
+        assert part(part(part(discovered, "capabilities"), "extensions"), SKILLS_EXTENSION).encode() == "{}"
+        for at in 1..3u64 {
+            let result = part(answer_json(answers[at]), "result")
+            assert part_text(result, "resultType") == "complete"
+            assert part(result, "ttlMs").as_u64() == .Some(300_000)
+            assert part_text(result, "cacheScope") == "public"
+        }
+        assert tool_text(answers[3]) == "new-client none {}"
+        assert status_of(answers[4]) == "404"
+        assert status_of(answers[5]) == "400" && answers[5].contains("missing or has malformed required fields")
+        assert status_of(answers[6]) == "400" && answers[6].contains("-32020")
+        assert status_of(answers[7]) == "400" && answers[7].contains("Unsupported MCP-Protocol-Version")
+        assert status_of(answers[8]) == "400" && answers[8].contains("does not match initialize") && answers[8].contains("-32600")
+    }
+}
+
+test "the headers that name a request must match its body" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CryptoSys, Sessions.Live(), McpApp.Fake } {
+        let echo = r#","name":"echo""#
+        let bearer = "Authorization: Bearer $TOKEN\r\n"
+        let notification = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+        let answers = exchanges([
+            stateless("tools/call", echo),
+            stateless_with("Mcp-Name: other\r\n", "tools/call", echo),
+            stateless_with("Mcp-Name: echo\r\nMcp-Name: other\r\n", "tools/call", echo),
+            stateless_with("Mcp-Name: =?base64?!?=\r\n", "tools/call", echo),
+            stateless_with("Mcp-Name: =?base64?ZWNobw==?=\r\n", "tools/call", echo),
+            stateless("skills/list", "").replace("Mcp-Method: skills/list", "Mcp-Method: tools/list"),
+            stateless("skills/list", "").replace("Mcp-Method: skills/list\r\n", ""),
+            stateless("skills/list", "").replace("2026-07-28", "2099-01-01"),
+            post_with("${bearer}MCP-Protocol-Version: 2026-07-28\r\n", notification),
+            post_with("${bearer}MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: notifications/initialized\r\n", notification),
+        ])?
+        let told = answers.map { answer => part_text(part(std.json.Value.parse(answer.split("\r\n\r\n")[1]) ?? std.json.Value.Null, "error"), "message") }
+        assert told == [
+            "missing required Mcp-Name header for `tools/call`",
+            "Mcp-Name header `other` does not match body value `echo`",
+            "duplicate Mcp-Name header",
+            "Mcp-Name header is not valid Base64",
+            "",
+            "Mcp-Method header `tools/list` does not match body method `skills/list`",
+            "missing required Mcp-Method header",
+            "Unsupported protocol version",
+            "missing required Mcp-Method header",
+            "",
+        ]
+        assert tool_text(answers[4]) == "new-client none {}"
+        assert answers[7].contains(r#""data":{"requested":"2099-01-01","supported":["2024-11-05","2025-03-26","2025-06-18","2025-11-25","2026-07-28"]}"#)
+        assert std.text.join(answers.map({ answer => status_of(answer) }), " ") == "400 400 400 400 200 400 400 400 400 202"
+    }
+}
+
+test "a body over the cap is refused and one in chunks is read" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CryptoSys, Sessions.Live(), McpApp.Fake } {
+        let head = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nAuthorization: Bearer $TOKEN\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\n"
+        let pad = std.text.repeat("a", 20 * 1024 * 1024)
+        let answers = exchanges([
+            "${head}Content-Length: ${MAX_BODY_BYTES + 1}\r\n\r\n",
+            "${head}Transfer-Encoding: chunked\r\n\r\n1800001\r\n",
+            "${head}Transfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n",
+            "${head}Transfer-Encoding: chunked\r\n\r\n${chunk(HANDSHAKE[..40])}${chunk(HANDSHAKE[40..])}0\r\n\r\n",
+            post(request_json("ping", "{\"pad\":\"$pad\"}")),
+            "${head}Content-Length: 7\r\n\r\nno json",
+        ])?
+        assert status_of(answers[0]) == "413"
+        assert status_of(answers[1]) == "413"
+        assert status_of(answers[2]) == "400"
+        assert part_text(part(answer_json(answers[3]), "result"), "protocolVersion") == "2025-06-18"
+        assert status_of(answers[4]) == "422"
+        assert status_of(answers[5]) == "415"
+    }
+}
+
+priv fn chunk(text: str) -> str { "${std.text.fmt_hex_u64(text.len(), 2)}\r\n$text\r\n" }
+
+test "a second server on the same port reports it clearly" {
+    provide { std.sys.Host } {
+        let first = Server.start(0, TOKEN)?
+        let port = first.port()
+        let second: Result<Server, ServerError> = try Server.start(port, TOKEN)
+        let message = match move second {
+            .Ok(server) => { Server.close(move server); "started" }
+            .Err(error) => "$error",
+        }
+        Server.close(move first)
+        assert message == "port $port is already in use, choose another port in bloody-teams Settings > MCP"
+    }
+}
+
+test "an idle session is forgotten and a running call keeps it" {
+    provide { std.sys.Host, CryptoSys, Sessions.Live(), McpApp.Fake } {
+        let id = open_session("client")?
+        assert use_session(id, true) is .Some(session) && session.client_name == .Some("client")
+        let much_later = std.sys.Clock.now() + 2 * SESSION_IDLE_NS
+        Sessions.with { mut sessions => let _ = drop_idle(mut sessions, much_later) }
+        assert use_session(id, false).is_some()
+        release_session(id, "c")
+        Sessions.with { mut sessions => let _ = drop_idle(mut sessions, much_later) }
+        assert use_session(id, false) is .None
+    }
+}
+
+test "an open event stream ends with the server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CryptoSys, Sessions.Live(), McpApp.Fake } {
+        let Server { listener, port, token } = Server.start(0, TOKEN)?
+        defer std.sys.Net.close_quiet(move listener)
+        let id = open_session("client")?
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let stream = scope {
+            let reading = fork { read_stream(port, id) }
+            let stopping = fork { stop_soon(stop) }
+            serve_on(listener, AuthState { port, token }, stop)
+            std.tasks.Task.join_ok(move stopping)
+            std.tasks.Task.join_ok(move reading)
+        }
+        assert stream.contains("Content-Type: text/event-stream") && stream.contains("retry: 3000")
+    }
+}
+
+priv fn stop_soon(stop: std.tasks.CancelSource) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(500))
+    stop.cancel()
+}
+
+priv fn read_stream(port: u16, id: str) -> str needs { std.sys.Net } {
+    let request = "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nAuthorization: Bearer $TOKEN\r\nAccept: text/event-stream\r\nMcp-Session-Id: $id\r\n\r\n"
+    (try raw_exchange(port, request)).ok() ?? "no answer"
+}
+
+/// The error code of an answer.
+priv fn code_of(answer: str) -> i64 { part(part(answer_json(answer), "error"), "code").as_i64() ?? 0 }
+
+test "serves skills over the skills extension and resources" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CryptoSys, Sessions.Live(), McpApp.Fake } {
+        let answers = exchanges([
+            post(HANDSHAKE),
+            post_in_session(request_json("skills/list", "{}")),
+            post_in_session(request_json("skills/get", r#"{"uri":"skill://teams-catch-up/SKILL.md"}"#)),
+            post_in_session(request_json("resources/list", "{}")),
+            post_in_session(request_json("resources/read", r#"{"uri":"skill://teams-catch-up/SKILL.md"}"#)),
+            post_in_session(request_json("skills/get", r#"{"uri":"skill://missing/SKILL.md"}"#)),
+            post_in_session(request_json("skills/get", "{}")),
+            post_in_session(request_json("skills/get", r#"{"uri":""}"#)),
+            post_in_session(r#"{"jsonrpc":"2.0","id":7,"method":"skills/get"}"#),
+            post_in_session(r#"{"jsonrpc":"2.0","id":7,"method":"skills/unknown"}"#),
+            post_in_session(request_json("resources/read", r#"{"uri":"skill://missing/SKILL.md"}"#)),
+        ])?
+        for at in 1..5u64 {
+            let result = part(answer_json(answers[at]), "result")
+            assert result.is_object()
+            assert part(result, "resultType").is_null() && part(result, "ttlMs").is_null() && part(result, "cacheScope").is_null()
+        }
+        let skills = part(part(answer_json(answers[1]), "result"), "skills")
+        assert skills.len() == 2
+        assert part_text(part(item(skills, 0), "frontmatter"), "name") == "teams-catch-up"
+        assert part_text(part(item(skills, 1), "frontmatter"), "name") == "teams-writing-with-review"
+        let uri = part_text(item(skills, 0), "uri")
+        assert uri == "skill://teams-catch-up/SKILL.md"
+        let file = item(part(item(skills, 0), "resources"), 0)
+        assert part_text(file, "uri") == uri
+        assert part_text(part(part(answer_json(answers[2]), "result"), "skill"), "uri") == uri
+
+        let resources = part(part(answer_json(answers[3]), "result"), "resources")
+        assert resources.len() == 2
+        assert part_text(item(resources, 0), "name") == "teams-catch-up" && part_text(item(resources, 0), "mimeType") == "text/markdown"
+        assert part_text(item(resources, 0), "uri") == uri && part_text(item(resources, 1), "uri") == "skill://teams-writing-with-review/SKILL.md"
+
+        let contents = part(part(answer_json(answers[4]), "result"), "contents")
+        assert contents.len() == 1
+        let text = part_text(item(contents, 0), "text")
+        assert part_text(item(contents, 0), "uri") == uri && part_text(item(contents, 0), "mimeType") == "text/markdown"
+        assert text.starts_with("---\nname: teams-catch-up\n")
+        assert part(file, "size").as_u64() == .Some(text.len())
+        assert part_text(file, "digest") == "sha256:${sha256_hex(text)}"
+
+        for at in 5..9u64 { assert code_of(answers[at]) == -32602 }
+        assert code_of(answers[9]) == -32601
+        assert code_of(answers[10]) == -32602
+    }
+}
+
+test "skills extension is declared in discover with cacheable results" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CryptoSys, Sessions.Live(), McpApp.Fake } {
+        let uri = r#","uri":"skill://teams-catch-up/SKILL.md""#
+        let answers = exchanges([
+            stateless("server/discover", ""),
+            stateless("skills/list", ""),
+            stateless("skills/get", uri),
+            stateless("resources/list", ""),
+            stateless_with("Mcp-Name: skill://teams-catch-up/SKILL.md\r\n", "resources/read", uri),
+        ])?
+        let capabilities = part(part(answer_json(answers[0]), "result"), "capabilities")
+        assert part(capabilities, "resources").is_object()
+        assert part(part(capabilities, "extensions"), "io.modelcontextprotocol/skills").encode() == "{}"
+        for at in 1..5u64 {
+            let result = part(answer_json(answers[at]), "result")
+            assert part_text(result, "resultType") == "complete"
+            assert part(result, "ttlMs").as_u64() == .Some(300_000)
+            assert part_text(result, "cacheScope") == "public"
+        }
+        assert part_text(item(part(part(answer_json(answers[3]), "result"), "resources"), 0), "name") == "teams-catch-up"
+        assert part(part(answer_json(answers[4]), "result"), "contents").len() == 1
+    }
+}

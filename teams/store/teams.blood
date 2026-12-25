@@ -1,0 +1,155 @@
+namespace teams.store
+
+const CHANNEL_COLUMNS: str = "id, team_id, name, membership_type, last_message_at, unread"
+
+pub fn Store.upsert_teams(s: Store, teams: [TeamRecord]) needs { Native } fails { Error } {
+    let c = s.lock("upsert_teams")?
+    defer Conn.unlock(move c)
+    c.begin()?
+    for team in teams {
+        let _ = c.run_text(
+            "INSERT INTO teams (id, name) VALUES (?1, ?2) ON CONFLICT (id) DO UPDATE SET name = excluded.name",
+            [team.id, team.name],
+        )?
+    }
+    c.commit()?
+}
+
+pub fn Store.upsert_channels(s: Store, channels: [ChannelRecord]) needs { Native } fails { Error } {
+    let c = s.lock("upsert_channels")?
+    defer Conn.unlock(move c)
+    c.begin()?
+    {
+        let q = c.prepare(
+            "INSERT INTO channels (id, team_id, name, membership_type, last_message_at, unread)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (id) DO UPDATE SET
+                team_id = excluded.team_id, name = excluded.name, membership_type = excluded.membership_type,
+                last_message_at = COALESCE(excluded.last_message_at, channels.last_message_at)",
+        )?
+        defer Stmt.finish(move q)
+        for channel in channels {
+            q.text(channel.id)
+            q.text(channel.team_id)
+            q.text(channel.name)
+            q.opt_text(channel.membership_type)
+            q.opt_time(channel.last_message_at)
+            q.bool(channel.unread)
+            let _ = q.run()?
+        }
+    }
+    c.commit()?
+}
+
+/// Read state comes from chatsvc only; channel metadata refreshes leave it alone.
+pub fn Store.apply_channel_read_states(s: Store, states: [ChannelReadState]) needs { Native } fails { Error } {
+    let c = s.lock("apply_channel_read_states")?
+    defer Conn.unlock(move c)
+    c.begin()?
+    {
+        let q = c.prepare(
+            "UPDATE channels SET unread = ?2,
+                last_message_at = COALESCE(?3, last_message_at),
+                read_until = COALESCE(?4, read_until)
+             WHERE id = ?1",
+        )?
+        defer Stmt.finish(move q)
+        for state in states {
+            q.text(state.channel_id)
+            q.bool(state.unread)
+            q.opt_time(state.last_message_at)
+            q.opt_time(state.read_until)
+            let _ = q.run()?
+        }
+    }
+    c.commit()?
+}
+
+pub fn Store.mark_channel_read(s: Store, channel_id: str) needs { Native } fails { Error } {
+    let c = s.lock("mark_channel_read")?
+    defer Conn.unlock(move c)
+    let _ = c.run_text("UPDATE channels SET unread = 0 WHERE id = ?1", [channel_id])?
+}
+
+pub fn Store.mark_all_channels_read(s: Store) needs { Native } fails { Error } {
+    let c = s.lock("mark_all_channels_read")?
+    defer Conn.unlock(move c)
+    c.begin()?
+    c.execute_batch("UPDATE channels SET unread = 0 WHERE unread != 0; DELETE FROM channel_mentions;")?
+    c.commit()?
+}
+
+/// Clear only channels whose last known activity is covered by the server horizon.
+pub fn Store.mark_channels_read_through(s: Store, horizon_ms: i64) needs { Native } fails { Error } {
+    let c = s.lock("mark_channels_read_through")?
+    defer Conn.unlock(move c)
+    c.begin()?
+    let steps: [str; 3] = [
+        "UPDATE channels SET unread = 0
+         WHERE unread != 0 AND last_message_at <= ?1",
+        "UPDATE channels SET read_until = ?1 WHERE COALESCE(read_until, 0) < ?1",
+        "DELETE FROM channel_mentions WHERE channel_id IN (
+             SELECT id FROM channels WHERE last_message_at <= ?1
+         )",
+    ]
+    for sql in steps {
+        let q = c.prepare(sql)?
+        defer Stmt.finish(move q)
+        q.int(horizon_ms)
+        let _ = q.run()?
+    }
+    c.commit()?
+}
+
+pub fn Store.remove_teams_except(s: Store, kept_team_ids: [str]) -> u64 needs { Native } fails { Error } {
+    let c = s.lock("remove_teams_except")?
+    defer Conn.unlock(move c)
+    c.run_text("DELETE FROM teams WHERE id NOT IN (SELECT value FROM json_each(?1))", [json_ids(kept_team_ids)])?
+}
+
+pub fn Store.remove_channels_except(s: Store, team_id: str, kept_channel_ids: [str]) -> u64 needs { Native } fails { Error } {
+    let c = s.lock("remove_channels_except")?
+    defer Conn.unlock(move c)
+    c.run_text(
+        "DELETE FROM channels WHERE team_id = ?1 AND id NOT IN (SELECT value FROM json_each(?2))",
+        [team_id, json_ids(kept_channel_ids)],
+    )?
+}
+
+pub fn Store.team(s: Store, team_id: str) -> Option<TeamRecord> needs { Native } fails { Error } {
+    let c = s.read("team")?
+    defer Conn.unlock(move c)
+    let q = c.prepare("SELECT id, name FROM teams WHERE id = ?1")?
+    defer Stmt.finish(move q)
+    q.text(team_id)
+    if q.next()? { .Some(TeamRecord { id: q.get_text(0)?, name: q.get_text(1)? }) } else { .None }
+}
+
+pub fn Store.channel_read_until(s: Store, channel_id: str) -> Option<std.time.Timestamp> needs { Native } fails { Error } {
+    let c = s.read("channel_read_until")?
+    defer Conn.unlock(move c)
+    let q = c.prepare("SELECT read_until FROM channels WHERE id = ?1")?
+    defer Stmt.finish(move q)
+    q.text(channel_id)
+    if q.next()? { q.get_time(0)? } else { .None }
+}
+
+pub fn Store.channel(s: Store, channel_id: str) -> Option<ChannelRecord> needs { Native } fails { Error } {
+    let c = s.read("channel")?
+    defer Conn.unlock(move c)
+    let q = c.prepare("SELECT $CHANNEL_COLUMNS FROM channels WHERE id = ?1")?
+    defer Stmt.finish(move q)
+    q.text(channel_id)
+    if q.next()? { .Some(channel_from_row(q)?) } else { .None }
+}
+
+fn channel_from_row(q: Stmt) -> ChannelRecord needs { Native } fails { Error } {
+    ChannelRecord {
+        id: q.get_text(0)?,
+        team_id: q.get_text(1)?,
+        name: q.get_text(2)?,
+        membership_type: q.get_opt_text(3)?,
+        last_message_at: q.get_time(4)?,
+        unread: q.get_bool(5)?,
+    }
+}

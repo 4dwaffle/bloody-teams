@@ -1,0 +1,388 @@
+/// The tests of the outbox, messages on their way out and their stored form, GIFs and stickers, banner images, pending
+/// rows and scheduled messages.
+namespace teams.state.sending_tests
+
+fn sent_at(second: i64) -> std.time.Timestamp { teams.state.time_after(std.time.parse_rfc3339("2026-10-06T09:00:00Z") ?? std.time.Timestamp { ns: 0 }, std.time.seconds(second)) }
+
+fn message(sender: str, second: i64, html: str) -> teams.store.MessageRecord {
+    teams.store.MessageRecord { conversation_id: "", message_id: "", sender_id: .Some(sender.clone()), created_at: sent_at(second), body_html: html.clone(), links_json: "[]", attachments_json: "[]", reactions_json: "[]", mentions_json: "[]" }
+}
+
+fn sending(id: str, conversation_id: str, second: i64) -> teams.store.OutboxRecord {
+    teams.store.OutboxRecord {
+        id: id.clone(), conversation_id: conversation_id.clone(), target: .Flat, thread_root_id: .None, payload: "", images: [],
+        state: .Sending, last_error: .None, created_at: sent_at(second),
+    }
+}
+
+fn plain(text: str) -> teams.state.Outgoing { teams.state.Outgoing { draft: teams.core.Draft.plain(text) } }
+
+fn outgoing() -> teams.state.Outgoing {
+    let draft = teams.core.Draft.plain("hi @Ada Lovelace ${teams.core.OBJECT_MARK}\nsecond")
+    draft.toggle(teams.core.Range { start: 0, end: 2 }, .Bold)
+    let _ = draft.take_edits()
+    teams.state.Outgoing {
+        draft,
+        subject: .Some("Release plan"),
+        mentions: [teams.core.MentionInput.user("user-1", "Ada Lovelace")],
+        reply: .Some(teams.state.ReplyPreview { message_id: "message-1", author: "Grace", excerpt: "earlier" }),
+        images: [
+            .Inline { image: teams.state.InlineImage { name: "shot.png", content_type: "image/png", bytes: [1, 2, 3], dimensions: .Some(teams.state.ImageSize { width: 40, height: 30 }) } },
+            .Remote { image: teams.state.RemoteImage { kind: .Gif, url: "https://example.test/a.gif", title: "wave", width: 100, height: 80 } },
+        ],
+        files: [teams.state.OutgoingFile {
+            name: "plan.pdf", size: 12, kind: .Pdf,
+            reference: teams.graph.FileReference { attachment_id: "attachment-1", content_url: "https://example.test/plan.pdf", name: "plan.pdf" },
+            uploaded: .None,
+        }],
+        link_preview: .Some(teams.core.LinkPreview { url: "https://a.example", title: .Some("A"), description: .None, image_url: .None, image_width: .None, image_height: .None }),
+        banner: .Some(teams.core.AnnouncementBanner { title: "Ship it", background: .Color("rose") }),
+    }
+}
+
+test "resend settles under the rekeyed conversation on success and failure" {
+    provide { teams.store.Native, std.sys.Host } {
+        let store = teams.store.Store.open_in_memory()?
+        let sent = sending("sent", "old", 1)
+        let failed = sending("failed", "old", 2)
+        store.put_outbox(sent)?
+        store.put_outbox(failed)?
+        store.rekey_chat("old", "new")?
+        assert teams.state.settle_resend(store, sent, .None) == "new"
+        assert teams.state.settle_resend(store, failed, .Some("refused")) == "new"
+        let rows = store.outbox_for_conversation("new")?
+        assert rows.len() == 1
+        assert rows[0].id == "failed" && rows[0].state is .Failed
+    }
+}
+
+test "a compose send is not replayed while its row is still sending" {
+    provide { teams.store.Native, std.sys.Host } {
+        let store = teams.store.Store.open_in_memory()?
+        store.put_outbox(sending("live", "c", 1))?
+        assert !teams.state.replay_row(store, ["live"], "live")
+        assert teams.state.replay_row(store, [], "live")
+        store.delete_outbox("live")?
+        assert !teams.state.replay_row(store, [], "live")
+    }
+}
+
+test "a row saved in the millisecond the resend starts is not resent" {
+    let now = std.time.Timestamp { ns: sent_at(20).ns + 1_500_000 }
+    let cutoff = teams.state.resend_cutoff(now)
+    assert cutoff == std.time.Timestamp { ns: sent_at(20).ns + 1_000_000 }
+    // Saved 100 ns after the start, read back from the store in whole milliseconds.
+    let row = sending("a1", "a", 0)
+    row.created_at = std.time.Timestamp { ns: (now.ns + 100) / 1_000_000 * 1_000_000 }
+    assert teams.state.saved_before([row.clone()], cutoff, []).is_empty()
+    row.created_at = sent_at(20)
+    assert teams.state.saved_before([row], cutoff, []).len() == 1
+}
+
+test "a resend skips rows saved at or after its start" {
+    let records: Vec<teams.store.OutboxRecord> = [sending("a1", "a", 10), sending("b1", "b", 11), sending("a2", "a", 12), sending("a3", "a", 20), sending("b2", "b", 21)]
+    let groups = teams.state.saved_before(records, sent_at(20), [])
+    assert groups.len() == 2
+    assert groups[0].conversation_id == "a" && groups[1].conversation_id == "b"
+    assert [record.id.clone() for record in groups[0].records] == ["a1", "a2"]
+    assert [record.id.clone() for record in groups[1].records] == ["b1"]
+    assert teams.state.saved_before([sending("c1", "c", 5)], sent_at(5), []).is_empty()
+    assert teams.state.saved_before([sending("c1", "c", 5)], sent_at(5), ["c1"]).len() == 1
+}
+
+test "an own message with the same text after the send is a duplicate" {
+    assert teams.state.is_duplicate([message("me", 31, "<p>Hello <at>Ada</at>!</p>")], "me", sent_at(30), "Hello @Ada!")
+}
+
+test "a message up to five seconds before the send still counts" {
+    assert teams.state.is_duplicate([message("me", 25, "<p>Hi</p>")], "me", sent_at(30), "Hi")
+    assert !teams.state.is_duplicate([message("me", 24, "<p>Hi</p>")], "me", sent_at(30), "Hi")
+}
+
+test "other senders other text and empty text are no duplicates" {
+    assert !teams.state.is_duplicate([message("other", 31, "<p>Hi</p>"), message("me", 32, "<p>Bye</p>")], "me", sent_at(30), "Hi")
+    assert !teams.state.is_duplicate([message("me", 31, "<img src=\"x\">")], "me", sent_at(30), "")
+}
+
+test "deleted messages are no duplicates" {
+    let deleted = message("me", 31, "<p>Hi</p>")
+    deleted.deleted = true
+    assert !teams.state.is_duplicate([deleted], "me", sent_at(30), "Hi")
+}
+
+fn api(status: u32) -> teams.graph.Error { .Session { error: teams.session.Error.api(status, "https://graph.test", teams.core.object_of([])) } }
+
+test "client errors fail at once and server errors retry" {
+    assert teams.state.is_permanent(api(403))
+    assert teams.state.is_permanent(.NotAMember)
+    assert teams.state.is_permanent(api(400))
+    assert !teams.state.is_permanent(api(429))
+    assert !teams.state.is_permanent(api(503))
+    assert !teams.state.is_permanent(.Download { message: "x" })
+}
+
+test "each code block gets its own teams marker" {
+    let html = "<p>a</p><pre class=\"language-rs\"><code>x</code></pre><pre class=\"language-py\"><code>&lt;pre y</code></pre>"
+    let linked = teams.state.link_code_blocks(html)
+    let parts = linked.split("itemid=\"codeBlockEditor-")
+    assert parts.len() == 3
+    let ids: Vec<str> = [parts[1][0..36].clone(), parts[2][0..36].clone()]
+    assert ids[0] != ids[1]
+    for id in ids { assert linked.contains("<p itemtype=\"${teams.core.CODE_BLOCK_ITEMTYPE}\" id=\"codeBlockEditor-$id\">&nbsp;</p><pre itemid=\"codeBlockEditor-$id\" class=") }
+    assert linked.contains("&lt;pre y")
+    assert teams.state.link_code_blocks(html) == linked
+    assert teams.state.link_code_blocks("<p>no code</p>") == "<p>no code</p>"
+}
+
+test "an announcement stays out of the graph body" {
+    let extras = outgoing().extras()
+    assert extras.kept.is_empty()
+    assert extras.kept_html() == ""
+}
+
+test "an outgoing message round trips with formatting mention and image" {
+    let original = outgoing()
+    let stored = teams.state.encode_outgoing(original)
+    let decoded = teams.state.decode_outgoing(stored.payload, stored.images)
+    assert decoded.is_some()
+    let .Some(restored) = decoded else { return }
+    assert restored.draft.text() == original.draft.text()
+    assert restored.draft.to_html() == original.draft.to_html()
+    assert restored.draft.to_html().contains("<b>")
+    assert restored.subject == original.subject && restored.mentions == original.mentions && restored.reply == original.reply
+    assert restored.images == original.images && restored.files == original.files
+    assert restored.link_preview == original.link_preview && restored.edit == .None && restored.banner == original.banner
+}
+
+/// The stored text, field by field.
+test "the stored payload keeps its shape" {
+    let payload = teams.state.encode_outgoing(outgoing()).payload
+    assert payload.starts_with("{\"lines\":[")
+    assert payload.contains("\"subject\":\"Release plan\",\"mentions\":[")
+    assert payload.contains("\"reply\":{\"message_id\":\"message-1\",\"author\":\"Grace\",\"excerpt\":\"earlier\"},\"files\":[{\"name\":\"plan.pdf\",\"size\":12,\"kind\":\"Pdf\",\"reference\":{\"attachment_id\":\"attachment-1\",\"content_url\":\"https://example.test/plan.pdf\",\"name\":\"plan.pdf\"},\"uploaded\":null}]")
+    assert payload.contains("\"objects\":[\"Inline\",{\"Gif\":{\"url\":\"https://example.test/a.gif\",\"title\":\"wave\",\"width\":100,\"height\":80}}],\"preview\":{\"url\":\"https://a.example\",\"title\":\"A\",\"description\":null,\"image_url\":null,\"image_width\":null,\"image_height\":null},\"importance\":null,\"banner\":")
+}
+
+test "the importance survives the outbox and old payloads stay standard" {
+    let original = outgoing()
+    original.importance = .Urgent
+    let stored = teams.state.encode_outgoing(original)
+    let decoded = teams.state.decode_outgoing(stored.payload, stored.images)
+    assert decoded.is_some()
+    if decoded is .Some(found) {
+        assert found.importance is .Urgent
+        assert found.extras().importance == .Some("urgent")
+    }
+    let normal = teams.state.encode_outgoing(outgoing())
+    assert !normal.payload.contains("importance\":\"")
+    let old = teams.state.decode_outgoing(normal.payload.replace(",\"importance\":null", ""), normal.images)
+    assert old.is_some()
+    if old is .Some(found) { assert found.importance is .Normal }
+}
+
+test "an unreadable payload decodes to nothing" { assert teams.state.decode_outgoing("not json", []).is_none() }
+
+fn gif(width: u32, height: u32) -> teams.chatsvc.Gif {
+    teams.chatsvc.Gif {
+        url: "https://media0.giphy.com/media/a/giphy.gif", preview_url: "https://media0.giphy.com/media/a/200w.gif",
+        title: "Say \"hi\" & <wave>", width, height, preview_width: 200, preview_height: 200,
+    }
+}
+
+test "tall gifs are capped keeping the aspect ratio" {
+    let image = teams.state.RemoteImage.gif(gif(500, 1000))
+    assert image.width == 125 && image.height == 250
+    let small = teams.state.RemoteImage.gif(gif(200, 100))
+    assert small.width == 200 && small.height == 100
+}
+
+test "gif html escapes the title and names the giphy itemtype" {
+    assert teams.state.RemoteImage.gif(gif(358, 360)).html() == "<img src=\"https://media0.giphy.com/media/a/giphy.gif\" width=\"249\" height=\"250\" alt=\"Say &quot;hi&quot; &amp; &lt;wave&gt;\" itemtype=\"http://schema.skype.com/Giphy\">"
+}
+
+test "stickers are square 250" {
+    provide { std.sys.Host } {
+        let catalog = teams.state.StickerCatalog.parse(std.sys.Fs.read_text("teams/ui_kit/assets/stickers.tsv")?)
+        let html = teams.state.RemoteImage.sticker(catalog.popular()[0], teams.chatsvc.STICKER_BASE_URL).html()
+        assert html.contains("width=\"250\" height=\"250\"")
+        assert html.ends_with("itemtype=\"http://schema.skype.com/Sticker\">")
+        assert html.contains("clippy-250x250")
+    }
+}
+
+test "only banners older than a month are removed" {
+    provide { std.sys.Host } {
+        let directory = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move directory)
+        let banner = std.path.join(directory.path(), "a.png")
+        std.sys.Fs.write(banner, [120])?
+        teams.state.remove_abandoned(directory.path(), teams.state.now_utc())
+        assert std.sys.Fs.exists(banner)?
+        teams.state.remove_abandoned(directory.path(), teams.state.time_after(teams.state.now_utc(), std.time.seconds(30 * 24 * 3600 + 60)))
+        assert !std.sys.Fs.exists(banner)?
+    }
+}
+
+test "a pending reply shows its quote before the server echo" {
+    provide { teams.base.Native, teams.base.Locale.Live, teams.core.LocalTime.Local, std.sys.Host } {
+        let reply = plain("agreed")
+        reply.reply = .Some(teams.state.ReplyPreview { message_id: "message-1", author: "Grace", excerpt: "earlier" })
+        let row = teams.state.pending_row("key", "chat", .None, teams.state.now_utc(), reply, .Sending, teams.state.message_rows_tests.emoticons())
+        assert row.blocks.len() == 2 && row.blocks[0] is .Reply { .. }
+    }
+}
+
+fn now() -> std.time.Timestamp { std.time.parse_rfc3339("2026-10-09T10:00:00Z") ?? std.time.Timestamp { ns: 0 } }
+
+fn draft(id: str, thread: str, minutes_ahead: i64, failed: bool) -> teams.chatsvc.ScheduledDraft {
+    teams.chatsvc.ScheduledDraft {
+        id: id.clone(), client_message_id: id.clone(), inner_thread_id: thread.clone(), send_at: teams.state.time_after(now(), std.time.seconds(minutes_ahead * 60)),
+        html: "<p>text $id</p>", delivery_state: if failed { .Some("failed") } else { .None },
+    }
+}
+
+test "a thread draft belongs to its channel" {
+    assert teams.state.conversation_of("19:chat@thread.v2") == "19:chat@thread.v2"
+    assert teams.state.conversation_of("19:channel@thread.tacv2;messageid=1791") == "19:channel@thread.tacv2"
+}
+
+test "a draft without an id stays until the server list shows it" {
+    let stub = draft("", "chat", 5, false)
+    stub.client_message_id = "client-1"
+    let other = draft("other", "chat", 9, false)
+    assert teams.state.keep_unconfirmed([other.clone()], [stub.clone()]) == [other, stub.clone()]
+    let confirmed = draft("d1", "chat", 5, false)
+    confirmed.client_message_id = "client-1"
+    assert teams.state.keep_unconfirmed([confirmed.clone()], [stub]) == [confirmed]
+}
+
+test "due drafts leave the list and failed ones stay" {
+    let kept = teams.state.pending_drafts([draft("future", "a", 5, false), draft("due", "a", -1, false), draft("failed", "a", -1, true)], now())
+    assert [one.id.clone() for one in kept] == ["future", "failed"]
+}
+
+test "each conversation with a due draft is fetched once" {
+    let drafts: Vec<teams.chatsvc.ScheduledDraft> = [draft("a", "chat", -1, false), draft("b", "chat", -2, false), draft("c", "chan;messageid=m1", 0, false), draft("d", "other", 9, false), draft("e", "stuck", -1, true)]
+    assert teams.state.due_conversations(drafts, now()) == ["chat", "chan"]
+}
+
+fn view_of(conversation_id: str, change_failed: Option<str>) -> teams.state.ScheduledView {
+    teams.state.ScheduledView { conversation_id: conversation_id.clone(), my_user_id: .Some("me"), now: now(), change_failed: change_failed.clone() }
+}
+
+fn rows(drafts: Vec<teams.chatsvc.ScheduledDraft>, thread: str, failed: Option<str>) -> Vec<teams.state.MessageRow> needs { teams.base.Locale, teams.core.LocalTime, std.sys.Clock, std.sys.Fs } {
+    teams.state.scheduled_rows(drafts, thread, view_of("chat", failed), teams.state.message_rows_tests.emoticons())
+}
+
+test "only drafts of the open thread show sorted by time" {
+    provide { teams.base.Native, teams.base.Locale.Live, teams.core.LocalTime.Local, std.sys.Host } {
+        let drafts: Vec<teams.chatsvc.ScheduledDraft> = [draft("late", "chat", 120, false), draft("other", "other-chat", 30, false), draft("soon", "chat", 30, false), draft("reply", "chan;messageid=m1", 30, false)]
+        assert [row.key.clone() for row in rows(drafts, "chat", .None)] == ["scheduled-soon", "scheduled-late"]
+        assert rows(drafts, "chan;messageid=m1", .None).len() == 1
+    }
+}
+
+test "feed rows cover posts and replies of the channel only" {
+    provide { teams.base.Native, teams.base.Locale.Live, teams.core.LocalTime.Local, std.sys.Host } {
+        let drafts: Vec<teams.chatsvc.ScheduledDraft> = [draft("post", "chan", 60, false), draft("reply", "chan;messageid=m1", 30, false), draft("elsewhere", "other;messageid=m1", 30, false)]
+        let shown = teams.state.scheduled_feed_rows(drafts, view_of("chan", .None), teams.state.message_rows_tests.emoticons())
+        assert [row.key.clone() for row in shown] == ["scheduled-reply", "scheduled-post"]
+        assert shown[0].reply_root == .Some("m1") && shown[1].reply_root == .None
+    }
+}
+
+test "a passed time hides the draft unless delivery failed" {
+    provide { teams.base.Native, teams.base.Locale.Live, teams.core.LocalTime.Local, std.sys.Host } {
+        let shown = rows([draft("gone", "chat", -1, false), draft("stuck", "chat", -1, true)], "chat", .None)
+        assert shown.len() == 1
+        assert shown[0].delivery == .Scheduled { state: .DeliveryFailed }
+    }
+}
+
+test "a failed change marks only its draft" {
+    provide { teams.base.Native, teams.base.Locale.Live, teams.core.LocalTime.Local, std.sys.Host } {
+        let shown = rows([draft("a", "chat", 30, false), draft("b", "chat", 60, false)], "chat", .Some("b"))
+        assert shown[0].delivery == .Scheduled { state: .Waiting }
+        assert shown[1].delivery == .Scheduled { state: .ChangeFailed }
+    }
+}
+
+test "the row is an own bubble labelled with the send time" {
+    provide { teams.base.Native, teams.base.Locale.Live, teams.core.LocalTime.Local, std.sys.Host } {
+        let shown = rows([draft("a", "chat", 30, false)], "chat", .None)
+        assert shown[0].own && shown[0].time.starts_with("Scheduled ") && !shown[0].blocks.is_empty()
+        assert teams.state.draft_id_of(shown[0].key) == .Some("a")
+    }
+}
+
+test "the html of a draft comes back as an editable draft" {
+    provide { teams.core.LocalTime.Local, std.sys.Host } {
+        let found = teams.state.scheduled_outgoing("<p>hello <b>there</b></p>")
+        assert found.text() == "hello there"
+        assert found.draft.to_html().contains("<b>there</b>")
+        assert found.edit.is_none() && found.mentions.is_empty()
+    }
+}
+
+const ENGINE: teams.state.EngineId = teams.state.EngineId { raw: 1 }
+
+fn queued(id: str, conversation_id: str, second: i64) -> teams.store.OutboxRecord { teams.state.outbox_record(id, conversation_id, .Flat, .None, plain("text $id"), sent_at(second)) }
+
+/// The rows whose sending runs, in order.
+fn resends(cx: teams.state.Cx) -> Vec<str> {
+    let ids: Vec<str> = []
+    for job in cx.jobs { if job is .Resend { record, attempt, .. } { ids.push("${record.id}:$attempt") } }
+    ids
+}
+
+fn is_outbox_job(job: teams.state.Job) -> bool { job is .Resend { .. } | .ReadOutbox { .. } }
+
+/// Ends the first job of the outbox with `reply`.
+fn answer_outbox(mut s: teams.state.AppState, mut cx: teams.state.Cx, move reply: teams.state.Answer) needs { teams.state.Ui } {
+    let .Some(i) = cx.jobs.find_index({ job => is_outbox_job(job) }) else { return }
+    if move cx.jobs.try_remove(i) is .Some(job) { s.finish(teams.state.Done { job, answer: reply }, mut cx) }
+}
+
+test "each chat sends its waiting messages one after the other" {
+    provide { std.sys.Host, teams.state.testing_tests.QuietEngine, teams.base.Native, teams.base.Locale.Live, teams.image.Native, teams.core.LocalTime.Local, teams.store.Native } {
+        let s = teams.state.app_state_tests.state()?
+        let cx = teams.state.Cx.new()
+        s.engine = .Some(ENGINE)
+        for record in [queued("a1", "a", 1), queued("a2", "a", 2), queued("b1", "b", 3)] { s.store.put_outbox(record)? }
+        s.resend_outbox(mut cx)
+        s.resend_outbox(mut cx)
+        assert cx.jobs.len() == 1
+        answer_outbox(mut s, mut cx, .OutboxRows { records: s.store.sending_outbox()? })
+        assert resends(cx) == ["a1:0", "b1:0"]
+        answer_outbox(mut s, mut cx, .Delivered { conversation_id: "a", message_id: "m1" })
+        assert resends(cx) == ["b1:0", "a2:0"]
+        assert !s.store.outbox_is_sending("a1")?
+        // A refusal is final; a failure tries again later.
+        answer_outbox(mut s, mut cx, .Refused { reason: "403" })
+        assert s.store.outbox_for_conversation("b")?[0].last_error == .Some("403")
+        answer_outbox(mut s, mut cx, .Failed { reason: "offline" })
+        assert resends(cx).is_empty() && cx.timers.len() == 1
+        s.on_timer(cx.timers[0].timer.clone(), mut cx)
+        assert resends(cx) == ["a2:1"]
+        answer_outbox(mut s, mut cx, .Done)
+        assert s.store.sending_outbox()?.is_empty()
+        s.resend_outbox(mut cx)
+        assert cx.jobs.find_index({ job => is_outbox_job(job) }).is_some()
+    }
+}
+
+test "a message compose still sends is left alone, then sent when compose leaves it" {
+    provide { std.sys.Host, teams.state.testing_tests.QuietEngine, teams.base.Native, teams.base.Locale.Live, teams.image.Native, teams.core.LocalTime.Local, teams.store.Native } {
+        let s = teams.state.app_state_tests.state()?
+        let cx = teams.state.Cx.new()
+        s.engine = .Some(ENGINE)
+        s.store.put_outbox(queued("live", "a", 1))?
+        s.begin_outbox_compose("live")
+        s.resend_outbox(mut cx)
+        answer_outbox(mut s, mut cx, .OutboxRows { records: s.store.sending_outbox()? })
+        assert resends(cx).is_empty()
+        s.end_outbox_compose("live", true, mut cx)
+        answer_outbox(mut s, mut cx, .OutboxRows { records: s.store.sending_outbox()? })
+        assert resends(cx) == ["live:0"]
+    }
+}

@@ -1,0 +1,77 @@
+/// How the requests of one batch share the `CONCURRENCY` places.
+namespace teams.session
+
+struct Wire { open: u64 = 0, most: u64 = 0, sent: Vec<str> = [] }
+
+/// Answers with the path. `/slow` waits for every other one of `expected`, and a host `gone` gives no connection.
+layer Window(move expected: u64): teams.net.Http needs { std.sys.Clock, std.tasks.Tasks } {
+    let wire: std.sync.Shared<std.sync.Mutex<Wire>> = std.sync.Shared.new_mutex(Wire {})
+    fn send(req: teams.net.Request) -> teams.net.Response fails { teams.net.Error } {
+        let path = req.url.split("/")[3].clone()
+        if path == "wire" {
+            let seen = std.sync.Shared.with_mutex(wire, { mut w => "${w.most} ${w.sent.len()}" })
+            return teams.net.Response { status: 200, headers: [], body: std.bytes.of_str(seen) }
+        }
+        std.sync.Shared.with_mutex(wire, { mut w => w.open += 1; w.most = std.num.max(w.most, w.open); w.sent.push(path.clone()) })
+        defer std.sync.Shared.with_mutex(wire, { mut w => w.open -= 1 })
+        std.time.sleep(std.time.millis(10))
+        if req.url.contains("//gone") { fail .Connect }
+        while path == "slow" && std.sync.Shared.with_mutex(wire, { mut w => w.sent.len() < expected || w.open > 1 }) {
+            if teams.net.cancelled() { fail .Cancelled }
+            std.time.sleep(std.time.millis(1))
+        }
+        teams.net.Response { status: 200, headers: [], body: std.bytes.of_str(path) }
+    }
+}
+
+priv fn open_get(url: str) -> Request { Request { url: url.clone(), anonymous: true } }
+
+priv fn direct() -> NativeHttp needs { State } {
+    let cell: u64 = 0
+    State.with { mut d => cell = d.id(); d.cells.insert(cell, Cell {}) }
+    NativeHttp { cell, timeout: std.time.seconds(60), max_bytes: 1024 }
+}
+
+/// How many were on their way at once at most, and how many went out.
+priv fn seen() -> str needs { State, teams.net.Http, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    direct().execute(open_get("https://a.example/wire"), .None, .None).body.as_str() ?? ""
+}
+
+bundle Busy = { State.Live, std.sys.Host, std.tasks.PoolTasks, std.Log.Null }
+
+test "a slow request of a batch holds up no other, and six run at once" {
+    provide { Busy } {
+        provide { Window(20) } {
+            let requests = [open_get("https://a.example/${if n == 0 { "slow" } else { "n$n" }}") for n in 0u64..20]
+            let answers = with_timeout(std.time.seconds(20)) { direct().execute_all(requests, .None, .None) }
+            assert [answer.body.as_str() ?? "" for answer in answers] == [if n == 0 { "slow" } else { "n$n" } for n in 0u64..20]
+            assert seen() == "6 20"
+        }
+    }
+}
+
+test "a host without a connection is not tried for the rest of the batch, another host is" {
+    provide { Busy } {
+        provide { Window(0) } {
+            let requests = [open_get("https://${if n % 2 == 0 { "gone" } else { "b" }}.example/$n") for n in 0u64..40]
+            let answers = direct().execute_all(requests, .None, .None)
+            for i in 0..40 {
+                if i % 2 == 0 { assert answers[i].status == 0 && page_may_retry(requests[i], answers[i]) } else { assert answers[i].status == 200 }
+            }
+            let sent = std.num.parse_u64(seen().split(" ")[1])?
+            // All of the other host, and of this one what was on its way when the first gave up.
+            assert sent >= 23 && sent <= 20 + 6
+        }
+    }
+}
+
+test "a cancelled batch sends nothing more" {
+    provide { Busy } {
+        provide { Window(99) } {
+            let requests = [open_get("https://a.example/slow") for _ in 0u64..30]
+            let ended = try { with_timeout(std.time.millis(200)) { let _ = direct().execute_all(requests, .None, .None); true } } catch { std.tasks.Timeout {} => false }
+            assert !ended
+            assert seen() == "6 6"
+        }
+    }
+}

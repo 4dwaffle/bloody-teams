@@ -1,0 +1,115 @@
+/// The audio devices as WebRTC lists them, and switching to one. What a saved choice means for the
+/// menus and notices is decided in `teams.calling`.
+namespace teams.media.devices
+
+/// Bluetooth headsets that switch their profile can briefly refuse to start.
+const RETRY_PAUSE_NS: u64 = 150_000_000
+
+@derive(Copy, Eq, Show) pub enum Flow { Capture, Render }
+@derive(Eq, Show) pub enum DeviceChoice { SystemDefault, Device { key: str } }
+@derive(Eq, Show) pub struct AudioDevice { pub index: i32, pub guid: str, pub name: str }
+@derive(Eq, Show) pub struct DeviceLists { pub inputs: Vec<AudioDevice> = [], pub outputs: Vec<AudioDevice> = [] }
+
+pub shareable extern service Native {
+    priv fn default_endpoint(render: i32, mut out: [u8]) -> u64 = "rt_media_default_endpoint"
+}
+
+pub fn AudioDevice.key(d: AudioDevice) -> str { if d.guid == "" { d.name.clone() } else { d.guid.clone() } }
+
+priv fn same(a: str, b: str) -> bool { std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b) }
+
+priv fn is_system_alias(d: AudioDevice) -> bool {
+    let name = std.text.ascii_lower_str(d.name)
+    for prefix in ["default", "communication", "sysdefault"] { if name.starts_with(prefix) || same(d.guid, prefix) { return true } }
+    false
+}
+
+/// Endpoint id of the Windows default audio device, the one of the taskbar switcher, or else the
+/// one for communication.
+pub fn system_default_id(flow: Flow) -> Option<str> needs { Native } {
+    let raw = Vec.filled(600, 0u8)
+    let len = Native.default_endpoint(if flow == .Render { 1i32 } else { 0i32 }, mut raw)
+    if len == 0 { .None } else { .Some(std.text.from_utf8_lossy(raw[0..len])) }
+}
+
+pub fn resolve_index(devices: Vec<AudioDevice>, choice: DeviceChoice, system_default: Option<str>) -> Option<i32> {
+    match choice {
+        .Device { key } => {
+            for d in devices { if same(d.key(), key) { return .Some(d.index) } }
+            .None
+        }
+        .SystemDefault => {
+            if system_default is .Some(id) { for d in devices { if same(d.guid, id) { return .Some(d.index) } } }
+            for d in devices { if is_system_alias(d) { return .Some(d.index) } }
+            if devices.is_empty() { .None } else { .Some(devices[0].index) }
+        }
+    }
+}
+
+/// The device to use for a saved choice: the system default for one that is not present, as in
+/// Teams, without a message. An empty list means the devices could not be listed, so the choice is kept.
+pub fn present_or_default(devices: Vec<AudioDevice>, choice: DeviceChoice) -> DeviceChoice {
+    if choice is .Device { key } && !devices.is_empty() {
+        for d in devices { if same(d.key(), key) { return choice.clone() } }
+        return .SystemDefault
+    }
+    choice.clone()
+}
+
+priv fn enumerate(factory: teams.media.webrtc.PeerConnectionFactory) -> DeviceLists needs { teams.media.webrtc.Native } {
+    let inputs: Vec<AudioDevice> = []
+    for index in 0i32..std.num.max(factory.recording_devices(), 0i32) { inputs.push(AudioDevice { index, guid: factory.recording_device_guid(index), name: factory.recording_device_name(index) }) }
+    let outputs: Vec<AudioDevice> = []
+    for index in 0i32..std.num.max(factory.playout_devices(), 0i32) { outputs.push(AudioDevice { index, guid: factory.playout_device_guid(index), name: factory.playout_device_name(index) }) }
+    DeviceLists { inputs, outputs }
+}
+
+pub fn list_devices(factory: teams.media.webrtc.PeerConnectionFactory) -> DeviceLists needs { teams.media.webrtc.Native } {
+    if !factory.acquire_platform_adm() { return DeviceLists {} }
+    let lists = enumerate(factory)
+    factory.release_platform_adm()
+    lists
+}
+
+priv fn default_for(choice: DeviceChoice, flow: Flow) -> Option<str> needs { Native } { if choice == .SystemDefault { system_default_id(flow) } else { .None } }
+
+/// The microphone our own capture opens.
+pub fn input_for_capture(factory: teams.media.webrtc.PeerConnectionFactory, choice: DeviceChoice) -> DeviceChoice needs { teams.media.webrtc.Native } { present_or_default(enumerate(factory).inputs, choice) }
+
+/// Records from the chosen microphone; a missing one is the system default.
+pub fn select_input(factory: teams.media.webrtc.PeerConnectionFactory, choice: DeviceChoice) -> bool needs { teams.media.webrtc.Native, Native, teams.media.win_timer.Native } {
+    let inputs = enumerate(factory).inputs
+    let target = present_or_default(inputs, choice)
+    let .Some(index) = resolve_index(inputs, target, default_for(target, .Capture)) else { return false }
+    select_input_index(factory, index)
+}
+pub fn select_input_index(factory: teams.media.webrtc.PeerConnectionFactory, index: i32) -> bool needs { teams.media.webrtc.Native, teams.media.win_timer.Native } {
+    with_retry(true) {
+        factory.stop_recording()
+        let selected = factory.set_recording_device(index)
+        (selected, factory.init_recording() && factory.start_recording())
+    }
+}
+
+pub fn select_output(factory: teams.media.webrtc.PeerConnectionFactory, choice: DeviceChoice) -> bool needs { teams.media.webrtc.Native, Native, teams.media.win_timer.Native } {
+    let .Some(index) = resolve_index(enumerate(factory).outputs, choice, default_for(choice, .Render)) else { return false }
+    select_output_index(factory, index)
+}
+pub fn select_output_index(factory: teams.media.webrtc.PeerConnectionFactory, index: i32) -> bool needs { teams.media.webrtc.Native, teams.media.win_timer.Native } {
+    with_retry(false) {
+        factory.stop_playout()
+        let selected = factory.set_playout_device(index)
+        (selected, factory.init_playout() && factory.start_playout())
+    }
+}
+
+/// `attempt` says whether the device was selected and whether audio started; both count. With
+/// `selected_only` a device that could not even be selected is not tried again.
+priv fn with_retry(selected_only: bool, attempt: () -> (bool, bool)) -> bool needs { teams.media.win_timer.Native } {
+    let (selected, started) = attempt()
+    if selected && started { return true }
+    if selected_only && !selected { return false }
+    teams.media.win_timer.sleep(RETRY_PAUSE_NS)
+    let (again, running) = attempt()
+    again && running
+}

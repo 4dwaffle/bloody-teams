@@ -1,0 +1,125 @@
+/// Times requests of `teams.session` and `teams.chatsvc` over the real network layers against a server on 127.0.0.1:
+///
+///     node teams/request_bench/testdata/server.js 18471 &
+///     request_bench.exe http://127.0.0.1:18471
+///
+/// The session asks for `https://bench.example`, because it sends nothing directly without TLS; `Mapped` turns that into the server's address.
+namespace teams.request_bench
+
+shareable service Wire { fn send(req: teams.net.Request) -> teams.net.Response fails { teams.net.Error } }
+layer RealWire: Wire needs { teams.net.Http } { fn send(req: teams.net.Request) -> teams.net.Response fails { teams.net.Error } { teams.net.Http.send(req)? } }
+
+const HOST: str = "https://bench.example"
+
+layer Mapped(move base: str): teams.net.Http needs { Wire } {
+    fn send(req: teams.net.Request) -> teams.net.Response fails { teams.net.Error } {
+        Wire.send(teams.net.Request {
+            method: req.method, url: "$base${req.url[HOST.len()..req.url.len()]}", headers: req.headers.clone(), body: req.body.clone(), timeout_ms: req.timeout_ms,
+            redirect: req.redirect, connect_timeout_ms: req.connect_timeout_ms, max_bytes: req.max_bytes, compressed: req.compressed,
+        })?
+    }
+}
+
+/// No page: every request here is anonymous and goes out directly.
+layer NoPage: teams.session.Transport {
+    fn check() -> () {}
+    fn open(_app: teams.session.App, _with_events: bool) -> Option<teams.session.OpenedTab> { .None }
+    fn wake(_app: teams.session.App) -> () {}
+    fn diagnose(_apps: Vec<teams.session.App>) -> teams.session.Diagnosis { teams.session.Diagnosis {} }
+}
+
+/// The region of the address is the wait: `Conversations.with_region("150")`.
+layer Chats(move session: teams.session.Session): teams.chatsvc.MessageTransport needs { teams.session.Io } {
+    fn send(request: teams.session.Request) -> teams.session.ApiResponse fails { teams.chatsvc.Error } {
+        try { session.send(get("/chats50?ms=${request.url.split("/")[5]}"), wanted())? } catch { error => fail .Session { error } }
+    }
+}
+
+fn get(path: str) -> teams.session.Request { teams.session.Request { url: "$HOST$path", anonymous: true } }
+
+fn wanted() -> teams.session.Scope { teams.session.Scope.graph("User.Read") }
+
+/// Runs `body` `times` times and prints the median and the longest, in milliseconds.
+fn timed(name: str, times: u64, body: || -> () fails E) needs { std.sys.Clock, std.sys.Stdio } fails E {
+    let took: Vec<u64> = []
+    for _ in 0..times {
+        let started = std.sys.Clock.now()
+        body()?
+        took.push(std.sys.Clock.now() - started)
+    }
+    took.sort()
+    say("${padded(name)} median ${shown(took[times / 2])}  longest ${shown(took[times - 1])}")
+}
+
+fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+fn padded(name: str) -> str { let out = name.clone(); while out.len() < 44 { out.push(" ") }; out }
+
+fn shown(ns: u64) -> str {
+    let out = "${ns / 1_000_000}.${ns / 100_000 % 10} ms"
+    while out.len() < 10 { out = " $out" }
+    out
+}
+
+fn told(stats: teams.net.Request) -> str needs { Wire } { try { std.text.from_utf8_lossy(Wire.send(stats)?.body) } catch { error => "$error" } }
+
+fn measure(session: teams.session.Session, base: str) needs { teams.session.Io, Wire, teams.chatsvc.MessageTransport, std.sys.Stdio } fails { teams.chatsvc.Error } {
+    let stats = teams.net.Request { method: .Get, url: "$base/stats", headers: [], body: [], timeout_ms: 5000 }
+    timed("first request of the program", 1) { let _ = try session.send(get("/small"), wanted()) }
+    for ms in [0u64, 150] {
+        say("--- $ms ms for each answer")
+        let query = "?ms=$ms"
+        timed("one request", 21) { let _ = try session.send(get("/small$query"), wanted()) }
+        let _ = try Wire.send(stats)
+        timed("60 small, one batch", 5) { let _ = try session.batch([get("/small$query") for _ in 0u64..60], wanted()) }
+        say("    ${told(stats)}")
+        timed("60 small, every fifth four times as slow", 5) { let _ = try session.batch([get("/small$query&slow=5") for _ in 0u64..60], wanted()) }
+        timed("60 small, 60 callers", 5) {
+            let _ = std.tasks.for_n_bounded(60, 60, { _ => (try session.send(get("/small$query"), wanted())).is_ok() })
+        }
+        say("    ${told(stats)}")
+        scope {
+            // Pictures, presence and settings, say. What the user waits for must not queue behind them.
+            let others = fork { for _ in 0..4 { let _ = std.tasks.for_n_bounded(4, 4, { _ => (try session.batch([get("/messages200$query") for _ in 0u64..12], wanted())).is_ok() }) } }
+            std.time.sleep(std.time.millis(20))
+            timed("one request while four batches run", 5) { let _ = try session.send(get("/small$query"), wanted()) }
+            std.tasks.Task.join_ok(move others)
+        }
+        timed("a page of 50 chats, read", 11) {
+            let _ = teams.chatsvc.Conversations.with_region("$ms").conversation_states()?
+        }?
+        timed("a page of 50 chats and 50 lookups", 5) {
+            let _ = try session.send(get("/chats50$query"), wanted())
+            let _ = try session.batch([get("/small$query") for _ in 0u64..50], wanted())
+        }
+        timed("200 messages, as JSON", 11) { let _ = try session.send(get("/messages200$query"), wanted()) }
+        timed("200 chats, as JSON", 11) { let _ = try session.send(get("/chats200$query"), wanted()) }
+    }
+}
+
+/// Where the time of a large answer goes, without a session.
+fn parts(base: str) needs { Wire, std.sys.Clock, std.sys.Stdio } {
+    let url = "$base/chats200"
+    timed("  the wire alone", 21) { let _ = try Wire.send(teams.net.Request { method: .Get, url: url.clone(), headers: [], body: [], timeout_ms: 5000 }) }
+    let answer = Wire.send(teams.net.Request { method: .Get, url: url.clone(), headers: [], body: [], timeout_ms: 5000 }) catch { _ => return }
+    let text = std.text.from_utf8_lossy(answer.body)
+    timed("  bytes to text", 21) { let _ = std.text.from_utf8_lossy(answer.body) }
+    timed("  text to JSON", 21) { let _ = try std.json.Value.parse(text) }
+    let value = std.json.Value.parse(text) catch { _ => return }
+    timed("  a copy of the JSON", 21) { let _ = value.clone() }
+}
+
+pub fn main() -> u8 {
+    provide { teams.net.Live, std.sys.Host, std.tasks.PoolTasks, std.Log.Null, teams.session.State.Live, NoPage } {
+        let base = std.sys.Env.arg(0) ?? "http://127.0.0.1:18471"
+        provide { RealWire } {
+            provide { Mapped(base.clone()) } {
+                let session = teams.session.Session.connect_with(teams.session.SessionConfig { native_http: true }) catch { _ => return 1 }
+                let done: Result<(), teams.chatsvc.Error> = provide { Chats(session.clone()) } { try measure(session, base) }
+                parts(base)
+                if done is .Err(error) { say("$error") }
+                if done.is_ok() { 0 } else { 1 }
+            }
+        }
+    }
+}

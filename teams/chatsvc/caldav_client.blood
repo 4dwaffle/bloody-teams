@@ -1,0 +1,354 @@
+/// CalDAV client: discovery, calendar-query, PUT/DELETE, RSVP.
+namespace teams.chatsvc
+
+const DAV_TIMEOUT_MS: u64 = 20000
+const DAV_XML: str = "application/xml; charset=utf-8"
+const DAV_ICS: str = "text/calendar; charset=utf-8"
+
+const DAV_CONNECT_TIMEOUT_MS: u64 = 10000
+
+/// A request to a CalDAV server.
+pub struct DavRequest {
+    pub method: teams.net.Method
+    pub url: str
+    pub headers: Vec<teams.net.Header>
+    pub body: str
+    /// Covers the whole request.
+    pub timeout_ms: u64
+}
+
+/// `url` is where the answer came from, after redirects.
+pub struct DavResponse {
+    pub status: u32
+    pub url: str
+    pub headers: Vec<teams.net.Header>
+    pub body: str
+}
+
+/// Sends CalDAV requests.
+pub shareable service DavTransport { fn send(request: DavRequest) -> DavResponse fails { teams.net.Error } }
+
+/// Follows at most 10 redirects, fails on one from https to http, and drops `Authorization` on one to another host.
+pub layer DavTransport.Live: DavTransport needs { teams.net.Http } {
+    fn send(request: DavRequest) -> DavResponse fails { teams.net.Error } {
+        let answer = teams.net.Http.send(teams.net.Request {
+            method: request.method,
+            url: request.url.clone(),
+            headers: request.headers.clone(),
+            body: std.slice.to_vec(std.bytes.of_str(request.body)),
+            timeout_ms: request.timeout_ms,
+            connect_timeout_ms: DAV_CONNECT_TIMEOUT_MS,
+            redirect: .Follow { max: 10, allow_downgrade: false },
+            // Not `compressed`: some servers then change the `ETag`, and saving an event with it is refused.
+        })?
+        DavResponse { status: answer.status, url: answer.url.clone(), headers: answer.headers.clone(), body: std.text.from_utf8_lossy(answer.body) }
+    }
+}
+
+@derive(Show, Eq) pub struct ListedCalendar {
+    pub href: str
+    pub summary: str
+    pub color: Option<str>
+    pub writable: bool
+}
+
+@derive(Show, Eq) pub struct CalDavEvent {
+    pub event: CalendarEvent
+    pub href: str
+    pub etag: Option<str>
+}
+
+pub struct CalDavClient { username: str, password: str }
+
+pub fn CalDavClient.new(username: str, password: str) -> CalDavClient {
+    CalDavClient { username: username.clone(), password: password.clone() }
+}
+
+fn CalDavClient.send(
+    me: CalDavClient,
+    method: teams.net.Method,
+    url: str,
+    headers: Vec<(str, str)>,
+    body: str,
+) -> DavResponse needs { DavTransport } fails { Error } {
+    let login = base64_of(std.bytes.of_str("${me.username}:${me.password}"))
+    let all: Vec<teams.net.Header> = [web_header("Authorization", "Basic ${login}")]
+    for (name, value) in headers { all.push(web_header(name, value)) }
+    match (try DavTransport.send(DavRequest { method, url: url.clone(), headers: all, body: body.clone(), timeout_ms: DAV_TIMEOUT_MS })) {
+        .Ok(response) => response,
+        .Err(error) => fail dav_failure(net_error_text(error)),
+    }
+}
+
+fn dav_failure(text: str) -> Error { Error.UnexpectedAnswer { value: text.clone() } }
+
+/// Fails on a refused sign-in and, with `what` in the message, on any other status that is no success.
+fn ensure_dav_success(response: DavResponse, what: str) fails { Error } {
+    if response.status == 401 { fail dav_failure("CalDAV unauthorized") }
+    if response.status < 200 || response.status >= 300 { fail dav_failure("CalDAV ${what} failed: ${status_text(response.status)}") }
+}
+
+/// The status with its usual words.
+fn status_text(status: u32) -> str {
+    let words = match status {
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        412 => "Precondition Failed",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        423 => "Locked",
+        424 => "Failed Dependency",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        507 => "Insufficient Storage",
+        _ => return "${status}",
+    }
+    "${status} ${words}"
+}
+
+pub fn CalDavClient.discover(me: CalDavClient, url: str) -> DiscoverResult needs { DavTransport } fails { Error } { discover_calendars(me, url)? }
+
+pub fn CalDavClient.list_calendars(me: CalDavClient, home_set: str) -> Vec<ListedCalendar> needs { DavTransport } fails { Error } {
+    let body = propfind_body([
+        "<d:displayname/>",
+        "<d:resourcetype/>",
+        "<d:current-user-privilege-set/>",
+        "<c:supported-calendar-component-set/>",
+        "<x:calendar-color/>",
+    ])
+    let source = me.propfind(home_set, "1", body)?
+    let calendars: Vec<ListedCalendar> = []
+    for response in parse_multistatus(source) {
+        if !response.resource_type_calendar { continue }
+        // Prefer VEVENT; if component set absent, still include calendar collections.
+        if !response.supports_vevent && source.contains("supported-calendar-component-set") && response.href.contains("todo") { continue }
+        calendars.push(ListedCalendar {
+            href: resolve_url(home_set, response.href)?,
+            summary: response.displayname.clone() ?? "Calendar",
+            color: response.calendar_color.clone(),
+            writable: response.writable,
+        })
+    }
+    calendars
+}
+
+pub fn CalDavClient.fetch_events(
+    me: CalDavClient,
+    calendar_href: str,
+    account_id: str,
+    calendar_name: Option<str>,
+    from_: std.time.Timestamp,
+    to: std.time.Timestamp,
+) -> Vec<CalDavEvent> needs { DavTransport, std.sys.Clock, std.Log } fails { Error } {
+    let resources = match (try me.calendar_query(calendar_href, format_utc(from_), format_utc(to), true)) {
+        .Ok(found) => found,
+        // Some servers refuse to repeat a series themselves.
+        .Err(_) => me.calendar_query(calendar_href, format_utc(from_), format_utc(to), false)?,
+    }
+    let out: Vec<CalDavEvent> = []
+    let budget = ExpansionBudget.default()
+    for resource in resources {
+        let .Ok(absolute) = (try resolve_url(calendar_href, resource.href)) else {
+            std.Log.warn("CalDAV skipped an event stored on another site")
+            continue
+        }
+        let parsed = parse_calendar(resource.data)
+        let series_uids = std.BTreeSet.new<str>()
+        for event in parsed {
+            if event.rrule.is_some() || !event.rdates.is_empty() || event.recurrence_id.is_some() { series_uids.insert(event.uid.clone()) }
+        }
+        for item in expand_events(parsed, from_, to, mut budget) {
+            let event = to_calendar_event(item, account_id, absolute, calendar_name)
+            event.series = series_uids.contains(item.uid)
+            event.object_id = object_id_for(absolute, item.uid, event.series, item.start)
+            out.push(CalDavEvent { event, href: absolute.clone(), etag: resource.etag.clone() })
+        }
+    }
+    out
+}
+
+pub fn CalDavClient.put_event(
+    me: CalDavClient,
+    calendar_href: str,
+    draft: CalDavEventDraft,
+    stamp: std.time.Timestamp,
+) -> str needs { DavTransport } fails { Error } {
+    let href = "${ensure_trailing_slash(calendar_href)}${draft.uid}.ics"
+    let response = me.send(.Put, href, [("Content-Type", DAV_ICS), ("If-None-Match", "*")], build_vevent(draft, stamp))?
+    ensure_dav_success(response, "PUT")?
+    href
+}
+
+pub fn CalDavClient.delete(me: CalDavClient, href: str, etag: Option<str>) needs { DavTransport } fails { Error } {
+    let response = me.send(.Delete, href, if_match(etag), "")?
+    if response.status != 404 { ensure_dav_success(response, "DELETE")? }
+}
+
+/// `If-Match` with the version the change starts from.
+fn if_match(etag: Option<str>) -> Vec<(str, str)> { if etag is .Some(tag) { [("If-Match", "\"${tag}\"")] } else { [] } }
+
+/// Exclude one occurrence by EXDATE on the master; does not DELETE the series href.
+pub fn CalDavClient.exclude_occurrence(
+    me: CalDavClient,
+    href: str,
+    occurrence: std.time.Timestamp,
+    etag: Option<str>,
+) needs { DavTransport } fails { Error } {
+    let stored = me.stored_event(href)?
+    let updated = match (try exclude_occurrence_from_ics(stored.body, occurrence)) {
+        .Ok(text) => text,
+        .Err(error) => fail dav_failure(error.message),
+    }
+    me.replace(href, updated, or_opt(etag.clone(), response_etag(stored)), "EXDATE")?
+}
+
+pub fn CalDavClient.update_partstat(
+    me: CalDavClient,
+    href: str,
+    etag: Option<str>,
+    mailto: str,
+    partstat: str,
+) needs { DavTransport } fails { Error } {
+    let stored = me.stored_event(href)?
+    me.replace(href, patch_partstat(stored.body, mailto, partstat), or_opt(etag.clone(), response_etag(stored)), "RSVP")?
+}
+
+fn CalDavClient.stored_event(me: CalDavClient, href: str) -> DavResponse needs { DavTransport } fails { Error } {
+    let response = me.send(.Get, href, [], "")?
+    if response.status == 401 { fail dav_failure("CalDAV unauthorized") }
+    response
+}
+
+fn response_etag(response: DavResponse) -> Option<str> {
+    .Some(trim_matches(teams.net.header(response.headers, "etag") ?? return .None, "\""))
+}
+
+/// Writes the changed event back unless it changed on the server since `etag`.
+fn CalDavClient.replace(me: CalDavClient, href: str, body: str, etag: Option<str>, what: str) needs { DavTransport } fails { Error } {
+    let response = me.send(.Put, href, chain([("Content-Type", DAV_ICS)], if_match(etag)), body)?
+    if response.status == 412 { fail dav_failure("CalDAV event changed on the server; reload and try again") }
+    ensure_dav_success(response, what)?
+}
+
+pub fn CalDavClient.propfind(me: CalDavClient, url: str, depth: str, body: str) -> str needs { DavTransport } fails { Error } {
+    let response = me.send(.Propfind, url, [("Depth", depth.clone()), ("Content-Type", DAV_XML)], body)?
+    reject_https_downgrade(url, response.url)?
+    if response.status == 401 && std.text.ascii_lower_str(teams.net.header(response.headers, "www-authenticate") ?? "").contains("digest") {
+        fail dav_failure("CalDAV Digest authentication is not supported; enable Basic auth or use an app password with Basic")
+    }
+    ensure_dav_success(response, "PROPFIND")?
+    response.body
+}
+
+fn CalDavClient.calendar_query(me: CalDavClient, url: str, start: str, end: str, expand: bool) -> Vec<StoredResource> needs { DavTransport } fails { Error } {
+    let response = me.send(.Report, url, [("Depth", "1"), ("Content-Type", DAV_XML)], calendar_query_body(start, end, expand))?
+    ensure_dav_success(response, "REPORT")?
+    parse_calendar_query(response.body)
+}
+
+fn to_calendar_event(parsed: ParsedEvent, account_id: str, calendar_id: str, calendar_name: Option<str>) -> CalendarEvent {
+    let organizer_name: Option<str> = .None
+    let organizer_address: Option<str> = .None
+    if parsed.organizer is .Some((name, address)) {
+        organizer_name = .Some(name.clone())
+        organizer_address = address.clone()
+    }
+    CalendarEvent {
+        object_id: parsed.uid.clone(),
+        subject: parsed.summary.clone(),
+        start: parsed.start,
+        end: parsed.end,
+        all_day: parsed.all_day,
+        cancelled: parsed.cancelled,
+        online: parsed.join_url.is_some(),
+        join_url: parsed.join_url.clone(),
+        organizer_name,
+        organizer_address,
+        ical_uid: .Some(parsed.uid.clone()),
+        response: own_response(parsed),
+        show_as: if parsed.transparent { .Free } else { .Busy },
+        source: .CalDav,
+        account_id: .Some(account_id.clone()),
+        calendar_id: .Some(calendar_id.clone()),
+        sources: [CalendarSource.CalDav],
+        location: parsed.location.clone(),
+        body_preview: parsed.description.clone().map { move text => first_chars(text, 280) },
+        body_html: parsed.description.clone(),
+        // Overridden by fetch_events after expansion (RRULE is cleared on occurrences).
+        series: parsed.rrule.is_some() || !parsed.rdates.is_empty() || parsed.recurrence_id.is_some(),
+        attendees: parsed.attendees.map { a => EventAttendee {
+            name: a.cn.clone() ?? a.mailto.clone(),
+            address: .Some(a.mailto.clone()),
+            response: partstat_to_response(a.partstat.clone() ?? "NEEDS-ACTION"),
+            required: !std.text.eq_ignore_ascii_case(a.role.clone() ?? "", "OPT-PARTICIPANT"),
+        } },
+        reminders: parsed.reminders_minutes.clone(),
+        calendar_name: calendar_name.clone(),
+        ..CalendarEvent.default(),
+    }
+}
+
+fn own_response(parsed: ParsedEvent) -> ResponseType {
+    for attendee in parsed.attendees { if attendee.partstat is .Some(partstat) { return partstat_to_response(partstat) } }
+    ResponseType.NotResponded
+}
+
+fn partstat_to_response(partstat: str) -> ResponseType {
+    match std.text.ascii_upper_str(partstat) {
+        "ACCEPTED" => ResponseType.Accepted,
+        "TENTATIVE" => ResponseType.Tentative,
+        "DECLINED" => ResponseType.Declined,
+        _ => ResponseType.NotResponded,
+    }
+}
+
+pub fn partstat_for_reply(reply: Reply) -> str {
+    match reply {
+        .Accept => "ACCEPTED",
+        .Tentative => "TENTATIVE",
+        .Decline => "DECLINED",
+    }
+}
+
+fn patch_partstat(ics: str, mailto: str, partstat: str) -> str {
+    let target = std.text.ascii_lower_str(trim_start_matches(mailto, "mailto:"))
+    let out = ""
+    for line in ics.lines() {
+        out.push(if std.text.ascii_upper_str(line).starts_with("ATTENDEE") && std.text.ascii_lower_str(line).contains(target) {
+            with_partstat(line, partstat)
+        } else {
+            line.clone()
+        })
+        out.push("\r\n")
+    }
+    out
+}
+
+fn with_partstat(line: str, partstat: str) -> str {
+    if (try std.text.ascii_upper_str(line).find("PARTSTAT=")) is .Ok(at) {
+        let end = at + 9
+        while end < line.len() && line.byte(end) != ';' && line.byte(end) != ':' { end += 1 }
+        return "${line[0..at + 9]}${partstat}${line[end..line.len()]}"
+    }
+    let colon = line.find(":") ?? return line.clone()
+    "${line[0..colon]};PARTSTAT=${partstat}${line[colon..line.len()]}"
+}
+
+fn ensure_trailing_slash(url: str) -> str { if url.ends_with("/") { url.clone() } else { "${url}/" } }
+
+pub fn new_event_uid() -> str needs { std.sys.Random } fails { Error } { "${new_uuid()?}@bloody-teams" }
+
+pub fn object_id_for(href: str, uid: str, series: bool, start: std.time.Timestamp) -> str {
+    if series { "${href}#${uid}#${format_utc(start)}" } else { "${href}#${uid}" }
+}
+
+pub fn href_from_object_id(object_id: str) -> str { object_id.split("#")[0].clone() }

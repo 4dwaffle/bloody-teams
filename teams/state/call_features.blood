@@ -1,0 +1,202 @@
+/// Recording, transcript, hold, transfer and breakout rooms.
+namespace teams.state
+
+const DEMO_ROOM_GUESTS: u64 = 3
+
+@derive(Eq, Show) pub struct TransferCandidate { pub mri: str, pub name: str, pub user_id: Option<str>, pub chat_id: str }
+
+/// The list of people that is open over the call.
+@derive(Copy, Eq, Show) pub enum CallPicker { Transfer, Invite }
+
+pub fn room_closed_move(call: teams.call_model.ActiveCall, reason: teams.calling.EndReason) -> Option<teams.call_model.PendingMove> {
+    if reason != (.Remote { kind: .RoomClosed }) { return .None }
+    if call.model.breakout is .Some(room) { return_move(room) } else { .None }
+}
+
+/// None for a room without a way back.
+fn return_move(room: teams.call_model.BreakoutState) -> Option<teams.call_model.PendingMove> {
+    let .Some(main) = room.main else { return .None }
+    .Some(teams.call_model.PendingMove { target: main.clone(), title: room.main_title.clone(), breakout: .None })
+}
+
+pub fn AppState.run_call_record_action(mut s: AppState, action: teams.call_model.RecordAction, mut cx: Cx) needs { Calls, std.sys.Clock } {
+    let .Some(call) = s.call else { return }
+    if !call.model.action_allowed(action) { return }
+    let title = call.model.title.clone()
+    let command: teams.calling.CallCommand = match action {
+        .Start { kind } => .StartRecording { kind, title },
+        .Stop { scope } => .StopRecording { scope },
+    }
+    s.send_call_command(command)
+}
+
+/// Opens the transcript: the window makes the panel from `transcript_open`.
+pub fn AppState.show_call_transcript(mut s: AppState, mut cx: Cx) needs { Calls, std.sys.Clock } {
+    if !s.call_is({ model => model.kind == .Meeting }) { return }
+    let _ = s.with_call({ mut call =>
+        call.chat_open = false
+        call.people_open = false
+        call.transcript_open = true
+    })
+    if !s.call_is({ model => model.captions_on() }) { s.send_call_command(.SetCaptions { on: true }) }
+    cx.emit(.Call)
+    cx.notify()
+}
+
+pub fn AppState.close_call_transcript(mut s: AppState, mut cx: Cx) {
+    let _ = s.with_call({ mut call => call.transcript_open = false })
+    cx.emit(.Call)
+    cx.notify()
+}
+
+pub fn AppState.choose_call_caption_language(mut s: AppState, tag: str, mut cx: Cx) needs { Calls, std.sys.Clock } {
+    if !s.call_is({ model => model.is_active() && model.kind == .Meeting }) { return }
+    let _ = s.with_call({ mut call => call.model.choose_caption_language(tag) })
+    if !s.call_is({ model => model.captions_on() }) { s.send_call_command(.SetCaptions { on: true }) }
+    let ready = s.with_call({ mut call => call.model.take_ready_caption_language() }) ?? .None
+    if ready is .Some(language) { s.send_call_command(.SetCaptionLanguage { tag: language.clone() }) }
+    cx.notify()
+}
+
+pub fn AppState.accept_recording_notice(mut s: AppState, mut cx: Cx) needs { Calls, std.sys.Clock } {
+    if s.call_is({ model => model.consent_required }) { s.send_call_command(.ConsentToRecording) }
+}
+
+pub fn AppState.toggle_call_hold(mut s: AppState, mut cx: Cx) needs { Calls, std.sys.Clock } {
+    if s.call_is({ model => model.hold == .Local }) { s.send_call_command(.Hold { held: false }) }
+    else if s.call_is({ model => model.hold == .Active && model.can_hold() }) { s.send_call_command(.Hold { held: true }) }
+}
+
+pub fn AppState.set_call_incoming_video(mut s: AppState, enabled: bool, mut cx: Cx) needs { Calls, std.sys.Clock } {
+    s.send_call_command(.SetIncomingVideo { on: enabled })
+    cx.notify()
+}
+
+pub fn AppState.close_call_health_banner(mut s: AppState, banner: teams.call_model.HealthBanner, mut cx: Cx) {
+    if s.with_call({ mut call => call.model.health.close_banner(banner) }).is_some() { cx.notify() }
+}
+
+pub fn AppState.turn_off_call_effects(mut s: AppState, mut cx: Cx) needs { Ui } {
+    s.set_call_background(.None, mut cx)
+    let effects = s.call_effects.clone()
+    effects.auto_framing = false
+    effects.adjust_brightness = false
+    effects.soft_focus = false
+    s.set_call_effects(effects, mut cx)
+}
+
+pub fn AppState.open_call_content_share(s: AppState, mut cx: Cx) {
+    let .Some(call) = s.call else { return }
+    if !call.model.is_live() || call.model.lobby { return }
+    if call.model.content_share_url() is .Some(url) { cx.ask(.OpenUrl { url: url.clone() }) }
+}
+
+pub fn AppState.open_call_whiteboard(mut s: AppState, mut cx: Cx) needs { Calls, std.sys.Clock } {
+    let .Some(call) = s.call else { return }
+    if !call.model.can_open_whiteboard() { return }
+    if call.model.whiteboard_url() is .Some(url) {
+        cx.ask(.OpenUrl { url: url.clone() })
+        return
+    }
+    let title = call.model.title.clone()
+    s.send_call_command(.OpenWhiteboard { title })
+}
+
+/// The people of the 1:1 chats, without the one on the call.
+pub fn AppState.transfer_candidates(s: AppState) -> Vec<TransferCandidate> needs { teams.base.Locale } {
+    let peer = ""
+    if s.call is .Some(call) && !call.model.tiles.is_empty() { peer = call.model.tiles[0].mri.clone() }
+    let found: Vec<TransferCandidate> = []
+    for chat in s.sidebar.chats {
+        if !is_one_on_one(chat) { continue }
+        let plan = plan_for_chat(chat, s.directory.me)
+        if plan is .Some(call) && call.callees[0].0 != peer {
+            let mri = call.callees[0].0.clone()
+            found.push(TransferCandidate { user_id: orgid_of(mri), mri, name: call.callees[0].1.clone(), chat_id: chat.id.clone() })
+        }
+    }
+    found
+}
+
+pub fn AppState.can_transfer_call(s: AppState) -> bool {
+    let .Some(call) = s.call else { return false }
+    call.model.can_transfer() && call.consult.is_none() && s.held_call.is_none()
+}
+
+pub fn AppState.open_transfer_picker(mut s: AppState, mut cx: Cx) {
+    if !s.can_transfer_call() { return }
+    s.transfer_picker = .Some(.Transfer)
+    cx.notify()
+}
+
+pub fn AppState.close_transfer_picker(mut s: AppState, mut cx: Cx) {
+    if s.transfer_picker.is_none() { return }
+    s.transfer_picker = .None
+    cx.notify()
+}
+
+pub fn AppState.transfer_call_blind(mut s: AppState, target: TransferCandidate, mut cx: Cx) needs { Calls, std.sys.Clock } {
+    s.close_transfer_picker(mut cx)
+    if !s.can_transfer_call() { return }
+    s.send_call_command(.Transfer { target: teams.calling.Callee { mri: target.mri.clone(), display_name: target.name.clone() }, replaces: .None })
+}
+
+fn AppState.begin_breakout_move(mut s: AppState, moved: teams.calling.BreakoutMove, mut cx: Cx) needs { Ui } {
+    // First transition wins: a confirmed Join or Resume already owns this
+    // call until its hold acknowledgement. Treat it as parked for moves.
+    if s.meeting_switch.is_some() { return }
+    let .Some(call) = s.call else { return }
+    if call.pending_move.is_some() { return }
+    let main = call.meeting_target.clone()
+    let main_title = call.model.title.clone()
+    if call.model.breakout is .Some(room) {
+        main = if room.main.is_some() { room.main.clone() } else { call.model.main_meeting.clone() }
+        main_title = room.main_title.clone()
+    }
+    let pending = teams.call_model.PendingMove { target: moved.target.clone(), title: main_title.clone(), breakout: .None }
+    let notice = tr("calls.notice.moving_main")
+    if !moved.returning {
+        pending.title = moved.room_name.clone()
+        pending.breakout = .Some(teams.call_model.BreakoutState { room_name: moved.room_name.clone(), main, main_title })
+        notice = tr_with("calls.notice.moving_room", [("room", moved.room_name.clone())])
+    }
+    let _ = s.with_call({ mut c => c.pending_move = .Some(pending.clone()) })
+    s.raise_notice(notice, .None, mut cx)
+    s.send_call_command(.Hangup)
+}
+
+pub fn AppState.return_to_main_meeting(mut s: AppState, mut cx: Cx) needs { Calls, std.sys.Clock } {
+    let .Some(call) = s.call else { return }
+    if call.pending_move.is_some() { return }
+    let back: Option<teams.call_model.PendingMove> = if call.model.breakout is .Some(room) { return_move(room) } else { .None }
+    if back.is_none() { return }
+    let _ = s.with_call({ mut c => c.pending_move = back.clone() })
+    s.send_call_command(.Hangup)
+}
+
+fn AppState.join_moved_call(mut s: AppState, moved: teams.call_model.PendingMove, mut cx: Cx) needs { Ui } {
+    let demo: teams.call_model.DemoCall = .Meeting { guests: teams.call_model.demo_guests(DEMO_ROOM_GUESTS), lobby: false, organizer: false }
+    let .Some(start) = s.place_call(.Meeting { meeting: moved.target.clone() }, demo, .Off, mut cx) else { return }
+    let model = teams.call_model.CallModel.meeting(moved.title, false)
+    model.breakout = moved.breakout.clone()
+    s.begin_call(start, model, .Some(moved.target.thread_id.clone()), mut cx)
+    let _ = s.with_call({ mut call => call.meeting_target = .Some(moved.target.clone()) })
+}
+
+
+pub fn AppState.refresh_recording_policy(s: AppState, mut cx: Cx) { if s.engine is .Some(engine) { cx.call(engine, .RecordingPolicy, .Calls { then: .RecordingPolicy }) } }
+
+fn AppState.take_recording_policy(mut s: AppState, policy: teams.chatsvc.RecordingPolicy) {
+    s.recording_policy = policy
+    let _ = s.with_call({ mut call => call.model.recording_policy = policy })
+}
+
+/// Calls run on the home tenant's registration, also while a guest org is open.
+fn AppState.apply_recording_rights(mut s: AppState) {
+    let policy = s.recording_policy
+    let tenant: Option<str> = if s.orgs.list.find({ org => !org.guest }) is .Some(org) { .Some(org.id.clone()) } else { .None }
+    let _ = s.with_call({ mut call =>
+        call.model.recording_policy = policy
+        call.model.own_tenant = tenant.clone()
+    })
+}

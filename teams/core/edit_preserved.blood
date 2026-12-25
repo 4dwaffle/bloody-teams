@@ -1,0 +1,131 @@
+/// What an edit of a message keeps outside the editable text.
+namespace teams.core
+
+@derive(Eq, Show) pub struct EditPreserved {
+    pub images_html: str = ""
+    pub quote_html: str = ""
+    pub files: Vec<teams.graph.FileReference> = []
+    pub kept: Vec<teams.graph.KeptAttachment> = []
+}
+
+/// Keep the attachment markers the renderer and the next edit match against the stored metadata.
+pub fn EditPreserved.wrap_body_html(preserved: EditPreserved, text_html: str) -> str {
+    let html = preserved.quote_html.clone()
+    for attachment in preserved.kept { html.push(attachment_marker(attachment.id)) }
+    html.push(text_html)
+    html.push(preserved.images_html)
+    for file in preserved.files { html.push(attachment_marker(file.attachment_id)) }
+    html
+}
+
+/// The content of a quote with the sender name the stored quote knows, when the content has none.
+priv fn with_cached_sender_name(attachment: AttachmentInfo) -> Option<str> from {} {
+    let unchanged = attachment.content.clone()
+    let .Some(quote) = attachment.quote else { return unchanged }
+    let .Some(name) = quote.sender_name else { return unchanged }
+    let .Some(reference) = parse_json(attachment.content ?? "") else { return unchanged }
+    if !reference.is_object() { return unchanged }
+    let sender = json_field(reference, "messageSender")
+    let kind = if json_field(sender, "application").is_object() { "application" } else { "user" }
+    let identity = json_field(sender, kind)
+    if sender.is_null() {
+        sender = object_of([("user", object_of([("displayName", json_str(name))]))])
+    } else if identity.is_object() && json_field(identity, "displayName").is_null() {
+        sender = with_field(sender, kind, with_field(identity, "displayName", json_str(name)))
+    } else {
+        return unchanged
+    }
+    .Some(with_field(reference, "messageSender", sender).encode())
+}
+
+priv fn kept_attachment_id(attachment: AttachmentInfo) -> Option<str> from {} {
+    if attachment.id.is_some() { return attachment.id.clone() }
+    if attachment.quote is .Some(quote) { .Some(quote.message_id.clone()) } else { .None }
+}
+
+/// Inline replies, pictures, video clips and attachments outside the editable text.
+pub fn edit_preserved(record: teams.store.MessageRecord) -> EditPreserved from {} {
+    let h = teams.core.html.parse_fragment(record.body_html)
+    let preserved = EditPreserved {}
+    let tag_ids: Vec<str> = []
+    let inline_quotes: Vec<teams.core.native.InlineQuote> = []
+    for element in h.elements(teams.core.html.ROOT) {
+        let inside_kept = h.ancestors(element).any { above => is_reply_blockquote(h, above) || h.name(above) == "video" && preserved_media(h, above).is_some() }
+        if inside_kept { continue }
+        let name = h.name(element).to_owned()
+        if is_reply_blockquote(h, element) {
+            if first_of(teams.core.native.inline_quotes(h.outer_html(element))) is .Some(quote) { inline_quotes.push(quote.clone()) }
+        } else if (name == "img" || name == "video") && !is_any_emoji_image(h, element) {
+            preserved.images_html.push(preserved_media(h, element) ?? "")
+        } else if name == "attachment" {
+            if owned_attr(h, element, "id") is .Some(id) { tag_ids.push(id.clone()) }
+        }
+    }
+    let all = attachments(record)
+    let unclaimed: Vec<str> = []
+    for id in tag_ids {
+        if !all.any({ attachment => !attachment.is_file() && kept_attachment_id(attachment) == .Some(id.clone()) }) { unclaimed.push(id.clone()) }
+    }
+    let next_unclaimed: u64 = 0
+    let quote_ids = Set.new<str>()
+    let fallback_quotes: Vec<QuoteInfo> = []
+    for attachment in all {
+        let known_id = kept_attachment_id(attachment)
+        if attachment.is_file() {
+            let id = known_id.clone() ?? ""
+            if known_id.is_some() {
+                if !tag_ids.contains(id) { continue }
+            } else {
+                if next_unclaimed >= unclaimed.len() { continue }
+                id = unclaimed[next_unclaimed].clone()
+                next_unclaimed += 1
+            }
+            preserved.files.push(teams.graph.FileReference { attachment_id: id.clone(), content_url: attachment.url.clone() ?? "", name: attachment.name.clone() ?? "" })
+            continue
+        }
+        let .Some(id) = known_id else { continue }
+        let is_quote = attachment.content_type == .Some("messageReference")
+        if attachment.content.is_none() {
+            if is_quote && attachment.quote is .Some(quote) { fallback_quotes.push(quote.clone()) }
+            continue
+        }
+        let quote_id = if attachment.quote is .Some(quote) { quote.message_id.clone() } else { id.clone() }
+        if !is_quote && !tag_ids.contains(id) { continue }
+        if is_quote && !quote_ids.insert(quote_id) { continue }
+        preserved.kept.push(teams.graph.KeptAttachment {
+            id: id.clone(),
+            content_type: attachment.content_type.clone(),
+            content: if is_quote { with_cached_sender_name(attachment) } else { attachment.content.clone() },
+            content_url: attachment.url.clone(),
+            name: attachment.name.clone(),
+            teams_app_id: attachment.teams_app_id.clone(),
+        })
+    }
+    for inline in inline_quotes {
+        if quote_ids.insert(inline.quote.message_id.clone()) { preserved.quote_html.push(inline_quote_html(inline).html) }
+    }
+    for quote in fallback_quotes {
+        if quote_ids.insert(quote.message_id.clone()) {
+            preserved.quote_html.push(render_quote(quote.message_id, .None, quote.sender_name, parse_signed(quote.message_id), quote.preview).html)
+        }
+    }
+    preserved
+}
+
+/// One media element for the edit body. Video is written as an empty element so that a
+/// following sibling, which HTML parsing may put inside it, is not dragged along.
+priv fn preserved_media(h: teams.core.html.Html, element: u64) -> Option<str> from {} {
+    let src = filled(.Some(trimmed(owned_attr(h, element, "src")?)))?
+    if h.name(element) == "img" { return .Some("<p>${h.outer_html(element)}</p>") }
+    if h.name(element) != "video" { return .None }
+    let parsed = parse_url(src)?
+    if parsed.scheme != "http" && parsed.scheme != "https" { return .None }
+    let html = "<p><video"
+    for attr in h.nodes[element].attrs {
+        if lowered(attr.name).starts_with("on") { continue }
+        let value = if same_ignoring_case(attr.name, "src") { src } else { attr.value }
+        html.push(" ${attr.name}=\"${escape_html(value)}\"")
+    }
+    html.push("></video></p>")
+    .Some(html)
+}

@@ -1,0 +1,222 @@
+namespace teams.chatsvc
+
+pub const ACTIVITY_FEED_ID: str = "48:notifications"
+const ACTIVITY_FEED_PAGE_SIZE: u64 = 200
+const ACTIVITY_FEED_MAX_PAGES: u64 = 3
+const READ_PROPERTY: str = "isread"
+const SEEN_PROPERTY: str = "consumptionhorizon"
+const BOOKMARK_PROPERTY: str = "consumptionHorizonBookmark"
+const MEETING_THREAD_PREFIX: str = "19:meeting_"
+const MEETING_THREAD_SUFFIX: str = "@thread.v2"
+@derive(Show, Eq, std.Default, std.Json) pub struct ActivityItem {
+    pub message_id: str
+    pub activity_id: str
+    pub activity_type: str
+    pub activity_subtype: str
+    pub source_thread_id: str
+    pub source_message_id: Option<str>
+    pub source_reply_chain_id: Option<str>
+    pub source_user_id: Option<str>
+    pub source_user_name: str
+    pub source_app_name: Option<str>
+    pub preview: str
+    pub preview_template: str
+    pub thread_topic: Option<str>
+    pub thread_type: Option<str>
+    pub count: u32
+    pub timestamp_ms: i64
+    pub version_ms: i64
+    pub read_flag: bool
+    pub tap_url: Option<str>
+    pub meeting_thread_id: Option<str>
+    @std.Json(default) pub template_parameters: TextMap
+    pub event_start_ms: Option<i64>
+    pub event_end_ms: Option<i64>
+}
+
+/// `seen_ms`: the bell horizon (`consumptionhorizon`), `bookmark_ms`: Mark all as read (`consumptionHorizonBookmark`).
+@derive(Show, Copy, Eq, std.Default, std.Json) pub struct ActivityHorizons {
+    pub seen_ms: i64
+    pub bookmark_ms: i64
+}
+
+@derive(Show, Eq, std.Default, std.Json) pub struct ActivitySnapshot {
+    pub items: Vec<ActivityItem>
+    pub horizons: ActivityHorizons
+}
+
+/// Teams `isActivityRead` (module 804106): the item flag, or the Mark all as read bookmark at or after its version.
+pub fn ActivitySnapshot.is_read(me: ActivitySnapshot, item: ActivityItem) -> bool {
+    item.read_flag || me.horizons.bookmark_ms >= item.version_ms
+}
+
+/// Teams `getUnreadMetadataInfo`: unread and newer than the bell horizon.
+pub fn ActivitySnapshot.counts_for_bell(me: ActivitySnapshot, item: ActivityItem) -> bool {
+    !me.is_read(item) && item.timestamp_ms > me.horizons.seen_ms
+}
+
+pub fn ActivitySnapshot.mark_read(mut me: ActivitySnapshot, message_id: str) -> bool {
+    for i in 0..me.items.len() {
+        if me.items[i].message_id == message_id && !me.items[i].read_flag {
+            me.items[i].read_flag = true
+            return true
+        }
+    }
+    false
+}
+
+pub fn ActivitySnapshot.mark_all_read(mut me: ActivitySnapshot, now_ms: i64) {
+    me.horizons.bookmark_ms = std.num.max(me.horizons.bookmark_ms, now_ms)
+}
+
+pub struct ActivityFeed {
+    conversation_url: str
+}
+
+pub fn ActivityFeed.new() -> ActivityFeed {
+    ActivityFeed.with_transport(DEFAULT_REGION)
+}
+
+pub fn ActivityFeed.with_transport(region_: str) -> ActivityFeed {
+    ActivityFeed {
+        conversation_url: "https://teams.cloud.microsoft/api/chatsvc/${region_}/v1/users/ME/conversations/${encode(ACTIVITY_FEED_ID)}",
+    }
+}
+
+pub fn ActivityFeed.first_page_url(me: ActivityFeed) -> str {
+    "${me.conversation_url}/messages?view=msnp24Equivalent|supportsMessageProperties&pageSize=${ACTIVITY_FEED_PAGE_SIZE}&startTime=1"
+}
+
+pub fn ActivityFeed.snapshot(me: ActivityFeed) -> ActivitySnapshot needs { MessageTransport } fails { Error } {
+    let answer = MessageTransport.send(teams.session.Request.get(me.conversation_url))?
+    ensure_success(answer)?
+    let horizons = activity_feed_parse_horizons(answer.body)
+    let items: Vec<ActivityItem> = []
+    let next_url = Option.Some(me.first_page_url())
+    for _ in 0..ACTIVITY_FEED_MAX_PAGES {
+        let .Some(url) = next_url.take() else {
+            break
+        }
+        let answer = MessageTransport.send(teams.session.Request.get(url))?
+        ensure_success(answer)?
+        items.append_move(parse_page(answer.body)?)
+        next_url = text_at(answer.body, "_metadata/backwardLink").filter({ link => !link.is_empty() && link != url })
+    }
+    sort_by_key_desc(mut items, { item => item.timestamp_ms })
+    ActivitySnapshot { items, horizons }
+}
+
+/// Teams `markReadStatus`: the `isread` property on the activity message.
+pub fn ActivityFeed.mark_read(me: ActivityFeed, message_id: str) needs { MessageTransport } fails { Error } {
+    let url = "${me.conversation_url}/messages/${encode(message_id)}/properties?name=${READ_PROPERTY}"
+    let body = json_object([(READ_PROPERTY, json_text("true"))])
+    let answer = MessageTransport.send(teams.session.Request.with_body(.Put, url, body))?
+    ensure_success(answer)?
+}
+
+/// Teams `setConsumptionHorizonBookmark`: everything up to now counts as read.
+pub fn ActivityFeed.mark_all_read(me: ActivityFeed, now_ms: i64) needs { MessageTransport } fails { Error } {
+    let url = "${me.conversation_url}/properties?name=${BOOKMARK_PROPERTY}"
+    let body = json_object([(BOOKMARK_PROPERTY, jv("0;${now_ms};0"))])
+    let answer = MessageTransport.send(teams.session.Request.with_body(.Put, url, body))?
+    ensure_success(answer)?
+}
+
+pub fn activity_feed_parse_horizons(conversation: std.json.Value) -> ActivityHorizons {
+    let seen = horizon_parts(text_at(conversation, "properties/${SEEN_PROPERTY}"))
+    let bookmark = horizon_parts(text_at(conversation, "properties/${BOOKMARK_PROPERTY}"))
+    ActivityHorizons {
+        seen_ms: if seen is .Some((arrival, _)) { arrival } else { 0 },
+        bookmark_ms: if bookmark is .Some((arrival, timestamp)) { if arrival == 0 { timestamp } else { arrival } } else { 0 },
+    }
+}
+
+fn horizon_parts(text: Option<str>) -> Option<(i64, i64)> {
+    let parts = (text.clone() ?? return .None).split(";")
+    if parts.len() < 2 { return .None }
+    .Some((opt_i64(parts[0].trim()) ?? return .None, opt_i64(parts[1].trim()) ?? return .None))
+}
+
+pub fn parse_page(body: std.json.Value) -> Vec<ActivityItem> fails { Error } {
+    let messages = list_at(body, "messages") ?? fail Error.UnexpectedAnswer("activity messages missing")
+    filter_map(messages, { x => activity_item(x) })
+}
+
+fn activity_item(message: std.json.Value) -> Option<ActivityItem> {
+    let properties = at(message, "properties") ?? return .None
+    if !null_at(properties, "deletetime") { return .None }
+    let activity = object_property(properties, "activity") ?? return .None
+    let context = json_at(activity, "activityContext")
+    let location = text_at(object_property(context, "location") ?? .Null, "Custom") ?? ""
+    let message_id = feed_text(message, "id") ?? return .None
+    let version_ms = timestamp_at(message, "version") ?? 0
+    let timestamp_ms = timestamp_at(activity, "activityTimestamp") ?? timestamp_at(message, "originalarrivaltime") ?? version_ms
+    let template_parameters = TextMap.new()
+    if object_property(context, "templateParameters") is .Some(parameters) {
+        for (key, value) in fields_of(parameters) {
+            if id_text(value) is .Some(text) { template_parameters.insert(key.clone(), text) }
+        }
+    }
+    .Some(ActivityItem {
+        activity_id: feed_text(activity, "activityId") ?? message_id.clone(),
+        message_id: message_id.clone(),
+        activity_type: feed_text(activity, "activityType") ?? return .None,
+        activity_subtype: feed_text(activity, "activitySubtype") ?? "",
+        source_thread_id: feed_text(activity, "sourceThreadId") ?? "",
+        source_message_id: feed_text(activity, "sourceMessageId"),
+        source_reply_chain_id: feed_text(activity, "sourceReplyChainId"),
+        source_user_id: feed_text(activity, "sourceUserId"),
+        source_user_name: feed_text(activity, "sourceUserImDisplayName") ?? "",
+        source_app_name: feed_text(activity, "sourceAppDisplayName"),
+        preview: feed_text(activity, "messagePreview") ?? "",
+        preview_template: feed_text(activity, "messagePreviewTemplateOption") ?? "",
+        thread_topic: feed_text(activity, "sourceThreadTopic"),
+        thread_type: feed_text(activity, "sourceThreadType"),
+        count: opt_u32(feed_text(activity, "count") ?? "") ?? 1,
+        timestamp_ms,
+        version_ms,
+        read_flag: activity_feed_flag(properties, READ_PROPERTY),
+        tap_url: feed_text(activity, "customTapAction"),
+        meeting_thread_id: meeting_thread_in(activity.encode()),
+        template_parameters,
+        event_start_ms: tag_time(location, "StartDateTime"),
+        event_end_ms: tag_time(location, "EndDateTime"),
+    })
+}
+
+/// The id or text at `path`; numbers read as text.
+fn feed_text(v: std.json.Value, path: str) -> Option<str> { id_text(at(v, path) ?? return .None) }
+
+fn timestamp_at(v: std.json.Value, path: str) -> Option<i64> { timestamp_ms(at(v, path) ?? return .None) }
+
+fn tag_time(text: str, tag: str) -> Option<i64> { timestamp_ms(json_text(xml_value(text, tag) ?? return .None)) }
+
+fn meeting_thread_in(text: str) -> Option<str> {
+    let decoded = text.replace("%3a", ":").replace("%3A", ":").replace("%40", "@")
+    let start: u64 = decoded.find(MEETING_THREAD_PREFIX) ?? return .None
+    let end: u64 = (decoded.find_from(MEETING_THREAD_SUFFIX, start) ?? return .None) + MEETING_THREAD_SUFFIX.len()
+    for i in start..end {
+        let b = decoded.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != ':' && b != '@' && b != '.' && b != '-' && b != '=' { return .None }
+    }
+    .Some(decoded[start..end].clone())
+}
+
+fn object_property(properties: std.json.Value, key: str) -> Option<std.json.Value> {
+    let found = at(properties, key) ?? return .None
+    let value = if found.as_str() is .Some(text) { json_parse(text) ?? return .None } else { found.to_owned() }
+    if value.is_object() { .Some(value) } else { .None }
+}
+
+fn activity_feed_flag(v: std.json.Value, path: str) -> bool {
+    bool_at(v, path) ?? std.text.eq_ignore_ascii_case(text_at(v, path) ?? "", "true")
+}
+
+fn timestamp_ms(value: std.json.Value) -> Option<i64> {
+    if value.as_str() is .Some(text) {
+        if opt_i64(text) is .Some(ms) { return .Some(ms) }
+        return .Some(timestamp_millis(parse_time(text) ?? return .None))
+    }
+    value.as_i64()
+}
+

@@ -1,0 +1,207 @@
+/// The server, the proposals and what passes between them and the runs.
+namespace teams.agents_state
+
+priv fn open_agents(store: teams.store.Store, mut cx: AgentsCx) -> Agents needs { AgentsIo } { Agents.new(AgentsStart { store }, mut cx) }
+
+priv fn seeded(policy: teams.mcp.AgentPolicy) -> teams.store.Store needs { teams.store.Native } fails { teams.store.Error } {
+    let store = teams.store.Store.open_in_memory()?
+    teams.mcp.save_policy(store, policy)
+    store.upsert_chats([teams.store.ChatRecord { id: "c1", kind: "group" }])?
+    store
+}
+
+/// Hands what the hub shows to `agents`, as `watch_hub` would.
+priv fn pump(mut agents: Agents, mut cx: AgentsCx) needs { AgentsIo } { while agents.api.hub().next_ui_event() is .Some(event) { agents.apply(.Hub { event: event.clone(), pictures: [] }, mut cx) } }
+
+/// The server jobs since the last look, by their generation.
+priv fn servers(mut cx: AgentsCx) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for job in cx.take_jobs() { if job is .Serve { generation, .. } { found.push(generation) } }
+    found
+}
+
+test "the server follows the policy and old answers are ignored" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let agents = open_agents(seeded(teams.mcp.AgentPolicy {})?, mut cx)
+        assert agents.api.status() == .Off && servers(mut cx).is_empty()
+        agents.api.set_policy(teams.mcp.AgentPolicy { enabled: true, port: 41_000 }, mut cx)
+        assert agents.api.status() == .Starting
+        // The new port is written into the settings of the agents too.
+        assert cx.jobs.any({ job => job is .Reinstall { endpoint, .. } && endpoint.url == "http://127.0.0.1:41000/mcp" })
+        let first = servers(mut cx)
+        assert first.len() == 1
+        agents.apply(.Serving { generation: first[0], port: 41_000 }, mut cx)
+        assert agents.api.status() == .Running(41_000)
+        assert agents.runs.mcp.endpoint is .Some(endpoint) && endpoint.url == "http://127.0.0.1:41000/mcp"
+        agents.api.set_policy(teams.mcp.AgentPolicy { enabled: true, port: 41_001 }, mut cx)
+        agents.link()
+        assert agents.runs.mcp.endpoint.is_none()
+        let second = servers(mut cx)
+        agents.apply(.NotServing { generation: first[0], error: .PortInUse(41_000) }, mut cx)
+        assert agents.api.status() == .Starting
+        agents.apply(.NotServing { generation: second[0], error: .PortInUse(41_001) }, mut cx)
+        assert agents.api.status() == .PortInUse(41_001)
+        agents.api.set_policy(teams.mcp.AgentPolicy { port: 41_001 }, mut cx)
+        assert agents.api.status() == .Off && !LiveWork.wants_server(second[0])
+    }
+}
+
+test "allowing a chat opens it and turns the server on" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let store = seeded(teams.mcp.AgentPolicy {})?
+        let agents = open_agents(store, mut cx)
+        assert !agents.api.chat_allowed("c1")
+        agents.api.allow_chat("c1", mut cx)
+        assert agents.api.chat_allowed("c1") && !agents.api.chat_allowed("c2")
+        assert servers(mut cx).len() == 1
+        assert teams.mcp.load_policy(store).enabled
+    }
+}
+
+test "a write window runs with the server off and ends on its timer" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let agents = open_agents(seeded(teams.mcp.AgentPolicy {})?, mut cx)
+        agents.api.let_agents_write("c1", std.time.Timestamp { ns: std.sys.Clock.wall().ns + 30_000_000 }, mut cx)
+        assert agents.api.status() == .Starting
+        assert agents.api.chat_allowed("c1")
+        std.sys.Clock.sleep(std.time.millis(40))
+        for due in cx.take_timers() { agents.on_timer(due.timer, mut cx) }
+        assert agents.api.status() == .Off
+        assert !agents.api.chat_allowed("c1")
+    }
+}
+
+priv fn written(hub: teams.mcp.AgentHub, writer: str) -> teams.mcp.Proposal needs { teams.mcp.HubIo } fails { teams.store.Error } {
+    hub.add_proposal(teams.mcp.NewProposal { conversation_id: "c1", text: "hi @Ada", mentions: [teams.mcp.ProposalMention { user_id: "u1", name: "Ada" }], agent: .Some("claude"), writer: .Some(writer.clone()) })?
+}
+
+test "a proposal is listed until the user has seen and resolved it" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let store = seeded(teams.mcp.AgentPolicy { enabled: true, chats: .All, write: true })?
+        let agents = open_agents(store, mut cx)
+        let proposal = written(agents.api.hub(), "connection:a")?
+        pump(mut agents, mut cx)
+        assert agents.api.proposal("c1") is .Some(entry) && entry.status == .Pending && entry.mention_labels == ["Ada (not in your contacts)"]
+        assert agents.api.pending_agent("c1") == .Some("Claude")
+        assert agents.api.unseen_proposal_count() == 1
+        agents.api.mark_conversation_proposals_seen("c1", mut cx)
+        assert agents.api.unseen_proposal_count() == 0
+        assert store.meta("activity_seen_proposals")? == .Some(proposal.id.clone())
+        agents.api.fail_proposal("c1", "no network", mut cx)
+        assert agents.api.proposal("c1") is .Some(broken) && broken.status == .Failed("no network")
+        agents.api.resolve_proposal("c1", .Sent, mut cx)
+        assert agents.api.proposal("c1").is_none()
+        assert store.pending_agent_proposals()?.is_empty()
+    }
+}
+
+test "a draft that no longer fits stays as stale and ends without a result" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let agents = open_agents(seeded(teams.mcp.AgentPolicy { enabled: true, chats: .All, write: true })?, mut cx)
+        let _ = written(agents.api.hub(), "connection:a")?
+        agents.api.hub().user_sent("c1")
+        pump(mut agents, mut cx)
+        assert agents.api.proposal("c1") is .Some(entry) && entry.status is .Stale(_)
+        assert agents.api.pending_agent("c1").is_none()
+        agents.api.resolve_proposal("c1", .Discarded, mut cx)
+        assert agents.api.proposal("c1").is_none()
+    }
+}
+
+test "feedback goes to the session the app started" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let store = seeded(teams.mcp.AgentPolicy { enabled: true, chats: .All, write: true })?
+        save_runs(store, [AgentRun { agent_id: "claude-wsl", ..finished_run(1) }])
+        let agents = open_agents(store, mut cx)
+        let proposal = agents.api.hub().add_proposal(teams.mcp.NewProposal { conversation_id: "c1", text: "hi", writer: .Some("session:session-1"), session_id: .Some("session-1") })?
+        pump(mut agents, mut cx)
+        agents.api.request_revision("c1", proposal.id, "shorter", mut cx)
+        assert agents.api.proposal("c1").is_none()
+        pump(mut agents, mut cx)
+        assert agents.runs.get(2) is .Some(run) && run.session_id == "session-1" && run.steps[0].text.contains("shorter")
+    }
+}
+
+test "a wakeup from the hub is scheduled for its session" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let store = seeded(teams.mcp.AgentPolicy { enabled: true })?
+        save_runs(store, [finished_run(1)])
+        let agents = open_agents(store, mut cx)
+        let _ = agents.api.hub().schedule_wakeup("session-1", std.time.seconds(600), "check CI", "PR 7")?
+        pump(mut agents, mut cx)
+        assert agents.runs.wakeup_of("session-1") is .Some(wakeup) && wakeup.reason == "PR 7"
+        assert load_wakeups(store).len() == 1
+    }
+}
+
+test "a proposed meeting is announced once and created after the review" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let agents = open_agents(seeded(teams.mcp.AgentPolicy { enabled: true, meetings: true })?, mut cx)
+        let hub = agents.api.hub()
+        let proposal = hub.propose_meeting(demo_meeting_draft(), .Some("claude"), .None)?
+        pump(mut agents, mut cx)
+        pump(mut agents, mut cx)
+        let notices = cx.take_events()
+        assert notices.len() == 1 && notices[0] is .Notice { text, review } && review && text.contains("Release 42 go/no-go")
+        let _ = cx.take_jobs()
+        agents.api.create_meeting(proposal.id, mut cx)
+        assert cx.take_jobs().any({ job => job is .CreateMeeting(asked) && asked.id == proposal.id })
+        agents.apply(.MeetingFailed { proposal, error: "no network" }, mut cx)
+        assert cx.take_events().any({ event => event is .Notice { text, .. } && text.contains("no network") })
+        assert hub.pending_meetings().is_empty()
+    }
+}
+
+test "captions of a watched call reach the hub and end with the call" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let agents = open_agents(seeded(teams.mcp.AgentPolicy { enabled: true, transcripts: true })?, mut cx)
+        agents.api.note_caption(teams.state.CaptionLine { thread: "meeting", call_id: 7, caption_id: "c1", speaker: "Mara", text: "Hello" })
+        assert agents.api.hub().live_captions("meeting").len() == 1
+        agents.api.captions_ended("meeting", 7)
+        assert agents.api.hub().live_captions("meeting").is_empty()
+    }
+}
+
+test "the demo seed opens its chats and leaves proposals to review" {
+    provide { RunsTest } {
+        let cx = new_cx()
+        let store = teams.store.Store.open_in_memory()?
+        seed_demo(store, [1, 2, 3], 48)?
+        let agents = open_agents(store, mut cx)
+        pump(mut agents, mut cx)
+        assert agents.api.pending_proposals().len() == 4
+        assert agents.api.chat_allowed("demo-chat-release")
+        let said: Vec<SaidMessage> = []
+        for n in 1..4i64 { said.push(SaidMessage { message_id: "m$n", created_at: a_time(n), text: "text $n" }) }
+        assert demo_runs(said).len() == 3 && demo_runs(said)[2].is_running()
+    }
+}
+
+test "prompts and flags name the server as it is installed" {
+    let name = teams.mcp.install.SERVER_NAME
+    for action in [teams.agents.AgentAction.answer_this("claude"), teams.agents.AgentAction.build_this("claude")] {
+        assert action.prompt_template.contains("`$name` MCP server") && !action.prompt_template.contains("`teams` MCP server")
+        assert action.working_dir.starts_with("~/.bloody-teams/")
+    }
+    assert teams.agents.AgentAction.answer_this("claude").extra_args == "--allowedTools mcp__$name"
+}
+
+test "the port of the demo is free unless configured" {
+    provide { std.sys.Host } {
+        let picked = demo_port(.None)
+        assert picked != 0
+        let listener = teams.net.loopback.listen_on(std.sys.SocketAddr.localhost(picked))?
+        std.sys.Net.close_quiet(move listener)
+        assert demo_port(.Some("not a port")) != 0
+        assert demo_port(.Some("48000")) == 48000
+    }
+}

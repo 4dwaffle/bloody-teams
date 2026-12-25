@@ -1,0 +1,582 @@
+namespace teams.base.downloads
+
+fn folder_count(directory: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.list(directory)?.len() }
+
+fn part_files(directory: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let count = 0u64
+    for entry in std.sys.Fs.list(directory)? {
+        if entry.name.ends_with(".part") { count += 1 }
+    }
+    count
+}
+
+fn read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "<unreadable>" }
+
+/// Downloads `text` to `target` in one go.
+fn save(target: str, text: str, move replacement: Option<Replacement>) -> str
+    needs { teams.base.Native, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio }
+    fails { DownloadError }
+{
+    let part = PartFile.create_at(target, move replacement)?
+    if (try part.write(text)) is .Err { error } {
+        part.discard()
+        fail error
+    }
+    part.finish()?
+}
+
+test "unsupported internet metadata does not discard a download" {
+    provide { teams.base.Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let directory = std.r#test.TempDir.with_prefix("teams-base")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let target = teams.base.join_path(directory.path(), "download.txt")
+        let part = PartFile.create_at(target, .None)?
+        // Marking a file that is gone fails, and publishing goes on.
+        assert teams.base.Native.mark_internet(teams.base.join_path(directory.path(), "no/such"), "") != 0
+        assert part.publish()? == target
+        assert teams.base.exists(target)
+    }
+}
+
+test "finished download retains its internet mark" {
+    provide { teams.base.Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let directory = std.r#test.TempDir.with_prefix("teams-base")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let part = PartFile.create_at(teams.base.join_path(directory.path(), "download.txt"), .None)?
+        let path = part.finish_from(.Some("https://files.example/download?secret=token#fragment"))?
+        let zone = read("$path:Zone.Identifier")
+        assert zone.contains("ZoneId=3\r\n")
+        assert zone.contains("HostUrl=https://files.example/download\r\n")
+        assert !zone.contains("secret")
+        assert !zone.contains("fragment")
+    }
+}
+
+test "numbering goes before the extension in brackets" {
+    assert numbered_name("plan.pdf", 0) == "plan.pdf"
+    assert numbered_name("plan.pdf", 1) == "plan (1).pdf"
+    assert numbered_name("plan.pdf", 12) == "plan (12).pdf"
+    assert numbered_name("a.tar.gz", 2) == "a.tar (2).gz"
+    assert numbered_name("README", 3) == "README (3)"
+    assert numbered_name(".env", 1) == ".env (1)"
+}
+
+test "the proposed name skips names that exist" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let directory = std.r#test.TempDir.with_prefix("teams-base")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let folder = directory.path()
+        assert free_name(folder, "plan.pdf") == "plan.pdf"
+        teams.base.write_text(teams.base.join_path(folder, "plan.pdf"), "")?
+        assert free_name(folder, "plan.pdf") == "plan (1).pdf"
+        teams.base.write_text(teams.base.join_path(folder, "plan (1).pdf"), "")?
+        assert free_name(folder, "plan.pdf") == "plan (2).pdf"
+        assert free_name(folder, "../x.pdf") == ".._x.pdf"
+    }
+}
+
+test "numbered names fit within 255 units" {
+    let long = "${"x".repeat(400)}.pdf"
+    let numbers: [u64; 3] = [0, 1, 123]
+    for number in numbers {
+        let name = numbered_name(long, number)
+        assert name.len() <= 255
+        assert name.ends_with(".pdf")
+    }
+    assert numbered_name(long, 12).ends_with(" (12).pdf")
+    let wide_stem = "ä".repeat(200)
+    assert numbered_name("$wide_stem.txt", 1) == "$wide_stem (1).txt"
+    assert numbered_name("a.${"e".repeat(400)}", 0).len() <= 255
+}
+
+test "trailing spaces and dots go together" {
+    assert safe_file_name("report .") == "report"
+    assert safe_file_name("report. . ") == "report"
+    assert safe_file_name("  a.txt") == "a.txt"
+    assert safe_file_name("\u{3000}a.txt") == "a.txt"
+}
+
+test "windows reserved names get a prefix" {
+    assert safe_file_name("CON") == "_CON"
+    assert safe_file_name("nul.txt") == "_nul.txt"
+    assert safe_file_name("Com1.tar.gz") == "_Com1.tar.gz"
+    assert safe_file_name("lpt9") == "_lpt9"
+    assert safe_file_name("COM0") == "COM0"
+    assert safe_file_name("console.txt") == "console.txt"
+}
+
+test "direction overrides and format characters are removed" {
+    assert safe_file_name("a\u{202e}fdp.exe") == "afdp.exe"
+    assert safe_file_name("\u{2066}b\u{2069}.txt\u{200f}") == "b.txt"
+    assert safe_file_name("\u{feff}c.txt") == "c.txt"
+}
+
+test "file names lose path parts and reserved characters" {
+    assert safe_file_name("../a/b.pdf") == ".._a_b.pdf"
+    assert safe_file_name("q: 1?.txt") == "q_ 1_.txt"
+    assert safe_file_name("a\\b|c") == "a_b_c"
+    assert safe_file_name("  ") == "file"
+    assert safe_file_name("...") == "file"
+}
+
+test "home downloads needs an existing folder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let directory = std.r#test.TempDir.with_prefix("teams-base")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let home = directory.path()
+        assert home_downloads(home) == .None
+        std.sys.Fs.make_dir_all(teams.base.join_path(home, "Downloads"))?
+        assert home_downloads(home) == .Some(teams.base.join_path(home, "Downloads"))
+    }
+}
+
+test "downloads directory falls back to home then temp" {
+    provide { teams.base.Native } {
+        assert pick_downloads_directory(.Some("/dl"), .Some("/home/me")) == "/dl"
+        assert pick_downloads_directory(.None, .Some("/home/me")) == "/home/me"
+        assert pick_downloads_directory(.None, .None) == (teams.base.native_folder(2) ?? "")
+    }
+}
+
+test "click starts reveals or waits by state" {
+    assert click_action(.None) == .Start
+    assert click_action(.Some(.Failed { reason: "x" })) == .Start
+    assert click_action(.Some(.Saving { percent: 5 })) == .Ignore
+    assert click_action(.Some(.Saved { path: "/d/a.pdf" })) == .Reveal { path: "/d/a.pdf" }
+}
+
+fn key(message: str, url: str) -> DownloadKey { DownloadKey.new("chat", message, url) }
+
+fn saved(path: str) -> Option<DownloadState> { .Some(.Saved { path: path.clone() }) }
+
+fn failure(reason: str) -> Option<DownloadState> { .Some(.Failed { reason: reason.clone() }) }
+
+fn saving(percent: u8) -> Option<DownloadState> { .Some(.Saving { percent }) }
+
+test "states move from saving to saved or failed" {
+    let downloads = Downloads.new()
+    let k = key("m1", "u")
+    assert downloads.begin(k, "a.pdf", "Chat")
+    assert !downloads.begin(k, "a.pdf", "Chat")
+    downloads.set_progress(k, 42)
+    assert downloads.state(k) == saving(42)
+    downloads.finish(k, .Err { error: "offline" })
+    assert downloads.state(k) == failure("offline")
+    assert downloads.begin(k, "a.pdf", "Chat")
+    assert downloads.state(k) == saving(0)
+    downloads.finish(k, .Ok { value: "/d/a.pdf" })
+    assert downloads.state(k) == saved("/d/a.pdf")
+}
+
+test "late progress and results do not change settled states" {
+    let downloads = Downloads.new()
+    let k = key("m1", "u")
+    downloads.set_progress(k, 10)
+    downloads.finish(k, .Ok { value: "/x" })
+    assert downloads.state(k) == .None
+    let _ = downloads.begin(k, "a.pdf", "Chat")
+    downloads.finish(k, .Ok { value: "/d/a.pdf" })
+    downloads.set_progress(k, 50)
+    assert downloads.state(k) == saved("/d/a.pdf")
+    let other = key("m2", "u")
+    let _ = downloads.begin(other, "b.pdf", "Chat")
+    downloads.finish(other, .Err { error: "offline" })
+    downloads.set_progress(other, 50)
+    downloads.finish(other, .Ok { value: "/d/b.pdf" })
+    assert downloads.state(other) == failure("offline")
+}
+
+test "states are kept per conversation message and url" {
+    let downloads = Downloads.new()
+    let _ = downloads.begin(DownloadKey.new("chat", "m1", "u2"), "a.pdf", "Chat")
+    let _ = downloads.begin(DownloadKey.new("chat", "m2", "u1"), "b.pdf", "Chat")
+    let _ = downloads.begin(DownloadKey.new("other", "m1", "u1"), "c.pdf", "Other")
+    let states = downloads.states_for("chat", "m1", ["u1", "u2"])
+    assert states.len() == 2
+    assert states[0] == .None
+    assert states[1] == saving(0)
+}
+
+test "entries keep the name and source in start order" {
+    let downloads = Downloads.new()
+    let first = key("m1", "u1")
+    let _ = downloads.begin(first, "report.pdf", "Design")
+    let _ = downloads.begin(key("m2", "u2"), "notes.txt", "Weekly sync")
+    let entries = downloads.entries()
+    assert entries.len() == 2
+    assert entries[0].name == "report.pdf" && entries[0].source == "Design"
+    assert entries[1].name == "notes.txt" && entries[1].source == "Weekly sync"
+    downloads.finish(first, .Ok { value: "/d/report.pdf" })
+    assert downloads.state(first) == saved("/d/report.pdf")
+}
+
+test "retrying moves the entry to the end" {
+    let downloads = Downloads.new()
+    let first = key("m1", "u1")
+    let _ = downloads.begin(first, "report.pdf", "Design")
+    let _ = downloads.begin(key("m2", "u2"), "notes.txt", "Weekly sync")
+    downloads.finish(first, .Err { error: "offline" })
+    assert downloads.begin(first, "report.pdf", "Design")
+    let entries = downloads.entries()
+    assert entries[0].name == "notes.txt"
+    assert entries[1].name == "report.pdf"
+    assert downloads.state(first) == saving(0)
+}
+
+test "finishing uses the saved file name" {
+    let downloads = Downloads.new()
+    let k = key("m1", "u1")
+    let _ = downloads.begin(k, "report.pdf", "Design")
+    downloads.finish(k, .Ok { value: "/d/report (1).pdf" })
+    assert downloads.entries()[0].name == "report (1).pdf"
+}
+
+test "a second download to the same path replaces the entry" {
+    let downloads = Downloads.new()
+    let _ = downloads.begin(key("m1", "u1"), "a.pdf", "Design")
+    downloads.finish(key("m1", "u1"), .Ok { value: "/d/a.pdf" })
+    let _ = downloads.begin(key("m2", "u1"), "a.pdf", "Design")
+    downloads.finish(key("m2", "u1"), .Ok { value: "/d/a.pdf" })
+    assert downloads.entries().len() == 1
+    assert downloads.entries()[0].key == key("m2", "u1")
+}
+
+test "only saved entries are restored after a restart" {
+    let downloads = Downloads.new()
+    let k = key("m1", "u1")
+    let other = key("m2", "u2")
+    let _ = downloads.begin(k, "a.pdf", "Design")
+    downloads.finish(k, .Ok { value: "/d/a.pdf" })
+    let _ = downloads.begin(other, "b.pdf", "Design")
+    downloads.finish(other, .Err { error: "offline" })
+    let entries = downloads.saved_entries()
+    assert entries.len() == 1
+    assert entries[0].key == k
+    let restored = Downloads.new()
+    restored.restore_saved(entries)
+    assert restored.state(k) == saved("/d/a.pdf")
+    assert restored.state(other) == .None
+}
+
+test "a missing saved file falls back to an existing folder" {
+    provide { teams.base.Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let directory = std.r#test.TempDir.with_prefix("teams-base")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        assert saved_folder(teams.base.join_path(directory.path(), "gone.pdf")) == directory.path()
+        assert saved_folder("/nonexistent-folder/gone.pdf") == downloads_directory()
+    }
+}
+
+test "button follows the state" {
+    provide { teams.base.Native, teams.base.Locale.Live } {
+        let idle = button_look(.None)
+        assert idle.symbol == "download"
+        assert idle.tooltip == "Download"
+        assert idle.clickable
+        let busy = button_look(saving(42))
+        assert busy.percent == .Some(42)
+        assert !busy.clickable
+        let done = button_look(saved("/a"))
+        assert done.symbol == "folder_open"
+        assert done.tooltip == "Show in folder: /a"
+        let broken = button_look(failure("HTTP 404"))
+        assert broken.symbol == "refresh"
+        assert broken.tooltip == "Save failed: HTTP 404. Click to retry"
+        assert percent_label(42) == "42 %"
+    }
+}
+
+test "progress bar only while saving" {
+    assert progress_fraction(saving(50)) == .Some(0.5)
+    assert progress_fraction(.None) == .None
+    assert progress_fraction(saved("")) == .None
+}
+
+test "missing file falls back to the folder" {
+    assert reveal_target("/d/a.pdf", true, "/d") == .File { path: "/d/a.pdf" }
+    assert reveal_target("/d/a.pdf", false, "/d") == .Folder { path: "/d" }
+}
+
+test "asking where to save is off until turned on" {
+    provide { teams.store.Native } {
+        let store = teams.store.Store.open_in_memory()?
+        defer store.close()
+        assert !load_ask_where(store)
+        save_ask_where(store, true)?
+        assert load_ask_where(store)
+        save_ask_where(store, false)?
+        assert !load_ask_where(store)
+    }
+}
+
+test "explorer gets the path quoted after select" {
+    assert explorer_select_argument("C:\\Users\\me\\Downloads\\a b.pdf") == "/select,\"C:\\Users\\me\\Downloads\\a b.pdf\""
+}
+
+test "part file is renamed on finish" {
+    provide { teams.base.Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let directory = std.r#test.TempDir.with_prefix("teams-base")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let target = teams.base.join_path(directory.path(), "a.txt")
+        let part = PartFile.create_at(target, .None)?
+        assert (try part.write("hi")) is .Ok { .. }
+        assert (part_files(directory.path()) ?? 0) == 1
+        assert part.finish()? == target
+        assert read(target) == "hi"
+        assert part_files(directory.path())? == 0
+    }
+}
+
+test "a full length name survives staging and a collision" {
+    provide { teams.base.Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let directory = std.r#test.TempDir.with_prefix("teams-base")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let name = "${"x".repeat(251)}.pdf"
+        let target = teams.base.join_path(directory.path(), name)
+        assert free_name(directory.path(), name) == name
+        assert save(target, "first", .None)? == target
+        let numbered = teams.base.join_path(directory.path(), "${"x".repeat(247)} (1).pdf")
+        assert save(target, "second", .None)? == numbered
+        assert part_files(directory.path())? == 0
+    }
+}
+
+test "save as uses the selected windows name even over 255 utf8 bytes" {
+    provide { teams.base.Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let directory = std.r#test.TempDir.with_prefix("teams-base")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let target = teams.base.join_path(directory.path(), "${"é".repeat(130)}.pdf")
+        assert save(target, "", .None)? == target
+    }
+}
+
+test "save as replaces and reports the selected path in a long windows directory" {
+    provide { teams.base.Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let directory = std.r#test.TempDir.with_prefix("teams-base")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        // Put both the staging file and destination over MAX_PATH.
+        let nested = teams.base.join_path(directory.path(), "a".repeat(248 - directory.path().len()))
+        let target = teams.base.join_path(nested, "the selected report.pdf")
+        assert target.len() > 260
+        std.sys.Fs.make_dir_all(nested)?
+        teams.base.write_text(target, "old")?
+        let replacement = Replacement.confirm(target)
+        assert save(target, "new", move replacement)? == target
+        assert read(target) == "new"
+        assert folder_count(nested)? == 1
+    }
+}
+
+test "numbered windows names keep valid unicode stems" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let directory = std.r#test.TempDir.with_prefix("teams-base")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let stem = "é".repeat(124)
+        teams.base.write_text(teams.base.join_path(directory.path(), "$stem.pdf"), "existing")?
+        assert free_name(directory.path(), "$stem.pdf") == "$stem (1).pdf"
+        assert numbered_choice("$stem.pdf", 1) == "$stem (1).pdf"
+    }
+}
+
+test "windows numbering does not split a surrogate pair" {
+    let stem = "x".repeat(246)
+    assert numbered_name("$stem😀.pdf", 1) == "$stem (1).pdf"
+    assert numbered_choice("$stem😀.pdf", 1) == "$stem (1).pdf"
+}
+
+test "a missing download folder is created" {
+    provide { teams.base.Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let directory = std.r#test.TempDir.with_prefix("teams-base")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let target = teams.base.join_path(teams.base.join_path(directory.path(), "Downloads"), "a.txt")
+        assert save(target, "hi", .None)? == target
+    }
+}
+
+test "downloads to one target do not share or touch part files" {
+    provide { teams.base.Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let directory = std.r#test.TempDir.with_prefix("teams-base")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let target = teams.base.join_path(directory.path(), "a.txt")
+        let theirs = teams.base.join_path(directory.path(), "a.txt.part")
+        teams.base.write_text(theirs, "mine")?
+        let first = PartFile.create_at(target, .None)?
+        // The second download runs from start to end while the first is still open.
+        let second_path = save(target, "second", .None) ?? ""
+        assert (try first.write("first")) is .Ok { .. }
+        let first_path = first.finish()?
+        let numbered = teams.base.join_path(directory.path(), "a (1).txt")
+        assert second_path == target
+        assert first_path == numbered
+        assert read(target) == "second"
+        assert read(numbered) == "first"
+        assert read(theirs) == "mine"
+        assert folder_count(directory.path())? == 3
+    }
+}
+
+test "discarding removes the part and keeps an existing target" {
+    provide { teams.base.Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let directory = std.r#test.TempDir.with_prefix("teams-base")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let target = teams.base.join_path(directory.path(), "a.txt")
+        teams.base.write_text(target, "old")?
+        let part = PartFile.create_at(target, .None)?
+        assert (try part.write("hi")) is .Ok { .. }
+        part.discard()
+        assert folder_count(directory.path())? == 1
+        assert read(target) == "old"
+    }
+}
+
+test "a failed download claims no name" {
+    provide { teams.base.Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let directory = std.r#test.TempDir.with_prefix("teams-base")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let part = PartFile.create_at(teams.base.join_path(directory.path(), "a.txt"), .None)?
+        assert (try part.write("hi")) is .Ok { .. }
+        part.discard()
+        assert folder_count(directory.path())? == 0
+    }
+}
+
+fn is_confirmed(target: str) -> bool needs { teams.base.Native } {
+    match Replacement.confirm(target) {
+        .Some(r) => {
+            r.release()
+            true
+        },
+        .None => false,
+    }
+}
+
+test "replacement confirmation rejects non regular targets" {
+    provide { teams.base.Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let directory = std.r#test.TempDir.with_prefix("teams-base")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let folder = teams.base.join_path(directory.path(), "folder")
+        std.sys.Fs.make_dir_all(folder)?
+        assert !is_confirmed(folder)
+        teams.base.write_text(teams.base.join_path(folder, "a.txt"), "")?
+        assert is_confirmed(teams.base.join_path(folder, "a.txt"))
+    }
+}
+
+test "finishing replaces the file the user chose" {
+    provide { teams.base.Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let directory = std.r#test.TempDir.with_prefix("teams-base")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let target = teams.base.join_path(directory.path(), "a.txt")
+        teams.base.write_text(target, "old")?
+        let replacement = Replacement.confirm(target)
+        assert save(target, "new", move replacement)? == target
+        assert read(target) == "new"
+        assert folder_count(directory.path())? == 1
+    }
+}
+
+test "unconfirmed existing target is not overwritten" {
+    provide { teams.base.Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let directory = std.r#test.TempDir.with_prefix("teams-base")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let target = teams.base.join_path(directory.path(), "a.txt")
+        let numbered = teams.base.join_path(directory.path(), "a (1).txt")
+        teams.base.write_text(target, "old")?
+        assert save(target, "new", .None)? == numbered
+        assert read(target) == "old"
+        assert read(numbered) == "new"
+    }
+}
+
+test "confirmed replacement does not overwrite a new target" {
+    provide { teams.base.Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let directory = std.r#test.TempDir.with_prefix("teams-base")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let target = teams.base.join_path(directory.path(), "a.txt")
+        let numbered = teams.base.join_path(directory.path(), "a (1).txt")
+        teams.base.write_text(target, "old")?
+        let replacement = Replacement.confirm(target)
+        let part = PartFile.create_at(target, move replacement)?
+        std.sys.Fs.remove(target) ?? ()
+        teams.base.write_text(target, "successor") ?? ()
+        assert (try part.write("new")) is .Ok { .. }
+        assert part.finish()? == numbered
+        assert read(target) == "successor"
+        assert read(numbered) == "new"
+    }
+}
+
+test "replacement confirmation requires target at confirmation" {
+    provide { teams.base.Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let directory = std.r#test.TempDir.with_prefix("teams-base")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let target = teams.base.join_path(directory.path(), "a.txt")
+        let numbered = teams.base.join_path(directory.path(), "a (1).txt")
+        let part = PartFile.create_at(target, Replacement.confirm(target))?
+        teams.base.write_text(target, "successor") ?? ()
+        assert (try part.write("new")) is .Ok { .. }
+        assert part.finish()? == numbered
+        assert read(target) == "successor"
+        assert read(numbered) == "new"
+    }
+}
+
+test "confirmed replacement survives target growth" {
+    provide { teams.base.Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let directory = std.r#test.TempDir.with_prefix("teams-base")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let target = teams.base.join_path(directory.path(), "a.txt")
+        teams.base.write_text(target, "old")?
+        let replacement = Replacement.confirm(target)
+        teams.base.diagnostics.append_rotated(target, 1000, 1, " more") ?? ()
+        assert save(target, "new", move replacement)? == target
+        assert read(target) == "new"
+    }
+}
+
+test "history keeps active downloads and the newest finished entries" {
+    let downloads = Downloads.new()
+    for index in 0..MAX_HISTORY_ENTRIES + 3 {
+        let k = key("m$index", "url")
+        assert downloads.begin(k, "file", "source")
+        downloads.finish(k, .Ok { value: "/tmp/f$index" })
+    }
+    let active = key("active", "url")
+    assert downloads.begin(active, "active", "source")
+    assert downloads.entries().len() == MAX_HISTORY_ENTRIES + 1
+    assert downloads.entry(active).is_some()
+    assert downloads.entry(key("m0", "url")).is_none()
+    assert downloads.entry(key("m${MAX_HISTORY_ENTRIES + 2}", "url")).is_some()
+}
+
+test "the saved history keeps its form" {
+    let entry = DownloadEntry { key: key("m1", "url"), name: "a.txt", source: "Design", state: .Saved { path: "C:\\ä" } }
+    let json = r#"[{"key":{"conversation_id":"chat","message_key":"m1","open_url":"url"},"name":"a.txt","source":"Design","state":{"Saved":[255,254,67,0,58,0,92,0,228,0]}}]"#
+    assert entries_to_json([entry.clone()]) == json
+    let restored = entries_from_json(json) ?? []
+    assert restored.len() == 1
+    assert restored[0] == entry
+    let others: Vec<DownloadEntry> = [
+        DownloadEntry { state: .Failed { reason: "a \"b\"" }, ..entry.clone() }, DownloadEntry { state: .Saving { percent: 7 }, ..entry.clone() },
+    ]
+    assert entries_from_json(entries_to_json(others)) == .Some(others)
+    assert entries_from_json("[{}]") == .None
+}
+
+test "legacy utf8 bytes in history still deserialize on windows" {
+    let json = r#"[{"key":{"conversation_id":"chat","message_key":"m1","open_url":"url"},"name":"a.txt","source":"Design","state":{"Saved":[67,58,92,97,46,116,120,116]}}]"#
+    let restored = entries_from_json(json) ?? []
+    assert restored[0].state == .Saved { path: "C:\\a.txt" }
+    let text = entries_from_json(json.replace("[67,58,92,97,46,116,120,116]", "\"C:/b\"")) ?? []
+    assert text[0].state == .Saved { path: "C:/b" }
+}
+
+test "a demo file is written" {
+    provide { teams.base.Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let directory = std.r#test.TempDir.with_prefix("teams-base")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let target = teams.base.join_path(directory.path(), "demo.txt")
+        assert write_demo_file(target, .None)? == target
+        assert read(target) == DEMO_CONTENT
+    }
+}

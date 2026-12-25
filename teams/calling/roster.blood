@@ -1,0 +1,676 @@
+namespace teams.calling
+
+const DEVICE_SCREEN: str = "applicationsharing-video"
+const RAISED_HAND_STATE: str = "raiseHands"
+/// Most peers the call report describes one by one. With more, only the count
+/// is written: a meeting with hundreds of members would otherwise write one huge
+/// line on every join, mute and hand raise.
+const DIAGNOSTIC_PEERS: u64 = 3
+const BOT_PREFIX: str = "28:"
+
+/// Also a raised hand or a spotlight.
+@derive(Eq, Show)
+pub struct PublishedState { pub state_id: str, pub rank: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum MeetingRole { Organizer, Presenter, Attendee }
+
+pub fn MeetingRole.parse(text: str) -> Option<MeetingRole> {
+    match lower(text) {
+        "organizer" | "coorganizer" => .Some(.Organizer),
+        "presenter" => .Some(.Presenter),
+        "attendee" => .Some(.Attendee),
+        _ => .None,
+    }
+}
+
+pub fn MeetingRole.wire(role: MeetingRole) -> str {
+    match role {
+        .Organizer => "organizer",
+        .Presenter => "presenter",
+        .Attendee => "attendee",
+    }
+}
+
+@derive(Eq, Show)
+pub struct AttendeeLimits {
+    pub mic_blocked: Option<PublishedState> = .None
+    pub mic_released: Option<PublishedState> = .None
+    pub camera_blocked: Option<PublishedState> = .None
+    pub camera_released: Option<PublishedState> = .None
+}
+
+@derive(Eq, Show)
+pub struct CaptionBot { pub mri: str, pub command_url: Option<str>, pub active: bool, pub recording: bool, pub audio_only: bool }
+
+@derive(Eq, Show)
+pub struct Member {
+    pub mri: str
+    pub display_name: str
+    pub muted: bool
+    pub on_hold: bool
+    pub server_muted: bool
+    pub in_lobby: bool
+    pub audio_sources: Vec<u32>
+    pub video_source: Option<u32>
+    pub screen_source: Option<u32>
+    pub streams: Vec<str>
+    pub hand: Option<PublishedState>
+    pub spotlight: Option<PublishedState>
+    pub organizer: bool
+    pub role: Option<MeetingRole>
+    pub limits: AttendeeLimits
+    pub captions: Option<CaptionBot>
+    pub replacement: Option<Replacement>
+    priv version: u64
+}
+
+@derive(Eq, Show)
+pub struct RosterEntry {
+    pub mri: str = ""
+    pub display_name: str = ""
+    pub muted: bool = false
+    pub on_hold: bool = false
+    pub in_lobby: bool = false
+    pub has_video: bool = false
+    pub sharing: bool = false
+    pub hand: Option<PublishedState> = .None
+    pub spotlight: Option<PublishedState> = .None
+    pub organizer: bool = false
+    pub role: Option<MeetingRole> = .None
+    pub limits: AttendeeLimits = AttendeeLimits {}
+}
+
+@derive(Eq, Show)
+pub struct Roster {
+    pub members: Vec<Member> = []
+    priv snapshot_sequence: Option<u64> = .None
+    priv own_mri: Option<str> = .None
+    priv waiting_sequence: Option<u64> = .None
+    /// Below this, a delta does not bring back someone a snapshot left out.
+    priv absence_floor: Option<u64> = .None
+    /// The part of `absence_floor` that comes from snapshots taken while you
+    /// were in the meeting.
+    priv meeting_floor: Option<u64> = .None
+    priv departed_versions: StrMap<u64> = StrMap { keys: [], values: [] }
+    pub lobby_count: u32 = 0
+}
+
+pub fn Roster.for_self(own_mri: str) -> Roster { Roster { own_mri: .Some(own_mri.clone()) } }
+
+pub fn Roster.entries(roster: Roster) -> Vec<RosterEntry> {
+    [RosterEntry {
+        mri: member.mri.clone(),
+        display_name: member.display_name.clone(),
+        muted: member.muted,
+        on_hold: member.on_hold,
+        in_lobby: member.in_lobby,
+        has_video: member.video_source.is_some(),
+        sharing: member.screen_source.is_some(),
+        hand: member.hand.clone(),
+        spotlight: member.spotlight.clone(),
+        organizer: member.organizer,
+        role: member.role,
+        limits: member.limits.clone(),
+    } for member in roster.members]
+}
+
+/// Whether `sequence` is at or below `floor`, when there is one.
+priv fn covered(floor: Option<u64>, sequence: u64) -> bool {
+    match floor {
+        .Some(limit) => sequence <= limit,
+        .None => false,
+    }
+}
+
+priv fn raised_to(floor: Option<u64>, sequence: u64) -> Option<u64> {
+    match floor {
+        .Some(limit) => .Some(std.num.max(limit, sequence)),
+        .None => .Some(sequence),
+    }
+}
+
+pub fn Roster.member_index(roster: Roster, mri: str) -> Option<u64> { roster.members.find_index { member => member.mri == mri } }
+
+/// The member called `mri`, borrowed.
+priv fn member_of(roster: Roster, mri: str) -> Option<view Member> {
+    match roster.member_index(mri) {
+        .Some(at) => roster.members.get_view(at),
+        .None => .None,
+    }
+}
+
+pub fn Roster.apply(mut roster: Roster, body: std.json.Value) -> bool {
+    if json_text(body, "type") == "MultiPartyEndpoint" { roster.apply_snapshot(body) } else { apply_update(mut roster, body) }
+}
+
+/// The membership state of one roster entry; `.None` when the entry does not say.
+priv fn membership_state(body: std.json.Value, participant: std.json.Value) -> Option<str> {
+    let named = json_owned(participant, "state")
+    if named.is_some() { return named }
+    // Full endpoint rosters need not carry the Delta membership
+    // state. Do not turn preview subscribers into live tiles.
+    if json_text(body, "type") != "MultiPartyEndpoint" || json_object(participant, "endpoints").is_none() { return .None }
+    for endpoint in roster_endpoints(participant) {
+        if json_object(endpoint, "lobby").is_some() || live_endpoint(endpoint) { return .Some("active") }
+    }
+    .Some("inactive")
+}
+
+priv fn apply_update(mut roster: Roster, body: std.json.Value) -> bool {
+    let old = roster.members.clone()
+    let old_lobby_count = roster.lobby_count
+    if json_u64(body, "participantCounts/lobbyParticipants") is .Some(count) {
+        roster.lobby_count = if count > 0xffff_ffff { 0xffff_ffff } else { count.to_u32() }
+    }
+    if json_at(body, "participants") is .Some(participants) {
+        if participants is .Object { keys, values } {
+            // Your own entry goes first: admitting you clears the floor before the
+            // people already in the meeting are read.
+            let own = roster.own_mri ?? ""
+            for i in 0..keys.len() {
+                if keys.get(i) == own { apply_participant(mut roster, body, keys.get(i), values.get(i)) }
+            }
+            for i in 0..keys.len() {
+                if keys.get(i) != own { apply_participant(mut roster, body, keys.get(i), values.get(i)) }
+            }
+        }
+    }
+    roster.members != old || roster.lobby_count != old_lobby_count
+}
+
+priv fn apply_participant(mut roster: Roster, body: std.json.Value, mri: str, participant: std.json.Value) {
+    let state = membership_state(body, participant)
+    let departed = participant.is_null() || holds(state, "inactive")
+    let active = holds(state, "active")
+    if state.is_none() && !departed { return }
+    let version = json_u64(participant, "version") ?? (if departed || active { json_u64(body, "sequenceNumber") ?? 0 } else { 0 })
+    if covered(roster.departed_versions.get_cloned(mri), version) { return }
+    let known = roster.member_index(mri)
+    if known is .Some(at) {
+        if roster.members[at].version > version { return }
+    } else {
+        // An omitted participant was absent at the full snapshot, even if a
+        // queued delta naming them only arrives after the conversation answer.
+        if covered(roster.absence_floor, version) { return }
+        if waits_in_lobby(participant) && covered(roster.waiting_sequence, version) { return }
+    }
+    if !active {
+        if departed && version > 0 { roster.departed_versions.insert(mri.clone(), version) }
+        if known is .Some(at) { roster.members.try_remove(at) }
+        return
+    }
+    roster.departed_versions.remove(mri)
+    let previous: Option<Member> = match known {
+        .Some(at) => .Some(roster.members[at].clone()),
+        .None => .None,
+    }
+    let member = member_from(mri, participant, version, previous)
+    let was_waiting = if previous is .Some(old) { old.in_lobby } else { false }
+    // Snapshots from before admission did not see the meeting; people
+    // already in it now arrive with older versions.
+    if holds(roster.own_mri, mri) && was_waiting && !member.in_lobby { roster.absence_floor = roster.meeting_floor }
+    if known is .Some(at) { roster.members[at] = member } else { roster.members.push(member) }
+}
+
+pub fn Roster.stale_snapshot(roster: Roster, snapshot: std.json.Value) -> bool {
+    let .Some(sequence) = json_u64(snapshot, "sequenceNumber") else { return false }
+    let floor = std.num.max(roster.snapshot_sequence ?? 0, roster.waiting_sequence ?? 0)
+    sequence < floor
+}
+
+pub fn Roster.advances_snapshot(roster: Roster, snapshot: std.json.Value) -> bool {
+    match json_u64(snapshot, "sequenceNumber") {
+        .Some(sequence) => !covered(roster.snapshot_sequence, sequence),
+        .None => false,
+    }
+}
+
+/// Your own entry in a snapshot.
+priv fn own_listing(roster: Roster, snapshot: std.json.Value) -> Option<view std.json.Value> from { snapshot } {
+    let .Some(participants) = json_at(snapshot, "participants") else { return .None }
+    match roster.own_mri {
+        .Some(own) => participants.get_view(own),
+        .None => .None,
+    }
+}
+
+/// While you wait in the lobby, Teams lists only the lobby, not the people in
+/// the meeting. They arrive after admission with versions older than that
+/// roster, so it must neither set the floor nor drop them.
+priv fn waiting_in(roster: Roster, snapshot: std.json.Value) -> bool {
+    match own_listing(roster, snapshot) {
+        .Some(own) => waits_in_lobby(own),
+        .None => false,
+    }
+}
+
+/// A roster that shows you in the lobby with an entry no newer than your
+/// admission is out of date: it cannot stand in for the meeting roster
+/// recovery asked for. A newer entry means you were sent back.
+pub fn Roster.outdated_lobby_view(roster: Roster, snapshot: std.json.Value) -> bool {
+    if !waiting_in(roster, snapshot) { return false }
+    let .Some(own) = own_listing(roster, snapshot) else { return false }
+    // Read as `apply_participant` reads it: without a version, the roster's sequence.
+    let listed_version = json_u64(own, "version") ?? json_u64(snapshot, "sequenceNumber") ?? 0
+    match member_of(roster, roster.own_mri ?? "") {
+        .Some(member) => !member.in_lobby && member.version >= listed_version,
+        .None => false,
+    }
+}
+
+priv fn shows_you_in_meeting(roster: Roster, snapshot: std.json.Value) -> bool {
+    if roster.own_mri.is_none() { return true }
+    match own_listing(roster, snapshot) {
+        .Some(own) => any_endpoint_with(own, "call"),
+        .None => false,
+    }
+}
+
+/// A conversation answer lists everyone present; deltas only ever name who changed.
+pub fn Roster.apply_snapshot(mut roster: Roster, snapshot: std.json.Value) -> bool {
+    if roster.stale_snapshot(snapshot) { return false }
+    let old = roster.members.clone()
+    let old_lobby_count = roster.lobby_count
+    let waiting = waiting_in(roster, snapshot)
+    let in_meeting = shows_you_in_meeting(roster, snapshot)
+    apply_update(mut roster, snapshot)
+    let sequence = json_u64(snapshot, "sequenceNumber")
+    if sequence is .Some(at) && json_object(snapshot, "participants").is_some() {
+        if json_at(snapshot, "participants") is .Some(listed) { drop_unlisted(mut roster, listed, at, waiting) }
+        if waiting { roster.waiting_sequence = raised_to(roster.waiting_sequence, at) }
+        else {
+            roster.snapshot_sequence = raised_to(roster.snapshot_sequence, at)
+            roster.absence_floor = raised_to(roster.absence_floor, at)
+            // Departures below the meeting floor stay covered after admission
+            // lowers the absence floor to it.
+            if in_meeting {
+                roster.meeting_floor = raised_to(roster.meeting_floor, at)
+                let floor = roster.meeting_floor ?? 0
+                let kept = StrMap.new<u64>()
+                for i in 0..roster.departed_versions.len() {
+                    if roster.departed_versions.values[i] > floor { kept.insert(roster.departed_versions.keys[i].clone(), roster.departed_versions.values[i]) }
+                }
+                roster.departed_versions = kept
+            }
+        }
+    }
+    roster.members != old || roster.lobby_count != old_lobby_count
+}
+
+priv fn drop_unlisted(mut roster: Roster, listed: std.json.Value, sequence: u64, waiting: bool) {
+    let i: u64 = 0
+    while i < roster.members.len() {
+        let mri = roster.members[i].mri.clone()
+        let version = roster.members[i].version
+        if listed.get_view(mri).is_some() || version > sequence || (waiting && !roster.members[i].in_lobby) {
+            i += 1
+            continue
+        }
+        // A lobby roster sets no floor, so keep the order of a guest it
+        // drops: an older update of theirs must not bring them back.
+        if waiting && version > 0 {
+            let left = roster.departed_versions.get_cloned(mri) ?? 0
+            roster.departed_versions.insert(mri, std.num.max(left, version))
+        }
+        roster.members.try_remove(i)
+    }
+}
+
+pub fn Roster.transfer_replacement(roster: Roster, own_mri: str) -> Option<Replacement> {
+    for member in roster.members {
+        if member.mri != own_mri && !member.mri.starts_with(BOT_PREFIX) && !member.in_lobby && member.replacement.is_some() { return member.replacement.clone() }
+    }
+    .None
+}
+
+pub fn Roster.hand_of(roster: Roster, mri: str) -> Option<PublishedState> {
+    match member_of(roster, mri) {
+        .Some(member) => member.hand.clone(),
+        .None => .None,
+    }
+}
+
+pub fn Roster.spotlight_of(roster: Roster, mri: str) -> Option<PublishedState> {
+    match member_of(roster, mri) {
+        .Some(member) => member.spotlight.clone(),
+        .None => .None,
+    }
+}
+
+pub fn Roster.caption_bot(roster: Roster) -> Option<CaptionBot> {
+    for member in roster.members {
+        if member.captions.is_some() { return member.captions.clone() }
+    }
+    .None
+}
+
+pub fn Roster.name_of(roster: Roster, user_id: str) -> Option<str> {
+    for member in roster.members {
+        if member.mri == user_id || member.mri.ends_with(":$user_id") {
+            return if member.display_name.is_empty() { .None } else { .Some(member.display_name.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn Roster.is_organizer(roster: Roster, mri: str) -> bool {
+    match member_of(roster, mri) {
+        .Some(member) => member.organizer,
+        .None => false,
+    }
+}
+
+/// Teams web admits everyone by listing them: the server's `admitAll` leaves anonymous guests waiting.
+pub fn Roster.lobby_mris(roster: Roster) -> Vec<str> { [member.mri.clone() for member in roster.members if member.in_lobby] }
+
+pub fn Roster.is_in_lobby(roster: Roster, mri: str) -> Option<bool> {
+    match member_of(roster, mri) {
+        .Some(member) => .Some(member.in_lobby),
+        .None => .None,
+    }
+}
+
+/// One member in the call report.
+priv fn diagnostic_part(member: Member, tag: str) -> str {
+    // Stream summaries read "<type> source <id> <direction> request <id>".
+    let streams: Vec<str> = []
+    for stream in member.streams {
+        let parts = words(stream)
+        if parts.len() > 3 { streams.push("${parts[0]} ${parts[3]}") }
+    }
+    let role = match member.role {
+        .Some(own) => own.wire(),
+        .None => "-",
+    }
+    "$tag: role=$role muted=${member.muted} server_muted=${member.server_muted} lobby=${member.in_lobby} streams=[${std.text.join(streams, ", ")}]"
+}
+
+/// Mute, lobby and stream directions per member for the call report: own entry
+/// first, the others by position. No names, MRIs or source ids. With more than
+/// `DIAGNOSTIC_PEERS` peers only the own entry and aggregate counts are written.
+pub fn Roster.diagnostic_summary(roster: Roster, own_mri: str) -> str {
+    let peers: u64 = 0
+    let muted_peers: u64 = 0
+    let parts: Vec<str> = []
+    for member in roster.members {
+        if member.mri == own_mri { parts.push(diagnostic_part(member, "self")) }
+        else {
+            peers += 1
+            if member.muted { muted_peers += 1 }
+        }
+    }
+    if peers > DIAGNOSTIC_PEERS { parts.push("$peers peers, $muted_peers muted") }
+    else {
+        let position: u64 = 0
+        for member in roster.members {
+            if member.mri != own_mri {
+                position += 1
+                parts.push(diagnostic_part(member, "peer $position"))
+            }
+        }
+    }
+    std.text.join(parts, "; ")
+}
+
+pub fn Roster.stream_summaries(roster: Roster, mri: str) -> Vec<str> {
+    match member_of(roster, mri) {
+        .Some(member) => member.streams.clone(),
+        .None => [],
+    }
+}
+
+pub fn Roster.screen_source_of(roster: Roster, mri: str) -> Option<u32> {
+    match member_of(roster, mri) {
+        .Some(member) => member.screen_source,
+        .None => .None,
+    }
+}
+
+pub fn Roster.video_candidates(roster: Roster, own_mri: str) -> Vec<(str, u32)> {
+    let found: Vec<(str, u32)> = []
+    for member in roster.members {
+        if member.mri != own_mri && !member.in_lobby && member.video_source is .Some(source) { found.push((member.mri.clone(), source)) }
+    }
+    found
+}
+
+pub fn Roster.screen_share(roster: Roster, own_mri: str) -> Option<(str, u32)> {
+    for member in roster.members {
+        if member.mri != own_mri && !member.in_lobby && member.screen_source is .Some(source) { return .Some((member.mri.clone(), source)) }
+    }
+    .None
+}
+
+pub fn Roster.mris_for_sources(roster: Roster, sources: Vec<u32>) -> Vec<str> {
+    let found: Vec<str> = []
+    for member in roster.members {
+        if member.audio_sources.find_index({ source => sources.contains(source) }).is_some() { found.push(member.mri.clone()) }
+    }
+    found
+}
+
+/// The roster line of the call report. Teams sends roster updates for changes
+/// the line does not show (versions, hands), so it skips a line that repeats
+/// the last one.
+@derive(Eq, Show)
+pub struct RosterReport { priv last: Option<str> = .None }
+
+/// The line to record for this roster, or `.None` when it equals the last one.
+pub fn RosterReport.line(mut report: RosterReport, roster: Roster, own_mri: str) -> Option<str> {
+    let line = "${roster.members.len()} participant(s): ${roster.diagnostic_summary(own_mri)}"
+    if holds(report.last, line) { return .None }
+    report.last = .Some(line.clone())
+    .Some(line)
+}
+
+/// Teams builds the roster of a direct call from `acceptedBy` because no mixer reports one; later mixer updates replace it.
+pub fn direct_roster(members: Vec<(str, str)>) -> std.json.Value {
+    let participants: Vec<(str, std.json.Value)> = []
+    for member in members {
+        participants.push((member.0.clone(), jo([
+            ("version", ji(0)),
+            ("state", js("active")),
+            ("details", jo([("id", js(member.0)), ("displayName", js(member.1))])),
+            ("endpoints", jo([("direct", jo([("call", jo([("mediaStreams", ja([]))]))]))])),
+        ])))
+    }
+    jo([("participants", jo(participants))])
+}
+
+/// The endpoints of a participant, borrowed.
+priv fn roster_endpoints(participant: std.json.Value) -> Vec<view std.json.Value> {
+    let found: Vec<view std.json.Value> = []
+    if participant.get_view("endpoints") is .Some(endpoints) {
+        if endpoints is .Object { keys, .. } {
+            for i in 0..keys.len() {
+                if endpoints.get_view(keys.get(i)) is .Some(endpoint) { found.push(move endpoint) }
+            }
+        }
+    }
+    found
+}
+
+priv fn any_endpoint_with(participant: std.json.Value, key: str) -> bool {
+    for endpoint in roster_endpoints(participant) {
+        if endpoint.get_view(key).is_some() { return true }
+    }
+    false
+}
+
+priv fn waits_in_lobby(participant: std.json.Value) -> bool { any_endpoint_with(participant, "lobby") && !any_endpoint_with(participant, "call") }
+
+priv fn live_endpoint(endpoint: std.json.Value) -> bool {
+    json_object(endpoint, "call").is_some() && json_i64(endpoint, "endpointState/endpointProperties/preheatProperties") != .Some(1)
+}
+
+/// Teams checks the first unmapped endpoint, not the mute flag or the participant's membership state.
+priv fn is_on_hold(participant: std.json.Value) -> bool {
+    for endpoint in roster_endpoints(participant) {
+        if !json_is_null(endpoint, "mappedTo") { continue }
+        let holder = if endpoint.get_view("mappedParticipant").is_some() { "mappedParticipant" } else { "call" }
+        let streams = json_items(endpoint, "$holder/mediaStreams")
+        for stream in streams {
+            if json_text(stream, "direction") != "inactive" { return false }
+        }
+        return streams.len() > 0
+    }
+    false
+}
+
+priv fn role_of(participant: std.json.Value, previous: Option<Member>) -> Option<MeetingRole> {
+    // Reduced updates can omit the role too.
+    if participant.get_view("meetingRole").is_none() && participant.get_view("role").is_none() {
+        return if previous is .Some(old) { old.role } else { .None }
+    }
+    let role = MeetingRole.parse(json_text(participant, "meetingRole"))
+    if role.is_some() { role } else { MeetingRole.parse(json_text(participant, "role")) }
+}
+
+priv fn member_from(mri: str, participant: std.json.Value, version: u64, previous: Option<Member>) -> Member {
+    let display_name = json_text(participant, "details/displayName")
+    let muted = false
+    let server_muted = false
+    let on_hold = false
+    if previous is .Some(old) {
+        if display_name.is_empty() { display_name = old.display_name.clone() }
+        // Reduced updates can omit endpoints.
+        muted = old.muted
+        server_muted = old.server_muted
+        on_hold = old.on_hold
+    }
+    let calls: u64 = 0
+    let muted_calls: u64 = 0
+    let forced = false
+    let audio_sources: Vec<u32> = []
+    let streams: Vec<str> = []
+    for endpoint in roster_endpoints(participant) {
+        if endpoint.get_view("call").is_none() { continue }
+        calls += 1
+        let endpoint_forced = false
+        for stream in json_items(endpoint, "call/mediaStreams") {
+            streams.push(stream_summary(stream))
+            if json_text(stream, "type") != "audio" { continue }
+            if json_bool(stream, "serverMuted") == .Some(true) { endpoint_forced = true }
+            if source_id(stream) is .Some(source) { audio_sources.push(source) }
+        }
+        if endpoint_forced || json_bool(endpoint, "endpointState/state/isMuted") == .Some(true) { muted_calls += 1 }
+        forced = forced || endpoint_forced
+    }
+    let in_lobby = waits_in_lobby(participant)
+    if participant.get_view("endpoints").is_some() {
+        muted = calls > 0 && muted_calls == calls
+        server_muted = forced
+        on_hold = !in_lobby && is_on_hold(participant)
+    }
+    let role = role_of(participant, previous)
+    Member {
+        mri: mri.clone(),
+        display_name,
+        muted,
+        on_hold,
+        server_muted,
+        in_lobby,
+        audio_sources,
+        video_source: if on_hold { .None } else { sending_source(participant, "video") },
+        screen_source: if on_hold { .None } else { sending_source(participant, DEVICE_SCREEN) },
+        streams,
+        hand: published_state(participant, RAISED_HAND_STATE),
+        spotlight: published_state(participant, "spotlight"),
+        organizer: role == .Some(.Organizer),
+        role,
+        limits: AttendeeLimits {
+            mic_blocked: published_state(participant, "attendeeAudioRestricted"),
+            mic_released: published_state(participant, "attendeeModalitiesUnrestricted"),
+            camera_blocked: published_state(participant, "attendeeVideoRestricted"),
+            camera_released: published_state(participant, "attendeeVideoUnrestricted"),
+        },
+        captions: if mri.starts_with(BOT_PREFIX) { caption_bot_of(mri, participant) } else { .None },
+        replacement: leg_replacement(participant),
+        version,
+    }
+}
+
+/// The replacement link of a leg in the call, or of any other endpoint.
+priv fn leg_replacement(participant: std.json.Value) -> Option<Replacement> {
+    for in_call in [true, false] {
+        for endpoint in roster_endpoints(participant) {
+            if in_call && endpoint.get_view("call").is_none() { continue }
+            if json_filled(endpoint, "callLinks/replacement") is .Some(link) {
+                return .Some(Replacement { link: link.clone(), participant_id: json_owned(endpoint, "participantId") })
+            }
+        }
+    }
+    .None
+}
+
+priv fn caption_bot_of(mri: str, participant: std.json.Value) -> Option<CaptionBot> {
+    let command_url: Option<str> = .None
+    let known = false
+    let active = false
+    let recording = false
+    let audio_only = false
+    for endpoint in roster_endpoints(participant) {
+        let .Some(metadata) = endpoint.get_view("endpointMetadata") else { continue }
+        if command_url.is_none() { command_url = json_owned(metadata, "commandUrl") }
+        known = known || json_object(metadata, "processingModes").is_some()
+        active = active || json_text(metadata, "processingModes/closedCaptions/state") == "Active"
+        recording = recording || json_text(metadata, "processingModes/recording/state") == "Active"
+        audio_only = audio_only || json_text(metadata, "processingModes/recording/properties/recordVideo") == "False"
+    }
+    if known || command_url.is_some() { .Some(CaptionBot { mri: mri.clone(), command_url, active, recording, audio_only }) } else { .None }
+}
+
+priv fn state_in(holder: std.json.Value, state_type: str) -> Option<PublishedState> {
+    for state in json_items(holder, "publishedStates") {
+        if json_text(state, "stateType") != state_type { continue }
+        let .Some(id) = state.get_view("stateId") else { continue }
+        if id.is_null() { continue }
+        let state_id = id.as_str() ?? id.encode()
+        return .Some(PublishedState { state_id, rank: json_u64(state, "typeRank") ?? 0xffff_ffff_ffff_ffff })
+    }
+    .None
+}
+
+priv fn published_state(participant: std.json.Value, state_type: str) -> Option<PublishedState> {
+    let own = state_in(participant, state_type)
+    if own.is_some() { return own }
+    for endpoint in roster_endpoints(participant) {
+        let found = state_in(endpoint, state_type)
+        if found.is_some() { return found }
+    }
+    .None
+}
+
+priv fn encoded_member(value: std.json.Value, key: str) -> str {
+    match value.get_view(key) {
+        .Some(member) => member.encode(),
+        .None => "null",
+    }
+}
+
+priv fn stream_summary(stream: std.json.Value) -> str {
+    "${json_owned(stream, "type") ?? "?"} source ${encoded_member(stream, "sourceId")} ${json_owned(stream, "direction") ?? "?"} request ${encoded_member(stream, "mdRequestId")}"
+}
+
+priv fn sending_source(participant: std.json.Value, stream_type: str) -> Option<u32> {
+    for endpoint in roster_endpoints(participant) {
+        for stream in json_items(endpoint, "call/mediaStreams") {
+            let kind = json_text(stream, "type")
+            if kind == "video" && json_text(stream, "label") == DEVICE_SCREEN { kind = DEVICE_SCREEN }
+            let direction = json_text(stream, "direction")
+            if kind != stream_type || (direction != "sendonly" && direction != "sendrecv") { continue }
+            let source = source_id(stream)
+            if source.is_some() { return source }
+        }
+    }
+    .None
+}
+
+/// The source id of a stream, written as a number or as text.
+priv fn source_id(stream: std.json.Value) -> Option<u32> {
+    match json_u64(stream, "sourceId") {
+        .Some(id) => if id <= 0xffff_ffff { .Some(id.to_u32()) } else { .None },
+        .None => parse_u32(json_text(stream, "sourceId")),
+    }
+}

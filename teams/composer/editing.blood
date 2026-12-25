@@ -1,0 +1,366 @@
+/// What happens to the text while it is typed: the draft follows it, shortcuts turn into formats, links and emoji.
+namespace teams.composer
+
+const PASTE_HINT_MS: u64 = 4000
+const TYPING_INTERVAL_MS: i64 = 20000
+const EMOJI_LIMIT: u64 = 40
+
+/// The user or one of our own replacements changed the text of the box; the draft follows.
+fn State.changed(mut s: State, app: App) {
+    s.table_selection = .None
+    s.on_change(app)
+    s.dirty = true
+}
+
+/// Lets everything that watches the text look at it once.
+fn State.flush(mut s: State, app: App) needs { teams.base.Locale } {
+    if !s.dirty { return }
+    s.dirty = false
+    s.update_mention(app)
+    // The rest waits until the input method is done.
+    if s.input.composing.is_some() { return }
+    s.update_emoji(app, false)
+    s.update_slash(app)
+    s.update_link_preview()
+    s.schedule_spellcheck(true, app)
+    s.schedule_draft_save()
+    s.out.actions.push(.Edited)
+}
+
+fn State.report_typing(mut s: State, has_text: bool, now_ms: i64) {
+    if s.editing.is_some() { return }
+    if !has_text {
+        if s.stop_typing() { s.out.actions.push(.Typing { on: false }) }
+        return
+    }
+    if s.typing_sent_at is .Some(at) && now_ms - at < TYPING_INTERVAL_MS { return }
+    s.typing_sent_at = .Some(now_ms)
+    s.out.actions.push(.Typing { on: true })
+}
+/// True when the other side still thinks the user types.
+pub fn State.stop_typing(mut s: State) -> bool {
+    let was = s.typing_sent_at.is_some()
+    s.typing_sent_at = .None
+    was
+}
+
+fn State.on_change(mut s: State, app: App) {
+    let value = s.input.text.clone()
+    let cursor = s.input.caret
+    s.report_typing(!teams.core.is_blank_str(value), app.now_ms)
+    // What an input method composes reaches the draft when it is finished.
+    if s.input.composing.is_some() { return }
+    let previous = std.mem.replace(mut s.previous_value, value.clone())
+    if previous != value {
+        if s.pending_shortcode is .Some((from, to)) {
+            s.pending_shortcode = if cursor == to + 1 && teams.ui_kit.emoji.typed_char(previous, value, cursor) == .Some(32u32) { .Some((from, cursor)) } else { .None }
+        }
+        // The menu names its block by line, which an edit can move.
+        s.code_language_menu = .None
+        let (start, old_end, new_end) = teams.core.changed_span(previous, value)
+        s.shift_anchors(start, old_end, new_end)
+    }
+    if value == s.draft.text() { return }
+    let (start, old_end, new_end) = teams.core.changed_span(s.draft.text(), value)
+    let images_only = start == old_end && new_end > start && teams.core.all_chars(value[start..new_end], { c => c == 0xfffc })
+    let kind = step_kind(previous, value, cursor)
+    let typing = std.mem.replace(mut s.pending_style, .None)
+    let at = s.draft.apply_edit(value, cursor, typing)
+    let edits = s.draft.take_edits()
+    s.apply_to_input(edits, at, at)
+    if images_only {
+        // A picture that finished loading keeps the format switched on for the next text.
+        if typing is .Some(style) { s.pending_style = .Some(teams.core.TypingStyle { at: if style.at >= start { style.at + new_end - start } else { style.at }, ..style.clone() }) }
+        kind = .PastedImage
+    }
+    s.record(kind)
+    if std.mem.replace(mut s.pasted_markdown, .None) is .Some(pasted) && s.convert_paste(pasted, at) { return }
+    let typed = teams.ui_kit.emoji.typed_char(previous, s.draft.text(), at)
+    if typed.is_some() && !app.markdown_mode && s.convert_markdown(at) { return }
+    if (typed == .Some(32u32) || typed == .Some(10u32)) && s.convert_link(at) { return }
+    s.convert_emoji(typed, at, app)
+}
+
+fn State.convert_link(mut s: State, cursor: u64) -> bool {
+    let before = s.draft.clone()
+    if !s.draft.autolink_typed(cursor) { return false }
+    s.finish_conversion(before, cursor)
+    true
+}
+
+fn State.convert_markdown(mut s: State, cursor: u64) -> bool {
+    let before = s.draft.clone()
+    let .Some((at, style)) = s.draft.convert_typed(cursor) else {
+        let _ = s.draft.take_edits()
+        return false
+    }
+    s.finish_conversion(before, at)
+    s.pending_style = if style.is_empty() { .None } else { .Some(style.clone()) }
+    true
+}
+
+fn State.convert_emoji(mut s: State, typed: Option<u32>, cursor: u64, app: App) {
+    if s.draft.in_code(cursor) { return }
+    if typed == .Some(58u32) {
+        s.out.actions.push(.LoadCustomEmoji)
+        if s.convert_custom_emoji(cursor, cursor, app) { return }
+    }
+    let value: str = "${s.draft.text()}"
+    let found: Option<(teams.ui_kit.emoji.Range, str)> = .None
+    if typed == .Some(58u32) {
+        if teams.ui_kit.emoji.closing_code(value, cursor) is .Some((range, code)) && app.emoji.lookup(code) is .Some(glyph) { found = .Some((range, glyph.clone())) }
+    } else if typed == .Some(32u32) { found = teams.ui_kit.emoji.smiley_before_space(value, cursor) }
+    let .Some((range, glyph)) = found else { return }
+    let before = s.draft.clone()
+    s.draft.replace(teams.core.Range { start: range.start, end: range.end }, glyph)
+    s.finish_conversion(before, cursor + glyph.len() - (range.end - range.start))
+    s.remember_emoji(glyph)
+}
+
+/// `from..to` runs from the closing colon to the caret.
+fn State.convert_custom_emoji(mut s: State, from: u64, to: u64, app: App) -> bool {
+    let .Some((range, code)) = teams.ui_kit.emoji.closing_code(s.draft.text(), from) else { return false }
+    let found: Option<str> = .None
+    for i in 0..app.custom_emoji.len() { let key = app.custom_emoji[i]; if found.is_none() && teams.chatsvc.custom_emoji(key) is .Some(e) && std.text.eq_ignore_ascii_case(e.name, code) { found = .Some(key.clone()) } }
+    let .Some(key) = found else {
+        // The first shortcut can be complete before the catalog arrives.
+        s.pending_shortcode = if app.custom_emoji_loading { .Some((from, to)) } else { .None }
+        return false
+    }
+    let before = s.draft.clone()
+    let end = s.draft.replace_with_custom_emoji(teams.core.Range { start: range.start, end: range.end }, key)
+    s.finish_conversion(before, end + to - from)
+    // Backspace after a space should still delete the space.
+    if from != to { s.conversion = .None }
+    s.remember_emoji(key)
+    true
+}
+
+/// The org's emoji arrived: a shortcode that waited for them turns now, and an open search finds them.
+fn State.custom_emoji_loaded(mut s: State, app: App) {
+    if std.mem.replace(mut s.pending_shortcode, .None) is .Some((from, to)) {
+        if s.input.selection() == (to, to) && s.in_step() && !s.draft.in_code(if from > 0 { from - 1 } else { 0 }) { let _ = s.convert_custom_emoji(from, to, app) }
+    }
+    s.update_emoji(app, true)
+}
+
+fn State.finish_conversion(mut s: State, before: teams.core.Draft, cursor: u64) {
+    let edits = s.draft.take_edits()
+    let restore = teams.core.reverse_edits(edits, before.text())
+    s.apply_to_input(edits, cursor, cursor)
+    s.record(.Other)
+    s.conversion = .Some(Conversion { value: "${s.draft.text()}", cursor, before: before.clone(), restore })
+}
+
+fn State.convert_paste(mut s: State, given: str, cursor: u64) -> bool {
+    let pasted = teams.ui_kit.own(given.replace("\r\n", "\n"))
+    let start: Option<u64> = .None
+    for inserted in [given.clone(), pasted.clone()] {
+        if start.is_none() && cursor >= inserted.len() && teams.core.part_of(s.draft.text(), teams.core.Range { start: cursor - inserted.len(), end: cursor }) == .Some("$inserted") { start = .Some(cursor - inserted.len()) }
+    }
+    let .Some(from) = start else { return false }
+    let lines = teams.core.Draft.from_markdown(pasted).to_lines()
+    let end = s.draft.paste_lines(teams.core.Range { start: from, end: cursor }, lines)
+    let changed = teams.core.part_of(s.draft.text(), teams.core.Range { start: from, end }) != .Some(pasted.clone())
+    s.commit(.Some(end))
+    if changed {
+        let g = s.next_generation()
+        s.paste_hint = .Some(g)
+        s.out.timers.push((PASTE_HINT_MS, .HintOver { generation: g }))
+    }
+    true
+}
+
+/// Puts the draft's edits into the box, then marks `from..to`.
+fn State.apply_to_input(mut s: State, edits: Vec<teams.core.Edit>, from: u64, to: u64) {
+    s.input.apply(edits)
+    if !edits.is_empty() || s.input.selection() != (from, to) { s.input.select(from, to) }
+    for a in mut s.pending_anchors { a.1 = teams.core.map_offset(edits, a.1) }
+    if !s.in_step() {
+        let _ = s.draft.apply_edit(s.input.text, to, .None)
+        let _ = s.draft.take_edits()
+    }
+    s.previous_value = s.input.text.clone()
+    s.sync_tables()
+    if !edits.is_empty() { s.dirty = true }
+}
+
+/// Puts a draft in place of everything, as the start of a new history.
+fn State.load_draft(mut s: State, draft: teams.core.Draft, tokens: Vec<teams.composer.box.Token>) {
+    s.input.set("${draft.text()}", tokens)
+    s.previous_value = "${draft.text()}"
+    s.draft = draft.clone()
+    s.loaded_links = draft_links(draft)
+    let _ = s.draft.take_edits()
+    s.pending_shortcode = .None
+    s.code_language_menu = .None
+    s.pending_style = .None
+    s.conversion = .None
+    s.pasted_markdown = .None
+    s.paste_hint = .None
+    s.link_editor = .None
+    s.toolbar_dismissed = .None
+    s.pending_anchors = []
+    s.active_cell = .None
+    s.table_selection = .None
+    s.cell_style = .None
+    s.close_format_popups()
+    s.sync_tables()
+    s.history = [HistoryStep { draft: s.draft.clone(), tokens: s.input.tokens.clone(), selection: s.input.selection(), kind: .Other }]
+    s.history_index = 0
+    s.caret_text = s.input.text.clone()
+}
+
+/// Replaces `from..to` and leaves the caret at `cursor`, at the same spot of the text after it.
+fn State.replace_text(mut s: State, from: u64, to: u64, text: str, cursor: u64, app: App) {
+    s.input.replace(from, to, text)
+    let at = cursor + text.len() - (to - from)
+    s.input.select(at, at)
+    s.changed(app)
+}
+
+// ---- keys that change lines ----
+
+/// The caret, when nothing is marked.
+fn State.lone_caret(s: State) -> Option<u64> {
+    let (a, b) = s.input.selection()
+    if a == b { .Some(a) } else { .None }
+}
+fn State.commit_if(mut s: State, cursor: Option<u64>) -> bool {
+    if cursor.is_some() { s.commit(cursor) }
+    cursor.is_some()
+}
+
+fn State.break_line(mut s: State, shift: bool) -> bool {
+    let .Some(at) = s.lone_caret() else { return false }
+    let cursor = s.draft.break_line(at, shift)
+    if cursor.is_some() { let _ = s.draft.link_word_ending_at(at) }
+    s.commit_if(cursor)
+}
+fn State.backspace_at_start(mut s: State) -> bool {
+    let .Some(at) = s.lone_caret() else { return false }
+    let cursor = s.draft.backspace_at_start(at)
+    s.commit_if(cursor)
+}
+fn State.delete_forward(mut s: State) -> bool {
+    let .Some(at) = s.lone_caret() else { return false }
+    let cursor = s.draft.delete_forward(at)
+    s.commit_if(cursor)
+}
+fn State.leave_quote(mut s: State, caret: u64) -> bool {
+    if s.lone_caret().is_none() || !s.in_step() { return false }
+    let cursor = s.draft.leave_quote_at_end(caret)
+    s.commit_if(cursor)
+}
+fn State.indent(mut s: State, outdent: bool) -> bool {
+    if !s.draft.indent(s.selection(), outdent) { return false }
+    s.commit(.None)
+    true
+}
+
+/// Whether Tab, or Shift+Tab, does nothing with the text: no table, no open list, no line to indent.
+fn State.tab_leaves(s: State, outdent: bool) -> bool {
+    if s.in_table() || s.link_editor.is_some() || !outdent && s.popup_takes_enter() { return false }
+    let draft = s.draft.clone()
+    !draft.indent(s.selection(), outdent)
+}
+
+// ---- emoji ----
+
+fn State.remember_emoji(mut s: State, glyph: str) {
+    s.recent_emoji.push(glyph)
+    s.out.actions.push(.RecentEmoji)
+}
+
+fn State.update_emoji(mut s: State, app: App, catalog_changed: bool) {
+    let found = teams.ui_kit.emoji.active_query(s.input.text, s.input.caret)
+    if found.is_some() && s.draft.in_code(s.input.caret) { found = .None }
+    let start: Option<u64> = if found is .Some((range, _)) { .Some(range.start) } else { .None }
+    if start != s.emoji_dismissed_at { s.emoji_dismissed_at = .None }
+    if s.emoji_dismissed_at.is_some() { found = .None }
+    let .Some((range, query)) = found else {
+        s.emoji_popup = .None
+        return
+    }
+    let at = teams.core.Range { start: range.start, end: range.end }
+    if s.emoji_popup is .Some(p) && p.query == query && p.range == at && !catalog_changed { return }
+    let matches = suggestions(query, s.recent_emoji.reaction_glyphs(app.custom_emoji), app.custom_emoji, app.emoji, app.language, EMOJI_LIMIT, 3)
+    if matches.is_empty() {
+        s.emoji_popup = .None
+        return
+    }
+    let popup = EmojiPopup { range: at, query: query.clone(), matches, highlighted: 0, skin_tone: app.skin_tone }
+    // A catalog that arrives late keeps the row the user went to with the keys.
+    if s.emoji_popup is .Some(old) && old.moved && old.range.start == at.start && old.query == query && old.highlighted < old.matches.len() {
+        let kept = old.matches[old.highlighted].clone()
+        let row = popup.matches.find_index({ m => same_suggestion(m, kept) })
+        if row.is_none() { popup.matches.push(kept.clone()) }
+        popup.highlighted = row ?? popup.matches.len() - 1
+        popup.moved = true
+    }
+    s.emoji_popup = .Some(popup)
+}
+fn same_suggestion(a: Suggestion, b: Suggestion) -> bool {
+    match a {
+        .BuiltIn { found } => if b is .BuiltIn { found: other } { found.glyph == other.glyph } else { false }
+        .Custom { key, .. } => if b is .Custom { key: other, .. } { key == other } else { false }
+    }
+}
+
+fn State.accept_emoji(mut s: State, app: App) {
+    let .Some(popup) = std.mem.replace(mut s.emoji_popup, .None) else { return }
+    if popup.highlighted >= popup.matches.len() { return }
+    match popup.matches[popup.highlighted] {
+        .Custom { key, .. } => {
+            // Different custom emoji share the same mark and caret.
+            s.conversion = .None
+            let cursor = s.draft.replace_with_custom_emoji(popup.range, key)
+            s.commit(.Some(cursor))
+            s.remember_emoji(key)
+        }
+        .BuiltIn { found } => {
+            let glyph = app.emoticons.with_tone(found.glyph, popup.skin_tone)
+            s.replace_text(popup.range.start, popup.range.end, glyph, popup.range.end, app)
+            s.remember_emoji(teams.ui_kit.emoticons.without_tone(glyph))
+        }
+    }
+}
+
+/// An emoji from the picker goes to the caret.
+pub fn State.insert_emoji(mut s: State, glyph: str, app: App) {
+    let (a, b) = s.input.selection()
+    s.replace_text(a, b, glyph, b, app)
+    s.remember_emoji(glyph)
+}
+
+// ---- the open popup ----
+
+fn State.close_popup(mut s: State) {
+    s.close_mention_popup()
+    s.emoji_popup = .None
+    s.slash_popup = .None
+}
+fn State.popup_is_open(s: State) -> bool {
+    if s.slash_popup is .Some(p) && !p.commands.is_empty() { return true }
+    if s.popup is .Some(p) && p.row_count() > 0 { return true }
+    s.emoji_popup.is_some()
+}
+/// No row is picked yet, but the lookup for the typed name still runs.
+fn State.mention_is_pending(s: State) -> bool { if s.popup is .Some(p) { p.highlighted.is_none() && s.lookup_running } else { false } }
+fn State.popup_takes_enter(s: State) -> bool {
+    if !s.popup_is_open() { return false }
+    if s.slash_popup.is_some() || s.emoji_popup.is_some() { return true }
+    if s.popup is .Some(p) { p.highlighted.is_some() } else { false }
+}
+fn State.move_highlight(mut s: State, delta: i64) {
+    if s.slash_popup.clone() is .Some(p) {
+        s.slash_popup = .Some(SlashPopup { highlighted: around(p.highlighted, delta, p.commands.len()), ..p.clone() })
+    } else if s.emoji_popup.clone() is .Some(p) {
+        s.emoji_popup = .Some(EmojiPopup { highlighted: around(p.highlighted, delta, p.matches.len()), moved: true, ..p.clone() })
+    } else if s.popup.clone() is .Some(p) {
+        let last = if p.row_count() > 0 { p.row_count() - 1 } else { 0 }
+        let row: u64 = if p.highlighted is .Some(at) { std.num.clamp(at.to_i64() + delta, 0i64, last.to_i64()).to_u64() } else { 0 }
+        s.popup = .Some(MentionPopup { highlighted: .Some(row), ..p.clone() })
+    }
+}
+fn State.accept_popup(mut s: State, app: App) { if s.slash_popup.is_some() { s.accept_slash(app) } else if s.emoji_popup.is_some() { s.accept_emoji(app) } else { s.accept_mention(app) } }

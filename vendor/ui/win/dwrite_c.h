@@ -164,6 +164,7 @@ typedef struct IDWriteTextAnalysisSource IDWriteTextAnalysisSource;
 typedef struct IDWriteTextAnalysisSink  IDWriteTextAnalysisSink;
 typedef struct IDWriteTextAnalyzer      IDWriteTextAnalyzer;
 typedef struct IDWriteFactory3          IDWriteFactory3;
+typedef struct IDWriteColorGlyphRunEnumerator IDWriteColorGlyphRunEnumerator;
 
 typedef struct DWRITE_GLYPH_RUN {
     IDWriteFontFace           *fontFace;
@@ -178,6 +179,16 @@ typedef struct DWRITE_GLYPH_RUN {
 _Static_assert(sizeof(DWRITE_GLYPH_RUN) == 48, "DWRITE_GLYPH_RUN size");
 _Static_assert(offsetof(DWRITE_GLYPH_RUN, glyphIndices) == 16, "DWRITE_GLYPH_RUN.glyphIndices");
 _Static_assert(offsetof(DWRITE_GLYPH_RUN, isSideways) == 40, "DWRITE_GLYPH_RUN.isSideways");
+
+typedef struct DWRITE_COLOR_GLYPH_RUN {
+    DWRITE_GLYPH_RUN glyphRun;
+    const void      *glyphRunDescription;
+    FLOAT            baselineOriginX;
+    FLOAT            baselineOriginY;
+    FLOAT            runColor[4];
+    UINT16           paletteIndex; // 0xFFFF: the text color
+} DWRITE_COLOR_GLYPH_RUN;
+_Static_assert(offsetof(DWRITE_COLOR_GLYPH_RUN, runColor) == 64, "DWRITE_COLOR_GLYPH_RUN.runColor");
 
 // IIDs (exact values from Windows SDK dwrite*.h).
 static const GUID UI_IID_IDWriteFactory3 = {
@@ -330,7 +341,7 @@ struct IDWriteTextAnalysisSink { const IDWriteTextAnalysisSinkVtbl *lpVtbl; };
 typedef struct IDWriteTextAnalyzerVtbl {
     DW_IUNKNOWN_VTBL(IDWriteTextAnalyzer);
     HRESULT (STDMETHODCALLTYPE *AnalyzeScript)(IDWriteTextAnalyzer *This, IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, IDWriteTextAnalysisSink *sink); // 3
-    void   *AnalyzeBidi_reserved;                                                                      // 4
+    HRESULT (STDMETHODCALLTYPE *AnalyzeBidi)(IDWriteTextAnalyzer *This, IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, IDWriteTextAnalysisSink *sink); // 4
     void   *AnalyzeNumberSubstitution_reserved;                                                        // 5
     void   *AnalyzeLineBreakpoints_reserved;                                                           // 6
     HRESULT (STDMETHODCALLTYPE *GetGlyphs)(
@@ -363,6 +374,13 @@ typedef struct IDWriteFontFallbackVtbl {
 } IDWriteFontFallbackVtbl;
 struct IDWriteFontFallback { const IDWriteFontFallbackVtbl *lpVtbl; };
 
+typedef struct IDWriteColorGlyphRunEnumeratorVtbl {
+    DW_IUNKNOWN_VTBL(IDWriteColorGlyphRunEnumerator);
+    HRESULT (STDMETHODCALLTYPE *MoveNext)(IDWriteColorGlyphRunEnumerator *This, BOOL *has_run);        // 3
+    HRESULT (STDMETHODCALLTYPE *GetCurrentRun)(IDWriteColorGlyphRunEnumerator *This, const DWRITE_COLOR_GLYPH_RUN **run); // 4
+} IDWriteColorGlyphRunEnumeratorVtbl;
+struct IDWriteColorGlyphRunEnumerator { const IDWriteColorGlyphRunEnumeratorVtbl *lpVtbl; };
+
 // IDWriteFactory3 (all called slots empirically verified against Windows SDK 10.0.26100.0).
 typedef struct IDWriteFactory3Vtbl {
     DW_IUNKNOWN_VTBL(IDWriteFactory3);
@@ -391,7 +409,11 @@ typedef struct IDWriteFactory3Vtbl {
     void   *slot25_CreateCustomRenderingParams_F1;                                                     // 25
     HRESULT (STDMETHODCALLTYPE *GetSystemFontFallback)(IDWriteFactory3 *This, IDWriteFontFallback **out); // 26
     void   *slot27_CreateFontFallbackBuilder;                                                          // 27
-    void   *slot28_TranslateColorGlyphRun;                                                             // 28
+    HRESULT (STDMETHODCALLTYPE *TranslateColorGlyphRun)(
+        IDWriteFactory3 *This, FLOAT baseline_x, FLOAT baseline_y, const DWRITE_GLYPH_RUN *run,
+        const void *run_description, DWRITE_MEASURING_MODE measuring_mode, const DWRITE_MATRIX *world_to_device,
+        UINT32 palette_index, IDWriteColorGlyphRunEnumerator **out
+    );                                                                                                 // 28
     void   *slot29_CreateCustomRenderingParams_F2;                                                     // 29
     void   *slot30_CreateGlyphRunAnalysis_F2;                                                          // 30
     HRESULT (STDMETHODCALLTYPE *CreateGlyphRunAnalysis)(
@@ -408,6 +430,32 @@ typedef struct IDWriteFactory3Vtbl {
     HRESULT (STDMETHODCALLTYPE *CreateFontCollectionFromFontSet)(IDWriteFactory3 *This, IDWriteFontSet *set, IDWriteFontCollection1 **out); // 37
 } IDWriteFactory3Vtbl;
 struct IDWriteFactory3 { const IDWriteFactory3Vtbl *lpVtbl; };
+
+// Fonts from memory (IDWriteFactory5): only the three called slots are typed.
+typedef struct IDWriteInMemoryFontFileLoader IDWriteInMemoryFontFileLoader;
+typedef struct IDWriteInMemoryFontFileLoaderVtbl {
+    DW_IUNKNOWN_VTBL(IDWriteInMemoryFontFileLoader);
+    void   *slot03_CreateStreamFromKey;                                                                // 3
+    HRESULT (STDMETHODCALLTYPE *CreateInMemoryFontFileReference)(
+        IDWriteInMemoryFontFileLoader *This, IDWriteFactory3 *factory, const void *data, UINT32 len,
+        IUnknown *owner, IDWriteFontFile **out
+    );                                                                                                 // 4
+} IDWriteInMemoryFontFileLoaderVtbl;
+struct IDWriteInMemoryFontFileLoader { const IDWriteInMemoryFontFileLoaderVtbl *lpVtbl; };
+
+typedef struct IDWriteFactory5 IDWriteFactory5;
+typedef struct IDWriteFactory5Vtbl {
+    DW_IUNKNOWN_VTBL(IDWriteFactory5);
+    void   *slot03_12[10];
+    HRESULT (STDMETHODCALLTYPE *RegisterFontFileLoader)(IDWriteFactory5 *This, IDWriteInMemoryFontFileLoader *loader); // 13
+    void   *slot14_43[30];
+    HRESULT (STDMETHODCALLTYPE *CreateInMemoryFontFileLoader)(IDWriteFactory5 *This, IDWriteInMemoryFontFileLoader **out); // 44
+} IDWriteFactory5Vtbl;
+struct IDWriteFactory5 { const IDWriteFactory5Vtbl *lpVtbl; };
+_Static_assert(offsetof(IDWriteFactory5Vtbl, CreateInMemoryFontFileLoader) == 44u * sizeof(void *), "IDWriteFactory5 slot 44");
+static const GUID UI_IID_IDWriteFactory5 = {
+    0x958DB99A, 0xBE2A, 0x4F09, { 0xAF, 0x7D, 0x65, 0x18, 0x98, 0x03, 0xD1, 0xD3 }
+};
 
 // Exported by dwrite.lib.
 HRESULT WINAPI DWriteCreateFactory(DWRITE_FACTORY_TYPE factoryType, REFIID iid, IUnknown **factory);

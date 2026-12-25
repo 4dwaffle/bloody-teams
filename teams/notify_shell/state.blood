@@ -1,0 +1,450 @@
+/// The link between the notification center and the app states: what they tell it, and what a click on a card does to them.
+/// `NotificationCenter` without its windows, which are in `desk.blood`.
+namespace teams.notify_shell
+
+priv const DEMO_CARDS_DELAY: std.time.Duration = std.time.seconds(3)
+priv const IDLE: std.time.Duration = std.time.millis(teams.notify.IDLE_TICK_MS)
+
+/// The services [[on]] and the methods of [[State]] may use.
+pub bundle ShellUi = { teams.state.Ui, teams.ui_kit.clipboard.Clipboard, std.Log, teams.desktop.Native }
+
+pub enum Msg {
+    Card { msg: teams.notify.Msg }
+    /// A reminder or a live meeting is due before the slow tick of the center comes.
+    Check
+    /// The demo shows its cards.
+    DemoCards
+}
+
+/// Something for the state of one org. Hand it to [[State.apply]] with that state.
+pub struct Wish { pub org: teams.state.StateId, pub work: OrgWork }
+
+pub enum OrgWork {
+    Card { action: teams.notify.Action }
+    /// Rings, live meetings and reminders move on.
+    Tick
+    Tray { command: teams.desktop.TrayCommand }
+    /// Another start of the program hands over what its command line said.
+    Remote { command: str }
+}
+
+/// What only the app can do.
+@derive(Eq)
+pub enum Request {
+    Quit
+    RetryRun { run_id: u64 }
+    OpenSession { session_id: str }
+    ProposalSeen { id: str }
+    /// For the chat bubbles of the running call.
+    CallMessage { org: teams.state.StateId, conversation_id: str, message_id: str, sender: teams.state.Actor, text: str }
+}
+
+/// What [[Desk]] does on the screen.
+@derive(Eq)
+enum DeskWork {
+    ShowMain
+    HideMain
+    Flash
+    Badge { badge: Option<teams.desktop.Badge>, calm: bool }
+    SyncTray
+    /// The card takes the keyboard for its reply.
+    Activate { key: teams.notify.CardKey }
+    Sound { action: teams.notify.Action }
+}
+
+pub struct State {
+    pub center: teams.notify.NotificationCenter
+    /// The activity feed of the org the window shows, and the proposals nobody saw: the badge counts them.
+    pub feed: teams.state.Feed
+    pub unseen_proposals: u64 = 0
+    /// Rings and reminders are the home org's.
+    home: teams.state.StateId
+    /// The org that holds the call.
+    calls: teams.state.StateId
+    shown: teams.state.StateId
+    window_active: bool = false
+    facts: teams.notify.Facts
+    /// The cards and their places on the screen, for the windows.
+    cards: Vec<teams.notify.Card> = []
+    scale: f32 = 1.0
+    /// Something changed that the loop has to look at without a wait.
+    stirred: bool = false
+    /// The second device that rings too, from the settings of the devices.
+    pub second_ringer: Option<teams.desktop.SecondRinger> = .None
+    presence: Option<teams.desktop.TrayPresence> = .None
+    wishes: Vec<Wish> = []
+    desk: Vec<DeskWork> = []
+    /// Replies on their way, with the toast they belong to.
+    replies: Vec<(teams.state.StateId, teams.state.RequestId, u64)> = []
+    check_at: Option<std.time.Instant> = .None
+}
+
+/// `home` is the org that is loaded first, which the window shows at the start.
+pub fn State.new(home: teams.state.StateId, app: teams.state.AppState) -> State needs { ShellUi } fails { std.sys.IoError } {
+    let facts = teams.notify.Facts.read(app, false, false)
+    let settings = teams.state.load_notification_settings(app.store)
+    settings.account = app.account_chat_settings().notifications
+    let center = teams.notify.NotificationCenter.new(settings, home, facts.now, facts.utc)?
+    center.demo = app.mode.demo
+    center.animations = teams.desktop.animations_enabled()
+    center.watch_org(home, app, facts.utc)?
+    let s = State { center: move center, feed: std.Default.default(), home, calls: home, shown: home, facts }
+    s.look(app)
+    s
+}
+
+/// Starts the clock of the center. Call it once the loop runs.
+pub fn State.start(mut s: State, app: teams.state.AppState, mut fx: teams.ui_kit.Fx<Msg, ()>) needs { ShellUi } {
+    if app.mode.demo { fx.after(DEMO_CARDS_DELAY, Msg.DemoCards) }
+    else {
+        s.desk.push(.Sound { action: .Prefetch { files: s.center.sound_files() } })
+        s.note_badge(app)
+    }
+    s.wishes.push(Wish { org: s.home, work: .Tick })
+    s.settle(mut fx)
+}
+
+// ---- what is so now ----
+
+/// Reads the org the window shows. The window calls it too when a page covers the conversation or gives it back.
+pub fn State.look(mut s: State, app: teams.state.AppState) needs { ShellUi } {
+    s.facts = teams.notify.Facts.read(app, in_call_elsewhere(app), s.window_active)
+    let presence = teams.notify.tray_presence(app, s.center.mentions_unread())
+    if s.presence != .Some(presence.clone()) {
+        s.presence = .Some(presence)
+        s.desk.push(.SyncTray)
+    }
+}
+
+/// Teams says that the user is in a call, here or on another device.
+priv fn in_call_elsewhere(app: teams.state.AppState) -> bool needs { teams.state.Engines } {
+    let .Some(engine) = app.engine else { return false }
+    let .Some(me) = app.directory.me else { return false }
+    if teams.state.Engines.presence(engine, me.user_id) is .Some(presence) { presence.in_call() } else { false }
+}
+
+priv fn State.clock(mut s: State) needs { ShellUi } {
+    s.facts.now = std.time.Instant { ns: std.sys.Clock.now() }
+    s.facts.utc = std.time.Timestamp { ns: std.time.wall_ns() }
+    s.facts.time = teams.base.format.clock_label(teams.base.format.Zone.Local.at(s.facts.utc).time)
+}
+
+/// The main window got the keyboard or lost it.
+fn State.set_window_active(mut s: State, on: bool) {
+    s.window_active = on
+    s.facts.window_active = on
+}
+
+/// Sorts what the center asks for: the screen's work, and the orgs'.
+priv fn State.sort(mut s: State, move actions: Vec<teams.notify.Action>) {
+    for action in move actions {
+        match action {
+            .Flash => s.desk.push(.Flash)
+            .Badge { badge, calm } => s.desk.push(.Badge { badge: badge.clone(), calm })
+            .SyncTray => {
+                if s.presence is .Some(known) { s.presence = .Some(teams.desktop.TrayPresence { mention: s.center.mentions_unread(), ..known.clone() }) }
+                s.desk.push(.SyncTray)
+            }
+            .Play { .. } | .Start { .. } | .Ring { .. } | .Stop { .. } | .Prefetch { .. } => s.desk.push(.Sound { action: action.clone() })
+            _ => {
+                let org = match action {
+                    .MarkRead { source, .. } | .SendReply { source, .. } | .RequestAvatars { source, .. } | .PrefetchPictures { source, .. } => source ?? s.shown
+                    .CallMessage { source, .. } => source
+                    .AcceptRing { .. } | .DeclineRing { .. } | .JoinMeeting { .. } | .SnoozeMeeting { .. } | .DismissMeeting { .. } => s.home
+                    _ => s.shown
+                }
+                s.wishes.push(Wish { org, work: .Card { action: action.clone() } })
+            }
+        }
+    }
+}
+
+/// Hurries the clock of the center when a card came.
+priv fn State.settle(mut s: State, mut fx: teams.ui_kit.Fx<Msg, ()>) needs { ShellUi } {
+    fx.scope({ move msg: teams.notify.Msg => Msg.Card { msg } }, { move job: () => job }) { mut inner => s.center.follow_up(mut inner) }
+}
+
+// ---- messages ----
+
+/// Handles a message of a card or a timer. Afterwards the app takes [[State.take_wishes]].
+pub fn on(mut s: State, move msg: Msg, mut fx: teams.ui_kit.Fx<Msg, ()>) needs { ShellUi } {
+    s.clock()
+    match move msg {
+        .Card { msg } => {
+            if msg is .OpenReply { id, .. } { s.desk.push(.Activate { key: .Toast { id } }) }
+            if msg is .Tick { .. } { s.tick_orgs() }
+            let asked: Vec<teams.notify.Action> = []
+            fx.scope({ move msg: teams.notify.Msg => Msg.Card { msg } }, { move job: () => job }) { mut inner => asked = teams.notify.on(mut s.center, move msg, s.facts, mut inner) }
+            s.sort(move asked)
+        }
+        .Check => {
+            s.check_at = .None
+            s.tick_orgs()
+        }
+        .DemoCards => {
+            let asked: Vec<teams.notify.Action> = []
+            s.center.show_demo_toasts(true, s.facts, mut asked)
+            s.sort(move asked)
+        }
+    }
+    s.settle(mut fx)
+}
+
+/// Reminders belong to home, but the visible Teams list can be a guest org.
+priv fn State.tick_orgs(mut s: State) {
+    s.wishes.push(Wish { org: s.home, work: .Tick })
+    if s.shown != s.home { s.wishes.push(Wish { org: s.shown, work: .Tick }) }
+}
+
+/// Something waits for [[State.take_wishes]], such as a click on the tray icon.
+pub fn State.has_wishes(s: State) -> bool { !s.wishes.is_empty() }
+
+/// Hides the main window: the icon in the tray brings it back. Only while [[Desk.holds_window]].
+pub fn State.hide_main(mut s: State) {
+    s.desk.push(.HideMain)
+    s.stirred = true
+}
+
+/// Brings the main window back and to the front, for a question or a page in it.
+pub fn State.show_main(mut s: State) {
+    s.desk.push(.ShowMain)
+    s.stirred = true
+}
+
+pub fn State.take_wishes(mut s: State) -> Vec<Wish> { std.mem.replace(mut s.wishes, []) }
+
+/// Does `work` on the state of the org it is for. What is left is the app's.
+pub fn State.apply(mut s: State, org: teams.state.StateId, mut app: teams.state.AppState, move work: OrgWork, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, ()>) -> Vec<Request> needs { ShellUi } {
+    match move work {
+        .Card { action } => { if s.act(org, mut app, move action, mut cx, mut fx) is .Some(left) { return [left.clone()] } }
+        .Tick => s.tick(org, mut app, mut cx, mut fx)
+        .Tray { command } => match teams.notify.run_tray(command, s.window_active, mut app, mut cx) {
+            .Nothing => s.look(app)
+            .Show => s.desk.push(.ShowMain)
+            .Hide => s.desk.push(.HideMain)
+            .OpenNotificationSettings => {
+                s.desk.push(.ShowMain)
+                app.open_settings(.Notifications, mut cx)
+            }
+            .Quit => {
+                // The question about a running call shows in the main window.
+                if app.call.is_some() { s.desk.push(.ShowMain) }
+                return [Request.Quit]
+            }
+        }
+        .Remote { command } => app.run_remote_command(command, mut cx)
+    }
+    []
+}
+
+priv fn State.act(mut s: State, org: teams.state.StateId, mut app: teams.state.AppState, move action: teams.notify.Action, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, ()>) -> Option<Request> needs { ShellUi } {
+    match move action {
+        .Open { conversation_id, message_id } => {
+            s.desk.push(.ShowMain)
+            if teams.state.selection_for_or_store(app.sidebar, app.store, conversation_id) is .Some(selection) {
+                if !message_id.is_empty() { app.jump_to_message(selection, message_id, mut cx) }
+                else if app.selection == .Some(selection.clone()) {
+                    // The conversation is open already: its view goes to the end.
+                    cx.emit(.Selection)
+                    cx.notify()
+                } else { app.select(selection, mut cx) }
+            }
+        }
+        .SwitchOrg { org, conversation_id } => {
+            s.desk.push(.ShowMain)
+            app.switch_org(org, .Some(conversation_id), mut cx)
+        }
+        .MarkRead { conversation_id, .. } => app.mark_chat_read(conversation_id, mut cx)
+        .SendReply { toast, conversation_id, message_id, channel, text, .. } => {
+            let call: teams.state.EngineCall = if channel { .ReplyInThread { conversation_id, message_id, thread_root_id: .None, html: teams.core.markdown_to_html(text), mentions: [], extras: teams.graph.MessageExtras {} } }
+                else { .SendMessage { conversation_id, html: teams.core.markdown_to_html(text), thread_root_id: .None, mentions: [], extras: teams.graph.MessageExtras {} } }
+            if app.request(move call, mut cx) is .Some(id) { s.replies.push((org, id, toast)) } else { s.reply_done(toast, false, mut fx) }
+        }
+        .AcceptRing { id, video } => {
+            s.desk.push(.ShowMain)
+            app.accept_ring(id, if video { .Video } else { .Audio }, mut cx)
+        }
+        .DeclineRing { id } => app.decline_ring(id, mut cx)
+        .JoinMeeting { id } => {
+            s.desk.push(.ShowMain)
+            app.join_meeting_toast(id, mut cx)
+        }
+        .SnoozeMeeting { id } => app.snooze_meeting_toast(id, mut cx)
+        .DismissMeeting { id } => app.dismiss_meeting_toast(id, mut cx)
+        .RequestAvatars { user_ids, .. } => app.request_avatars(user_ids, mut cx)
+        .PrefetchPictures { pictures, .. } => app.prefetch_images_quietly(pictures, mut cx)
+        .SaveSounds { previous, updated } => app.save_sound_settings(previous, updated, mut cx)
+        .RetryRun { run_id } => return .Some(.RetryRun { run_id })
+        .OpenSession { session_id } => return .Some(.OpenSession { session_id })
+        .ProposalSeen { id } => return .Some(.ProposalSeen { id })
+        .CallMessage { conversation_id, message_id, sender, text, .. } => { if app.call.is_some() { return .Some(.CallMessage { org, conversation_id, message_id, sender, text }) } }
+        // The desk has these.
+        .Flash | .Badge { .. } | .SyncTray | .Play { .. } | .Start { .. } | .Ring { .. } | .Stop { .. } | .Prefetch { .. } => ()
+    }
+    .None
+}
+
+priv fn State.reply_done(mut s: State, toast: u64, sent: bool, mut fx: teams.ui_kit.Fx<Msg, ()>) {
+    fx.scope({ move msg: teams.notify.Msg => Msg.Card { msg } }, { move job: () => job }) { mut inner => s.center.reply_sent(toast, sent, mut inner) }
+}
+
+/// Takes the answers to replies from `Cx.take_answers` of `org`. The answers of other screens are left alone.
+pub fn State.answered(mut s: State, org: teams.state.StateId, answers: Vec<teams.state.ScreenAnswer>, mut fx: teams.ui_kit.Fx<Msg, ()>) {
+    for one in answers {
+        let .Some(at) = s.replies.find_index({ known => known.0 == org && known.1 == one.id }) else { continue }
+        let .Some(reply) = s.replies.try_remove(at) else { continue }
+        s.reply_done(reply.2, !one.answer.is_failure(), mut fx)
+    }
+}
+
+priv fn earlier(a: Option<std.time.Timestamp>, b: Option<std.time.Timestamp>) -> Option<std.time.Timestamp> {
+    let .Some(first) = a else { return b }
+    let .Some(second) = b else { return a }
+    .Some(if first <= second { first } else { second })
+}
+
+/// Rings time out, reminders come and go.
+priv fn State.tick(mut s: State, org: teams.state.StateId, mut app: teams.state.AppState, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, ()>) needs { ShellUi } {
+    if org == s.shown { s.look(app) }
+    let utc = s.facts.utc
+    if org == s.home && !app.rings.is_empty() { app.tick_rings(mut cx) }
+    if if app.next_live_check() is .Some(next) { utc >= next } else { true } { app.tick_live_meetings(utc, mut cx) }
+    if org == s.home && app.meeting_toasts.is_due_for_check(utc) { app.tick_meeting_reminders(!teams.notify.reminders_quiet(s.facts), mut cx) }
+    // The slow tick of the center could come too late for the next reminder.
+    let .Some(due) = earlier(app.next_live_check(), if org == s.home { app.meeting_toasts.next_check() } else { .None }) else { return }
+    let left = std.time.Duration { ns: std.num.max(due.ns - utc.ns, teams.notify.TICK_MS * 1_000_000) }
+    if left.ns >= IDLE.ns { return }
+    let at = std.time.Instant { ns: s.facts.now.ns + left.ns.to_u64() }
+    if s.check_at is .Some(known) && known <= at { return }
+    s.check_at = .Some(at)
+    fx.after(left, Msg.Check)
+}
+
+// ---- what the app states tell ----
+
+/// The window hands every event of every loaded org on. `app` is the state of `org`.
+pub fn State.on_app_event(mut s: State, org: teams.state.StateId, app: teams.state.AppState, event: teams.state.AppEvent, mut fx: teams.ui_kit.Fx<Msg, ()>) needs { ShellUi } {
+    s.clock()
+    let shown = org == s.shown
+    if shown && event is .Selection | .Status | .Directory | .Refresh | .Messages { .. } { s.look(app) }
+    let asked: Vec<teams.notify.Action> = []
+    match event {
+        .Messages { conversation_id } => s.center.on_messages(org, app, conversation_id, s.facts, mut asked)
+        .OrgMessage { message } => s.center.present_org_message(message, s.facts, mut asked)
+        .Ring => { if org == s.home { s.center.on_rings_changed(app.rings.ringing(), s.facts, mut asked) } }
+        .MeetingReminder => { if org == s.home { s.center.on_meeting_reminder(app.meeting_toasts.entries(), s.facts, mut asked) } }
+        .MeetingChime => { if org == s.home { s.center.on_meeting_chime(s.facts, mut asked) } }
+        .CallTone { tone } => { if org == s.calls { s.center.on_call_tone(tone, mut asked) } }
+        .Call => { if org == s.calls { s.center.on_call(running_call(app), mut asked) } }
+        .Selection => {
+            if shown {
+                s.center.on_selection(s.facts)
+                s.center.refresh_badge(org, app, s.badge_count(app), mut asked)
+            }
+        }
+        .Sidebar | .Activity => { if shown { s.center.refresh_badge(org, app, s.badge_count(app), mut asked) } }
+        .SoundSettings => { if shown && app.account_sounds is .Some(sounds) { s.center.on_account_sounds(sounds, app.store, mut asked) } }
+        .ChatSettings => { if shown { s.center.on_account_notifications(app.account_chat_settings().notifications) } }
+        .FollowedStatus { user_id, text } => {
+            if shown {
+                let name = if app.followed_presence.find({ person => person.user_id == user_id }) is .Some(person) { person.name.clone() } else { "" }
+                s.center.present_status_change(teams.state.Actor { user_id: .Some(user_id.clone()), name }, text, app.one_on_one_chat_with(user_id) ?? "", s.facts, mut asked)
+            }
+        }
+        _ => return
+    }
+    s.sort(move asked)
+    s.settle(mut fx)
+}
+
+priv fn running_call(app: teams.state.AppState) -> Option<teams.call_model.CallModel> { if app.call is .Some(call) { .Some(call.model.clone()) } else { .None } }
+
+priv fn State.badge_count(s: State, app: teams.state.AppState) -> u64 { teams.state.taskbar_badge_count(app.sidebar, s.feed, app.directory.section_settings.adaptive_rail()) + s.unseen_proposals }
+
+/// Call it after a change of `feed` or `unseen_proposals`.
+pub fn State.note_badge(mut s: State, app: teams.state.AppState) {
+    let asked: Vec<teams.notify.Action> = []
+    s.center.refresh_badge(s.shown, app, s.badge_count(app), mut asked)
+    s.sort(move asked)
+}
+
+/// Another org was loaded, or one the center knows.
+pub fn State.watch_org(mut s: State, org: teams.state.StateId, app: teams.state.AppState) needs { ShellUi } fails { std.sys.IoError } { s.center.watch_org(org, app, s.facts.utc)? }
+
+pub fn State.forget_org(mut s: State, org: teams.state.StateId) {
+    s.center.forget_org(org)
+    s.replies.retain({ known => known.0 != org })
+}
+
+/// The window shows another org.
+pub fn State.show_org(mut s: State, org: teams.state.StateId, app: teams.state.AppState, mut fx: teams.ui_kit.Fx<Msg, ()>) needs { ShellUi } fails { std.sys.IoError } {
+    s.watch_org(org, app)?
+    s.shown = org
+    s.look(app)
+    let asked: Vec<teams.notify.Action> = []
+    s.center.show(org, app, s.facts, s.badge_count(app), mut asked)
+    s.sort(move asked)
+    s.settle(mut fx)
+}
+
+/// The org whose call is heard.
+pub fn State.call_org(s: State) -> teams.state.StateId { s.calls }
+
+/// The sounds of a call follow the org that holds it.
+pub fn State.follow_call(mut s: State, org: teams.state.StateId, app: teams.state.AppState) {
+    if s.calls == org { return }
+    s.calls = org
+    let asked: Vec<teams.notify.Action> = []
+    s.center.on_call(running_call(app), mut asked)
+    s.sort(move asked)
+}
+
+/// The user changed something on the settings page.
+pub fn State.change_settings(mut s: State, app: teams.state.AppState, settings: teams.state.NotificationSettings) needs { ShellUi } {
+    let asked: Vec<teams.notify.Action> = []
+    s.center.update_settings(settings, app.store, mut asked)
+    s.sort(move asked)
+}
+
+/// The settings page saved other settings of the notifications in the store and told the account already.
+pub fn State.settings_saved(mut s: State, app: teams.state.AppState) needs { ShellUi } {
+    let settings = teams.state.load_notification_settings(app.store)
+    settings.account = app.account_chat_settings().notifications
+    let asked: Vec<teams.notify.Action> = []
+    s.center.update_settings(settings, app.store, mut asked)
+    let left: Vec<teams.notify.Action> = []
+    for action in move asked { if !(action is .SaveSounds { .. }) { left.push(move action) } }
+    s.sort(move left)
+}
+
+/// What agents propose now, the old ones too: a new proposal gets a card, and the card of one that was seen goes.
+pub fn State.on_proposals(mut s: State, pending: Vec<teams.notify.Proposal>, mut fx: teams.ui_kit.Fx<Msg, ()>) needs { ShellUi } {
+    s.clock()
+    let asked: Vec<teams.notify.Action> = []
+    s.center.on_proposals(pending, s.facts, mut asked)
+    s.sort(move asked)
+    s.settle(mut fx)
+}
+
+pub fn State.preview_sound(mut s: State, file: str) {
+    let asked: Vec<teams.notify.Action> = []
+    s.center.preview_sound(file, mut asked)
+    s.sort(move asked)
+}
+
+/// A run of an agent is over.
+pub fn State.present_agent_run(mut s: State, run: teams.notify.FinishedRun, mut fx: teams.ui_kit.Fx<Msg, ()>) needs { ShellUi } {
+    s.clock()
+    let asked: Vec<teams.notify.Action> = []
+    s.center.present_agent_run(run, s.facts, mut asked)
+    s.sort(move asked)
+    s.settle(mut fx)
+}
+
+pub fn State.send_test_notification(mut s: State, mut fx: teams.ui_kit.Fx<Msg, ()>) needs { ShellUi } {
+    s.clock()
+    let asked: Vec<teams.notify.Action> = []
+    if (try s.center.send_test_notification(s.facts, mut asked)).is_err() { std.Log.warn("notifications: no random numbers") }
+    s.sort(move asked)
+    s.settle(mut fx)
+}

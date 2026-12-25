@@ -1,0 +1,223 @@
+namespace teams.store
+
+fn april(minute: u32) -> std.time.Timestamp {
+    utc(2026, 4, 10, 9, minute.to_i64(), 0)
+}
+
+fn sample_message(id: str, minute: u32, body_html: str) -> MessageRecord {
+    MessageRecord {
+        conversation_id: "c",
+        message_id: id.clone(),
+        reply_to_id: .None,
+        sender_id: Option.Some("user-ada"),
+        sender_name: Option.Some("Ada"),
+        created_at: april(minute),
+        edited_at: .None,
+        deleted: false,
+        body_html: body_html.clone(),
+        attachments_json: "[]",
+        reactions_json: "[]",
+        mentions_json: "[]",
+        sender_application_id: .None,
+        links_json: "[]",
+        subject: .None,
+        call_event_json: .None,
+        importance: MessageImportance.Normal,
+    }
+}
+
+fn explain_plan(store: Store, sql: str) -> Vec<str> needs { Native } fails { Error } {
+    let c = store.read("explain_plan")?
+    defer Conn.unlock(move c)
+    let q = c.prepare("EXPLAIN QUERY PLAN $sql")?
+    defer Stmt.finish(move q)
+    let out: Vec<str> = []
+    while q.next()? { out.push(q.get_text(3)?) }
+    out
+}
+
+/// Whether one line of `plan` holds every part.
+fn plan_has(plan: Vec<str>, parts: [str]) -> bool {
+    for line in plan {
+        if std.slice.all(parts, { part => line.contains(part) }) { return true }
+    }
+    false
+}
+
+fn Store.writes(s: Store) -> i64 needs { Native } fails { Error } {
+    let c = s.lock("writes")?
+    defer Conn.unlock(move c)
+    c.total_changes()
+}
+
+/// Changes the message in a transaction of its own and commits it 100 ms after `started`.
+fn compete(store: Store, ready: std.sync.WaitFlag, started: std.sync.WaitFlag) -> bool needs { Native, std.sys.Clock } fails { Error } {
+    let c = store.lock("compete")?
+    defer Conn.unlock(move c)
+    c.begin()?
+    c.execute_batch("UPDATE messages SET body_html = '<p>competing</p>'")?
+    ready.notify_all()
+    let woken = started.wait_timeout(5000000000)
+    std.time.sleep(std.time.millis(100))
+    c.commit()?
+    woken
+}
+
+fn upsert_when_ready(store: Store, message: MessageRecord, ready: std.sync.WaitFlag, started: std.sync.WaitFlag) -> bool needs { Native } fails { Error } {
+    let woken = ready.wait_timeout(5000000000)
+    started.notify_all()
+    store.upsert_messages([message.clone()])?
+    woken
+}
+
+test "upsert waits for another wal writer before reading" {
+    provide { Native, std.sys.Host, std.tasks.PoolTasks } {
+        let directory = std.r#test.TempDir.with_prefix("teams-store")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let path = std.path.join(directory.path(), "cache.sqlite3")
+        let store = Store.open(path)?
+        defer store.close()
+        let other = Store.open(path)?
+        defer other.close()
+        let message = sample_message("m1", 1, "<p>before</p>")
+        store.upsert_messages([message.clone()])?
+        // Another process holds the WAL writer lock while committing a newer body.
+        // Our upsert must wait before reading its snapshot, not try to promote a
+        // stale deferred read into a write after the other process commits.
+        let ready = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move ready)
+        let started = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move started)
+        let (competed, upserted) = all { compete(other, ready, started)?, upsert_when_ready(store, message, ready, started)? }
+        assert competed && upserted
+        let saved = store.messages_by_id("c", ["m1"])?
+        assert at_key(saved, "m1") == message
+    }
+}
+
+test "upsert reports actual committed changes after another writer" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let directory = std.r#test.TempDir.with_prefix("teams-store")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let path = std.path.join(directory.path(), "cache.sqlite3")
+        let store = Store.open(path)?
+        defer store.close()
+        let other = Store.open(path)?
+        defer other.close()
+        store.batch("INSERT INTO chats (id, kind, title) VALUES ('c', 'group', 'C')")?
+        let original = sample_message("m1", 1, "<p>before</p>")
+        let deleted = original.clone()
+        deleted.deleted = true
+        deleted.body_html = ""
+        let first = store.upsert_message_changes([deleted.clone()], false)?
+        assert first.added == [deleted.clone()]
+        assert first.updated.is_empty()
+        // The refresh sees a matching deletion marker, then a different writer
+        // commits an old copy, so the resulting deletion must still be reported.
+        let initial = store.messages_by_id("c", ["m1"])?
+        assert at_key(initial, "m1") == deleted
+        other.upsert_messages([original])?
+        assert store.search_messages("before", .None, 10)?.len() == 1
+        let changes = store.upsert_message_changes([deleted.clone()], false)?
+        assert changes.added.is_empty()
+        assert changes.updated == [deleted.clone()]
+        assert store.search_messages("before", .None, 10)?.is_empty()
+        let repeated = store.upsert_message_changes([deleted], false)?
+        assert repeated.added.is_empty()
+        assert repeated.updated.is_empty()
+    }
+}
+
+test "unchanged upsert skips rewrites and fts5 churn while edits update index" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let store = Store.open_in_memory()?
+        defer store.close()
+        store.batch("INSERT INTO chats (id, kind, title) VALUES ('c', 'group', 'C')")?
+        let msg = sample_message("m1", 1, "<p>Quarterly budget review</p>")
+        store.upsert_messages([msg.clone()])?
+        assert store.search_messages("budget", .None, 10)?.len() == 1
+        let before = store.writes()?
+        // Exact repeat: neither messages nor FTS5 should be modified.
+        store.upsert_messages([msg.clone()])?
+        let after_repeat = store.writes()?
+        assert after_repeat == before
+        assert store.search_messages("budget", .None, 10)?.len() == 1
+        // Reaction-only update: only the messages row changes (1 write), FTS5 is untouched.
+        msg.reactions_json = r#"[{"reactionType":"like"}]"#
+        store.upsert_messages([msg.clone()])?
+        let after_reaction = store.writes()?
+        assert after_reaction - after_repeat == 1
+        assert store.search_messages("budget", .None, 10)?.len() == 1
+        // Markup-only change with identical plain text: messages updates (1 write), FTS5 skips delete+insert.
+        msg.body_html = "<div>Quarterly   budget\nreview</div>"
+        store.upsert_messages([msg.clone()])?
+        let after_markup = store.writes()?
+        assert after_markup - after_reaction == 1
+        assert store.search_messages("budget", .None, 10)?.len() == 1
+        // Actual searchable edit updates FTS5.
+        msg.body_html = "<p>Revised roadmap</p>"
+        msg.sender_name = Option.Some("Grace")
+        store.upsert_messages([msg.clone()])?
+        assert store.search_messages("budget", .None, 10)?.is_empty()
+        assert store.search_messages("from:Grace roadmap", .None, 10)?.len() == 1
+        // Deleting removes it from FTS5, and re-upserting the deleted row does 0 writes.
+        msg.deleted = true
+        store.upsert_messages([msg.clone()])?
+        assert store.search_messages("roadmap", .None, 10)?.is_empty()
+        let after_delete = store.writes()?
+        store.upsert_messages([msg.clone()])?
+        assert store.writes()? == after_delete
+    }
+}
+
+test "messages pagination seeks index for both before and latest queries" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let store = Store.open_in_memory()?
+        defer store.close()
+        let batch = [
+            sample_message("m1", 1, "<p>one</p>"),
+            sample_message("m2", 2, "<p>two</p>"),
+            sample_message("m3", 2, "<p>three</p>"),
+            sample_message("m4", 4, "<p>four</p>"),
+            sample_message("m5", 5, "<p>five</p>"),
+        ]
+        store.upsert_messages(batch)?
+        let latest: Vec<str> = store.messages("c", .None, 2)?.map { m => m.message_id.clone() }
+        assert latest == ["m4", "m5"]
+        let older: Vec<str> = store.messages("c", Option.Some(april(4)), 2)?.map { m => m.message_id.clone() }
+        assert older == ["m2", "m3"]
+        let oldest: Vec<str> = store.messages("c", Option.Some(april(2)), 2)?.map { m => m.message_id.clone() }
+        assert oldest == ["m1"]
+        let plan_with_before = explain_plan(
+            store,
+            "SELECT message_id FROM messages
+         WHERE conversation_id = 'c' AND created_at < 1000
+         ORDER BY created_at DESC, message_id DESC LIMIT 20",
+        )?
+        assert plan_has(plan_with_before, ["messages_by_conversation_time", "created_at<?"])
+        assert !plan_has(plan_with_before, ["TEMP B-TREE"])
+        let plan_without_before = explain_plan(
+            store,
+            "SELECT message_id FROM messages
+         WHERE conversation_id = 'c'
+         ORDER BY created_at DESC, message_id DESC LIMIT 20",
+        )?
+        assert plan_has(plan_without_before, ["messages_by_conversation_time", "conversation_id=?"])
+        assert !plan_has(plan_without_before, ["TEMP B-TREE"])
+        let plan_recent_chats = explain_plan(
+            store,
+            "SELECT id FROM chats ORDER BY last_message_at DESC, id LIMIT 50",
+        )?
+        assert plan_has(plan_recent_chats, ["chats_by_last_message_id"])
+        assert !plan_has(plan_recent_chats, ["TEMP B-TREE"])
+        let plan_avatars = explain_plan(
+            store,
+            "SELECT value FROM json_each('[\"u1\"]')
+         WHERE NOT EXISTS (
+             SELECT 1 FROM avatars
+             WHERE avatars.user_id = json_each.value AND avatars.fetched_at >= 100
+         )",
+        )?
+        assert plan_has(plan_avatars, ["SEARCH avatars USING PRIMARY KEY (user_id=?)"])
+    }
+}

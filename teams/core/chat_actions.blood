@@ -1,0 +1,189 @@
+/// What the chat list and a chat's menu do: read, mute, hide, rename, members, new chats.
+namespace teams.core
+
+priv const MARK_ALL_CHANNELS_LOCK: str = "mark all channels"
+
+pub fn SyncEngine.mark_read(e: SyncEngine, conversation_id: str) needs { EngineIo } fails { Error } {
+    if e.resolve(conversation_id)? is .Channel { .. } {
+        e.mark_channel_read(conversation_id)?
+        return ()
+    }
+    let now = std.sys.Clock.wall()
+    let last_message_at = e.last_message_at(conversation_id)? ?? now
+    Remote.set_read_horizon(e.connection, conversation_id, teams.chatsvc.read_up_to(last_message_at, now))?
+    if is_notes_chat(conversation_id) || e.has_unread_bookmark(conversation_id) { Remote.set_read_bookmark(e.connection, conversation_id, teams.chatsvc.cleared_bookmark(now))? }
+    let now_ms = std.sys.Clock.now() / 1_000_000
+    EngineState.with(e.id) { mut s => s.confirmed_reads.confirm(conversation_id, last_message_at, now_ms) }
+    stored(try e.store.mark_chat_read(conversation_id, last_message_at))?
+    e.emit(.SidebarChanged)
+}
+
+priv fn SyncEngine.last_message_at(e: SyncEngine, chat_id: str) -> Option<std.time.Timestamp> needs { teams.store.Native } fails { Error } {
+    if stored(try e.store.chat(chat_id))? is .Some(chat) { chat.last_message_at } else { .None }
+}
+
+priv fn SyncEngine.mark_channel_read(e: SyncEngine, channel_id: str) needs { EngineIo } fails { Error } {
+    let now = std.sys.Clock.wall()
+    let last_message_at = now
+    if stored(try e.store.channel(channel_id))? is .Some(channel) { last_message_at = channel.last_message_at ?? now }
+    Remote.set_read_horizon(e.connection, channel_id, teams.chatsvc.read_up_to(last_message_at, now))?
+    stored(try e.store.mark_channel_read(channel_id))?
+    stored(try e.store.clear_channel_mentions(channel_id))?
+    e.emit(.SidebarChanged)
+}
+
+pub fn SyncEngine.mark_all_channels_read(e: SyncEngine) needs { EngineIo } fails { Error } {
+    let now_ms = millis_of(std.sys.Clock.wall())
+    e.enter(MARK_ALL_CHANNELS_LOCK)
+    defer e.leave(MARK_ALL_CHANNELS_LOCK)
+    let horizon = Remote.mark_all_channels_read(e.connection, now_ms)?
+    stored(try e.store.mark_channels_read_through(e.raise_channel_horizon(horizon.channel_ms)))?
+    e.emit(.SidebarChanged)
+    e.refresh_marked_channel_mentions()
+}
+
+pub fn SyncEngine.mark_unread(e: SyncEngine, chat_id: str) needs { EngineIo } fails { Error } {
+    let last_message_at = e.last_message_at(chat_id)? ?? fail Error.Unsupported { what: "marking a chat without messages as unread" }
+    e.mark_unread_from(chat_id, last_message_at)?
+}
+
+pub fn SyncEngine.mark_unread_from(e: SyncEngine, chat_id: str, message_created_at: std.time.Timestamp) needs { EngineIo } fails { Error } {
+    let bookmark = teams.chatsvc.bookmark_at(message_created_at, e.message_id_at(chat_id, message_created_at)?, std.sys.Clock.wall())
+    Remote.set_read_bookmark(e.connection, chat_id, bookmark)?
+    EngineState.with(e.id) { mut s => s.confirmed_reads.forget(chat_id) }
+    stored(try e.store.mark_chat_unread(chat_id, std.time.Timestamp { ns: message_created_at.ns - 1_000_000 }))?
+    e.emit(.SidebarChanged)
+}
+
+priv fn SyncEngine.has_unread_bookmark(e: SyncEngine, chat_id: str) -> bool needs { EngineState } {
+    let set = false
+    EngineState.with(e.id) { mut s =>
+        if s.chat_states.get_cloned(chat_id) is .Some(state) { set = state.read.bookmark_message_set }
+    }
+    set
+}
+
+priv fn SyncEngine.message_id_at(e: SyncEngine, chat_id: str, created_at: std.time.Timestamp) -> str needs { teams.store.Native } fails { Error } {
+    if first_of(stored(try e.store.messages_between(chat_id, created_at, created_at))?) is .Some(message) { message.message_id.clone() } else { "${millis_of(created_at)}" }
+}
+
+pub fn SyncEngine.set_chat_muted(e: SyncEngine, chat_id: str, muted: bool) needs { EngineIo } fails { Error } {
+    Remote.set_chat_muted(e.connection, chat_id, muted)?
+    stored(try e.store.set_chat_muted(chat_id, muted))?
+    e.emit(.SidebarChanged)
+}
+
+pub fn SyncEngine.set_channel_notifications(e: SyncEngine, channel_id: str, notifications: teams.store.ChannelNotifications) needs { EngineIo } fails { Error } {
+    e.begin_write(.Layout)
+    defer e.end_write(.Layout)
+    Remote.set_channel_notifications(e.connection, channel_id, notifications)?
+    e.enter(FOLDER_WRITE_LOCK)
+    defer e.leave(FOLDER_WRITE_LOCK)
+    stored(try e.store.set_channel_notifications(channel_id, notifications))?
+    e.emit(.SidebarChanged)
+}
+
+/// Remembers that the chat is hidden until a message after `last_message_at`.
+priv fn SyncEngine.hide_locally(e: SyncEngine, chat_id: str, last_message_at: std.time.Timestamp) needs { EngineIo } fails { Error } {
+    let before = e.locally_hidden()
+    let after = before.clone()
+    after.hide(chat_id, last_message_at)
+    e.keep_locally_hidden(before, after)?
+}
+
+pub fn SyncEngine.hide_chat(e: SyncEngine, chat_id: str) needs { EngineIo } fails { Error } {
+    if (try Remote.set_chat_hidden_at(e.connection, chat_id, .Some(millis_of(std.sys.Clock.wall())))) is .Err(error) {
+        if !e.is_missing_stored_unconfirmed_one_on_one(chat_id, error)? { fail error.clone() }
+    } else if !is_notes_chat(chat_id) {
+        e.hide_locally(chat_id, e.last_message_at(chat_id)? ?? std.sys.Clock.wall())?
+    }
+    let _ = stored(try e.store.remove_chats([chat_id.clone()]))?
+    e.emit(.SidebarChanged)
+}
+
+pub fn SyncEngine.unhide_chat(e: SyncEngine, chat_id: str) needs { EngineIo } fails { Error } {
+    Remote.set_chat_hidden_at(e.connection, chat_id, .None)?
+    if !is_notes_chat(chat_id) {
+        let before = e.locally_hidden()
+        let after = before.clone()
+        after.unhide(chat_id, std.sys.Clock.wall())
+        e.keep_locally_hidden(before, after)?
+    }
+    let _ = e.refresh_sidebar_full()?
+}
+
+/// Teams' "Remove chat history": the chat stays hidden until a message newer than the last one.
+pub fn SyncEngine.remove_chat_history(e: SyncEngine, chat_id: str) needs { EngineIo } fails { Error } {
+    let last_message_at = e.last_message_at(chat_id)?
+    if (try Remote.clear_chat_history(e.connection, chat_id, cleared_until_ms(last_message_at, std.sys.Clock.wall()))) is .Err(error) {
+        if !e.is_missing_stored_unconfirmed_one_on_one(chat_id, error)? { fail error.clone() }
+    } else {
+        e.hide_locally(chat_id, last_message_at ?? std.sys.Clock.wall())?
+    }
+    let _ = stored(try e.store.remove_chats([chat_id.clone()]))?
+    e.emit(.SidebarChanged)
+}
+
+pub fn SyncEngine.rename_chat(e: SyncEngine, chat_id: str, topic: str) needs { EngineIo } fails { Error } {
+    Remote.set_chat_topic(e.connection, chat_id, topic)?
+    if stored(try e.store.chat(chat_id))? is .Some(chat) { stored(try e.store.upsert_chats([teams.store.ChatRecord { title: topic.clone(), ..chat.clone() }]))? }
+    e.emit(.SidebarChanged)
+}
+
+/// Teams' "Change picture" for a group chat: the prepared picture is set on the
+/// chat, which then shows it without fetching it back.
+pub fn SyncEngine.set_chat_picture(e: SyncEngine, chat_id: str, picture: GroupPicture) needs { EngineIo } fails { Error } {
+    let picture_url = Remote.set_chat_picture(e.connection, chat_id, picture.jpeg)?
+    let now = std.sys.Clock.now()
+    EngineState.with(e.id) { mut s => s.set_pictures.insert(chat_id.clone(), (picture_url.clone(), now)) }
+    e.cache_chat_picture(picture_url, picture.jpeg)?
+    if stored(try e.store.chat(chat_id))? is .Some(chat) {
+        stored(try e.store.upsert_chats([teams.store.ChatRecord { picture_url: .Some(picture_url.clone()), picture_known: true, ..chat.clone() }]))?
+    }
+    e.emit(.SidebarChanged)
+}
+
+pub fn SyncEngine.leave_chat(e: SyncEngine, chat_id: str) needs { EngineIo } fails { Error } {
+    Remote.remove_chat_member(e.connection, chat_id, e.my_user_id()?)?
+    let _ = stored(try e.store.remove_chats([chat_id.clone()]))?
+    e.emit(.SidebarChanged)
+}
+
+pub fn SyncEngine.remove_chat_member(e: SyncEngine, chat_id: str, user_id: str) needs { EngineIo } fails { Error } {
+    Remote.remove_chat_member(e.connection, chat_id, user_id)?
+    if stored(try e.store.chat(chat_id))? is .Some(chat) {
+        let members = chat.members.filter { member => member.user_id != .Some(user_id.clone()) }
+        stored(try e.store.upsert_chats([teams.store.ChatRecord { members, ..chat.clone() }]))?
+    }
+    e.emit(.SidebarChanged)
+}
+
+pub fn SyncEngine.add_chat_members(e: SyncEngine, chat_id: str, people: Vec<teams.store.MemberRecord>, share: teams.chatsvc.HistoryShare) needs { EngineIo } fails { Error } {
+    let user_ids: Vec<str> = []
+    for person in people {
+        if person.user_id is .Some(user_id) { user_ids.push(user_id.clone()) }
+    }
+    Remote.add_chat_members(e.connection, chat_id, user_ids, share)?
+    if stored(try e.store.chat(chat_id))? is .Some(chat) {
+        let members = chat.members.clone()
+        teams.core.roster_event.merge_members(mut members, people)
+        stored(try e.store.upsert_chats([teams.store.ChatRecord { members, ..chat.clone() }]))?
+    }
+    e.emit(.SidebarChanged)
+}
+
+pub fn SyncEngine.create_one_on_one(e: SyncEngine, user_id: str) -> str needs { EngineIo } fails { Error } {
+    let my_user_id = e.my_user_id()?
+    e.store_new_chat(Remote.create_one_on_one(e.connection, my_user_id, user_id)?, my_user_id)?
+}
+
+pub fn SyncEngine.create_group(e: SyncEngine, user_ids: Vec<str>, topic: Option<str>) -> str needs { EngineIo } fails { Error } {
+    let my_user_id = e.my_user_id()?
+    e.store_new_chat(Remote.create_group(e.connection, my_user_id, user_ids, topic)?, my_user_id)?
+}
+
+priv fn SyncEngine.store_new_chat(e: SyncEngine, chat: teams.graph.Chat, my_user_id: str) -> str needs { EngineIo } fails { Error } {
+    stored(try e.store.upsert_chats([e.partner_chat_record(chat, my_user_id)]))?
+    e.emit(.SidebarChanged)
+    chat.id.clone()
+}

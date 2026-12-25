@@ -1,0 +1,179 @@
+/// What the calendar asks servers for. Every organization has its own calendar with its own mailbox and its own store, so each call names the
+/// [[Owner]] it is for: a guest organization must never read or change what belongs to the home one.
+namespace teams.calendar_shell
+
+/// What the mailbox says about the calendar. A part that could not be read is none.
+@derive(std.Default)
+pub struct MailboxSettings {
+    pub hours: Option<teams.graph.MailboxWorkingHours>
+    pub shorten_events: Option<teams.chatsvc.ShortenEvents>
+    pub categories: Option<Vec<teams.graph.OutlookCategory>>
+}
+
+@derive(Eq, Show)
+pub enum GoogleSignIn {
+    Connected { email: str }
+    Failed { message: str }
+    /// The browser shows the page of a sign-in that still waits.
+    Reopened
+}
+
+/// The organization a calendar belongs to. Without an engine it is not signed in.
+pub struct Owner { pub store: teams.store.Store, pub teams_account: teams.store.account.Account, pub engine: Option<teams.state.EngineId> }
+
+pub fn Owner.of(app: teams.state.AppState) -> Owner { Owner { store: app.store, teams_account: app.account.clone(), engine: app.engine } }
+
+pub shareable service Account {
+    fn load(of: Owner, from: std.time.Timestamp, to: std.time.Timestamp, dates: Vec<teams.call_model.NaiveDate>, offset: i64) -> teams.calendar_state.WeekLoad
+    fn reply(of: Owner, event: teams.chatsvc.CalendarEvent, reply: teams.chatsvc.Reply, send_response: bool, comment: str) -> bool
+    fn delete(of: Owner, event: teams.chatsvc.CalendarEvent, send_updates: bool) -> bool
+    fn details(of: Owner, event: teams.chatsvc.CalendarEvent) -> Vec<std.json.Value>
+    fn mailbox(of: Owner) -> MailboxSettings
+    /// Whether the mailbox took them.
+    fn set_work_hours(of: Owner, hours: teams.graph.MailboxWorkingHours) -> bool
+    /// Waits until the browser comes back.
+    fn connect_google(of: Owner) -> GoogleSignIn
+}
+
+/// Opens a page in the browser of the user. The app's layer refuses what is no web page.
+pub shareable service WebPages { fn open(url: str) -> bool }
+
+/// The invented week. `anchor` is the time the app started.
+pub layer Account.Demo(store: teams.store.Store, anchor: std.time.Timestamp): Account needs { teams.store.Native, teams.base.Locale } {
+    fn load(of: Owner, from: std.time.Timestamp, to: std.time.Timestamp, dates: Vec<teams.call_model.NaiveDate>, offset: i64) -> teams.calendar_state.WeekLoad {
+        let accounts = teams.store.load_calendar_accounts(store)
+        teams.calendar_state.WeekLoad { events: teams.calendar_state.demo_calendar_events(accounts, anchor, dates, offset), home: accounts.home.clone() }
+    }
+    fn reply(of: Owner, event: teams.chatsvc.CalendarEvent, reply: teams.chatsvc.Reply, send_response: bool, comment: str) -> bool { true }
+    fn delete(of: Owner, event: teams.chatsvc.CalendarEvent, send_updates: bool) -> bool { true }
+    fn details(of: Owner, event: teams.chatsvc.CalendarEvent) -> Vec<std.json.Value> { [] }
+    fn mailbox(of: Owner) -> MailboxSettings { std.Default.default() }
+    fn set_work_hours(of: Owner, hours: teams.graph.MailboxWorkingHours) -> bool { true }
+    fn connect_google(of: Owner) -> GoogleSignIn { .Failed { message: teams.base.ui_locale.tr("settings.calendar.not_in_build") } }
+}
+
+/// Refuses with `read_only` whatever changes a calendar or lets this app into one.
+pub layer ReadOnlyAccount(read_only: bool): Account needs { Account, teams.base.Locale } {
+    fn load(of: Owner, from: std.time.Timestamp, to: std.time.Timestamp, dates: Vec<teams.call_model.NaiveDate>, offset: i64) -> teams.calendar_state.WeekLoad { Account.load(of, from, to, dates, offset) }
+    fn reply(of: Owner, event: teams.chatsvc.CalendarEvent, reply: teams.chatsvc.Reply, send_response: bool, comment: str) -> bool { !read_only && Account.reply(of, event, reply, send_response, comment) }
+    fn delete(of: Owner, event: teams.chatsvc.CalendarEvent, send_updates: bool) -> bool { !read_only && Account.delete(of, event, send_updates) }
+    fn details(of: Owner, event: teams.chatsvc.CalendarEvent) -> Vec<std.json.Value> { Account.details(of, event) }
+    fn mailbox(of: Owner) -> MailboxSettings { Account.mailbox(of) }
+    fn set_work_hours(of: Owner, hours: teams.graph.MailboxWorkingHours) -> bool { !read_only && Account.set_work_hours(of, hours) }
+    fn connect_google(of: Owner) -> GoogleSignIn { if read_only { .Failed { message: teams.base.ui_locale.tr("conversation.notice.read_only_nothing_changed") } } else { Account.connect_google(of) } }
+}
+
+/// The service of the organization, while it is signed in.
+priv fn graph_of(of: Owner) -> Option<teams.graph.Graph> needs { teams.state.Backends } {
+    if teams.state.Backends.engine(of.engine?) is .Some(running) { running.connection.graph.clone() } else { .None }
+}
+
+/// What a signed-in account needs.
+pub bundle AccountIo = {
+    teams.state.Backends, WebPages, teams.session.Io, teams.chatsvc.SessionCache, teams.chatsvc.Sha256, teams.chatsvc.DavTransport, teams.state.calendar_sync.Keyring, teams.store.Native, teams.base.Locale,
+    std.sys.Net, std.sys.Random,
+}
+
+/// `memories` are by engine.
+priv struct Kept { memories: Vec<(u64, teams.calendar_state.OutlookMemory)>, sign_in: Option<str> = .None }
+
+priv fn kept_cell() -> std.sync.Shared<std.sync.Mutex<Kept>> { std.sync.Shared.new_mutex(Kept { memories: [] }) }
+
+priv fn close_kept(move cell: std.sync.Shared<std.sync.Mutex<Kept>>) { std.sync.Shared.release_mutex(move cell) }
+
+priv fn memory_of(kept: std.sync.Shared<std.sync.Mutex<Kept>>, of: Owner) -> teams.calendar_state.OutlookMemory {
+    let engine: u64 = if of.engine is .Some(id) { id.raw } else { 0 }
+    kept.with_mutex() { mut k =>
+        if k.memories.find({ one => one.0 == engine }) is .Some(known) { known.1.clone() } else { teams.calendar_state.OutlookMemory.new() }
+    }
+}
+
+priv fn keep_memory(kept: std.sync.Shared<std.sync.Mutex<Kept>>, of: Owner, memory: teams.calendar_state.OutlookMemory) {
+    let engine: u64 = if of.engine is .Some(id) { id.raw } else { 0 }
+    kept.with_mutex() { mut k =>
+        k.memories.retain({ one => one.0 != engine })
+        k.memories.push((engine, memory.clone()))
+    }
+}
+
+priv fn keep_sign_in(kept: std.sync.Shared<std.sync.Mutex<Kept>>, url: Option<str>) { kept.with_mutex() { mut k => k.sign_in = url.clone() } }
+
+priv fn change_in(of: Owner, google_client: Option<teams.chatsvc.GoogleOAuth>) -> teams.calendar_state.ChangeRequest { teams.calendar_state.ChangeRequest { store: of.store, teams_account: of.teams_account.clone(), google_client: google_client.clone() } }
+
+pub layer Account.Live(google_client: Option<teams.chatsvc.GoogleOAuth>): Account needs { AccountIo } {
+    let kept: std.sync.Shared<std.sync.Mutex<Kept>> = kept_cell()
+    defer close_kept(move kept)
+
+    fn load(of: Owner, from: std.time.Timestamp, to: std.time.Timestamp, dates: Vec<teams.call_model.NaiveDate>, offset: i64) -> teams.calendar_state.WeekLoad {
+        let .Some(graph) = graph_of(of) else { return teams.calendar_state.WeekLoad.broken() }
+        let session = graph.session()
+        let known = memory_of(kept, of)
+        let request = teams.calendar_state.WeekRequest { store: of.store, teams_account: of.teams_account.clone(), from, to, google_client: google_client.clone() }
+        provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(session.clone(), session) } {
+            provide { teams.chatsvc.CardTransport = teams.chatsvc.SessionCardTransport } {
+                let (loaded, next) = teams.calendar_state.load_week(request, known)
+                keep_memory(kept, of, next)
+                loaded
+            }
+        }
+    }
+    fn reply(of: Owner, event: teams.chatsvc.CalendarEvent, reply: teams.chatsvc.Reply, send_response: bool, comment: str) -> bool {
+        let .Some(graph) = graph_of(of) else { return false }
+        let session = graph.session()
+        provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(session.clone(), session) } {
+            provide { teams.chatsvc.CardTransport = teams.chatsvc.SessionCardTransport } { (try teams.calendar_state.send_reply(change_in(of, google_client), event, reply, send_response, comment)).is_ok() }
+        }
+    }
+    fn delete(of: Owner, event: teams.chatsvc.CalendarEvent, send_updates: bool) -> bool {
+        let .Some(graph) = graph_of(of) else { return false }
+        let session = graph.session()
+        provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(session.clone(), session) } {
+            provide { teams.chatsvc.CardTransport = teams.chatsvc.SessionCardTransport } { (try teams.calendar_state.send_delete(change_in(of, google_client), event, send_updates)).is_ok() }
+        }
+    }
+    fn details(of: Owner, event: teams.chatsvc.CalendarEvent) -> Vec<std.json.Value> {
+        let .Some(graph) = graph_of(of) else { return [] }
+        let session = graph.session()
+        provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(session.clone(), session) } {
+            provide { teams.chatsvc.CardTransport = teams.chatsvc.SessionCardTransport } { teams.calendar_state.load_event_details(event) }
+        }
+    }
+    fn mailbox(of: Owner) -> MailboxSettings {
+        let found: MailboxSettings = std.Default.default()
+        let .Some(graph) = graph_of(of) else { return found }
+        let session = graph.session()
+        match (try graph.working_hours()) { .Ok(hours) => found.hours = .Some(hours.clone()), .Err(error) => std.Log.warn("calendar: mailbox work hours not read: $error") }
+        provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(session.clone(), session) } {
+            match (try teams.chatsvc.read_shorten_events()) { .Ok(settings) => found.shorten_events = .Some(settings.clone()), .Err(error) => std.Log.warn("calendar: shorten events setting not read: $error") }
+        }
+        match (try graph.master_categories()) { .Ok(list) => found.categories = .Some(list.clone()), .Err(error) => std.Log.warn("calendar: Outlook categories not read: $error") }
+        found
+    }
+    fn set_work_hours(of: Owner, hours: teams.graph.MailboxWorkingHours) -> bool {
+        let .Some(graph) = graph_of(of) else { return false }
+        match (try graph.set_working_hours(hours)) {
+            .Ok(_) => true
+            .Err(error) => {
+                std.Log.warn("calendar: mailbox work hours not saved: $error")
+                false
+            }
+        }
+    }
+    fn connect_google(of: Owner) -> GoogleSignIn {
+        let open = kept.with_mutex() { mut k => k.sign_in.clone() }
+        if open is .Some(url) {
+            let _ = WebPages.open(url)
+            return .Reopened
+        }
+        let result = try teams.calendar_state.connect_google_calendar(change_in(of, google_client)) { url =>
+            keep_sign_in(kept, .Some(url.clone()))
+            WebPages.open(url)
+        }
+        keep_sign_in(kept, .None)
+        match result {
+            .Ok(.Some(email)) => .Connected { email: email.clone() }
+            .Ok(.None) => .Failed { message: teams.base.ui_locale.tr("settings.calendar.sign_in_start_failed") }
+            .Err(error) => .Failed { message: error.message.clone() }
+        }
+    }
+}

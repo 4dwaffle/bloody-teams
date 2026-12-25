@@ -1,0 +1,459 @@
+namespace teams.state
+
+fn at_nine(hour: i64, minute: i64, second: i64) -> std.time.Timestamp { plus(moment("2026-10-13T00:00:00Z"), hour * 3600 + minute * 60 + second) }
+
+fn reminded(id: str) -> teams.chatsvc.CalendarEvent {
+    let event: teams.chatsvc.CalendarEvent = std.Default.default()
+    event.object_id = id.clone()
+    event.subject = "Meeting $id"
+    event.start = at_nine(9, 0, 0)
+    event.end = at_nine(9, 30, 0)
+    event.online = true
+    event.join_url = .Some("https://teams.microsoft.com/l/meetup-join/x")
+    event.organizer_name = .Some("Mara")
+    event.response = .Accepted
+    event
+}
+
+fn live_reminded(id: str) -> teams.chatsvc.CalendarEvent {
+    let event = reminded(id)
+    event.thread_id = .Some("thread")
+    event
+}
+
+fn declined(id: str) -> teams.chatsvc.CalendarEvent {
+    let event = reminded(id)
+    event.response = .Declined
+    event
+}
+
+fn tick(mut toasts: MeetingToasts, events: Vec<teams.chatsvc.CalendarEvent>, now: std.time.Timestamp, show: bool) -> ReminderUpdate needs { teams.base.Locale } { toasts.update(events.view_of(), [], now, show) }
+
+fn tick_live(mut toasts: MeetingToasts, events: Vec<teams.chatsvc.CalendarEvent>, now: std.time.Timestamp) -> ReminderUpdate needs { teams.base.Locale } { toasts.update(events.view_of(), ["thread"], now, true) }
+
+fn with_channels(count: u64) -> AppState needs { Ui } fails { std.sys.IoError, teams.store.Error } {
+    let s = teams.state.app_state_tests.state()?
+    s.sidebar.teams.push(teams.store.SidebarTeam {
+        team: teams.store.TeamRecord { id: "team", name: "Design" },
+        channels: [teams.store.ChannelRecord { id: "c$index", team_id: "team", name: "Channel $index", membership_type: .None, last_message_at: .None, unread: false } for index in 0..count],
+        hidden: false, rights: teams.store.TeamRights {}, hidden_channel_ids: [], notifications: std.SecureMap.new()?, mentions: std.SecureMap.new()?,
+    })
+    s
+}
+
+test "failed reads cannot starve later channels or overdue rescans" {
+    provide { CallServices } {
+        let s = with_channels(12)?
+        let now = at_nine(9, 0, 0)
+        let first = s.live_channels_at(now)
+        assert first == ["c0", "c1", "c2", "c3", "c4", "c5"]
+        s.meeting_toasts.last_live_poll = .Some(now)
+        for id in first { s.retry_live_discovery(id) }
+        let second = s.live_channels_at(at_nine(9, 0, 30))
+        assert second == ["c6", "c7", "c8", "c9", "c10", "c11"]
+        assert s.live_channels_at(at_nine(9, 1, 0)) == first
+        assert s.live_channels_at(at_nine(9, 1, 30)).is_empty()
+        // No thread updates during the gap. Both batches are now overdue.
+        assert s.live_channels_at(at_nine(9, 10, 0)) == second
+        assert s.live_channels_at(at_nine(9, 10, 30)) == first
+    }
+}
+
+test "hidden team channels in chat folders share the discovery budget" {
+    provide { CallServices } {
+        let s = with_channels(9)?
+        s.sidebar.teams[0].hidden = true
+        s.sidebar.teams[0].hidden_channel_ids.push("c0")
+        let folders: Vec<(FolderKind, Vec<str>)> = [(.Favorites, ["c0"]), (.UserCreated, ["c1", "c2", "c3", "c4", "c5", "c6"]), (.Recent, ["c7"])]
+        for folder in folders {
+            s.directory.folders.push(FolderInfo { id: folder.1[0].clone(), name: folder.1[0].clone(), kind: folder.0, expanded: .None, conversation_ids: folder.1.clone() })
+        }
+        assert s.live_channels_at(at_nine(9, 0, 0)) == ["c0", "c1", "c2", "c3", "c4", "c5"]
+        assert s.live_channels_at(at_nine(9, 0, 30)) == ["c6"]
+    }
+}
+
+test "the phase follows the clock around the start" {
+    let meeting = reminded("a")
+    assert phase_at(meeting, at_nine(8, 54, 59), false) == .None
+    assert phase_at(meeting, at_nine(8, 55, 0), false) == .Some(.Soon)
+    assert phase_at(meeting, at_nine(8, 59, 59), false) == .Some(.Soon)
+    assert phase_at(meeting, at_nine(9, 0, 0), false) == .Some(.Started)
+    assert phase_at(meeting, at_nine(9, 4, 59), false) == .Some(.Started)
+    assert phase_at(meeting, at_nine(9, 5, 0), false) == .None
+    // A short meeting stops reminding at its end.
+    meeting.end = at_nine(9, 3, 0)
+    assert phase_at(meeting, at_nine(9, 2, 59), false) == .Some(.Started)
+    assert phase_at(meeting, at_nine(9, 3, 0), false) == .None
+}
+
+test "declined cancelled all day and offline events stay quiet" {
+    let cancelled = reminded("a")
+    cancelled.cancelled = true
+    let all_day = reminded("a")
+    all_day.all_day = true
+    let offline = reminded("a")
+    offline.online = false
+    for quiet in [declined("a"), cancelled, all_day, offline] { assert phase_at(quiet, at_nine(8, 58, 0), false) == .None }
+}
+
+test "each phase fires once per meeting" {
+    provide { std.sys.Random.Live, teams.base.Native, teams.base.Locale.Live } {
+        let events: Vec<teams.chatsvc.CalendarEvent> = [reminded("a")]
+        let toasts = MeetingToasts.new()?
+        assert !tick(mut toasts, events, at_nine(8, 54, 0), true).changed
+        assert tick(mut toasts, events, at_nine(8, 55, 0), true).changed
+        assert toasts.entries().len() == 1
+        let _ = toasts.dismiss(toasts.entries()[0].id)
+        assert !tick(mut toasts, events, at_nine(8, 56, 0), true).changed
+        assert toasts.is_empty()
+    }
+}
+
+test "the start moves an open toast to started and chimes" {
+    provide { std.sys.Random.Live, teams.base.Native, teams.base.Locale.Live } {
+        let events: Vec<teams.chatsvc.CalendarEvent> = [reminded("a")]
+        let toasts = MeetingToasts.new()?
+        assert !tick(mut toasts, events, at_nine(8, 55, 0), true).chime
+        let id = toasts.entries()[0].id
+        let update = tick(mut toasts, events, at_nine(9, 0, 0), true)
+        assert update.changed && update.chime
+        assert toasts.entries().len() == 1 && toasts.entries()[0].id == id && toasts.entries()[0].phase == .Started
+        assert !tick(mut toasts, events, at_nine(9, 1, 0), true).chime
+    }
+}
+
+test "a toast closed with the corner x stays gone and silent" {
+    provide { std.sys.Random.Live, teams.base.Native, teams.base.Locale.Live } {
+        let events: Vec<teams.chatsvc.CalendarEvent> = [reminded("a")]
+        let toasts = MeetingToasts.new()?
+        let _ = tick(mut toasts, events, at_nine(8, 55, 0), true)
+        let _ = toasts.dismiss(toasts.entries()[0].id)
+        let update = tick(mut toasts, events, at_nine(9, 0, 0), true)
+        assert !update.changed && !update.chime && toasts.is_empty()
+    }
+}
+
+test "the corner x only closes its own meeting" {
+    provide { std.sys.Random.Live, teams.base.Native, teams.base.Locale.Live } {
+        let events: Vec<teams.chatsvc.CalendarEvent> = [reminded("a"), reminded("b")]
+        let toasts = MeetingToasts.new()?
+        let _ = tick(mut toasts, events, at_nine(8, 55, 0), true)
+        let _ = toasts.dismiss(toasts.entries()[0].id)
+        assert tick(mut toasts, events, at_nine(9, 0, 0), true).chime
+        assert toasts.entries().len() == 1 && toasts.entries()[0].subject == "Meeting b" && toasts.entries()[0].phase == .Started
+    }
+}
+
+test "a snoozed toast comes back at the start or once live with a chime" {
+    provide { std.sys.Random.Live, teams.base.Native, teams.base.Locale.Live } {
+        let events: Vec<teams.chatsvc.CalendarEvent> = [reminded("a")]
+        let toasts = MeetingToasts.new()?
+        let _ = tick(mut toasts, events, at_nine(8, 55, 0), true)
+        let _ = toasts.snooze(toasts.entries()[0].id)
+        let quiet = tick(mut toasts, events, at_nine(8, 58, 0), true)
+        assert !quiet.changed && !quiet.chime
+        let update = tick(mut toasts, events, at_nine(9, 0, 0), true)
+        assert update.changed && update.chime && toasts.entries()[0].phase == .Started
+        let live_events: Vec<teams.chatsvc.CalendarEvent> = [live_reminded("a")]
+        let live = MeetingToasts.new()?
+        let _ = tick(mut live, live_events, at_nine(8, 55, 0), true)
+        let _ = live.snooze(live.entries()[0].id)
+        let back = tick_live(mut live, live_events, at_nine(8, 57, 0))
+        assert back.changed && back.chime && live.entries()[0].phase == .Live
+    }
+}
+
+test "started then live and live then started chime once" {
+    provide { std.sys.Random.Live, teams.base.Native, teams.base.Locale.Live } {
+        let events: Vec<teams.chatsvc.CalendarEvent> = [live_reminded("a")]
+        let toasts = MeetingToasts.new()?
+        assert tick(mut toasts, events, at_nine(9, 0, 0), true).chime
+        let update = tick_live(mut toasts, events, at_nine(9, 1, 0))
+        assert update.changed && !update.chime && toasts.entries()[0].phase == .Live
+        assert !tick(mut toasts, events, at_nine(9, 2, 0), true).chime
+        let other = MeetingToasts.new()?
+        assert tick_live(mut other, events, at_nine(8, 58, 0)).chime
+        assert !tick_live(mut other, events, at_nine(9, 0, 0)).chime
+        assert !tick(mut other, events, at_nine(9, 1, 0), true).chime
+        assert other.entries()[0].phase == .Started
+    }
+}
+
+test "the live phase covers the window and wins over soon and started" {
+    let meeting = reminded("a")
+    assert phase_at(meeting, at_nine(8, 54, 59), true) == .None
+    assert phase_at(meeting, at_nine(8, 55, 0), true) == .Some(.Live)
+    assert phase_at(meeting, at_nine(9, 0, 0), true) == .Some(.Live)
+    assert phase_at(meeting, at_nine(9, 4, 59), true) == .Some(.Live)
+    assert phase_at(meeting, at_nine(9, 5, 0), true) == .None
+    assert phase_at(declined("a"), at_nine(9, 0, 0), true) == .None
+}
+
+test "a hidden reminder is spent and never chimes later" {
+    provide { std.sys.Random.Live, teams.base.Native, teams.base.Locale.Live } {
+        let events: Vec<teams.chatsvc.CalendarEvent> = [live_reminded("a")]
+        let toasts = MeetingToasts.new()?
+        let _ = tick(mut toasts, events, at_nine(8, 56, 0), false)
+        assert !tick_live(mut toasts, events, at_nine(8, 58, 0)).chime
+        assert !tick(mut toasts, events, at_nine(9, 0, 0), true).chime
+        let spent = MeetingToasts.new()?
+        assert !tick(mut spent, [reminded("a")], at_nine(8, 56, 0), false).changed
+        assert !tick(mut spent, [reminded("a")], at_nine(8, 57, 0), true).changed
+        assert spent.is_empty()
+    }
+}
+
+test "live state polling covers the whole banner window" {
+    provide { std.sys.Random.Live, teams.base.Native, teams.base.Locale.Live } {
+        let events: Vec<teams.chatsvc.CalendarEvent> = [live_reminded("a"), reminded("b")]
+        let toasts = MeetingToasts.new()?
+        assert toasts.live_candidates(events.view_of(), at_nine(8, 44, 59), []).is_empty()
+        assert toasts.live_candidates(events.view_of(), at_nine(8, 55, 0), []) == ["thread"]
+        assert toasts.live_candidates(events.view_of(), at_nine(8, 55, 29), []).is_empty()
+        assert toasts.live_candidates(events.view_of(), at_nine(8, 55, 30), []).len() == 1
+        let _ = tick(mut toasts, events, at_nine(8, 56, 0), true)
+        let _ = toasts.dismiss(toasts.entries()[0].id)
+        assert toasts.live_candidates(events.view_of(), at_nine(8, 57, 0), []).len() == 1
+        assert toasts.live_candidates(events.view_of(), at_nine(9, 28, 0), []) == ["thread"]
+        assert toasts.live_candidates(events.view_of(), at_nine(9, 35, 1), ["channel"]) == ["channel"]
+    }
+}
+
+test "toasts leave when the window closes or the event goes" {
+    provide { std.sys.Random.Live, teams.base.Native, teams.base.Locale.Live } {
+        let events: Vec<teams.chatsvc.CalendarEvent> = [reminded("a")]
+        let toasts = MeetingToasts.new()?
+        let _ = tick(mut toasts, events, at_nine(8, 56, 0), true)
+        assert tick(mut toasts, events, at_nine(9, 5, 0), true).changed && toasts.is_empty()
+        let removed = MeetingToasts.new()?
+        let _ = tick(mut removed, events, at_nine(8, 56, 0), true)
+        assert tick(mut removed, [], at_nine(8, 57, 0), true).changed && removed.is_empty()
+    }
+}
+
+test "the latest toast is the one a shortcut joins and clearing removes every open toast" {
+    provide { std.sys.Random.Live, teams.base.Native, teams.base.Locale.Live } {
+        let toasts = MeetingToasts.new()?
+        let _ = tick(mut toasts, [reminded("a"), reminded("b")], at_nine(8, 56, 0), true)
+        assert if toasts.latest() is .Some(toast) { toast.subject == "Meeting b" } else { false }
+        assert toasts.clear() && toasts.is_empty() && !toasts.clear()
+    }
+}
+
+fn toast_in(phase: ReminderPhase) -> MeetingToast {
+    MeetingToast { id: 1, event_key: "a", event_id: "a", phase, subject: "Planning", start: at_nine(9, 0, 0), join_url: "https://example.invalid" }
+}
+
+test "the subtitle counts down to the start in local time" {
+    provide { std.sys.Clock.Live, teams.base.Native, teams.base.Locale.Live } {
+        assert reminder_subtitle(toast_in(.Soon), at_nine(8, 55, 0), PLUS_TWO) == "11:00 - starts in 5 min"
+        assert reminder_subtitle(toast_in(.Soon), at_nine(8, 58, 30), PLUS_TWO) == "11:00 - starts in 2 min"
+        assert reminder_subtitle(toast_in(.Soon), at_nine(8, 59, 30), PLUS_TWO) == "11:00 - starts in 1 min"
+        assert reminder_subtitle(toast_in(.Soon), at_nine(9, 0, 0), PLUS_TWO) == "11:00 - starting now"
+        assert reminder_subtitle(toast_in(.Started), at_nine(9, 1, 0), PLUS_TWO) == "11:00 - started"
+        assert reminder_subtitle(toast_in(.Live), at_nine(8, 57, 0), PLUS_TWO) == "11:00 - live now"
+    }
+}
+
+/// Outlook answered at `now` with these reminders.
+fn outlook_state(mut toasts: MeetingToasts, now: std.time.Timestamp, fire_times: Vec<(str, std.time.Timestamp)>) {
+    let .Some(span) = toasts.outlook.poll_range([reminded("a")], now) else { return }
+    toasts.outlook.apply(span, .Some([teams.chatsvc.Reminder { event_id: one.0.clone(), fire_time: one.1 } for one in fire_times]))
+}
+
+test "a reminder dismissed in outlook is not shown and closes an open toast" {
+    provide { std.sys.Random.Live, teams.base.Native, teams.base.Locale.Live } {
+        let events: Vec<teams.chatsvc.CalendarEvent> = [reminded("a"), reminded("b")]
+        let toasts = MeetingToasts.new()?
+        outlook_state(mut toasts, at_nine(8, 54, 0), [("b", at_nine(8, 45, 0))])
+        let _ = tick(mut toasts, events, at_nine(8, 56, 0), true)
+        assert toasts.entries().len() == 1 && toasts.entries()[0].event_id == "b"
+        outlook_state(mut toasts, at_nine(8, 57, 0), [])
+        assert tick(mut toasts, events, at_nine(8, 57, 1), true).changed && toasts.is_empty()
+    }
+}
+
+test "a reminder snoozed in outlook comes back at its fire time" {
+    provide { std.sys.Random.Live, teams.base.Native, teams.base.Locale.Live } {
+        let events: Vec<teams.chatsvc.CalendarEvent> = [reminded("a")]
+        let toasts = MeetingToasts.new()?
+        outlook_state(mut toasts, at_nine(8, 54, 0), [("a", at_nine(8, 45, 0))])
+        let _ = tick(mut toasts, events, at_nine(8, 56, 0), true)
+        assert toasts.entries().len() == 1
+        outlook_state(mut toasts, at_nine(8, 57, 0), [("a", at_nine(8, 59, 0))])
+        let _ = tick(mut toasts, events, at_nine(8, 57, 1), true)
+        assert toasts.is_empty()
+        let _ = tick(mut toasts, events, at_nine(8, 58, 59), true)
+        assert toasts.is_empty()
+        let _ = tick(mut toasts, events, at_nine(8, 59, 0), true)
+        assert toasts.entries().len() == 1
+    }
+}
+
+test "snooze and dismiss hand back the event for the outlook write" {
+    provide { std.sys.Random.Live, teams.base.Native, teams.base.Locale.Live } {
+        let toasts = MeetingToasts.new()?
+        let _ = tick(mut toasts, [reminded("a"), reminded("b")], at_nine(8, 56, 0), true)
+        assert if toasts.snooze(toasts.entries()[0].id) is .Some(toast) { toast.event_id == "a" && toast.start == at_nine(9, 0, 0) } else { false }
+        assert if toasts.dismiss(toasts.entries()[0].id) is .Some(toast) { toast.event_id == "b" } else { false }
+    }
+}
+
+test "a closed reminder still pops up once someone joins" {
+    provide { std.sys.Random.Live, teams.base.Native, teams.base.Locale.Live } {
+        let events: Vec<teams.chatsvc.CalendarEvent> = [live_reminded("a")]
+        let toasts = MeetingToasts.new()?
+        let _ = tick(mut toasts, events, at_nine(8, 55, 0), true)
+        let _ = toasts.dismiss(toasts.entries()[0].id)
+        assert !tick(mut toasts, events, at_nine(9, 0, 0), true).changed
+        assert tick_live(mut toasts, events, at_nine(9, 2, 0)).changed && toasts.entries()[0].phase == .Live
+        let _ = toasts.dismiss(toasts.entries()[0].id)
+        assert !tick_live(mut toasts, events, at_nine(9, 3, 0)).changed
+    }
+}
+
+test "a reminder dismissed in outlook does not mute the live toast" {
+    provide { std.sys.Random.Live, teams.base.Native, teams.base.Locale.Live } {
+        let events: Vec<teams.chatsvc.CalendarEvent> = [live_reminded("a")]
+        let toasts = MeetingToasts.new()?
+        outlook_state(mut toasts, at_nine(8, 54, 0), [])
+        assert !tick(mut toasts, events, at_nine(8, 56, 0), true).changed
+        assert tick_live(mut toasts, events, at_nine(8, 57, 0)).changed
+    }
+}
+
+test "joining from the reminder mutes the live toast" {
+    provide { std.sys.Random.Live, teams.base.Native, teams.base.Locale.Live } {
+        let events: Vec<teams.chatsvc.CalendarEvent> = [live_reminded("a")]
+        let toasts = MeetingToasts.new()?
+        let _ = tick(mut toasts, events, at_nine(8, 55, 0), true)
+        let _ = toasts.dismiss_for_good(toasts.entries()[0].id)
+        assert !tick_live(mut toasts, events, at_nine(9, 2, 0)).changed
+        // Closing a toast doesn't stop live status updates for the main window.
+        assert toasts.live_candidates(events.view_of(), at_nine(9, 2, 0), []) == ["thread"]
+    }
+}
+
+test "checks run every second inside a reminder window" {
+    provide { std.sys.Random.Live, teams.base.Native, teams.base.Locale.Live } {
+        let events: Vec<teams.chatsvc.CalendarEvent> = [reminded("a")]
+        let toasts = MeetingToasts.new()?
+        assert toasts.is_due_for_check(at_nine(8, 56, 0))
+        let _ = tick(mut toasts, events, at_nine(8, 56, 0), true)
+        assert !toasts.is_due_for_check(at_nine(8, 56, 0)) && toasts.is_due_for_check(at_nine(8, 56, 1))
+        // The window starts with the Outlook watch and ends after the grace.
+        assert next_check_after(events.view_of(), at_nine(8, 54, 0)) == at_nine(8, 54, 1)
+        assert next_check_after(events.view_of(), at_nine(9, 4, 59)) == at_nine(9, 5, 0)
+        assert next_check_after(events.view_of(), at_nine(9, 5, 0)) == at_nine(9, 6, 0)
+    }
+}
+
+test "outside every window the check waits for the next one" {
+    provide { std.sys.Random.Live, teams.base.Native, teams.base.Locale.Live } {
+        let later = reminded("later")
+        later.start = at_nine(10, 0, 0)
+        later.end = at_nine(10, 30, 0)
+        let events: Vec<teams.chatsvc.CalendarEvent> = [later, reminded("a")]
+        assert next_check_after(events.view_of(), at_nine(8, 53, 30)) == at_nine(8, 54, 0)
+        let toasts = MeetingToasts.new()?
+        let _ = tick(mut toasts, events, at_nine(8, 53, 30), true)
+        assert !toasts.is_due_for_check(at_nine(8, 53, 59)) && toasts.is_due_for_check(at_nine(8, 54, 0))
+        assert toasts.next_check() == .Some(at_nine(8, 54, 0))
+    }
+}
+
+test "a far or quiet calendar is still checked once a minute and a change makes it due" {
+    provide { std.sys.Random.Live, teams.base.Native, teams.base.Locale.Live } {
+        let far = reminded("far")
+        far.start = at_nine(15, 0, 0)
+        far.end = at_nine(16, 0, 0)
+        assert next_check_after([far], at_nine(8, 0, 0)) == at_nine(8, 1, 0)
+        assert next_check_after([declined("a")], at_nine(8, 58, 0)) == at_nine(8, 59, 0)
+        assert next_check_after([], at_nine(8, 0, 0)) == at_nine(8, 1, 0)
+        let toasts = MeetingToasts.new()?
+        let _ = tick(mut toasts, [], at_nine(8, 0, 0), true)
+        assert !toasts.is_due_for_check(at_nine(8, 0, 10))
+        toasts.recheck()
+        assert toasts.is_due_for_check(at_nine(8, 0, 10))
+    }
+}
+
+test "the week view adds only events the agenda lacks" {
+    let week = GridEvents { events: [reminded("a"), reminded("b"), reminded("b")], from_cache: false }
+    assert [event.object_id.clone() for event in reminder_source_events([reminded("a")], week)] == ["a", "b"]
+    week.from_cache = true
+    assert [event.object_id.clone() for event in reminder_source_events([reminded("a")], week)] == ["a"]
+}
+
+
+fn at_standup(hour: i64, minute: i64) -> std.time.Timestamp { plus(moment("2026-10-19T00:00:00Z"), hour * 3600 + minute * 60) }
+
+fn standup(id: str) -> teams.chatsvc.CalendarEvent {
+    let event = reminded(id)
+    event.start = at_standup(9, 45)
+    event.end = at_standup(10, 0)
+    event
+}
+
+/// What Outlook told at 9:39.
+fn known_reminders(fire_times: Vec<(str, std.time.Timestamp)>) -> OutlookReminders {
+    let outlook = OutlookReminders {}
+    let .Some(span) = outlook.poll_range([standup("a")], at_standup(9, 39)) else { return outlook }
+    outlook.apply(span, .Some([teams.chatsvc.Reminder { event_id: one.0.clone(), fire_time: one.1 } for one in fire_times]))
+    outlook
+}
+
+test "polls only near a meeting and once a minute" {
+    let events: Vec<teams.chatsvc.CalendarEvent> = [standup("a")]
+    let outlook = OutlookReminders {}
+    assert outlook.poll_range(events, at_standup(9, 38)) == .None
+    let .Some(span) = outlook.poll_range(events, at_standup(9, 39)) else {
+        assert false
+        return
+    }
+    assert span.start == at_standup(8, 39) && span.end == at_standup(10, 39)
+    assert outlook.poll_range(events, at_standup(9, 41)) == .None
+    outlook.apply(span, .Some([]))
+    assert outlook.poll_range(events, plus(at_standup(9, 39), 59)) == .None
+    assert outlook.poll_range(events, at_standup(9, 40)).is_some()
+    let later = OutlookReminders {}
+    assert later.poll_range(events, at_standup(9, 50)) == .None
+}
+
+test "unknown state keeps the local behaviour" {
+    let outlook = OutlookReminders {}
+    assert outlook.allows(standup("a"), at_standup(9, 40))
+    let .Some(span) = outlook.poll_range([standup("a")], at_standup(9, 39)) else {
+        assert false
+        return
+    }
+    outlook.apply(span, .None)
+    assert outlook.allows(standup("a"), at_standup(9, 40))
+}
+
+test "a reminder missing in outlook was dismissed there and a snoozed one waits" {
+    let outlook = known_reminders([("b", at_standup(9, 30))])
+    assert !outlook.allows(standup("a"), at_standup(9, 40)) && outlook.allows(standup("b"), at_standup(9, 40))
+    let snoozed = known_reminders([("a", at_standup(9, 43))])
+    assert !snoozed.allows(standup("a"), at_standup(9, 42)) && snoozed.allows(standup("a"), at_standup(9, 43))
+}
+
+test "google events and events outside the read range are not judged" {
+    let outlook = known_reminders([("outlook-1", at_standup(9, 30))])
+    let google = standup("google-1")
+    google.source = .Google
+    google.sources = [.Google]
+    assert outlook.allows(google, at_standup(9, 40)) && !outlook.allows(standup("missing-outlook"), at_standup(9, 40))
+    let tomorrow = standup("a")
+    tomorrow.start = plus(at_standup(9, 45), 86_400)
+    assert known_reminders([]).allows(tomorrow, at_standup(9, 40))
+}
+
+test "own writes update the known state at once" {
+    let outlook = known_reminders([("a", at_standup(9, 30))])
+    outlook.note("a", .Snooze { until: at_standup(9, 45) })
+    assert !outlook.allows(standup("a"), at_standup(9, 44)) && outlook.allows(standup("a"), at_standup(9, 45))
+    outlook.note("a", .Dismiss)
+    assert !outlook.allows(standup("a"), at_standup(9, 46))
+}

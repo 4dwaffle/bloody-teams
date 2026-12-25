@@ -1,0 +1,405 @@
+/// The directory, team tags, chat apps and what the `@` picker offers from them.
+namespace teams.core
+
+priv const DIRECTORY_CACHE_TTL_NS: u64 = 300_000_000_000
+priv const DIRECTORY_CACHE_MAX_QUERIES: u64 = 64
+priv const DIRECTORY_MIN_QUERY_CHARS: u64 = 2
+priv const RECENT_SENDERS_SCANNED: u64 = 200
+priv const TAG_CACHE_TTL_NS: u64 = 300_000_000_000
+/// People must not wait long for the list of apps on a slow connection.
+priv const CHAT_APPS_TIMEOUT_NS: u64 = 3_000_000_000
+priv const CHAT_APPS_TTL_NS: u64 = 300_000_000_000
+priv const CHAT_APPS_RETRY_NS: u64 = 30_000_000_000
+priv const GROUP_CHAT_KIND: str = "group"
+
+/// A Teams session can read channels without the separate Graph scopes for
+/// tags or membership. Keep the usual retry backoff for network errors and 429s.
+priv fn missing_graph_scope(error: Error) -> bool {
+    if error is .Graph { error: .Session { error: .LoginRequired { .. } | .NoFreshToken { .. } } } { return true }
+    error.status() == .Some(401) || error.status() == .Some(403)
+}
+
+/// A denied or malformed roster must never reintroduce former members.
+priv fn offline_roster(error: Error) -> bool { error is .Graph { error: .Session { error: .NoBrowser { .. } } } || error.status() == .Some(0) }
+
+/// Directory search, answers are cached in memory for five minutes per query.
+pub fn SyncEngine.search_people(e: SyncEngine, query: str) -> Vec<teams.graph.User> needs { EngineIo } fails { Error } {
+    let key = std.text.lower(trimmed(query))
+    let cached: Option<Vec<teams.graph.User>> = .None
+    let asked_at = std.sys.Clock.now()
+    EngineState.with(e.id) { mut s =>
+        if s.directory.get_cloned(key) is .Some(entry) && asked_at - entry.0 < DIRECTORY_CACHE_TTL_NS { cached = .Some(entry.1.clone()) }
+    }
+    if cached is .Some(users) { return users.clone() }
+    let users = Remote.search_people(e.connection, query)?
+    let now = std.sys.Clock.now()
+    EngineState.with(e.id) { mut s =>
+        if s.directory.len() >= DIRECTORY_CACHE_MAX_QUERIES {
+            for entry in s.directory.entries_cloned() {
+                if now - entry.1.0 >= DIRECTORY_CACHE_TTL_NS { let _ = s.directory.remove(entry.0) }
+            }
+        }
+        if s.directory.len() >= DIRECTORY_CACHE_MAX_QUERIES { s.directory = std.BTreeMap.new() }
+        s.directory.insert(key.clone(), (now, users.clone()))
+    }
+    users
+}
+
+/// The team's tags, cached in memory for five minutes per team; a failed load is cached as no tags.
+pub fn SyncEngine.team_tags(e: SyncEngine, team_id: str) -> Vec<teams.graph.Tag> needs { EngineIo } fails { Error } {
+    let cached: Option<Vec<teams.graph.Tag>> = .None
+    let asked_at = std.sys.Clock.now()
+    EngineState.with(e.id) { mut s =>
+        if s.tags.get_cloned(team_id) is .Some(entry) && asked_at - entry.0 < TAG_CACHE_TTL_NS { cached = .Some(entry.1.clone()) }
+    }
+    if cached is .Some(tags) { return tags.clone() }
+    let loaded = try e.load_team_tags(team_id)
+    let kept: Vec<teams.graph.Tag> = if loaded is .Ok(tags) { tags.clone() } else { [] }
+    let now = std.sys.Clock.now()
+    EngineState.with(e.id) { mut s => s.tags.insert(team_id.clone(), (now, kept.clone())) }
+    loaded?
+}
+
+priv fn SyncEngine.load_team_tags(e: SyncEngine, team_id: str) -> Vec<teams.graph.Tag> needs { EngineIo } fails { Error } {
+    match (try Remote.team_tags(e.connection, team_id)) {
+        .Ok(tags) => tags.filter { tag => tag.member_count != .Some(0) },
+        .Err(error) => {
+            if !missing_graph_scope(error) { fail error }
+            let .Some(thread) = stored(try e.store.verified_team_thread_id(team_id))? else { fail error }
+            let cards = Remote.team_tag_cards(e.connection, thread)?
+            if cards.is_empty() { return [] }
+            let tenant = e.my_tenant_id()?
+            // Channel posts and replies use Graph's composite teamworkTag id.
+            cards.map { card => teams.graph.Tag { id: base64_of(std.bytes.of_str("$tenant##$team_id##${card.tag_id}")), display_name: card.tag_name.clone(), member_count: card.member_count } }
+        }
+    }
+}
+
+priv fn bot_without_app(person: PersonCandidate) -> MentionCandidate from {} {
+    .Bot { bot_id: teams.chatsvc.bot_guid(person.user_id), app_id: "", name: person.display_name.clone(), description: .None, icon_url: .None }
+}
+
+/// Channel mentions are scoped to that channel's roster and team tags. Only chats
+/// admit people from the directory without first confirming membership.
+pub fn SyncEngine.mention_candidates(e: SyncEngine, conversation_id: str, query: str, limit: u64) -> Vec<MentionCandidate> needs { EngineIo } fails { Error } {
+    let conversation = e.resolve(conversation_id)?
+    let wanted = normalized_query(query)
+    let my_user_id = stored(try e.store.meta(META_USER_ID))? ?? ""
+    if conversation is .Channel { team_id } { return e.channel_candidates(team_id, conversation_id, wanted, my_user_id, limit)? }
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let _ = seen.insert(my_user_id)
+
+    let apps = e.mentionable_apps(conversation_id)
+    let everyone = ranked(e.everyone_entry(conversation_id)?, wanted)
+    let offered: Vec<MentionCandidate> = []
+    for app in apps {
+        if bot_candidate(app) is .Some(candidate) { offered.push(candidate.clone()) }
+    }
+    // A bot member, such as the partner of a 1:1 bot chat, is mentioned only as a bot. Its app
+    // lists it when known; otherwise it is offered by its member name and sent without an app id.
+    for person in e.local_people(conversation_id)? {
+        if !seen.insert(person.user_id.clone()) { continue }
+        if !teams.store.is_bot_id(person.user_id) {
+            offered.push(.Person(person.clone()))
+        } else if !apps.any({ app => app.has_bot(person.user_id) }) {
+            offered.push(bot_without_app(person))
+        }
+    }
+    let candidates = ranked(offered, wanted)
+    // Below the members, like Teams, and never cut off by a long member list.
+    candidates.truncate(if limit > everyone.len() { limit - everyone.len() } else { 0 })
+    candidates.append_cloned(everyone)
+    let local_people: u64 = 0
+    for candidate in candidates {
+        if candidate is .Person(_) { local_people += 1 }
+    }
+    if chars_of(wanted).len() >= DIRECTORY_MIN_QUERY_CHARS && local_people < limit {
+        let directory: Vec<MentionCandidate> = []
+        for user in e.search_people(wanted) ?? [] {
+            // A typed address names one account; that hit stays whatever it lacks.
+            if (wanted.contains("@") || has_mail_address(user)) && seen.insert(user.id.clone()) { directory.push(.Person(directory_person(user))) }
+        }
+        candidates.append_cloned(ranked(directory, wanted))
+    }
+    candidates.truncate(limit)
+    candidates
+}
+
+priv fn SyncEngine.channel_roster_candidates(e: SyncEngine, team_id: str, channel_id: str) -> Vec<PersonCandidate> from {} needs { EngineIo } fails { Error } {
+    let members: Vec<teams.graph.Member> = match (try Remote.channel_members(e.connection, team_id, channel_id)) {
+        .Ok(found) => found,
+        .Err(error) => {
+            if !missing_graph_scope(error) { fail error }
+            e.roster_without_graph(team_id, channel_id)?
+        }
+    }
+    // A failed profile lookup needn't hide a confirmed member whose
+    // name we already know from another conversation.
+    let unnamed: Vec<str> = []
+    for member in members {
+        if !has_member_name(member) && member.user_id is .Some(user_id) { unnamed.push(user_id.clone()) }
+    }
+    let known: std.BTreeMap<str, str> = std.BTreeMap.new()
+    if (try e.store.display_names(unnamed)) is .Ok(names) {
+        for user_id in unnamed {
+            if names.get_cloned_str(user_id) is .Some(name) { known.insert(user_id.clone(), name.clone()) }
+        }
+    }
+    let people: Vec<PersonCandidate> = []
+    for member in members {
+        if channel_person(member, known) is .Some(person) { people.push(person.clone()) }
+    }
+    people
+}
+
+priv fn SyncEngine.roster_without_graph(e: SyncEngine, team_id: str, channel_id: str) -> Vec<teams.graph.Member> needs { EngineIo } fails { Error } {
+    // Standard threads may list only subscribers. Only a known
+    // standard channel inherits the full parent team roster.
+    let standard = false
+    if stored(try e.store.channel(channel_id))? is .Some(record) { standard = same_ignoring_case(record.membership_type.clone() ?? "", "standard") }
+    if standard {
+        if stored(try e.store.verified_team_thread_id(team_id))? is .Some(parent) && parent != channel_id {
+            if (try Remote.channel_roster(e.connection, parent)) is .Ok(members) && !members.is_empty() { return members.clone() }
+        }
+    }
+    Remote.channel_roster(e.connection, channel_id)?
+}
+
+priv struct Scored { tier: u8, position: u64, candidate: MentionCandidate }
+
+priv fn SyncEngine.channel_candidates(e: SyncEngine, team_id: str, channel_id: str, query: str, me: str, limit: u64) -> Vec<MentionCandidate> needs { EngineIo } fails { Error } {
+    let (loaded_tags, roster) = all { try e.team_tags(team_id), try e.channel_roster_candidates(team_id, channel_id) }
+    let bots: Vec<MentionCandidate> = []
+    let bot_ids: std.BTreeSet<str> = std.BTreeSet.new()
+    let recent: Vec<PersonCandidate> = []
+    for person in e.local_people(channel_id)? {
+        if !teams.store.is_bot_id(person.user_id) {
+            recent.push(person.clone())
+        } else if bot_ids.insert(person.user_id.clone()) {
+            bots.push(bot_without_app(person))
+        }
+    }
+    // Recent authors give us ordering, not membership. Only use them as a fallback offline.
+    let order: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..recent.len() {
+        if !order.contains(recent[i].user_id) { order.insert(recent[i].user_id.clone(), i) }
+    }
+    let people: Vec<PersonCandidate> = match roster {
+        .Ok(found) => found.clone(),
+        .Err(error) => if offline_roster(error) { recent.clone() } else { [] },
+    }
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let _ = seen.insert(me.clone())
+    let matches: Vec<Scored> = []
+    for person in people {
+        let candidate = MentionCandidate.Person(person.clone())
+        let .Some(tier) = match_tier(candidate, query) else { continue }
+        if seen.insert(person.user_id.clone()) { matches.push(Scored { tier, position: order.get_cloned(person.user_id) ?? 0xffff_ffff, candidate }) }
+    }
+    for bot in bots {
+        if match_tier(bot, query) is .Some(tier) { matches.push(Scored { tier, position: 0xffff_ffff, candidate: bot.clone() }) }
+    }
+    matches.sort_by_key { found => found.tier.to_u64() * 0x1_0000_0000 + found.position }
+    // Like Teams: `@` alone lists people only. Typed text adds the team and the channel, then
+    // the tags, below the people and each with room of its own.
+    let scope_: Vec<MentionCandidate> = []
+    let tags: Vec<Scored> = []
+    if !query.is_empty() {
+        scope_ = e.scope_entries(channel_id, team_id)?.filter { candidate => candidate.matches(query) }
+        if loaded_tags is .Ok(found) {
+            for tag in found {
+                let candidate = MentionCandidate.Tag { tag_id: tag.id.clone(), name: tag.display_name.clone(), member_count: tag.member_count }
+                if match_tier(candidate, query) is .Some(tier) { tags.push(Scored { tier, position: if std.text.lower(tag.display_name) == query { 0 } else { 1 }, candidate }) }
+            }
+        }
+        tags.sort_by_key { found => found.position * 256 + found.tier.to_u64() }
+        tags.truncate(limit)
+    }
+    // Graph can match a mail nickname or UPN absent from the roster.
+    // Use directory hits only as a filter on confirmed channel members. A channel or team
+    // found only by its keyword (`@tea`) leaves the lookup to run.
+    let named_scope = scope_.any { candidate => match_tier(candidate, query).is_some() }
+    if matches.is_empty() && !named_scope && tags.is_empty() && limit > 0 && chars_of(query).len() >= DIRECTORY_MIN_QUERY_CHARS {
+        if roster is .Ok(confirmed) && !confirmed.is_empty() {
+            if (try e.search_people(query)) is .Ok(users) {
+                let ids: std.BTreeSet<str> = std.BTreeSet.new()
+                for user in users { let _ = ids.insert(user.id.clone()) }
+                let hits: Vec<MentionCandidate> = []
+                for person in confirmed {
+                    if hits.len() < limit && ids.contains(person.user_id) && seen.insert(person.user_id.clone()) { hits.push(.Person(person.clone())) }
+                }
+                hits.append_cloned(scope_)
+                return hits
+            }
+        }
+    }
+    matches.truncate(limit)
+    let offered = matches.map { found => found.candidate.clone() }
+    offered.append_cloned(scope_)
+    for tag in tags { offered.push(tag.candidate.clone()) }
+    offered
+}
+
+priv fn SyncEngine.known_chat_apps(e: SyncEngine, chat_id: str) -> Option<Vec<teams.chatsvc.ChatApp>> needs { EngineState } {
+    let known: Option<Vec<teams.chatsvc.ChatApp>> = .None
+    EngineState.with(e.id) { mut s => known = s.chat_apps.get_cloned(chat_id) }
+    known
+}
+
+/// The `@` picker shows the known list at once; `refresh_chat_apps` keeps it current.
+/// Only a chat without a list yet waits for the lookup.
+priv fn SyncEngine.mentionable_apps(e: SyncEngine, chat_id: str) -> Vec<teams.chatsvc.ChatApp> needs { EngineIo } {
+    if chat_id == NOTES_CHAT_ID { return [] }
+    if e.known_chat_apps(chat_id) is .Some(apps) { return apps.clone() }
+    let _ = e.read_chat_apps(chat_id)
+    e.known_chat_apps(chat_id) ?? []
+}
+
+/// Reads a chat's apps again once they are due, so an app added to the chat shows up.
+/// The composer starts it in the background when the `@` picker opens. True when the list changed.
+pub fn SyncEngine.refresh_chat_apps(e: SyncEngine, chat_id: str) -> bool needs { EngineIo } {
+    if chat_id == NOTES_CHAT_ID || (try e.resolve_stored(chat_id)) != .Ok(.Chat) { return false }
+    e.read_chat_apps(chat_id)
+}
+
+/// A failed or slow lookup keeps the last known list and is tried again sooner. True when the list changed.
+priv fn SyncEngine.read_chat_apps(e: SyncEngine, chat_id: str) -> bool needs { EngineIo } {
+    // Held during the lookup: a caller that comes meanwhile waits for the same answer instead of asking again.
+    let lock = "chat apps $chat_id"
+    e.enter(lock)
+    defer e.leave(lock)
+    let due: u64 = 0
+    EngineState.with(e.id) { mut s => due = s.chat_apps_due.get_cloned(chat_id) ?? 0 }
+    let started = std.sys.Clock.now()
+    if due > started { return false }
+    let deadline = started + CHAT_APPS_TIMEOUT_NS
+    let found: Option<Vec<teams.chatsvc.ChatApp>> = try { .Some(with_timeout(time_left(deadline, started)) { Remote.chat_apps(e.connection, chat_id)? }) } catch { _ => .None }
+    // An answer that came in too late counts like none.
+    if std.sys.Clock.now() >= deadline { found = .None }
+    let wait_ns = CHAT_APPS_RETRY_NS
+    let changed = false
+    if found is .Some(listed) {
+        let apps = listed.clone()
+        if e.add_member_apps(chat_id, mut apps, deadline) { wait_ns = CHAT_APPS_TTL_NS }
+        EngineState.with(e.id) { mut s =>
+            changed = s.chat_apps.get_cloned(chat_id) != .Some(apps.clone())
+            s.chat_apps.insert(chat_id.clone(), apps.clone())
+        }
+    }
+    let next = std.sys.Clock.now() + wait_ns
+    EngineState.with(e.id) { mut s => s.chat_apps_due.insert(chat_id.clone(), next) }
+    changed
+}
+
+priv fn time_left(deadline: u64, now: u64) -> std.time.Duration { std.time.Duration { ns: if deadline > now { (deadline - now).to_i64() } else { 0 } } }
+
+/// A bot member can be missing from the chat's app list; the user's own apps may know it.
+/// False when they could not be read in time, so the chat's list is read again sooner.
+priv fn SyncEngine.add_member_apps(e: SyncEngine, chat_id: str, mut apps: Vec<teams.chatsvc.ChatApp>, deadline: u64) -> bool needs { EngineIo } {
+    let unmatched: Vec<str> = []
+    for person in e.local_people(chat_id) ?? [] {
+        if teams.store.is_bot_id(person.user_id) && !apps.any({ app => app.has_bot(person.user_id) }) { unmatched.push(person.user_id.clone()) }
+    }
+    if unmatched.is_empty() { return true }
+    let found: Option<Vec<teams.chatsvc.ChatApp>> = try { .Some(with_timeout(time_left(deadline, std.sys.Clock.now())) { e.user_apps()? }) } catch { _ => .None }
+    let .Some(user_apps) = found else { return false }
+    if std.sys.Clock.now() >= deadline { return false }
+    for app in user_apps {
+        if unmatched.any({ bot_id => app.has_bot(bot_id) }) { apps.push(app.clone()) }
+    }
+    true
+}
+
+/// A stored message does not keep the app id of a bot mention, and Teams sends it.
+fn SyncEngine.with_bot_app_ids(e: SyncEngine, chat_id: str, all_: Vec<MentionInput>) -> Vec<MentionInput> needs { EngineIo } {
+    let changed = all_.clone()
+    if !changed.any({ input => input.target is .Bot { app_id: .None, .. } }) { return changed }
+    // An agent added since the list was read is found once it is due again.
+    let _ = e.refresh_chat_apps(chat_id)
+    let apps = e.mentionable_apps(chat_id)
+    for i in 0..changed.len() {
+        if changed[i].target is .Bot { bot_id, app_id: .None } {
+            let app_id: Option<str> = .None
+            for app in apps {
+                if app_id.is_none() && app.has_bot(bot_id) { app_id = .Some(app.app_id.clone()) }
+            }
+            changed[i].target = .Bot { bot_id: bot_id.clone(), app_id }
+        }
+    }
+    changed
+}
+
+priv fn SyncEngine.local_people(e: SyncEngine, conversation_id: str) -> Vec<PersonCandidate> needs { EngineIo } fails { Error } {
+    let people: Vec<PersonCandidate> = []
+    if stored(try e.store.chat(conversation_id))? is .Some(chat) {
+        for record in chat.members {
+            if record.user_id is .Some(user_id) { people.push(PersonCandidate { user_id: user_id.clone(), display_name: record.display_name.clone(), source: .Member }) }
+        }
+        // The chat list leaves out a member the directory has no profile for, such as a
+        // person of another organization. The roster has them, their messages have the name.
+        let roster: Vec<str> = []
+        EngineState.with(e.id) { mut s => roster = s.people.roster_user_ids(conversation_id) }
+        let unlisted = unlisted_ids(roster, chat.members)
+        if (try e.store.display_names(unlisted)) is .Ok(names) {
+            for user_id in unlisted {
+                if names.get_cloned_str(user_id) is .Some(name) { people.push(PersonCandidate { user_id: user_id.clone(), display_name: name.clone(), source: .Member }) }
+            }
+        }
+        return people
+    }
+    let recent = stored(try e.store.messages(conversation_id, .None, RECENT_SENDERS_SCANNED))?
+    for i in 0..recent.len() {
+        let record = recent[recent.len() - 1 - i].clone()
+        if record.sender_id is .Some(sender_id) {
+            if record.sender_name is .Some(name) { people.push(PersonCandidate { user_id: sender_id.clone(), display_name: name.clone(), source: .Member }) }
+        }
+    }
+    people
+}
+
+priv fn SyncEngine.everyone_entry(e: SyncEngine, conversation_id: str) -> Vec<MentionCandidate> needs { teams.store.Native } fails { Error } {
+    if stored(try e.store.chat(conversation_id))? is .Some(chat) && same_ignoring_case(chat.kind, GROUP_CHAT_KIND) { return [.Everyone { chat_id: chat.id.clone() }] }
+    []
+}
+
+priv fn SyncEngine.scope_entries(e: SyncEngine, channel_id: str, team_id: str) -> Vec<MentionCandidate> needs { teams.store.Native } fails { Error } {
+    let entries: Vec<MentionCandidate> = []
+    let channel = stored(try e.store.channel(channel_id))?
+    // Teams offers the team only in a standard channel.
+    let kind: Option<str> = if channel is .Some(record) { record.membership_type.clone() } else { .None }
+    if teams.chatsvc.ChannelKind.from_membership_type(kind) == .Standard {
+        if stored(try e.store.team(team_id))? is .Some(team) { entries.push(.Team { team_id: team.id.clone(), name: team.name.clone() }) }
+    }
+    if channel is .Some(record) { entries.push(.Channel { channel_id: record.id.clone(), name: record.name.clone() }) }
+    entries
+}
+
+priv fn has_member_name(member: teams.graph.Member) -> bool { !one_of(trimmed(member.display_name.clone() ?? ""), ["", "?", teams.store.UNKNOWN_USER_NAME]) }
+
+priv fn channel_person(member: teams.graph.Member, names: std.BTreeMap<str, str>) -> Option<PersonCandidate> from {} {
+    let user_id = member.user_id.clone()?
+    let named = member.clone()
+    if !has_member_name(named) { named.display_name = names.get_cloned(user_id) }
+    if !has_member_name(named) || teams.store.is_bot_id(user_id) { return .None }
+    .Some(PersonCandidate { user_id, display_name: named.display_name.clone()?, mail: member.email.clone(), source: .Member })
+}
+
+/// `None` for an app without a bot, such as one that only adds a tab.
+priv fn bot_candidate(app: teams.chatsvc.ChatApp) -> Option<MentionCandidate> from {} {
+    let bot_id = first_of(app.bot_ids)?
+    .Some(.Bot { bot_id: teams.chatsvc.bot_guid(bot_id), app_id: app.app_id.clone(), name: app.name.clone(), description: app.short_description.clone(), icon_url: app.small_image_url.clone() })
+}
+
+/// A directory hit without an email address is left out of a name search: a tenant's separate
+/// admin account "Ada Example (Admin)" has none, and Teams lists only the person's own account.
+priv fn has_mail_address(user: teams.graph.User) -> bool { !is_blank_str(user.mail.clone() ?? "") }
+
+priv fn directory_person(user: teams.graph.User) -> PersonCandidate from {} {
+    PersonCandidate {
+        user_id: user.id.clone(),
+        display_name: user.display_name.clone() ?? (user.mail.clone() ?? (user.user_principal_name.clone() ?? "")),
+        mail: user.mail.clone(),
+        job_title: user.job_title.clone(),
+        source: .Directory,
+    }
+}

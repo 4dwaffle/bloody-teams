@@ -1,0 +1,364 @@
+/// The account behind the window: its organizations, the sign-in, the restart and the sign-out. `teams.app_session` does the
+/// work; this connects it with the screens.
+///
+/// `State.app` is the state of the organization on screen. While a message is handled it stays there; `State.settle` puts it back among
+/// the others in `LoadedOrgs`, because one organization's change may concern another, and takes it out again.
+namespace teams.app
+
+/// What one organization has on screen. The screens of the others wait in `State.parked`.
+struct Screens {
+    state: teams.state.StateId
+    side: teams.sidebar.State
+    list: teams.sidebar.SidebarData
+    pub pane: teams.chat_pane.State
+    tab: Option<Tab>
+}
+
+/// What the loop around the window does, because a message handler cannot.
+@derive(Eq, Show)
+pub enum WindowAsk {
+    /// Starts the program again and ends this one.
+    Relaunch { state: teams.state.StateId, how: teams.state.Relaunch, open_link: Option<str> }
+    /// Leaves the mark of the sign-out, starts again and ends.
+    SignOut { state: teams.state.StateId }
+    Quit
+    /// Brings a window to the front: 0 is the main one, the others are those of `PopOut`.
+    Raise { n: u64 }
+}
+
+const HANG_UP_POLL_MS: i64 = 100
+
+/// Something for the loaded organizations, done while the shown one is among them.
+enum AtHome {
+    Nothing
+    /// The syncs and the calls have told what is in `State.news`.
+    Pump
+    /// What was asked for outside of a message.
+    Merge { left: Vec<(teams.state.StateId, teams.state.Cx)> }
+    HangUpAll { org: teams.state.StateId }
+    /// A guest organization that removed the account may have ended its call by now.
+    Gone { tenant_id: str }
+    /// The guest organization the window showed last time.
+    Begin { org: Option<teams.base.orgs.Org> }
+    /// A worker opened the cache of a guest organization, or could not.
+    GuestOpened { org: teams.base.orgs.Org, store: Result<teams.store.Store, str>, open_conversation: Option<str> }
+    /// The end of a job or a timer of an organization that is not on screen.
+    Deliver { state: teams.state.StateId, body: teams.state.EnvelopeBody }
+    /// Messages of a pane, which works on the app state of its own organization.
+    Pane { at: PaneAt, msgs: Vec<teams.chat_pane.Msg> }
+    /// The window of a chat got the keyboard or lost it.
+    PopOutActive { n: u64, on: bool }
+    /// The user came back to the machine, or left it.
+    UserActive { on: bool }
+    /// What the user entered on a page of a card, for the app of the card.
+    SubmitPage { state: teams.state.StateId, dialog: teams.state.UrlDialog, value: std.json.Value }
+    /// A message of the calendar of an organization, which may not be on screen.
+    Calendar { state: teams.state.StateId, msg: teams.calendar_shell.Msg }
+}
+
+fn idle(cx: teams.state.Cx) -> bool { cx.events.is_empty() && cx.jobs.is_empty() && cx.timers.is_empty() && cx.requests.is_empty() && cx.answers.is_empty() && !cx.dirty }
+
+/// Swaps the state on screen with the one that stands for it among the loaded organizations.
+fn State.trade_places(mut s: State) needs { teams.state.Ui, teams.state.Backends } {
+    let none = teams.app_session.Outcome {}
+    let cx = teams.state.Cx.new()
+    swap_with(mut s.loaded, mut s.app, s.shown, mut cx, mut none)
+}
+
+/// Swaps `app` and what its methods asked for with those of the loaded organization `id`, which follows the events then.
+fn swap_with(mut loaded: teams.app_session.LoadedOrgs, mut app: teams.state.AppState, id: teams.state.StateId, mut cx: teams.state.Cx, mut out: teams.app_session.Outcome) needs { teams.state.Ui, teams.state.Backends } {
+    loaded.with(id, mut out) { mut kept, mut asked =>
+        std.mem.swap(mut app, mut kept)
+        std.mem.swap(mut cx, mut asked)
+    }
+}
+
+/// Does `work`, and what the syncs and the calls have told, while every loaded organization is at its place. What comes back is for the agents.
+priv fn State.at_home(mut s: State, move work: AtHome, hears: bool, mut out: teams.app_session.Outcome, mut fx: teams.ui_kit.Fx<Msg, Job>) -> Vec<teams.calendar_shell.Request> needs { OnUi } {
+    if hears && !s.news.is_empty() { s.loaded.hear(s.next_news(), mut out) }
+    match move work {
+        .Nothing | .Pump => ()
+        .Merge { left } => { for one in move left { merge(mut s.loaded, move one, mut out) } }
+        .HangUpAll { org } => hang_up(mut s.loaded, org, mut out)
+        .Gone { tenant_id } => s.loaded.leave_gone(tenant_id, mut out)
+        .Begin { org } => s.loaded.start(org, mut out)
+        .GuestOpened { org, store, open_conversation } => s.loaded.guest_opened(org, store, open_conversation, mut out)
+        .Deliver { state, body } => s.loaded.deliver(teams.state.Envelope { state, body }, mut out)
+        .Pane { at, msgs } => s.pane_hears(at, move msgs, mut out, mut fx)
+        .PopOutActive { n, on } => s.pop_out_active(n, on, mut out)
+        .UserActive { on } => s.follow_user(on, mut out)
+        .SubmitPage { state, dialog, value } => s.loaded.with(state, mut out) { mut app, mut cx => app.submit_url_dialog(dialog, value, mut cx) }
+        .Calendar { state, msg } => return on_calendar(mut s.loaded, mut s.org_parts, state, move msg, mut out, mut fx)
+    }
+    []
+}
+
+priv fn merge(mut loaded: teams.app_session.LoadedOrgs, move one: (teams.state.StateId, teams.state.Cx), mut out: teams.app_session.Outcome) needs { OnUi } {
+    let (id, own) = move one
+    loaded.with(id, mut out) { mut _app, mut cx => std.mem.swap(mut cx, mut own) }
+}
+
+priv fn hang_up(mut loaded: teams.app_session.LoadedOrgs, org: teams.state.StateId, mut out: teams.app_session.Outcome) needs { OnUi } { loaded.with(org, mut out) { mut app, mut cx => app.hang_up_all(mut cx) } }
+
+/// Hands on what the methods of the app state asked for, until nothing changes any more: to the other organizations, the
+/// screens, the workers and the window.
+fn State.settle(mut s: State, move first: teams.state.Cx, move home: AtHome, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { OnUi } {
+    let mine = move first
+    let work = move home
+    let heard: Vec<News> = []
+    for round in 0..EVENT_ROUNDS {
+        if round > 0 && idle(mine) && heard.is_empty() && work is .Nothing && s.agents_work.is_empty() && s.leaving.is_empty() && s.popping.is_empty() && s.fetching.is_empty() && s.agent_drafts.is_empty() && !s.windows_miss_agents() { return }
+        s.turn.rounds += 1
+        let out = teams.app_session.Outcome {}
+        swap_with(mut s.loaded, mut s.app, s.shown, mut mine, mut out)
+        for one in s.at_home(std.mem.replace(mut work, .Nothing), round == 0, mut out, mut fx) { if one is .Proposal { id, create } { s.agents.decide_meeting(id, create); s.agents_left() } }
+        for one in move s.tell_panes(std.mem.replace(mut heard, []), mut out, mut fx) { s.take_answer(one.0, one.1) }
+        s.change_windows(mut out, mut fx)
+        s.tell_windows_agents(mut out, mut fx)
+        s.load_agent_drafts(mut out, mut fx)
+        s.fetch_pictures(mut out)
+        let wanted = do_agents_work(mut s.loaded, mut s.agents, s.strings, mut s.agents_work, mut out, mut fx)
+        s.follow_orgs(mut out, mut fx)
+        let before = s.shown
+        s.shown = s.loaded.shown_id()
+        if s.shown != before || !out.changes.is_empty() { s.seen = true }
+        s.trade_places()
+        let sync = s.loaded.backend_of(s.shown)
+        if sync != s.shown_sync {
+            // Its list goes before those of the others. A guest organization gets its sync only after the sign-in.
+            s.shown_sync = sync
+            if sync is .Some(id) { teams.state.show_backend(id) }
+        }
+        let teams.app_session.Outcome { asked, changes } = move out
+        let next = teams.state.Cx.new()
+        if s.shown != before {
+            s.change_screens(before, mut next, mut fx)
+            // The dialog shows the settings of the organization that is gone from the window.
+            if s.settings.is_open() { fx.send(Msg.Settings { msg: .Dialog { msg: .Close } }) }
+            s.notes_show_org(mut fx)
+        }
+        if std.mem.replace(mut s.quit_wanted, false) { ask_quit(mut s) }
+        for change in move changes { s.follow_change(move change, mut next, mut fx) }
+        let others: Vec<(teams.state.StateId, teams.state.Cx)> = []
+        for one in move joined(move asked) {
+            let (id, cx) = move one
+            let events = cx.take_events()
+            let dirty = cx.take_dirty()
+            let answers = cx.take_answers()
+            s.agents_hear(id, events, answers)
+            s.hand_out(id, move cx, mut fx)
+            for event in events { if event is .MediaViewer { window, .. } { s.show_media(id, window, mut fx) } }
+            // The call may go on in windows of its own while its organization is not on screen. Its chat takes its answers first.
+            let own = teams.state.Cx.new()
+            own.answers = move answers
+            s.calls_hear(id, events, mut own, mut fx)
+            if id == s.shown { s.calls_page_answers(mut own, mut fx) }
+            let left = own.take_answers()
+            if !events.is_empty() || !left.is_empty() { heard.push(News { state: id, events: [event.clone() for event in events], answers: move left }) }
+            if !idle(own) { others.push((id, move own)) }
+            if id != s.shown || (events.is_empty() && !dirty) { continue }
+            s.reread_around()
+            s.seen = true
+            if dirty || events.any({ event => shows_in_list(event) }) { s.list_stale = true }
+            for event in move events { s.hear(event, mut next, mut fx) }
+            s.reread_activity(mut next)
+        }
+        s.sync_covered(mut next)
+        s.calls_page_follows(mut next)
+        s.pane_requests(mut next, mut fx)
+        for one in move wanted { s.agents_request(move one, mut next, mut fx) }
+        s.refresh_agents(mut next, mut fx)
+        if !others.is_empty() { work = .Merge { left: move others } }
+        mine = move next
+    }
+    // Only a circle of changes comes here. What is left is still done.
+    s.hand_out(s.shown, move mine, mut fx)
+}
+
+/// What the methods of each organization asked for, together: many of them may have run in one round, and the screens follow once.
+priv fn joined(move asked: Vec<(teams.state.StateId, teams.state.Cx)>) -> Vec<(teams.state.StateId, teams.state.Cx)> {
+    let out: Vec<(teams.state.StateId, teams.state.Cx)> = []
+    for one in move asked {
+        let (id, cx) = move one
+        let .Some(at) = out.find_index({ known => known.0 == id }) else { out.push((id, move cx)); continue }
+        for event in move cx.take_events() { out[at].1.events.push(move event) }
+        for job in move cx.take_jobs() { out[at].1.jobs.push(move job) }
+        for timer in move cx.take_timers() { out[at].1.timers.push(move timer) }
+        for request in move cx.take_requests() { out[at].1.requests.push(move request) }
+        for answer in move cx.take_answers() { out[at].1.answers.push(move answer) }
+        if cx.dirty { out[at].1.dirty = true }
+    }
+    out
+}
+
+/// Whether the list may look different after this. Only what surely does not show there is left out.
+priv fn shows_in_list(event: teams.state.AppEvent) -> bool {
+    match event {
+        .Images { .. } | .Cards { .. } | .TaskDialog | .Progress { .. } | .Caption { .. } | .CaptionsEnded { .. } | .Translation | .Spellcheck | .Pins { .. } | .CallTone { .. } | .MeetingChime | .MediaViewer { .. } => false
+        _ => true
+    }
+}
+
+/// A part that answers every change with another change would go on for ever.
+priv const EVENT_ROUNDS: u64 = 16
+
+/// Puts the screens of the organization now shown in place of those of `before`.
+priv fn State.change_screens(mut s: State, before: teams.state.StateId, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { OnUi } {
+    let left = s.app_of(before).store
+    s.save_view_now(left)
+    s.views = Views {}
+    let fresh = Screens {
+        state: s.shown, side: new_side(s.app.store, s.app.start_on_channels), list: teams.sidebar.SidebarData {}
+        pane: new_pane(s.app.store, s.library, s.emoji_names, s.features), tab: .Some(.Chats)
+    }
+    let known = false
+    if s.parked.find_index({ one => one.state == s.shown }) is .Some(ix) && move s.parked.try_remove(ix) is .Some(kept) {
+        fresh = move kept
+        known = true
+    }
+    std.mem.swap(mut s.side, mut fresh.side)
+    std.mem.swap(mut s.list, mut fresh.list)
+    std.mem.swap(mut s.pane, mut fresh.pane)
+    std.mem.swap(mut s.tab, mut fresh.tab)
+    fresh.state = before
+    s.parked.push(move fresh)
+    let last = s.parked.len() - 1
+    s.pane.window_active = s.parked[last].pane.window_active
+    s.pane.user_active = s.user_active
+    // Nobody sees it, so nothing in it is read. `cover_pane` tells the one on screen.
+    s.parked[last].pane.covered = true
+    s.list_stale = true
+    // What floats belongs to the organization that is gone from the window.
+    s.switcher = .None
+    s.card = .None
+    s.note = .None
+    s.close_viewer(0, mut fx)
+    if known { cx.notify(); return }
+    if s.app.mode.demo { s.app.start_demo_guest_session(mut cx) } else {
+        // The list first: what the last run showed is looked up in it.
+        s.app.reload_sidebar(mut cx)
+        s.reread()
+        s.restore_last_view(mut cx, mut fx)
+    }
+}
+
+priv fn State.follow_change(mut s: State, move change: teams.app_session.LoadedChange, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { OnUi } {
+    match move change {
+        .Shown { open_conversation } => {
+            cx.notify()
+            if open_conversation is .Some(id) {
+                s.startup.open_target = .Some(OpenTarget.Conversation { id: id.clone() })
+                s.apply_open_target(mut cx)
+            }
+        }
+        .Open { plan, open_conversation } => fx.run(Job.OpenGuest { plan, open_conversation })
+        .Run { guest } => s.guests.push(move guest)
+        .Closed { state } => {
+            s.parked.retain({ one => one.state != state })
+            s.close_pages_of(state)
+            for one in s.pop_outs { if one.state == state { s.leaving.push(Leaving { n: one.n, back: false }) } }
+            s.close_viewer(call_viewer(state), mut fx)
+            s.close_calls(state)
+        }
+        .CheckGone { tenant_id } => fx.after(teams.app_session.GONE_POLL, Msg.CheckGone { tenant_id })
+        .Opened { state } => s.open_calls(state)
+        // `follow_orgs` gives each organization its calendar and its notifications, and the sounds of a call follow it there. The windows of a
+        // call are those of its own organization.
+        .CallIn { .. } => ()
+    }
+}
+
+/// Does what the methods of one organization's state asked for.
+priv fn State.hand_out(mut s: State, state: teams.state.StateId, move cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { OnUi } {
+    for job in move cx.take_jobs() {
+        fx.run(Job.State { state, job: move job })
+    }
+    for t in move cx.take_timers() { fx.after(t.delay, Msg.State { state, body: .Timer { timer: t.timer.clone() } }) }
+    for request in move cx.take_requests() {
+        match move request {
+            .CopyText { text } => { let _ = teams.ui_kit.clipboard.Clipboard.write(teams.ui_kit.clipboard.Clip.of_text(text)) }
+            .OpenUrl { url } => fx.run(Job.OpenUrl { url })
+            .OpenWithSystem { path } => fx.run(Job.OpenWithSystem { path })
+            .RetryLive => {
+                if s.loaded.backend_of(state) is .Some(id) { teams.state.retry_backend(id) }
+                if s.app.banner_action_signs_in() { teams.app_session.SignInWindow.show(true) }
+            }
+            .OpenSignIn => teams.app_session.SignInWindow.show(true)
+            .PollCalendar => { if s.loaded.backend_of(state) is .Some(id) { teams.state.poll_backend_calendar(id) } }
+            .Relaunch { how, open_link } => s.asks.push(.Relaunch { state, how, open_link })
+            .LookupRealm { email } => fx.run(Job.LookUp { email })
+            // The page offers the account again by itself: the web views keep looking for it.
+            .PersonalHandoffFailed => teams.base.diagnostics.record("connection: the personal account was not taken over")
+            .OpenUrlDialog { dialog } => s.open_page_dialog(state, dialog, mut fx)
+            .UrlDialogNext { next } => s.page_next(state, next)
+            .PickCallBackground { preview_id } => fx.run(Job.ChooseBackground { state, preview_id })
+        }
+    }
+}
+
+priv fn State.take_answer(mut s: State, state: teams.state.StateId, answer: teams.state.ScreenAnswer) needs { OnUi } {
+    let .Some((of, id, channel_id)) = s.asked_description.clone() else { return }
+    if state != of || answer.id != id { return }
+    s.asked_description = .None
+    let text: str = if answer.answer is .Text { text: found } { found.clone() } else { "" }
+    if state == s.shown { return s.side.description_loaded(channel_id, text) }
+    if s.parked.find_index({ one => one.state == state }) is .Some(ix) { s.parked[ix].side.description_loaded(channel_id, text) }
+}
+
+/// The description of a channel for the dialog that edits it. Without a connection the dialog starts with none.
+fn State.ask_description(mut s: State, channel_id: str, mut cx: teams.state.Cx) needs { OnUi } {
+    if s.app.load_channel_description(channel_id, mut cx) is .Some(id) { s.asked_description = .Some((s.shown, id, channel_id.clone())) } else { s.side.description_loaded(channel_id, "") }
+}
+
+// ---- the question for an email ----
+
+fn email_id() -> ui.Id { root_id().child("all").child("email") }
+
+fn on_email(mut s: State, move msg: teams.app_session.EmailMsg, mut cx: teams.state.Cx) {
+    let taken = std.mem.replace(mut s.email, .None)
+    let .Some(prompt) = move taken else { return }
+    prompt.on(move msg, s.app, mut cx)
+    s.email = .Some(move prompt)
+}
+
+/// The answer to the question on the work path, when its browser is ready: the sign-in window opens and the sync starts, in this program. False
+/// for a personal account, which has a cache and a browser profile of its own and needs another start.
+fn go_on_after_email(mut s: State, email: str, kind: teams.session.RealmKind, mut cx: teams.state.Cx) -> bool needs { OnUi } {
+    if !s.prepared || kind is .Personal { return false }
+    let .Some(id) = s.loaded.backend_of(s.shown) else { return false }
+    if !s.app.stay_after_cold_start(email, mut cx) { return false }
+    s.prepared = false
+    s.email = .None
+    // The splash says what the start waits for, from now on.
+    s.splash = Splash { started: s.now_ms }
+    teams.state.begin_home(id)
+    teams.app_session.SignInWindow.begin()
+    true
+}
+
+// ---- signing out and quitting ----
+
+/// The question before signing out, or the reason why this run cannot.
+fn State.ask_sign_out(mut s: State, mut cx: teams.state.Cx) needs { OnUi } {
+    let why: Option<str> = if s.app.mode.demo { .Some("sign_out.demo") } else { s.no_sign_out.clone() }
+    if why is .Some(key) { s.app.raise_notice(s.strings.tr(key), .None, mut cx) } else { s.signing_out = true }
+}
+
+fn on_sign_out(mut s: State, msg: teams.app_session.SignOutMsg, mut home: AtHome, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { OnUi } {
+    s.signing_out = false
+    if msg is .Cancel { return }
+    if !s.calling().in_call() { s.asks.push(.SignOut { state: s.shown }); return }
+    home = .HangUpAll { org: s.call_org() }
+    fx.after(std.time.millis(HANG_UP_POLL_MS), Msg.SignOutDue { since_ms: s.now_ms })
+}
+
+/// The call was hung up: signs out once it ended, or after a while.
+fn sign_out_due(mut s: State, since_ms: i64, mut fx: teams.ui_kit.Fx<Msg, Job>) {
+    if teams.app_session.waits_for_call(s.calling(), s.now_ms - since_ms) { fx.after(std.time.millis(HANG_UP_POLL_MS), Msg.SignOutDue { since_ms }) } else { s.asks.push(.SignOut { state: s.shown }) }
+}
+
+/// The two questions, over everything else.
+fn draw_questions(s: State, mut v: ui.View<Msg>, e: teams.ui_kit.Env) {
+    if s.signing_out { v.scope("sign-out", { move msg: teams.app_session.SignOutMsg => Msg.SignOut { msg } }) { mut v => teams.app_session.draw_sign_out(s.calling().in_call(), teams.base.APP_NAME, mut v, "question", e) } }
+    draw_quit(s, mut v, e)
+}

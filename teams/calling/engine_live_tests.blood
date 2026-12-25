@@ -1,0 +1,259 @@
+namespace teams.calling
+
+// Runs the calling socket over the real queues of `teams.chatsvc`. The tests play the server's side of the hub.
+
+fn endpoint_at(address: str) -> teams.chatsvc.TrouterEndpoint {
+    teams.chatsvc.TrouterEndpoint { endpoint_id: "device", trouter_uri: "https://example.test/$address/unifiedPresenceService" }
+}
+
+fn demo_realtime() -> teams.chatsvc.Realtime needs { teams.chatsvc.RealtimeHub } {
+    let config = calling_realtime_config(true, calling_instance_names())
+    teams.chatsvc.Realtime { client: teams.chatsvc.RealtimeHub.open(true, true), host: "trouter.example.test", registrar: "https://registrar.example.test/v2/registrations", native: true, config, tab: .None }
+}
+
+/// A signed-in session without a server: every token is there and every request is answered with 200 and `body`.
+layer teams.chatsvc.SessionApi.Demo(body: str): teams.chatsvc.SessionApi {
+    fn batch(requests: Vec<teams.session.Request>, scope_: teams.session.Scope) -> Vec<teams.session.ApiResponse> fails { teams.chatsvc.Error } {
+        requests.map { _ => teams.session.ApiResponse { status: 200, body: jp(body), retry_after: .None } }
+    }
+    fn access_token(app: teams.session.App, scope_: teams.session.Scope, force_refresh: bool) -> str fails { teams.chatsvc.Error } { "demo" }
+    fn run_with_token(app: teams.session.App, scope_: teams.session.Scope, body: str, args: std.json.Value, force_refresh: bool, write: bool) -> std.json.Value fails { teams.chatsvc.Error } { .Null }
+    fn run_with_token_allowing(app: teams.session.App, scope_: teams.session.Scope, body: str, args: std.json.Value, allowance: std.time.Duration, write: bool) -> std.json.Value fails { teams.chatsvc.Error } { .Null }
+    fn run_page_script(app: teams.session.App, body: str, args: std.json.Value, allowance: std.time.Duration, write: bool) -> std.json.Value fails { teams.chatsvc.Error } { .Null }
+    fn tenant() -> Option<str> { .None }
+    fn is_native() -> bool { true }
+    fn cache_key() -> (u64, u64) { (1, 0) }
+}
+
+layer teams.chatsvc.RealtimeTab.Absent(): teams.chatsvc.RealtimeTab {
+    fn attach(app: teams.session.App, binding: str, worker: str) -> teams.chatsvc.AttachedTab fails { teams.chatsvc.Error } { teams.chatsvc.AttachedTab { tab: 0, script: "" } }
+    fn next(tab: u64, wait_ms: u64) -> teams.chatsvc.TabMessage { .Idle }
+    fn evaluate(tab: u64, expression: str) -> () fails { teams.chatsvc.Error } {}
+    fn remove_script(tab: u64, script: str) -> () fails { teams.chatsvc.Error } {}
+    fn close(tab: u64) -> () {}
+}
+
+layer teams.net.Ws.Absent(): teams.net.Ws {
+    fn open(url: str, headers: Vec<teams.net.Header>) -> u64 fails { teams.net.Error } { fail .Connect }
+    fn send(id: u64, frame: teams.net.Frame) -> () fails { teams.net.Error } { fail .Closed }
+    fn recv(id: u64, wait_ms: u64) -> teams.net.Frame fails { teams.net.Error } { fail .Closed }
+    fn close(id: u64) -> () {}
+}
+
+test "message loss triggers recovery without proving an endpoint switch" {
+    provide { teams.chatsvc.RealtimeHub.Memory, std.sys.Random.Fixed, std.sys.Clock.Test } {
+        provide { CallRoutes.Live(demo_realtime(), endpoint_at("a")) } {
+            let changes = CallRoutes.changes()
+            CallSocket.message_loss()
+            assert CallRoutes.changes() > changes
+            assert CallSocket.announcements() == 0
+
+            // A fresh socket can reuse the URL and still needs to release the probe.
+            changes = CallRoutes.changes()
+            CallSocket.announce(endpoint_at("a"))
+            assert CallSocket.announcements() == 1
+            assert CallRoutes.changes() > changes
+        }
+    }
+}
+
+test "only the ringable engine registers for calls" {
+    assert calling_realtime_config(true, calling_instance_names()).ringable
+    assert !calling_realtime_config(false, calling_instance_names()).ringable
+    assert calling_realtime_config(true, calling_instance_names()).forward_callbacks
+}
+
+fn a_callback(path: str) -> TrouterCallback { TrouterCallback { request_id: 1, path: path.clone(), content_encoding: .None, body: "{}" } }
+
+test "stop preserves routes owned by active calls" {
+    provide { teams.chatsvc.RealtimeHub.Memory, std.sys.Random.Fixed, std.sys.Clock.Test } {
+        let realtime = demo_realtime()
+        provide { CallRoutes.Live(realtime, endpoint_at("test")) } {
+            let links = CallRoutes.register()
+            let path = "callAgent/${links.call_id()}/1/call/end/"
+
+            stop_calling_socket(realtime)
+
+            assert teams.chatsvc.RealtimeHub.stop_asked(realtime.client)
+            assert CallRoutes.next_callback(links.call_id()) == .None
+            CallSocket.deliver(a_callback(path))
+            assert CallRoutes.next_callback(links.call_id()).is_some()
+            CallRoutes.unregister(links.call_id())
+            CallSocket.deliver(a_callback(path))
+            assert CallRoutes.next_callback(links.call_id()) == .None
+        }
+    }
+}
+
+test "the socket starts, announces itself and names the user" {
+    provide { teams.chatsvc.SessionApi.Demo("{}"), std.sys.Clock.Test, std.tasks.Tasks.Deterministic, teams.chatsvc.SessionCache.Memory, teams.chatsvc.RealtimeHub.Memory, teams.chatsvc.RealtimeTab.Absent(), teams.net.Ws.Absent(), std.sys.Random.Fixed, std.Log.Null, SessionWire.Answers(200, r#"{"id":"demo-user","displayName":"Demo User"}"#) } {
+        let realtime = start_calling_socket(calling_realtime_config(true, calling_instance_names()))?
+        teams.chatsvc.RealtimeHub.push_event(realtime.client, .Status(teams.chatsvc.StatusEvent { kind: .Connected, detail: "" }))
+        teams.chatsvc.RealtimeHub.push_event(realtime.client, .Endpoint(endpoint_at("a")))
+        let endpoint = await_endpoint(realtime)?
+        assert endpoint == endpoint_at("a")
+        let identity = engine_identity(realtime, endpoint)?
+        assert identity.object_id == "demo-user" && identity.display_name == "Demo User" && identity.endpoint_id == "device"
+        assert !teams.chatsvc.RealtimeHub.stop_asked(realtime.client)
+    }
+}
+
+test "a socket that never announces itself is stopped and says why" {
+    provide { std.sys.Clock.Test, teams.chatsvc.RealtimeHub.Memory } {
+        let realtime = demo_realtime()
+        teams.chatsvc.RealtimeHub.push_event(realtime.client, .Status(teams.chatsvc.StatusEvent { kind: .Error, detail: "HTTP 503" }))
+        let started = clock_now()
+        let waited = try await_endpoint(realtime)
+        assert waited is .Err(error) && error.text().contains("never announced its endpoint") && error.text().contains("HTTP 503") && error.text().contains("host trouter.example.test; registrar registrar.example.test")
+        assert elapsed(started, clock_now()) >= std.time.seconds(30)
+        assert teams.chatsvc.RealtimeHub.stop_asked(realtime.client)
+    }
+}
+
+test "without a user the socket is stopped" {
+    provide { std.sys.Clock.Test, teams.chatsvc.RealtimeHub.Memory, SessionWire.Answers(401, "{}") } {
+        let realtime = demo_realtime()
+        let named = try engine_identity(realtime, endpoint_at("a"))
+        assert named.is_err()
+        assert teams.chatsvc.RealtimeHub.stop_asked(realtime.client)
+    }
+}
+
+test "the pump answers callbacks and hands them to their call" {
+    provide { teams.chatsvc.RealtimeHub.Memory, std.sys.Random.Fixed, std.sys.Clock.Test, Rings.Live() } {
+        let realtime = demo_realtime()
+        provide { CallRoutes.Live(realtime, endpoint_at("a")) } {
+            let id = realtime.client
+            let last: Option<teams.chatsvc.StatusEvent> = .None
+            let links = CallRoutes.register()
+            teams.chatsvc.RealtimeHub.push_callback(id, teams.chatsvc.TrouterCallback { request_id: 7, path: "callAgent/${links.call_id()}/1/call/acceptance/", content_encoding: .None, body: "{}" })
+            teams.chatsvc.RealtimeHub.push_callback(id, teams.chatsvc.TrouterCallback { request_id: -8, path: "callAgent/someone-else/1/call/acceptance/", content_encoding: .None, body: "{}" })
+            teams.chatsvc.RealtimeHub.push_callback(id, teams.chatsvc.TrouterCallback { request_id: 9, path: "", content_encoding: .None, body: gp_body(push_payload_json()) })
+            // The reply names the present address, not the one the call was registered under.
+            teams.chatsvc.RealtimeHub.push_event(id, .Endpoint(endpoint_at("b")))
+            CallSocket.announce(endpoint_at("b"))
+            CallRoutes.refresh(links.call_id())
+            for _ in 0..3 { assert pump_socket_turn(realtime, true, mut last) }
+            assert !pump_socket_turn(realtime, true, mut last)
+
+            let .Some(first) = teams.chatsvc.RealtimeHub.next_reply(id) else { fail Error.Callback("no reply") }
+            assert first.request_id == 7 && first.status == 200
+            assert json_text(jp(first.body), "callAcceptanceAcknowledgement/links/mediaRenegotiation").starts_with("https://example.test/b/callAgent/")
+            assert teams.chatsvc.RealtimeHub.next_reply(id) == .Some(teams.chatsvc.CallbackReply { request_id: -8, status: 200, body: "" })
+            assert teams.chatsvc.RealtimeHub.next_reply(id) == .Some(teams.chatsvc.CallbackReply { request_id: 9, status: 200, body: "" })
+            assert CallRoutes.next_callback(links.call_id()) is .Some(callback) && callback.request_id == 7
+            assert Rings.next_ring() is .Some(ring) && ring.1.call_id == "call-1"
+            assert Rings.next_ring().is_none()
+        }
+    }
+}
+
+test "the app hears of each state of the socket once" {
+    provide { teams.chatsvc.RealtimeHub.Memory, std.sys.Random.Fixed, std.sys.Clock.Test, Rings.Live() } {
+        let realtime = demo_realtime()
+        provide { CallRoutes.Live(realtime, endpoint_at("a")) } {
+            let last: Option<teams.chatsvc.StatusEvent> = .None
+            let connected = teams.chatsvc.StatusEvent { kind: .Connected, detail: "" }
+            let lost = teams.chatsvc.StatusEvent { kind: .MessageLoss, detail: "calling" }
+            for status in [connected.clone(), connected.clone(), lost.clone(), lost.clone()] {
+                teams.chatsvc.RealtimeHub.push_event(realtime.client, .Status(status.clone()))
+                pump_socket_turn(realtime, true, mut last)
+            }
+            assert Rings.next_event() == .Some(.CallbackSocket(connected))
+            assert Rings.next_event() == .Some(.CallbackSocket(lost))
+            assert Rings.next_event() == .None
+            // Every loss asks the calls to subscribe again.
+            assert CallRoutes.changes() == 2
+        }
+    }
+}
+
+test "a dead callback socket is replaced before the call goes on" {
+    provide { teams.chatsvc.RealtimeHub.Memory, std.sys.Random.Fixed, std.sys.Clock.Live, std.tasks.PoolTasks, Rings.Live() } {
+        let realtime = demo_realtime()
+        provide { CallRoutes.Live(realtime, endpoint_at("a")) } {
+            let links = CallRoutes.register()
+            let (found, _, _) = all {
+                {
+                    let answer = CallRoutes.confirm()
+                    // The address is the new one as soon as the answer is there.
+                    let fresh = CallRoutes.refresh(links.call_id())
+                    CallSocket.close()
+                    (answer, fresh)
+                },
+                pump_calling_socket(realtime, true),
+                {
+                    while !teams.chatsvc.RealtimeHub.take_ask(realtime.client, .Probe) { std.sys.Clock.sleep(SOCKET_POLL) }
+                    teams.chatsvc.RealtimeHub.prove(realtime.client, true)
+                    std.sys.Clock.sleep(std.time.millis(100))
+                    teams.chatsvc.RealtimeHub.push_event(realtime.client, .Endpoint(endpoint_at("b")))
+                },
+            }
+            assert found.0 == .Reconnected
+            assert found.1 == CallbackLinks.new("https://example.test/b/", links.call_id())
+            assert CallSocket.endpoint() == endpoint_at("b")
+        }
+    }
+}
+
+test "a socket that proves nothing leaves the call to join anyway" {
+    provide { teams.chatsvc.RealtimeHub.Memory, std.sys.Random.Fixed, std.sys.Clock.Test } {
+        provide { CallRoutes.Live(demo_realtime(), endpoint_at("a")) } {
+            let started = clock_now()
+            assert CallRoutes.confirm() == .Unconfirmed
+            assert elapsed(started, clock_now()) >= std.time.seconds(12)
+            for n in 0..70 { CallRoutes.note_recovery("note $n") }
+            assert CallSocket.next_note() == .Some("note 6")
+        }
+    }
+}
+
+test "the pump ends with the socket" {
+    provide { teams.chatsvc.RealtimeHub.Memory, std.sys.Random.Fixed, std.sys.Clock.Test, Rings.Live() } {
+        let realtime = demo_realtime()
+        provide { CallRoutes.Live(realtime, endpoint_at("a")) } {
+            teams.chatsvc.RealtimeHub.push_event(realtime.client, .Endpoint(endpoint_at("b")))
+            teams.chatsvc.RealtimeHub.set_finished(realtime.client)
+            pump_calling_socket(realtime, true)
+            // What was queued before the end still counts.
+            assert CallSocket.endpoint() == endpoint_at("b")
+        }
+    }
+}
+
+test "the relay is asked for before a call needs it" {
+    provide { std.sys.Clock.Test, std.tasks.Tasks.Deterministic, RelayProbe.OneHost("127.0.0.1", 3), SessionWire.Answers(200, r#"{"tokens":[{"username":"demo","password":"demo"}],"expires":3600}"#), RelayCache.Live(.None, ["127.0.0.1"]), Timeline.Live(0) } {
+        prefetch_relay(DEFAULT_RELAY_HOST)
+        assert Timeline.entries().is_empty()
+    }
+    provide { std.sys.Clock.Test, std.tasks.Tasks.Deterministic, RelayProbe.Unavailable, SessionWire.Answers(503, "{}"), RelayCache.Live(.None, []), Timeline.Live(0) } {
+        prefetch_relay(DEFAULT_RELAY_HOST)
+        assert Timeline.entries().any({ entry => entry.label == "relay prefetch failed" })
+    }
+}
+
+test "chat lookups go through the chat package" {
+    provide { std.sys.Clock.Test, teams.chatsvc.SessionApi.Demo(r#"{"id":"19:demo@unq.gbl.spaces"}"#), teams.chatsvc.SessionCache.Memory } {
+        provide { teams.chatsvc.SessionMessageTransport(teams.chatsvc.messages_scope()) } {
+            provide { ChatDirectory.Live } {
+                assert ChatDirectory.thread_url("emea", "19:abc@thread.v2") == teams.chatsvc.conversations_thread_url("emea", "19:abc@thread.v2")
+                // Nothing was discovered, so an address outside the default region stays.
+                assert ChatDirectory.rewrite_url("https://graph.microsoft.com/v1.0/me") == "https://graph.microsoft.com/v1.0/me"
+                assert ChatDirectory.create_one_to_one("emea", ["8:orgid:me", ECHO_BOT_MRI])? == "19:demo@unq.gbl.spaces"
+            }
+        }
+    }
+}
+
+layer teams.chatsvc.MessageTransport.Refusing(): teams.chatsvc.MessageTransport {
+    fn send(request: teams.session.Request) -> teams.session.ApiResponse fails { teams.chatsvc.Error } { teams.session.ApiResponse { status: 403, body: .Null, retry_after: .None } }
+}
+
+test "a refused chat is an error of the call" {
+    provide { std.sys.Clock.Test, teams.chatsvc.SessionApi.Demo("{}"), teams.chatsvc.SessionCache.Memory, teams.chatsvc.MessageTransport.Refusing() } {
+        provide { ChatDirectory.Live } {
+            let created = try ChatDirectory.create_one_to_one("emea", ["8:orgid:me", ECHO_BOT_MRI])
+            assert created is .Err(error) && error.text().contains("403")
+        }
+    }
+}

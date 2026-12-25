@@ -1,0 +1,280 @@
+/// Runs a camera: finds the one a choice means, opens it, and takes its frames through the effects.
+///
+/// Every driver call is made by the camera's own thread in `native/camera.c`. Here nothing waits
+/// longer than a poll, so a driver that hangs never keeps the call.
+namespace teams.media.camera_capture
+
+const MEDIA_FOUNDATION: i32 = 0i32
+const DIRECTSHOW: i32 = 1i32
+const MAX_FORMATS: u64 = 512
+/// How long a list may take. A driver that hangs in DirectShow must not hold up a Media
+/// Foundation camera.
+const MF_LIST_LIMIT_MS: u32 = 10000u32
+const DSHOW_LIST_LIMIT_MS: u32 = 3000u32
+/// Waiting is counted in polls, not in time, so a laptop that slept does not look like a camera
+/// that hangs.
+const POLL_NS: u64 = 4_000_000
+const OPEN_POLL_NS: u64 = 20_000_000
+const RETRY_PAUSE_NS: u64 = 20_000_000
+/// The most one undecodable frame adds to the time without frames.
+const FRAME_LIMIT_NS: u64 = 1_000_000_000
+
+@repr(C) @derive(Copy, Eq, Show) pub struct RawFormat { pixel: i32, width: i32, height: i32, stride_pixels: i32, buffer_height: i32, frame_rate: i32, bottom_up: i32, group: i32 }
+priv fn no_format() -> RawFormat { RawFormat { pixel: 0i32, width: 0i32, height: 0i32, stride_pixels: 0i32, buffer_height: 0i32, frame_rate: 0i32, bottom_up: 0i32, group: 0i32 } }
+
+pub shareable extern service Native {
+    priv fn list(backend: i32, limit_ms: u32, mut out: [u8]) -> i64 = "rt_media_cameras_list"
+    priv fn open(backend: i32, id: [u8], path: [u8]) -> u64 = "rt_media_camera_open"
+    priv fn formats(camera: u64, wait_ms: u32, mut out: [RawFormat], mut count: u64, mut detail: [u8], mut detail_len: u64) -> i32 = "rt_media_camera_formats"
+    priv fn start(camera: u64, order: [i32]) -> () = "rt_media_camera_start"
+    priv fn started(camera: u64, wait_ms: u32, mut active: RawFormat, mut detail: [u8], mut detail_len: u64) -> i32 = "rt_media_camera_started"
+    priv fn read(camera: u64, wait_ms: u32, mut out: [u8], mut format: RawFormat, mut len: u64) -> i32 = "rt_media_camera_read"
+    priv fn problems(camera: u64, mut detail: [u8], mut detail_len: u64) -> u64 = "rt_media_camera_problems"
+    priv fn close(camera: u64) -> () = "rt_media_camera_close"
+    priv fn running() -> i32 = "rt_media_camera_running"
+    priv fn rounded(ratio: u64) -> i32 = "rt_media_rounded_rate"
+    priv fn avg_rate(avg_time_per_frame: i64) -> i32 = "rt_media_dshow_rate"
+    priv fn target(left: i32, top: i32, right: i32, bottom: i32, stride_pixels: u32, buffer_height: u32) -> u64 = "rt_media_dshow_target_rect"
+}
+
+/// How the native side reads frame rates and the visible part of a buffer.
+pub fn rounded_rate(ratio: u64) -> i32 needs { Native } { Native.rounded(ratio) }
+pub fn dshow_rate(avg_time_per_frame: i64) -> i32 needs { Native } { Native.avg_rate(avg_time_per_frame) }
+pub fn target_rect(left: i32, top: i32, right: i32, bottom: i32, stride_pixels: u32, buffer_height: u32) -> u64 needs { Native } { Native.target(left, top, right, bottom, stride_pixels, buffer_height) }
+
+// ---- the list ----
+
+priv fn list_text(backend: i32, limit_ms: u32) -> Option<str> needs { Native } {
+    let raw = Vec.filled(32768, 0u8)
+    let len = Native.list(backend, limit_ms, mut raw)
+    if len < 0i64 { .None } else { .Some(std.text.from_utf8_lossy(raw[0..len.to_u64()])) }
+}
+priv fn rows(text: str) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for line in text.split("\n") {
+        if line == "" { continue }
+        let fields: Vec<str> = []
+        for field in line.split("\t") { fields.push(field.clone()) }
+        out.push(fields)
+    }
+    out
+}
+
+/// `None` when Media Foundation could not list its cameras.
+pub fn query_camera_infos() -> Option<Vec<teams.media.camera.CameraInfo>> needs { Native } { camera_infos(MF_LIST_LIMIT_MS) }
+priv fn camera_infos(limit_ms: u32) -> Option<Vec<teams.media.camera.CameraInfo>> needs { Native } {
+    let text = list_text(MEDIA_FOUNDATION, limit_ms)?
+    let out: Vec<teams.media.camera.CameraInfo> = []
+    for row in rows(text) { if row.len() == 2 { out.push(teams.media.camera.CameraInfo { link: row[0].clone(), name: row[1].clone(), index: out.len().to_u32() }) } }
+    .Some(out)
+}
+pub fn query_dshow_devices() -> Option<Vec<teams.media.camera_dshow.DShowDeviceInfo>> needs { Native } { dshow_devices(DSHOW_LIST_LIMIT_MS) }
+priv fn dshow_devices(limit_ms: u32) -> Option<Vec<teams.media.camera_dshow.DShowDeviceInfo>> needs { Native } {
+    let text = list_text(DIRECTSHOW, limit_ms)?
+    .Some([teams.media.camera_dshow.DShowDeviceInfo { display_name: r[0].clone(), friendly_name: r[1].clone(), device_path: if r[2] == "" { .None } else { .Some(r[2].clone()) } } for r in rows(text) if r.len() == 3])
+}
+
+/// The cameras of this computer. Opens none.
+pub fn list_camera_inventory() -> teams.media.camera.CameraInventory needs { Native } { teams.media.camera.camera_inventory(query_camera_infos(), query_dshow_devices()) }
+
+/// The same list for a call that waits for it. `None` when it is not complete in time.
+pub fn list_within(limit_ms: u64) -> Option<teams.media.camera.CameraInventory> needs { Native, std.sys.Clock } {
+    let until = std.sys.Clock.now() + limit_ms * 1000000
+    let infos = camera_infos(limit_ms.to_u32())
+    let now = std.sys.Clock.now()
+    if now >= until { return .None }
+    let devices = dshow_devices(((until - now) / 1000000).to_u32())
+    if std.sys.Clock.now() >= until { .None } else { .Some(teams.media.camera.camera_inventory(infos, devices)) }
+}
+
+// ---- an open camera ----
+
+priv fn frame_format(pixel: i32) -> teams.media.camera.FrameFormat { if pixel == 1i32 { .NV12 } else if pixel == 2i32 { .YUYV } else if pixel == 6i32 { .MJPEG } else { .RAWBGR } }
+priv fn pixel_format(pixel: i32) -> teams.media.camera_dshow.DShowPixelFormat {
+    if pixel == 0i32 { .I420 } else if pixel == 1i32 { .Nv12 } else if pixel == 2i32 { .Yuy2 } else if pixel == 3i32 { .Rgb32 } else if pixel == 4i32 { .Argb32 } else if pixel == 5i32 { .Rgb24 } else { .Mjpeg }
+}
+priv fn camera_format(f: RawFormat) -> teams.media.camera.CameraFormat { teams.media.camera.CameraFormat { width: f.width.to_u32(), height: f.height.to_u32(), format: frame_format(f.pixel), frame_rate: f.frame_rate.to_u32() } }
+priv fn video_format(f: RawFormat) -> teams.media.camera_dshow.DShowVideoFormat {
+    teams.media.camera_dshow.DShowVideoFormat {
+        pixel_format: pixel_format(f.pixel), width: f.width.to_u32(), height: f.height.to_u32(), stride_pixels: f.stride_pixels.to_u32()
+        buffer_height: f.buffer_height.to_u32(), frame_rate: f.frame_rate.to_u32(), bottom_up: f.bottom_up != 0i32
+    }
+}
+
+/// The attempts for the native side: a format and whether it may run below 30 fps.
+priv fn attempts(listed: Vec<RawFormat>, directshow: bool, quality: teams.media.video_quality.VideoQuality) -> Vec<i32> {
+    let out: Vec<i32> = []
+    if !directshow {
+        for (at, any_rate) in teams.media.camera.open_order([camera_format(f) for f in listed], quality) {
+            out.push(at.to_i32())
+            out.push(if any_rate { 1i32 } else { 0i32 })
+        }
+        return out
+    }
+    // Each pin with its modes from the best on, then what the filters agree on by themselves.
+    let groups: i32 = 1
+    for f in listed { groups = std.num.max(groups, f.group + 1i32) }
+    for group in 0i32..groups {
+        let places: Vec<u64> = []
+        for i in 0..listed.len() { if listed[i].group == group { places.push(i) } }
+        for best in teams.media.camera_dshow.ranked_dshow_format_indices([video_format(listed[i]) for i in places], quality) {
+            out.push(places[best].to_i32())
+            out.push(1i32)
+        }
+        out.push(-1i32 - group)
+        out.push(1i32)
+    }
+    out
+}
+
+/// What an open camera says about itself.
+struct OpenCamera { raw: u64, directshow: bool, label: str, offered: str }
+
+enum OpenResult { Open { camera: OpenCamera }, Stopped, Failed { reason: str } }
+
+priv fn open_camera(backend: i32, id: str, path: str, quality: teams.media.video_quality.VideoQuality, runs: std.sync.Shared<std.sync.Mutex<u64>>, run: u64) -> OpenResult needs { Native, std.sys.Clock } {
+    let raw = Native.open(backend, id, path)
+    let detail = Vec.filled(512, 0u8)
+    let len: u64 = 0
+    let found = Vec.filled(MAX_FORMATS, no_format())
+    let count: u64 = 0
+    let status = -1i32
+    while teams.media.capture.is_current(runs, run) {
+        status = Native.formats(raw, 0u32, mut found, mut count, mut detail, mut len)
+        if status >= 0i32 { break }
+        teams.media.capture.pause(OPEN_POLL_NS)
+    }
+    let listed: Vec<RawFormat> = found[0..count].to_vec()
+    let active = no_format()
+    if status == 0i32 {
+        Native.start(raw, attempts(listed, backend == DIRECTSHOW, quality))
+        status = -1i32
+        while teams.media.capture.is_current(runs, run) {
+            status = Native.started(raw, 0u32, mut active, mut detail, mut len)
+            if status >= 0i32 { break }
+            teams.media.capture.pause(OPEN_POLL_NS)
+        }
+    }
+    if status != 0i32 || !teams.media.capture.is_current(runs, run) {
+        Native.close(raw)
+        return if !teams.media.capture.is_current(runs, run) { .Stopped } else { .Failed { reason: std.text.from_utf8_lossy(detail[0..len]) } }
+    }
+    let directshow = backend == DIRECTSHOW
+    let offered = if directshow { teams.media.camera_dshow.offered_dshow_label([video_format(f) for f in listed if f.group == active.group]) } else { teams.media.camera.offered_label([camera_format(f) for f in listed]) }
+    .Open { camera: OpenCamera { raw, directshow, label: if directshow { video_format(active).label() } else { camera_format(active).label() }, offered } }
+}
+
+/// Takes frames until another capture replaces this one or the camera fails; gives the reason of a failure. Closes
+/// `frames`, so the effects end with it.
+priv fn read_frames(camera: OpenCamera, quality: teams.media.video_quality.VideoQuality, masked: Vec<str>, frames: std.sync.Channel<teams.media.webrtc.I420Buffer>, stats: std.sync.Shared<std.sync.Mutex<teams.media.camera.CameraCaptureStats>>, runs: std.sync.Shared<std.sync.Mutex<u64>>, run: u64) -> Option<str> needs { Native, teams.media.background.Native, std.sys.Clock, std.tasks.Tasks } {
+    let raw = Vec.filled(1280 * 720 * 2, 0u8)
+    let format = no_format()
+    let waited: u64 = 0
+    let had_frame = false
+    let reason: Option<str> = .None
+    while teams.media.capture.is_current(runs, run) {
+        let asked = std.sys.Clock.now()
+        let len: u64 = 0
+        let status = Native.read(camera.raw, 0u32, mut raw, mut format, mut len)
+        if status == 2i32 {
+            raw = Vec.filled(len, 0u8)
+            continue
+        }
+        let problem = Vec.filled(128, 0u8)
+        let problem_len: u64 = 0
+        let failed = Native.problems(camera.raw, mut problem, mut problem_len)
+        if failed > 0 { stats.with_mutex() { mut s => s.note_failed_reads(failed) } }
+        if !teams.media.capture.is_current(runs, run) { break }
+        if status < 0i32 {
+            reason = .Some("camera stream ended")
+            break
+        }
+        if status == 0i32 {
+            teams.media.capture.pause(POLL_NS)
+            waited += POLL_NS
+            if !teams.media.camera.capture_stalled(waited, had_frame) { continue }
+            let last = std.text.from_utf8_lossy(problem[0..problem_len])
+            reason = .Some(if last == "" { "no frames for ${waited / 1000000000} s" } else { "no frames for ${waited / 1000000000} s: $last" })
+            break
+        }
+        let wait = std.sys.Clock.now() - asked
+        if waited == 0 && had_frame && teams.media.latest.skip_if_unread(frames) {
+            stats.with_mutex() { mut s => s.note_skipped(wait) }
+            continue
+        }
+        let started = std.sys.Clock.now()
+        let decoded = teams.media.camera_dshow.dshow_frame_to_i420(video_format(format), raw[0..len])
+        let decode = std.sys.Clock.now() - started
+        let .Some(buffer) = move decoded else {
+            stats.with_mutex() { mut s => s.note_failed_reads(1) }
+            waited += std.num.min(wait + decode, FRAME_LIMIT_NS) + RETRY_PAUSE_NS
+            teams.media.capture.pause(RETRY_PAUSE_NS)
+            if !teams.media.camera.capture_stalled(waited, had_frame) { continue }
+            reason = .Some("no decodable frames for ${waited / 1000000000} s (${video_format(format).label()})")
+            break
+        }
+        waited = 0
+        had_frame = true
+        let fitting = std.sys.Clock.now()
+        let fitted = teams.media.camera.fit_widescreen(move buffer, quality)
+        let times = teams.media.camera.FrameTimes { wait, decode, fit: std.sys.Clock.now() - fitting }
+        let flat = teams.media.camera.flat_luma(fitted)
+        stats.with_mutex() { mut s => s.note_frame(times, flat) }
+        let _ = teams.media.latest.put(frames, move fitted)
+    }
+    Native.close(camera.raw)
+    std.sync.Channel.close(frames)
+    if reason is .Some(text) { .Some(teams.media.camera.failure_detail(text, masked)) } else { .None }
+}
+
+pub bundle Needs = { Native, teams.media.background.Native, teams.media.webrtc.Native, teams.media.segmentation.Models, std.sys.Clock, std.tasks.Tasks }
+
+/// Runs until another capture replaces this one, or until the camera fails: then it gives the reason, without any id
+/// of the device. `checked` hears which camera it will be before the open, `opened` the format for
+/// the call report, `deliver` gets every frame after the effects.
+pub fn run_camera(choice: teams.media.camera.CameraSelection, quality: teams.media.video_quality.VideoQuality, settings: teams.media.blur.BlurSettings, stats: std.sync.Shared<std.sync.Mutex<teams.media.camera.CameraCaptureStats>>, ladder: Vec<teams.media.segmentation.Rung>, runs: std.sync.Shared<std.sync.Mutex<u64>>, run: u64, checked: (teams.media.camera.CameraCheck) -> (), opened: (str) -> (), deliver: (teams.media.webrtc.I420Buffer) -> ()) -> Option<str> needs { Needs } {
+    let resolved = if choice.needs_list() { choice.resolve(query_camera_infos(), query_dshow_devices()) } else { choice.resolve(.None, .None) }
+    // Replaced or stopped while listing: no report, and the camera stays closed.
+    if !teams.media.capture.is_current(runs, run) { return .None }
+    checked(resolved.check)
+    let backend = MEDIA_FOUNDATION
+    let id = resolved.target.clone()
+    let path = ""
+    if resolved.dshow_device is .Some(d) {
+        backend = DIRECTSHOW
+        id = d.display_name.clone()
+        if d.device_path is .Some(p) { path = p.clone() }
+    }
+    run_open(backend, id, path, resolved.masked, quality, settings, stats, ladder, runs, run, opened, deliver)
+}
+
+priv fn run_open(backend: i32, id: str, path: str, masked: Vec<str>, quality: teams.media.video_quality.VideoQuality, settings: teams.media.blur.BlurSettings, stats: std.sync.Shared<std.sync.Mutex<teams.media.camera.CameraCaptureStats>>, ladder: Vec<teams.media.segmentation.Rung>, runs: std.sync.Shared<std.sync.Mutex<u64>>, run: u64, opened: (str) -> (), deliver: (teams.media.webrtc.I420Buffer) -> ()) -> Option<str> needs { Needs } {
+    let camera = match open_camera(backend, id, path, quality, runs, run) {
+        .Stopped => return .None
+        .Failed { reason } => return .Some(teams.media.camera.failure_detail(reason, masked))
+        .Open { camera } => camera.clone()
+    }
+    let now = std.sys.Clock.now()
+    stats.with_mutex() { mut s => s.set_format(camera.label, now) }
+    // Steps of an earlier capture.
+    let _ = settings.take_steps_summary()
+    let line = camera.label.clone()
+    // DirectShow cameras are virtual ones. Tuning looks for the camera by its name, so it stays
+    // away from them and never writes to another camera.
+    if backend == MEDIA_FOUNDATION { line = "$line; tuning: ${teams.media.webrtc.tune_windows_camera(id)}" }
+    if camera.offered != "" { line = "$line; offers: ${camera.offered}" }
+    opened(line)
+    let frames = teams.media.latest.slot<teams.media.webrtc.I420Buffer>()
+    let failed: Option<str> = .None
+    scope {
+        let reading = fork { read_frames(camera, quality, masked, frames, stats, runs, run) }
+        teams.media.effects.run_effects(frames, settings, ladder) { frame =>
+            stats.with_mutex() { mut s => s.note_delivered() }
+            // A stopped capture shows nothing more.
+            if teams.media.capture.is_current(runs, run) { deliver(frame) }
+        }
+        failed = std.tasks.Task.join_ok(move reading)
+    }
+    std.sync.Channel.release(move frames)
+    failed
+}

@@ -1,0 +1,141 @@
+namespace teams.calling
+
+// How a call ends.
+
+const END_CALLBACK_WAIT: std.time.Duration = std.time.Duration { ns: 4_000_000_000 }
+const LOCAL_PUBLISH_STOP_TIMEOUT: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
+
+/// Switches the camera and the share off and tells the mixer, so others do not keep a frozen picture.
+/// The mixer gets a second at most; the leave is not held up and the next call is not blocked.
+pub fn stop_local_publish(mut s: CallLoop, signaling: Signaling) needs { CallIo } {
+    let video = MediaEngine.local_video()
+    let was_camera = video.camera_on || video.camera_previewing
+    drop_local_media()
+    MediaEngine.clear_lines()
+    let .Some(url) = s.media_links.get_cloned("updateMediaDescriptions") else { return }
+    let descriptions: Vec<MediaDescription> = []
+    if was_camera { descriptions.push(MediaDescription.camera_line(video.camera_mid ?? CAMERA_MID, false)) }
+    if video.sharing { descriptions.push(MediaDescription.share_line(video.share_mid ?? SHARE_MID, false)) }
+    if descriptions.is_empty() { return }
+    let request_id = s.media_description_request.next_id()
+    let told = try s.control.wait_step(signaling, .PublishOff { url, descriptions, request_id }, StepLimit { leaving: true, limit: .Some(LOCAL_PUBLISH_STOP_TIMEOUT) })
+    match told {
+        .Ok(result) => {
+            if result is .Described(answer) && answer == .EscalationInProgress { Timeline.record("updateMediaDescriptions failed", "publish off before leave, request $request_id: 491 escalation in progress") }
+            else { Timeline.record("updateMediaDescriptions", "publish off before leave, request $request_id") }
+        },
+        .Err(error) => {
+            if is_step_timeout(error) { Timeline.record("updateMediaDescriptions", "publish-off timed out; leaving anyway") }
+            else { Timeline.record("updateMediaDescriptions failed", "publish off before leave: ${error.text()}") }
+        },
+    }
+}
+
+/// Ends the call for the app first, so its window closes at once, then switches publishing off
+/// before the engine leaves the call on the server.
+pub fn hangup(mut s: CallLoop, signaling: Signaling) -> DriveStep needs { CallIo } {
+    // The window closes now, so nobody may hear the user during the steps below.
+    silence_for_hold(s, true)
+    advance(mut s.state, .LocalLeave)
+    // Stop publishing before leave so remotes do not keep a frozen camera tile.
+    stop_local_publish(mut s, signaling)
+    .Stop
+}
+
+pub fn setup_end_kind(end: CallEnd) -> EndKind {
+    let kind = end.kind()
+    if kind == .Normal || kind == .Other { .Unavailable } else { kind }
+}
+
+priv fn link_names(links: StrMap<str>) -> str { if links.is_empty() { "none" } else { std.text.join(links.keys, ",") } }
+
+priv fn event_detail(event: CallEvent) -> str {
+    match event {
+        .Acceptance(acceptance) => "answer sdp ${acceptance.sdp.len()} bytes, fromMixer=${acceptance.from_mixer}",
+        .End(end) => "code=${end.code} subCode=${end.sub_code} phrase=${end.phrase}",
+        .Progress(status) => bare(status),
+        .ConversationEnd(body) => outcome_summary(body),
+        .Rejection(body) => outcome_summary(body),
+        .AddParticipantFailure(body) => outcome_summary(body),
+        .AdmitFailure(body) => outcome_summary(body),
+        .RetargetCompletion(body) => outcome_summary(body),
+        .ControlVideoStreaming(body) => match parse_request(body) {
+            .Some(request) => request.shape.clone(),
+            .None => "body not understood",
+        },
+        .MediaAcknowledgement(ack) => if ack.links.is_empty() { "links=none keys=${ack.keys}" } else { "links=${link_names(ack.links)}" },
+        _ => "",
+    }
+}
+
+/// Reads a callback and writes it to the call report.
+pub fn handle_callback(callback: TrouterCallback) -> CallEvent needs { Timeline } fails { Error } {
+    let body = decode_body(callback)?
+    let (_, event) = classify(callback.path, body)?
+    Timeline.record("Trouter ${event.name()}", event_detail(event))
+    match event {
+        .Acceptance(acceptance) => Timeline.record_sdp("remote answer", acceptance.sdp),
+        .MediaAnswer(answer) => Timeline.record_sdp("remote answer", answer.sdp),
+        .MediaRenegotiation(renegotiation) => {
+            Timeline.record_sdp("remote offer", renegotiation.sdp)
+            Timeline.record("renegotiation links", link_names(renegotiation.links))
+        },
+        _ => (),
+    }
+    event
+}
+
+/// What a call that ended leaves behind: everything `tear_down` needs, also when the setup failed half way.
+pub struct Leaving {
+    pub remote: Option<RemoteCall> = .None
+    pub route_id: Option<str> = .None
+    pub call_legs: Vec<str> = []
+    pub peers: Vec<u64> = []
+    pub has_audio: bool = false
+    pub skip_leave: bool = false
+    pub cancelled: bool = false
+}
+
+pub bundle LeaveIo = { MediaEngine, CallRoutes, CallJobs, SessionWire, Timeline, std.sys.Random, std.sys.Clock }
+
+/// The end callback of the call, which Teams sends after we left.
+priv fn await_end(route_id: str) -> Option<CallEnd> needs { LeaveIo } {
+    let started = clock_now()
+    while elapsed(started, clock_now()) < END_CALLBACK_WAIT {
+        match CallRoutes.next_callback(route_id) {
+            .Some(callback) => {
+                let event = try handle_callback(callback)
+                if event is .Ok(found) && found is .End(end) { return .Some(end.clone()) }
+            },
+            .None => std.sys.Clock.sleep(std.time.millis(20)),
+        }
+    }
+    .None
+}
+
+pub fn tear_down(leaving: Leaving, signaling: Signaling, mut report: CallReport) needs { LeaveIo } {
+    // Stop keep-alive / broker first so Teams does not see us as still present.
+    CallJobs.stop()
+    // A call that ends while its microphone still opens must not keep the device.
+    MediaEngine.cool_microphone()
+    if leaving.has_audio { MediaEngine.stop_audio() }
+    // Leave and drop call legs while peers are still open, then close media.
+    if leaving.remote is .Some(remote) {
+        if !leaving.skip_leave {
+            let left = try signaling.leave(remote.conversation, remote.participant, if leaving.cancelled { .Cancel } else { .Hangup })
+            if left is .Err(error) { Timeline.record("leave failed", error.text()) } else { report.left_cleanly = true }
+            for leg in leaving.call_legs {
+                let ended = try signaling.end_call_leg(leg)
+                if ended is .Err(error) { Timeline.record("callLeg end failed", error.text()) }
+            }
+        }
+        if report.end.is_none() { report.end = await_end(leaving.route_id ?? "") }
+    }
+    // Detach local senders before closing: otherwise the close can hang while the capture still feeds a track.
+    MediaEngine.stop_camera()
+    MediaEngine.stop_share()
+    MediaEngine.clear_lines()
+    for peer in leaving.peers { MediaEngine.close_peer(peer) }
+    if leaving.route_id is .Some(route_id) { CallRoutes.unregister(route_id) }
+    Timeline.record("closed", "peer closed, call route removed")
+}

@@ -1,0 +1,339 @@
+namespace teams.calling
+
+// Every other command, and the switch over all of them: the second half.
+
+priv fn lower_hands(s: CallLoop, signaling: Signaling, state_ids: Vec<str>, notice: str) needs { CallIo } {
+    if state_ids.is_empty() { return }
+    let lowered = try signaling.lower_hands(s.remote.conversation, s.remote.participant, state_ids)
+    if lowered is .Err(error) {
+        Timeline.record("lower hand failed", error.text())
+        tell(.Notice(notice.clone()))
+    }
+}
+
+priv fn on_set_hand(mut s: CallLoop, signaling: Signaling, raised: bool) needs { CallIo } {
+    if raised {
+        let receipt = try signaling.raise_hand(s.remote.conversation, s.remote.participant)
+        match receipt {
+            .Ok(hand) => {
+                s.own_hand = hand.state_id.clone()
+                tell(.OwnHand(.Some(hand.rank)))
+            },
+            .Err(error) => {
+                Timeline.record("raise hand failed", error.text())
+                tell(.OwnHand(.None))
+                tell(.Notice(RAISE_HAND_FAILED_NOTICE))
+            },
+        }
+        return
+    }
+    let state_ids: Vec<str> = []
+    let own = s.own_hand.take()
+    if s.roster.hand_of(s.own_mri) is .Some(hand) { state_ids.push(hand.state_id.clone()) }
+    else if own is .Some(state_id) { state_ids.push(state_id.clone()) }
+    tell(.OwnHand(.None))
+    lower_hands(s, signaling, state_ids, LOWER_HAND_FAILED_NOTICE)
+}
+
+priv fn on_admit(mut s: CallLoop, signaling: Signaling, mris: Vec<str>, ask: AdmitAsk) needs { CallIo } {
+    let result: Result<u32, Error> = .Ok(202)
+    for mri in mris {
+        result = try signaling.admit(s.remote.conversation, s.remote.participant, target_of(s.roster, mri), s.links)
+        if result.is_err() { break }
+    }
+    s.admit_notices.clicked(ask)
+    if result.is_err() { s.admit_notices.shown(clock_now()) }
+    if ask == .All { report_organizer_result(result, "admit all", ADMIT_ALL_FAILED_NOTICE) }
+    else { report_organizer_result(result, "admit", ADMIT_FAILED_NOTICE) }
+}
+
+priv fn on_remove(s: CallLoop, signaling: Signaling, mri: str, label: str, notice: str) needs { CallIo } {
+    let result = try signaling.remove_participant(s.remote.conversation, s.remote.participant, target_of(s.roster, mri), s.links)
+    report_organizer_result(result, label, notice)
+}
+
+priv fn on_attendee_modality(s: CallLoop, signaling: Signaling, mri: str, modality: Modality, allowed: bool) needs { CallIo } {
+    let limits = AttendeeLimits {}
+    for entry in s.roster.entries() {
+        if entry.mri == mri { limits = entry.limits.clone() }
+    }
+    let result: Result<u32, Error> = .Ok(200)
+    for step in modality_steps(modality, allowed, s.capability, limits) {
+        match step {
+            .Publish(state_type) => { result = try signaling.publish_attendee_state(s.remote.conversation, s.remote.participant, state_type, mri) },
+            .Remove(state_id) => {
+                let removed = try signaling.lower_hands(s.remote.conversation, s.remote.participant, [state_id.clone()])
+                if removed is .Err(error) { result = .Err(error.clone()) } else { result = .Ok(200) }
+            },
+        }
+        if result.is_err() { break }
+    }
+    report_organizer_result(result, "attendee modality", if modality == .Mic { MIC_SETTING_FAILED_NOTICE } else { CAMERA_SETTING_FAILED_NOTICE })
+}
+
+priv fn on_attendee_restrictions(mut s: CallLoop, mic_off: bool, camera_off: bool) needs { CallIo } {
+    let result: Result<u32, Error> = .Err(.Signaling("no meeting coordinates for the options"))
+    if s.meeting_target is .Some(target) {
+        let written = try write_meeting_option(target, OptionWrite.restrictions(mic_off, camera_off))
+        if written is .Err(error) { result = .Err(error.clone()) } else { result = .Ok(200) }
+    }
+    if result.is_ok() {
+        s.capability.attendee_mic_off = mic_off
+        s.capability.attendee_camera_off = camera_off
+        tell(.Capability(s.capability))
+    }
+    report_organizer_result(result, "attendee restrictions", ATTENDEE_SETTINGS_FAILED_NOTICE)
+}
+
+const NO_OPTIONS_PAGE: str = "This meeting has no options page"
+
+priv fn on_load_options(s: CallLoop) needs { CallIo } {
+    let .Some(target) = s.meeting_target else {
+        tell(.MeetingOptions { options: .None, error: NO_OPTIONS_PAGE })
+        return
+    }
+    let found = try fetch_meeting_options(target)
+    match found {
+        .Ok(options) => tell(.MeetingOptions { options: .Some(options.clone()), error: "" }),
+        .Err(error) => tell(.MeetingOptions { options: .None, error: error.text() }),
+    }
+}
+
+priv fn on_save_options(mut s: CallLoop, writes: Vec<OptionWrite>) needs { CallIo } {
+    let .Some(target) = s.meeting_target.clone() else {
+        tell(.MeetingOptionsSaved { options: .None, error: NO_OPTIONS_PAGE })
+        return
+    }
+    let saved = try save_meeting_options(target, writes)
+    match saved {
+        .Ok(options) => {
+            let (mic_off, camera_off) = options.attendees_off()
+            s.capability.attendee_mic_off = mic_off
+            s.capability.attendee_camera_off = camera_off
+            tell(.Capability(s.capability))
+            tell(.MeetingOptionsSaved { options: .Some(options.clone()), error: "" })
+        },
+        .Err(error) => tell(.MeetingOptionsSaved { options: .None, error: error.text() }),
+    }
+}
+
+priv fn on_set_captions(mut s: CallLoop, signaling: Signaling, on: bool) needs { CallIo } {
+    s.caption_flow.want(on)
+    s.caption_deadline = if on { .Some(after(clock_now(), CAPTION_START_LIMIT)) } else { .None }
+    tell(.Captions(if on { .Starting } else { .Off }))
+    run_bot_steps(mut s, signaling, .Captions)
+    if s.caption_flow.on() { s.caption_deadline = .None }
+}
+
+priv fn on_start_recording(mut s: CallLoop, signaling: Signaling, kind: RecordingKind, title: str) needs { CallIo } {
+    if s.is_echo { return }
+    s.recording_plan = RecordingPlan { title: title.clone(), kind }
+    s.recording_flow.want(true)
+    s.recording_deadline = .Some(after(clock_now(), RECORDING_START_LIMIT))
+    tell(.RecordingPending(true))
+    run_bot_steps(mut s, signaling, .Recording)
+}
+
+priv fn on_stop_recording(mut s: CallLoop, signaling: Signaling, scope_of_stop: StopScope) needs { CallIo } {
+    if s.is_echo { return }
+    s.recording_plan.scope = scope_of_stop
+    s.recording_flow.stop()
+    s.recording_deadline = .None
+    run_bot_steps(mut s, signaling, .Recording)
+}
+
+priv fn on_caption_language(s: CallLoop, signaling: Signaling, tag: str) needs { CallIo } {
+    let .Some(url) = bot_command_url(s) else { return }
+    let told = try signaling.caption_language_command(url, s.remote.participant, tag)
+    if told is .Err(error) {
+        Timeline.record("caption language failed", error.text())
+        tell(.Notice(CAPTION_LANGUAGE_FAILED_NOTICE))
+    }
+}
+
+priv fn on_consent(mut s: CallLoop, signaling: Signaling) needs { CallIo } {
+    let given = try signaling.consent_to_recording(s.remote.conversation, s.remote.participant, .Give)
+    if given is .Err(error) {
+        Timeline.record("recording consent failed", error.text())
+        tell(.Notice(CONFIRM_RECORDING_FAILED_NOTICE))
+        return
+    }
+    s.consent_pending = false
+    tell(.ConsentRequired(false))
+}
+
+priv fn on_transfer(s: CallLoop, signaling: Signaling, target: Callee, replaces: Option<Replacement>) needs { CallIo } {
+    let .Some(url) = s.media_links.get_cloned("transfer") else {
+        tell(.TransferResult(false))
+        tell(.Notice(TRANSFER_NOT_ALLOWED_NOTICE))
+        return
+    }
+    let asked = try signaling.transfer(url, s.remote.participant, TransferTarget { mri: target.mri.clone(), replaces: replaces.clone() }, s.links)
+    if asked is .Err(error) {
+        Timeline.record("transfer failed", error.text())
+        tell(.TransferResult(false))
+        tell(.Notice(TRANSFER_CALL_FAILED_NOTICE))
+        return
+    }
+    tell(.Notice(notice_with_detail(TRANSFERRING_NOTICE, target.display_name)))
+}
+
+priv fn on_end_meeting(mut s: CallLoop, signaling: Signaling) -> DriveStep needs { CallIo } {
+    silence_for_hold(s, true)
+    stop_local_publish(mut s, signaling)
+    if s.is_meeting {
+        let ended = try signaling.end_for_all(s.remote.conversation, s.remote.participant)
+        if ended is .Err(error) { Timeline.record("end meeting failed", error.text()) }
+        else {
+            s.skip_leave = true
+            s.report.left_cleanly = true
+        }
+    }
+    advance(mut s.state, .LocalLeave)
+    .Stop
+}
+
+
+/// Whether the command would change the devices, which belong to the active meeting while this one is held.
+priv fn needs_devices(command: CallCommand) -> bool { command is .SelectInput { .. } | .SelectOutput { .. } | .SetMicSettings { .. } | .SetShareSound { .. } }
+
+pub fn on_command(mut s: CallLoop, signaling: Signaling, command: CallCommand) -> DriveStep needs { CallIo } {
+    if s.is_meeting && s.local_hold && needs_devices(command) {
+        // Queued device or share-sound changes must not reconfigure the active meeting's ADM.
+        tell(.Notice(ON_HOLD_NOTICE))
+        return .Stay
+    }
+    match command {
+        .Mute(mute) => on_mute(mut s, mute),
+        .DisableAudio => on_disable_audio(mut s),
+        .SelectInput(choice) => on_select_input(mut s, choice),
+        .SelectOutput(choice) => on_select_output(mut s, choice),
+        .SetMicSettings(settings) => on_mic_settings(mut s, settings),
+        .SetVideoQuality(quality) => on_video_quality(mut s, quality),
+        .RefreshDevices => refresh_device_lists(mut s),
+        .SetCamera(on) => on_set_camera(mut s, signaling, on),
+        .SelectCamera(choice) => {
+            MediaEngine.release_preview_camera()
+            s.camera_choice = choice.clone()
+            select_camera(choice)
+            MediaEngine.finish_camera_pick()
+        },
+        .StartShare(source) => on_start_share(mut s, signaling, source),
+        .StartPortalShare(kind) => on_portal_share(mut s, signaling, kind),
+        .FinishPortalShare { source, generation } => {
+            if MediaEngine.accept_portal(generation) { s.control.put_off(.StartShare(source.clone())) }
+        },
+        .AbandonPortalShare(generation) => {
+            if MediaEngine.local_video().portal_generation == .Some(generation) {
+                MediaEngine.stop_share()
+                resync_audio(mut s)
+            }
+        },
+        .StopShare => on_stop_share(mut s, signaling),
+        .SetShareSound(on) => {
+            s.share_sound_wanted = on
+            resync_audio(mut s)
+        },
+        .SetShareMotion(on) => MediaEngine.set_share_motion(on),
+        .SetShareStandout(on) => MediaEngine.set_share_standout(on),
+        .RefreshShareSources => MediaEngine.refresh_share_sources(true),
+        .ListShareSources => MediaEngine.refresh_share_sources(false),
+        .SetHand(raised) => on_set_hand(mut s, signaling, raised),
+        .LowerHand(mri) => {
+            let state_ids: Vec<str> = []
+            if s.roster.hand_of(mri) is .Some(hand) { state_ids.push(hand.state_id.clone()) }
+            lower_hands(s, signaling, state_ids, LOWER_THAT_HAND_FAILED_NOTICE)
+        },
+        .LowerAllHands => {
+            let lowered = try signaling.lower_all_hands(s.remote.conversation, s.remote.participant)
+            if lowered is .Err(error) {
+                Timeline.record("lower all hands failed", error.text())
+                tell(.Notice(LOWER_ALL_HANDS_FAILED_NOTICE))
+            }
+        },
+        .Admit(mri) => on_admit(mut s, signaling, [mri.clone()], .One),
+        .AdmitAll => {
+            let waiting = s.roster.lobby_mris()
+            on_admit(mut s, signaling, waiting, .All)
+        },
+        .Deny(mri) => on_remove(s, signaling, mri, "deny", DENY_FAILED_NOTICE),
+        .RemoveParticipant(mri) => on_remove(s, signaling, mri, "remove participant", REMOVE_PARTICIPANT_FAILED_NOTICE),
+        .MuteParticipant(mri) => {
+            let result = try signaling.mute_participant(s.remote.conversation, s.remote.participant, mri)
+            report_organizer_result(result, "mute participant", MUTE_PARTICIPANT_FAILED_NOTICE)
+        },
+        .MuteAll => {
+            let others = [member.mri.clone() for member in s.roster.members if member.mri != s.own_mri && !member.in_lobby && !member.mri.starts_with(BOT_PREFIX)]
+            let result = try signaling.mute_everyone(s.remote.conversation, s.remote.participant, others)
+            report_organizer_result(result, "mute all", MUTE_ALL_FAILED_NOTICE)
+        },
+        .SetLock(locked) => {
+            let result = try signaling.set_lock(s.remote.conversation, s.remote.participant, locked)
+            if result.is_ok() {
+                s.capability.locked = locked
+                tell(.Capability(s.capability))
+            }
+            report_organizer_result(result, "lock meeting", MEETING_LOCK_FAILED_NOTICE)
+        },
+        .SetRole { mri, role } => {
+            let result = try signaling.change_role(s.remote.conversation, s.remote.participant, mri, role)
+            report_organizer_result(result, "change role", CHANGE_ROLE_FAILED_NOTICE)
+        },
+        .SetAttendeeModality { mri, modality, allowed } => on_attendee_modality(s, signaling, mri, modality, allowed),
+        .SetAttendeeRestrictions { mic_off, camera_off } => on_attendee_restrictions(mut s, mic_off, camera_off),
+        .Invite { callees, group_thread } => {
+            let thread = if group_thread.is_some() { group_thread.clone() } else { s.meeting_chat.clone() }
+            let result = try signaling.add_participants(s.remote.conversation, s.remote.participant, callees, thread, s.meeting_target, s.links)
+            report_organizer_result(result, "invite", INVITE_PERSON_FAILED_NOTICE)
+        },
+        .LoadMeetingOptions => on_load_options(s),
+        .SaveMeetingOptions(writes) => on_save_options(mut s, writes),
+        .Spotlight(mri) => {
+            let result = try signaling.spotlight(s.remote.conversation, s.remote.participant, mri)
+            report_organizer_result(result, "spotlight", SPOTLIGHT_FAILED_NOTICE)
+        },
+        .StopSpotlight(mri) => {
+            if s.roster.spotlight_of(mri) is .Some(spotlight) {
+                let stopped = try signaling.lower_hands(s.remote.conversation, s.remote.participant, [spotlight.state_id.clone()])
+                let result: Result<u32, Error> = if stopped is .Err(error) { .Err(error.clone()) } else { .Ok(200) }
+                report_organizer_result(result, "stop spotlight", STOP_SPOTLIGHT_FAILED_NOTICE)
+            }
+        },
+        .SetCaptions(on) => on_set_captions(mut s, signaling, on),
+        .SetCaptionLanguage(tag) => on_caption_language(s, signaling, tag),
+        .StartRecording { kind, title } => on_start_recording(mut s, signaling, kind, title),
+        .StopRecording(what) => on_stop_recording(mut s, signaling, what),
+        .ConsentToRecording => on_consent(mut s, signaling),
+        .SetBackground(choice) => MediaEngine.set_background(choice),
+        .SetCameraEffects(effects) => MediaEngine.set_camera_effects(effects),
+        .SetIncomingVideo(on) => on_incoming_video(mut s, on),
+        .SetVideoWants(wants) => {
+            if s.video.set_wants(wants) { reselect_video(mut s) }
+        },
+        .SendReaction(reaction) => {
+            let sent = try signaling.send_reaction(s.remote.conversation, s.remote.participant, reaction)
+            if sent is .Err(error) {
+                Timeline.record("reaction failed", error.text())
+                tell(.Notice(REACTION_FAILED_NOTICE))
+            }
+        },
+        .HoldForSwitch => {
+            if s.is_meeting {
+                s.meeting_hold.request(true)
+                set_meeting_media_hold(mut s, true)
+                tell(.HeldForSwitch)
+            }
+        },
+        .Hold(held) => return on_hold_command(mut s, signaling, held),
+        .Transfer { target, replaces } => on_transfer(s, signaling, target, replaces),
+        .OpenWhiteboard(title) => {
+            match s.meeting_target {
+                .Some(target) => CallJobs.start(.Whiteboard { target: target.clone(), title: title.clone() }),
+                .None => tell(.Notice(WHITEBOARDS_MEETINGS_ONLY_NOTICE)),
+            }
+        },
+        .EndMeeting => return on_end_meeting(mut s, signaling),
+        .Hangup => return hangup(mut s, signaling),
+    }
+    .Stay
+}

@@ -1,0 +1,97 @@
+/// `watch`: new messages as they arrive.
+namespace teams.cli
+
+const RESTART_DELAY_MIN: std.time.Duration = std.time.seconds(2)
+const RESTART_DELAY_MAX: std.time.Duration = std.time.seconds(30)
+/// How many messages are waited for at once.
+const ARRIVALS_AT_ONCE: u64 = 16
+
+/// A new message to print.
+@derive(Eq, Show) struct Arrival { conversation_id: str, message_id: str }
+
+/// Runs until Ctrl-C or until its task is cancelled. Restarts the live connection when it ends, as the app does.
+fn watch(graph: teams.graph.Graph, database: Option<str>, chat: Option<str>, config: teams.chatsvc.RealtimeConfig) needs { Io } fails { Failure } {
+    let engine = open_engine(graph, database, teams.core.SyncConfig {})?
+    defer close_engine(engine)
+    let filter: Option<Target> = if chat is .Some(needle) { .Some(resolve(engine, needle, .First)?) } else { .None }
+    std.sys.Stdio.eprintln(if filter is .Some(target) { "watching ${target.title} (Ctrl-C to stop)" } else { "watching all chats and channels (Ctrl-C to stop)" })
+    let session = graph.session()
+    let arrivals = std.sync.Channel.unbounded<Arrival>()
+    provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(session.clone(), session.clone()), teams.chatsvc.RealtimeTab = teams.chatsvc.RealtimeTab.Of(session.clone()) } {
+        scope {
+            let printers = fork { let _ = std.tasks.run_workers(ARRIVALS_AT_ONCE) { _ix => print_arrivals(engine, filter.is_none(), arrivals) } }
+            keep_watching(config, filter, arrivals)
+            std.sync.Channel.close(arrivals)
+            std.tasks.Task.join_ok(move printers)
+        }
+    }
+    std.sync.Channel.release(move arrivals)
+}
+
+bundle WatchIo = { Io, teams.chatsvc.SessionApi, teams.chatsvc.RealtimeTab }
+
+fn keep_watching(config: teams.chatsvc.RealtimeConfig, filter: Option<Target>, arrivals: std.sync.Channel<Arrival>) needs { WatchIo } {
+    let backoff = RESTART_DELAY_MIN
+    while !teams.net.cancelled() {
+        match (try teams.chatsvc.Realtime.start_with(config)) {
+            .Ok(realtime) => {
+                backoff = RESTART_DELAY_MIN
+                pass_events(realtime, filter, arrivals)
+                std.sys.Stdio.eprintln("watch: live connection ended, restarting")
+            }
+            .Err(error) => std.sys.Stdio.eprintln("watch: could not connect (${error.to_string()})"),
+        }
+        std.sys.Clock.sleep(backoff)
+        backoff = std.num.min(std.time.Duration { ns: backoff.ns * 2 }, RESTART_DELAY_MAX)
+    }
+}
+
+/// Until the connection ends. Cancelling the task ends it too.
+fn pass_events(realtime: teams.chatsvc.Realtime, filter: Option<Target>, arrivals: std.sync.Channel<Arrival>) needs { WatchIo } {
+    scope {
+        let running = fork { realtime.run() }
+        let ending = fork { scope { std.tasks.scope_token().wait() }; realtime.stop() }
+        while realtime.recv() is .Some(event) { handle_event(filter, arrivals, event) }
+        std.tasks.Task.cancel(move ending)
+        std.tasks.Task.join_ok(move running)
+    }
+}
+
+fn handle_event(filter: Option<Target>, arrivals: std.sync.Channel<Arrival>, event: teams.chatsvc.RealtimeEvent) needs { std.sys.Stdio } {
+    match event {
+        // Each arrival waits for its message on its own, so a slow one holds up no other.
+        .Message { value } => if arrival(value, filter) is .Some(found) { let _ = arrivals.send(found.clone()) },
+        // Like the app, no notice for MessageLoss: it also comes with every fresh connection.
+        .Status { value } => if value.kind == .Disconnected || value.kind == .Error { std.sys.Stdio.eprintln("watch: ${value.kind} ${value.detail}") },
+        _ => (),
+    }
+}
+
+/// Only new messages in chats and channels are printed: edits, reactions and read
+/// receipts name existing messages, and `48:` streams (notifications, call logs) are not chats.
+fn arrival(event: teams.chatsvc.MessageEvent, filter: Option<Target>) -> Option<Arrival> {
+    if event.kind != .NewMessage { return .None }
+    let conversation_id = event.conversation_id.clone()?
+    let message_id = event.message_id.clone()?
+    if conversation_id.starts_with("48:") { return .None }
+    if filter is .Some(target) && target.id != conversation_id { return .None }
+    .Some(Arrival { conversation_id, message_id })
+}
+
+fn print_arrivals(engine: teams.core.SyncEngine, with_title: bool, arrivals: std.sync.Channel<Arrival>) needs { Io } {
+    while (try arrivals.recv()) is .Ok(found) {
+        if (try print_arrival(engine, with_title, found.conversation_id, found.message_id)) is .Err(error) { std.sys.Stdio.eprintln("watch: ${error.text}") }
+    }
+}
+
+fn print_arrival(engine: teams.core.SyncEngine, with_title: bool, conversation_id: str, message_id: str) needs { Io } fails { Failure } {
+    let _ = answered(try engine.fetch_newer(conversation_id))?
+    let _ = answered(try engine.fetch_until_cached(conversation_id, message_id, arrival_retry_delays()))?
+    let record = stored_message(engine, conversation_id, message_id)? ?? fail Failure { text: "message $message_id in $conversation_id did not arrive" }
+    let text = format_message(record, local_time(record.created_at)) ?? return
+    // One print per arrival, so concurrent arrivals do not interleave.
+    if !with_title { return println(text) }
+    let title = conversation_id.clone()
+    if all_targets(answered(try engine.sidebar())?).find({ target => target.id == conversation_id }) is .Some(target) { title = target.title.clone() }
+    println("-- $title --\n$text")
+}

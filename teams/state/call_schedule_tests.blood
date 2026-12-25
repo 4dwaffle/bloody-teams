@@ -1,0 +1,215 @@
+namespace teams.state
+
+const PLUS_TWO: teams.base.format.Zone = teams.base.format.Zone.Fixed { seconds_east: 7200 }
+const PACIFIC: teams.base.format.Zone = teams.base.format.Zone.Fixed { seconds_east: -25200 }
+const UTC_ZONE: teams.base.format.Zone = teams.base.format.Zone.Fixed { seconds_east: 0 }
+
+fn moment(text: str) -> std.time.Timestamp { std.time.parse_rfc3339(text) ?? std.time.Timestamp { ns: 0 } }
+
+fn hm(hour: i64, minute: i64) -> teams.call_model.NaiveTime { teams.call_model.NaiveTime.from_hm(hour, minute) }
+
+fn form(subject: str, start: teams.call_model.NaiveTime, end: teams.call_model.NaiveTime, repeat: teams.chatsvc.Repeat) -> FormValues {
+    FormValues {
+        subject: subject.clone(), date: teams.call_model.NaiveDate.from_ymd_opt(2026, 10, 14), start, end, repeat, details: "", show_as: .Busy, people: [], rooms: [], location: .None,
+    }
+}
+
+/// The request for a draft, with nobody invited.
+fn body_of(draft: MeetingDraft) -> std.json.Value {
+    teams.chatsvc.new_event_body(teams.chatsvc.NewEvent {
+        subject: draft.subject.clone(), start: draft.start, end: draft.end, local_start: draft.local_start, local_end: draft.local_end, time_zone_name: draft.time_zone_name.clone(),
+        day_shift: draft.day_shift, attendees: [], repeat: draft.repeat, details: draft.details.clone(), show_as: draft.show_as, rooms: [], location: .None,
+    })
+}
+
+fn at_path(value: std.json.Value, path: [str]) -> str {
+    let found = value.clone()
+    for key in path { found = found.get(key) ?? return "" }
+    found.encode()
+}
+
+test "an iana mailbox zone is converted too and an unknown one keeps the typed time" {
+    provide { std.sys.Clock.Live, teams.base.Native, teams.base.Locale.Live } {
+        let draft = draft_from_form(form("Planning", hm(11, 0), hm(11, 30), .Weekly), PACIFIC, .Some("Europe/Berlin"))?
+        assert draft.local_start == moment("2026-10-14T20:00:00Z") && draft.day_shift == 0
+        let unknown = draft_from_form(form("Planning", hm(11, 0), hm(11, 30), .Never), PLUS_TWO, .Some("Somewhere Standard Time"))?
+        assert unknown.local_start == moment("2026-10-14T11:00:00Z")
+    }
+}
+
+/// The text for the form, or nothing when it can be sent.
+fn problem_of(values: FormValues) -> str needs { teams.base.Locale, std.sys.Clock } {
+    match (try draft_from_form(values, PLUS_TWO, .None)) { .Ok { .. } => "", .Err { error } => error.message.clone() }
+}
+
+test "the form rejects a missing title date or backwards times" {
+    provide { std.sys.Clock.Live, teams.base.Native, teams.base.Locale.Live } {
+        assert problem_of(form(" ", hm(9, 0), hm(10, 0), .Never)) == "Add a title."
+        let undated = form("x", hm(9, 0), hm(10, 0), .Never)
+        undated.date = .None
+        assert problem_of(undated) == "Pick a date."
+        assert problem_of(form("x", hm(10, 0), hm(10, 0), .Never)) == "The end must be after the start."
+        assert problem_of(form("x", hm(11, 0), hm(10, 0), .Never)) != ""
+    }
+}
+
+fn invitee(name: str, mail: Option<str>) -> Invitee { Invitee { user_id: "id-$name", name: name.clone(), mail: mail.clone() } }
+
+test "an invitee uses the known address before a looked up one" {
+    provide { teams.base.Native, teams.base.Locale.Live } {
+        assert attendee_for(invitee("Mara", .Some("mara@example.invalid")), .Some("other@example.invalid"))?.address == "mara@example.invalid"
+        let found = attendee_for(invitee("Jonas", .None), .Some("jonas@example.invalid"))?
+        assert found.address == "jonas@example.invalid" && found.name == "Jonas"
+        let failed = try attendee_for(invitee("Jonas", .None), .None)
+        assert if failed is .Err { error } { error.message == "No email address found for Jonas." } else { false }
+    }
+}
+
+fn invited_event() -> teams.chatsvc.CalendarEvent {
+    let event: teams.chatsvc.CalendarEvent = std.Default.default()
+    event.object_id = "occurrence"
+    event.response = .Accepted
+    event
+}
+
+test "only an invited outlook meeting can be forwarded" {
+    assert can_forward(invited_event())
+    let own = invited_event()
+    own.response = .Organizer
+    assert !can_forward(own)
+    let cancelled = invited_event()
+    cancelled.cancelled = true
+    assert !can_forward(cancelled)
+    let google = invited_event()
+    google.source = .Google
+    assert !can_forward(google)
+}
+
+test "a series is forwarded through its master" {
+    let event = invited_event()
+    event.ical_uid = .Some("uid")
+    event.series = true
+    event.series_master_id = .Some("master")
+    let one = forward_target(event, false)
+    assert one.0 == "occurrence" && one.1 == .Some("uid")
+    let all = forward_target(event, true)
+    assert all.0 == "master" && all.1 == .None
+}
+
+
+fn meeting_room(name: str, capacity: Option<u32>) -> teams.graph.MeetingRoom { teams.graph.MeetingRoom { name: name.clone(), address: "$name@example.com", capacity, building: .None } }
+
+
+fn log_entry(direction: teams.chatsvc.CallDirection, outcome: teams.chatsvc.CallOutcome, seconds: Option<i64>) -> teams.chatsvc.CallLogEntry {
+    teams.chatsvc.CallLogEntry {
+        call_id: "c", started_at: moment("2026-10-09T08:00:00Z"), duration_seconds: seconds, direction, outcome, is_meeting: false, peer_id: .Some("8:orgid:bea-id"), peer_name: .None,
+        thread_id: .None,
+    }
+}
+
+fn meeting_entry(seconds: i64, thread_id: Option<str>) -> teams.chatsvc.CallLogEntry {
+    let entry = log_entry(.Incoming, .Accepted, .Some(seconds))
+    entry.is_meeting = true
+    entry.thread_id = thread_id.clone()
+    entry
+}
+
+fn rows_of(entries: Vec<teams.chatsvc.CallLogEntry>, chats: Vec<teams.store.ChatRecord>) -> Vec<CallRow> needs { teams.base.Locale, std.sys.Clock } {
+    call_rows(entries, chats, moment("2026-10-09T12:00:00Z"), UTC_ZONE)
+}
+
+test "sublines follow direction and outcome" {
+    provide { teams.base.Native, teams.base.Locale.Live } {
+        assert call_subline(log_entry(.Incoming, .Missed, .None)) == "Missed call"
+        assert call_subline(log_entry(.Outgoing, .Accepted, .Some(252))) == "Outgoing \u{b7} 4m 12s"
+        assert call_subline(log_entry(.Incoming, .Accepted, .Some(720))) == "Incoming \u{b7} 12m"
+        assert call_subline(log_entry(.Incoming, .Declined, .None)) == "Declined call"
+        assert call_subline(log_entry(.Outgoing, .Missed, .None)) == "Outgoing"
+        assert call_subline(meeting_entry(2280, .None)) == "Meeting \u{b7} 38m"
+    }
+}
+
+test "a missing display name comes from the chat members" {
+    provide { std.sys.Clock.Live, teams.base.Native, teams.base.Locale.Live } {
+        let chat = teams.store.ChatRecord { id: "19:a", kind: "oneOnOne", title: "", member_summary: "", members: [teams.store.MemberRecord { user_id: .Some("bea-id"), display_name: "Bea" }] }
+        let list = rows_of([log_entry(.Outgoing, .Accepted, .Some(60))], [chat])
+        assert list[0].title == "Bea" && list[0].user_id == .Some("bea-id")
+        assert rows_of([log_entry(.Outgoing, .Accepted, .Some(60))], [])[0].title == "Unknown"
+    }
+}
+
+test "a meeting takes the meeting chat title" {
+    provide { std.sys.Clock.Live, teams.base.Native, teams.base.Locale.Live } {
+        let chat = teams.store.ChatRecord { id: "19:meeting_x", kind: "meeting", title: "Sprint retro", member_summary: "" }
+        let list = rows_of([meeting_entry(60, .Some("19:meeting_x"))], [chat])
+        assert list[0].title == "Sprint retro" && list[0].thread_id == .Some("19:meeting_x") && list[0].user_id == .None
+        assert rows_of([meeting_entry(60, .Some("19:meeting_x"))], [])[0].title == "Meeting"
+    }
+}
+
+test "rows carry the chat list time label and the missed flag" {
+    provide { std.sys.Clock.Live, teams.base.Native, teams.base.Locale.Live } {
+        let list = rows_of([log_entry(.Incoming, .Missed, .None)], [])
+        assert list[0].time_label == "08:00" && list[0].missed
+    }
+}
+
+test "the demo history has every kind of row" {
+    let log = demo_call_log(moment("2026-10-09T12:00:00Z"))
+    assert log.any({ entry => entry.missed() })
+    assert log.any({ entry => entry.direction == .Outgoing })
+    assert log.any({ entry => entry.is_meeting })
+    assert log.any({ entry => entry.direction == .Incoming && entry.outcome == .Accepted && !entry.is_meeting })
+}
+
+
+const LIST_NOW: str = "2026-10-12T08:00:00Z"
+
+fn listed_call(id: str) -> teams.chatsvc.CallLogEntry {
+    let entry = log_entry(.Outgoing, .Accepted, .Some(60))
+    entry.call_id = id.clone()
+    entry.started_at = moment("2026-10-12T05:00:00Z")
+    entry.peer_id = .Some("8:orgid:bea")
+    entry.peer_name = .Some("Bea")
+    entry
+}
+
+/// The keys of the rows, or the text of the empty list.
+fn list_keys(history: Vec<teams.chatsvc.CallLogEntry>, filter: HistoryFilter) -> Vec<str> needs { teams.base.Locale, std.sys.Clock } {
+    let list = CallsList.new()
+    list.set_filter(filter)
+    list.rebuild(history, [], moment(LIST_NOW), UTC_ZONE)
+    [match entry { .Call { row } => row.key.clone(), .Empty { text } => text.clone() } for entry in list.entries()]
+}
+
+test "the history filter keeps only matching calls" {
+    provide { std.sys.Clock.Live, teams.base.Native, teams.base.Locale.Live } {
+        let missed = listed_call("missed")
+        missed.direction = .Incoming
+        missed.outcome = .Missed
+        let incoming = listed_call("incoming")
+        incoming.direction = .Incoming
+        let history: Vec<teams.chatsvc.CallLogEntry> = [missed, incoming, listed_call("outgoing")]
+        assert list_keys(history, .All) == ["missed", "incoming", "outgoing"]
+        assert list_keys(history, .Missed) == ["missed"]
+        assert list_keys(history, .Incoming) == ["incoming"]
+        assert list_keys(history, .Outgoing) == ["outgoing"]
+        assert list_keys([listed_call("outgoing")], .Missed) == ["No missed calls"]
+        assert list_keys([], .All) == ["No calls yet"]
+    }
+}
+
+test "a fresh list needs a rebuild until built and invalidation age and a new day force one" {
+    provide { std.sys.Clock.Live, teams.base.Native, teams.base.Locale.Live } {
+        let now = moment(LIST_NOW)
+        let list = CallsList.new()
+        assert list.needs_rebuild(now, UTC_ZONE)
+        list.rebuild([], [], now, UTC_ZONE)
+        assert !list.needs_rebuild(plus(now, 30), UTC_ZONE)
+        list.invalidate()
+        assert list.needs_rebuild(now, UTC_ZONE)
+        list.rebuild([], [], now, UTC_ZONE)
+        assert list.needs_rebuild(plus(now, 61), UTC_ZONE)
+        assert list.needs_rebuild(plus(now, 17 * 3600), UTC_ZONE)
+    }
+}

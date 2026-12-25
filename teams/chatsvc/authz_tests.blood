@@ -1,0 +1,111 @@
+namespace teams.chatsvc
+
+fn sample_info(token: str, ttl_secs: i64) -> AuthzInfo needs { std.sys.Clock } {
+    AuthzInfo {
+        skype_token: token.clone(),
+        expires_at: after(instant_now(), std.time.seconds(ttl_secs)),
+        chat_service: .Some("https://eu.ng.msg.teams.microsoft.com"),
+    }
+}
+
+fn key_of(id: u64, epoch: u64) -> CacheKey { CacheKey { id, epoch } }
+
+test "parses authz tokens and chat service" {
+    let now = std.time.Instant { ns: 5 }
+    let info = parse_authz(sj(r#"
+        {
+            "tokens": {"skypeToken": "sk-1", "expiresIn": 3600},
+            "regionGtms": {"chatService": "https://eu.ng.msg.teams.microsoft.com"}
+        }
+    "#), now)?
+    assert info.skype_token == "sk-1"
+    assert info.expires_at == after(now, std.time.seconds(3600))
+    assert info.chat_service == .Some("https://eu.ng.msg.teams.microsoft.com")
+}
+
+test "rejects tokenless responses and parses string expires in" {
+    let now = std.time.Instant { ns: 5 }
+    let string_exp = parse_authz(sj(r#"{"tokens": {"skypeToken": "sk-2", "expiresIn": "1800"}}"#), now)?
+    assert string_exp.expires_at == after(now, std.time.seconds(1800))
+    // Region-only responses without a skypeToken must be rejected so they are never cached.
+    assert (try parse_authz(sj(r#"{"regionGtms": {"unifiedPresence": "https://presence.teams.microsoft.com"}}"#), now)).is_err()
+    assert (try parse_authz(sj(r#"{"tokens": {}}"#), now)).is_err()
+    assert (try parse_authz(sj("{}"), now)).is_err()
+}
+
+fn counted_fetch(calls: std.sync.Atomic<u64>, wait_ms: i64) -> AuthzInfo needs { SessionCache, std.sys.Clock } fails { Error } {
+    (authz_get_or_fetch(key_of(1, 0)) { =>
+        sleep(std.time.millis(wait_ms))
+        let n = calls.fetch_add(1, .SeqCst) + 1
+        sample_info("sk-${n}", 3600)
+    })
+}
+
+test "concurrent callers share one authz fetch and invalidation is token scoped" {
+    provide { SessionCache.Memory, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let calls = std.sync.Atomic.new<u64>(0)
+        let (a, b) = all { counted_fetch(calls, 30)?, counted_fetch(calls, 30)? }
+        assert a.skype_token == "sk-1"
+        assert b.skype_token == "sk-1"
+        assert calls.load(.SeqCst) == 1
+        // Separate session/epoch key does not reuse (1, 0).
+        let next_epoch = authz_get_or_fetch(key_of(1, 1)) { => sample_info("sk-2", 3600) }
+        assert next_epoch.skype_token == "sk-2"
+        // Stale invalidation with a non-matching token does NOT evict sk-1.
+        SessionCache.drop_authz(key_of(1, 0), "sk-stale", instant_now())
+        assert counted_fetch(calls, 0)?.skype_token == "sk-1"
+        // Matching invalidation forces a fresh fetch.
+        SessionCache.drop_authz(key_of(1, 0), "sk-1", instant_now())
+        assert counted_fetch(calls, 0)?.skype_token == "sk-2"
+        assert calls.load(.SeqCst) == 2
+    }
+}
+
+test "failed fetch does not poison cache and expired entries are pruned" {
+    provide { SessionCache.Memory, std.sys.Clock.Live } {
+        let err = try authz_get_or_fetch(key_of(10, 0)) { => fail Error.UnexpectedAnswer("authz failed with HTTP 500") }
+        assert err.is_err()
+        let recovered = authz_get_or_fetch(key_of(10, 0)) { => sample_info("sk-recovered", 3600) }
+        assert recovered.skype_token == "sk-recovered"
+        let short = authz_get_or_fetch(key_of(11, 0)) { => sample_info("expiring-soon", 30) }
+        assert short.skype_token == "expiring-soon"
+        let next = authz_get_or_fetch(key_of(12, 0)) { => sample_info("fresh", 3600) }
+        assert next.skype_token == "fresh"
+        assert SessionCache.authz(key_of(11, 0)) is .None
+    }
+}
+
+fn status_rule(url: str, bearer: str, status: u32) -> SessionRule {
+    SessionRule { url: url.clone(), bearer: bearer.clone(), status, body: sorted_object([]) }
+}
+
+test "primary 401 tries the fallback and keeps the fallback status" {
+    let urls: Vec<str> = ["https://teams.cloud.microsoft/api/authsvc/v1.0/authz", "https://teams.microsoft.com/api/authsvc/v1.0/authz"]
+    provide { CannedSession([status_rule("teams.cloud.microsoft", "", 401), status_rule("teams.microsoft.com", "", 200)]) } {
+        assert walk_authz_urls(urls, "b")?.response.status == 200
+        assert SessionLog.requests().len() == 2
+    }
+    provide { CannedSession([status_rule("teams.cloud.microsoft", "", 401), status_rule("teams.microsoft.com", "", 500)]) } {
+        assert walk_authz_urls(urls, "b")?.response.status == 500
+    }
+}
+
+test "a refused bearer is replaced once whichever host refused it" {
+    let urls: Vec<str> = ["https://primary/authz", "https://fallback/authz"]
+    let cases: Vec<(u32, u32, Vec<bool>)> = [
+        (401, 0, [false, true]),
+        (0, 401, [false, true]),
+        (401, 401, [false, true]),
+        (0, 0, [false]),
+        (500, 200, [false]),
+        (401, 200, [false]),
+    ]
+    for (primary, fallback, asks) in cases {
+        let rules: Vec<SessionRule> = [status_rule("", "fresh", 200), status_rule("primary", "", primary), status_rule("fallback", "", fallback)]
+        provide { CannedSession(move rules) } {
+            let answered = with_fresh_bearer_after_401(urls)?
+            assert SessionLog.token_asks() == asks
+            assert (answered.status == 200) == (asks.len() == 2 || (primary == 401 && fallback == 200))
+        }
+    }
+}

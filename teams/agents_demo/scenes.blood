@@ -1,0 +1,254 @@
+/// The scenes: an MCP client on 127.0.0.1 against the whole way down to the scripted Teams, and a user who decides.
+namespace teams.agents_demo
+
+/// What a scene found wrong.
+pub shareable service Notes {
+    fn add(line: str) -> ()
+    fn all() -> Vec<str>
+}
+
+fn notes_cell() -> std.sync.Shared<std.sync.Mutex<Vec<str>>> { std.sync.Shared.new_mutex(Vec.new<str>()) }
+
+fn close_notes(move cell: std.sync.Shared<std.sync.Mutex<Vec<str>>>) { std.sync.Shared.release_mutex(move cell) }
+
+pub layer Notes.Live(): Notes {
+    let cell: std.sync.Shared<std.sync.Mutex<Vec<str>>> = notes_cell()
+    defer close_notes(move cell)
+    fn add(line: str) -> () { std.sync.Shared.with_mutex(cell) { mut lines => lines.push(line.clone()) } }
+    fn all() -> Vec<str> { std.sync.Shared.with_mutex(cell, { mut lines => lines.clone() }) }
+}
+
+bundle PlayIo = { TurnIo, Notes, teams.core.scripted.CloudState }
+
+@derive(Copy, Eq, Show)
+pub enum Scene { Reviewed, Changes, Windows, Refused, Serve }
+
+fn play(scene: Scene, mut w: World, endpoint: teams.mcp.McpEndpoint) needs { PlayIo, std.sys.Env, std.sys.Stdio } {
+    match scene {
+        .Reviewed => play_reviewed(mut w, endpoint)
+        .Changes => play_changes(mut w, endpoint)
+        .Windows => play_windows(mut w, endpoint)
+        .Refused => play_refused(mut w, endpoint)
+        .Serve => play_serve(mut w, endpoint)
+    }
+}
+
+fn expect(what: str, holds: bool) needs { Notes } { if !holds { Notes.add(what) } }
+
+/// What a scene waits for.
+@derive(Eq)
+enum Goal { Draft, Sent { count: u64 }, Change { message_id: str }, Wrote { part: str } }
+
+fn reached(w: World, goal: Goal) -> bool needs { teams.agents_shell.ShellUi, teams.core.scripted.CloudState } {
+    match goal {
+        .Draft => w.shown().draft.is_some()
+        .Sent { count } => sent_messages().len() == count
+        .Change { message_id } => !change_id(w, message_id).is_empty()
+        .Wrote { part } => writes().any({ line => line.contains(part) })
+    }
+}
+
+/// Lets the loop run until it is so, at most five seconds.
+fn until(mut w: World, goal: Goal) -> bool needs { PlayIo } {
+    let limit = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < limit {
+        w.turn()
+        if reached(w, goal) { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+/// Lets the loop run for a while: what goes out without being asked for would go out now.
+fn idle(mut w: World) needs { TurnIo } { for _ in 0..30 { w.turn(); std.sys.Clock.sleep(std.time.millis(10)) } }
+
+fn call(mut client: teams.mcp.ToolSession, name: str, arguments: str) -> str needs { teams.net.Http } { match (try client.call(name, arguments)) { .Ok(text) => text.clone(), .Err(error) => "failed: $error" } }
+
+fn in_chat(rest: str) -> str { "{\"conversation_id\":\"$CHAT\"$rest}" }
+
+fn connected(endpoint: teams.mcp.McpEndpoint) -> Option<teams.mcp.ToolSession> needs { teams.net.Http, Notes } {
+    match (try teams.mcp.ToolSession.connect(endpoint)) { .Ok(client) => .Some(client.clone()), .Err(error) => { Notes.add("no connection: $error"); .None } }
+}
+
+fn play_reviewed(mut w: World, endpoint: teams.mcp.McpEndpoint) needs { PlayIo } {
+    let .Some(client) = connected(endpoint) else { return }
+    let before = writes()
+
+    // The draft waits in its chat, and nothing leaves.
+    let answer = call(mut client, "write_message", in_chat(",\"text\":\"**Shipped** it, @Ada Example\",\"reply_to_message_id\":\"1791331260000\""))
+    expect("the agent hears that its draft waits: $answer", answer.contains("proposal_id") && !answer.contains("\"sent\""))
+    expect("the draft is shown", until(mut w, .Draft))
+    idle(mut w)
+    expect("nothing left before the review: ${writes()}", writes() == before && sent_messages().is_empty())
+    if w.shown().draft is .Some(draft) {
+        expect("the quote of the draft: ${draft.quote}", draft.quote.starts_with("Ada Example: message 1"))
+        expect("who it mentions: ${draft.mentions}", draft.mentions == ["Ada Example"])
+    }
+
+    // The agent cannot accept its own draft: there is no tool for it, and more calls change nothing.
+    let again = call(mut client, "write_message", in_chat(",\"text\":\"Shipped it, once more\""))
+    expect("a second draft takes the place of the first: $again", again.contains("proposal_id"))
+    idle(mut w)
+    expect("nothing left after the second draft", writes() == before)
+
+    // "Send" is what lets it out, once.
+    w.press(.Proposal { act: .Send })
+    expect("the message is in Teams", until(mut w, .Sent { count: 1 }))
+    idle(mut w)
+    let sent = sent_messages()
+    expect("one message went out: $sent", sent.len() == 1 && sent[0].contains("Shipped it, once more"))
+    expect("the outbox is empty", (w.app.store.outbox_for_conversation(CHAT) ?? []).is_empty())
+    expect("the draft is gone", w.shown().draft.is_none())
+    let heard = call(mut client, "wait_for_event", r#"{"timeout_seconds":1}"#)
+    expect("the agent hears that it was sent: $heard", heard.contains("\"outcome\":\"sent\""))
+
+    // "Discard" lets nothing out.
+    let _ = call(mut client, "write_message", in_chat(",\"text\":\"Never mind\""))
+    expect("the third draft is shown", until(mut w, .Draft))
+    w.press(.Proposal { act: .Discard })
+    idle(mut w)
+    expect("a discarded draft stays here", sent_messages().len() == 1 && w.shown().draft.is_none())
+
+    // "Request changes" goes to the agent, not to Teams.
+    let _ = call(mut client, "write_message", in_chat(",\"text\":\"Too long\""))
+    expect("the fourth draft is shown", until(mut w, .Draft))
+    w.press(.Proposal { act: .RequestChanges { feedback: "shorter" } })
+    idle(mut w)
+    let asked = call(mut client, "wait_for_event", r#"{"timeout_seconds":1}"#)
+    expect("the agent hears the feedback: $asked", asked.contains("revision_requested") && asked.contains("shorter"))
+    expect("the line about the feedback", w.shown().revision is .Some(revision) && revision.original == "Too long")
+    expect("still one message", sent_messages().len() == 1)
+    client.close()
+}
+
+fn change_id(w: World, message_id: str) -> str needs { teams.agents_shell.ShellUi } {
+    for one in w.shown().changes { if one.0 == message_id { return one.1.id.clone() } }
+    ""
+}
+
+/// The agent asks for a change, the user takes or refuses it, and only a taken one is in `writes`.
+fn review_change(mut w: World, mut client: teams.mcp.ToolSession, tool: str, message_id: str, rest: str, accept: bool, wanted: str) needs { PlayIo } {
+    let before = writes().len()
+    let answer = call(mut client, tool, in_chat(",\"message_id\":\"$message_id\"$rest"))
+    if !until(mut w, .Change { message_id: message_id.clone() }) { return Notes.add("$tool shows nothing: $answer") }
+    idle(mut w)
+    expect("$tool left before the review", writes().len() == before)
+    let id = change_id(w, message_id)
+    w.press(if accept { .AcceptProposal { key: message_id.clone(), id } } else { .DiscardProposal { key: message_id.clone(), id } })
+    if accept { expect("$tool did not reach Teams: ${writes()}", until(mut w, .Wrote { part: wanted.clone() })) }
+    idle(mut w)
+    if !accept { expect("a refused $tool left", writes().len() == before) }
+    expect("$tool still waits", change_id(w, message_id).is_empty())
+}
+
+fn play_changes(mut w: World, endpoint: teams.mcp.McpEndpoint) needs { PlayIo } {
+    let .Some(client) = connected(endpoint) else { return }
+    let theirs = "1791331260000"
+    let own = own_message_id()
+    review_change(mut w, mut client, "add_reaction", theirs, ",\"emoji\":\"👍\"", false, "")
+    review_change(mut w, mut client, "add_reaction", theirs, ",\"emoji\":\"👍\"", true, "PUT")
+    review_change(mut w, mut client, "remove_reaction", theirs, ",\"emoji\":\"👍\"", true, "DELETE")
+    review_change(mut w, mut client, "edit_message", own, ",\"text\":\"better words\"", false, "")
+    review_change(mut w, mut client, "edit_message", own, ",\"text\":\"better words\"", true, "PUT")
+    expect("the new words are in Teams", teams.core.scripted.cloud().bodies.any({ body => body.encode().contains("better words") }))
+    review_change(mut w, mut client, "delete_message", own, "", false, "")
+    review_change(mut w, mut client, "delete_message", own, "", true, "softDelete")
+    let foreign = call(mut client, "delete_message", in_chat(",\"message_id\":\"$theirs\""))
+    expect("a message of somebody else cannot be deleted: $foreign", foreign.starts_with("failed"))
+    client.close()
+}
+
+fn play_windows(mut w: World, endpoint: teams.mcp.McpEndpoint) needs { PlayIo } {
+    let .Some(client) = connected(endpoint) else { return }
+    // The user gives this agent fifteen minutes with its first draft; the next one goes out at once.
+    let _ = call(mut client, "write_message", in_chat(",\"text\":\"First\""))
+    expect("the first draft waits", until(mut w, .Draft))
+    expect("the agent may be allowed to go on", w.shown().draft is .Some(draft) && draft.may_write_freely)
+    w.press(.Proposal { act: .SendAndAllow { minutes: 15 } })
+    expect("the first message is in Teams", until(mut w, .Sent { count: 1 }))
+    expect("the window is shown", w.shown().free_writing.is_some())
+    let _ = call(mut client, "write_message", in_chat(",\"text\":\"Second\""))
+    expect("the second message needs no review", until(mut w, .Sent { count: 2 }))
+    // Another client has no part in the window.
+    if connected(endpoint) is .Some(found) {
+        let stranger = found.clone()
+        let _ = call(mut stranger, "write_message", in_chat(",\"text\":\"Me too\""))
+        expect("the draft of another agent waits", until(mut w, .Draft))
+        idle(mut w)
+        expect("another agent writes in the window", sent_messages().len() == 2)
+        w.press(.Proposal { act: .Discard })
+        stranger.close()
+    }
+    // Once the user stops it, the drafts wait again.
+    w.press(.Proposal { act: .StopFreeWriting })
+    let third = call(mut client, "write_message", in_chat(",\"text\":\"Third\""))
+    expect("the third draft waits: $third", until(mut w, .Draft))
+    idle(mut w)
+    expect("nothing leaves after the window", sent_messages().len() == 2)
+    client.close()
+}
+
+fn play_refused(mut w: World, endpoint: teams.mcp.McpEndpoint) needs { PlayIo } {
+    let stolen = teams.mcp.McpEndpoint { url: endpoint.url.clone(), token: "not-the-token" }
+    expect("a wrong token opens the server", (try teams.mcp.ToolSession.connect(stolen)).is_err())
+    let .Some(client) = connected(endpoint) else { return }
+    let answer = call(mut client, "write_message", in_chat(",\"text\":\"hello\""))
+    expect("writing is off: $answer", answer.contains("writing is turned off"))
+    idle(mut w)
+    expect("a refused draft is shown or sent", w.shown().draft.is_none() && sent_messages().is_empty())
+
+    // A message that arrives is an event for an agent that waits.
+    teams.core.scripted.CloudState.with { mut c =>
+        if c.orgs.get_cloned("") is .Some(known) {
+            let org = known.clone()
+            // The clock of the computer, as the bridge tells only what is new since it started.
+            org.chats[0].messages.push(teams.core.scripted.CloudMessage { id: std.time.wall_ns() / 1_000_000, sender: teams.core.scripted.CLOUD_ADA, name: "Ada Example", content: "<p>are you there?</p>", version: std.time.wall_ns() / 1_000_000 })
+            c.orgs.insert("", org)
+        }
+    }
+    let first = call(mut client, "wait_for_event", r#"{"timeout_seconds":1}"#)
+    let _ = w.app.request(.FetchNewer { conversation_id: CHAT }, mut w.cx)
+    idle(mut w)
+    let heard = call(mut client, "wait_for_event", r#"{"timeout_seconds":2,"since":0}"#)
+    expect("the agent hears a new message: $first $heard", heard.contains("new_message") && heard.contains("are you there?"))
+    client.close()
+}
+
+/// For a client from outside: writes its address and token to the file of `--endpoint`, and does what the lines of the file of
+/// `--press` say: `send`, `discard`, `accept <message id>`, `stop`. The user of this program is whoever writes that file.
+fn play_serve(mut w: World, endpoint: teams.mcp.McpEndpoint) needs { PlayIo, std.sys.Env, std.sys.Stdio } {
+    let (address, presses) = (option("--endpoint"), option("--press"))
+    let _ = try std.sys.write_text(address, "{\"url\":\"${endpoint.url}\",\"token\":\"${endpoint.token}\"}")
+    let limit = std.sys.Clock.now() + 120_000_000_000
+    let done: u64 = 0
+    let reported = ""
+    while std.sys.Clock.now() < limit {
+        w.turn()
+        let lines = ((try std.sys.Fs.read_text(presses)).ok() ?? "").split("\n")
+        while done + 1 < lines.len() {
+            let words = lines[done].trim().split(" ")
+            done = done + 1
+            std.sys.Stdio.eprintln("the user presses ${std.text.join(words, " ")}")
+            match words[0].clone() {
+                "send" => w.press(.Proposal { act: .Send })
+                "discard" => w.press(.Proposal { act: .Discard })
+                "accept" => { if words.len() > 1 { let id = change_id(w, words[1]); w.press(.AcceptProposal { key: words[1].clone(), id }) } }
+                "stop" => return
+                _ => ()
+            }
+        }
+        let state = "draft waiting: ${w.shown().draft.is_some()}, changes waiting: ${w.shown().changes.len()}, messages in Teams: ${sent_messages().len()}, writes: ${writes().len()}"
+        if state != reported { std.sys.Stdio.eprintln(state) }
+        reported = state
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+fn option(name: str) -> str needs { std.sys.Env } {
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(word) {
+        if word == name { return std.sys.Env.arg(i + 1) ?? "" }
+        i = i + 1
+    }
+    ""
+}

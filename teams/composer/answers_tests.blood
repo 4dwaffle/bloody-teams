@@ -1,0 +1,432 @@
+/// `LiveWork.answer` over the real layers of `teams.core`, `teams.graph` and `teams.chatsvc`. Only the servers are
+/// invented: a table of answers behind `teams.net.Http`, and in the last part a server on 127.0.0.1.
+namespace teams.composer
+
+struct Reply { method: str, part: str, status: u32, body: str }
+struct ServerCall { method: str, url: str, range: str, token: bool, body: str }
+struct ServerData { replies: Vec<Reply> = [], calls: Vec<ServerCall> = [], answers: Vec<(str, str)> = [], hold: str = "" }
+shareable service Server { fn with(body: |mut ServerData| -> ()) -> () }
+layer Server.Of(move start: ServerData): Server {
+    let data: std.sync.Shared<std.sync.Mutex<ServerData>> = std.sync.Shared.new_mutex(move start)
+    fn with(body: |mut ServerData| -> ()) -> () { std.sync.Shared.with_mutex(data, body) }
+}
+
+/// The first reply left whose method and text fit is used up. A request with the text of `hold` in it waits for the end
+/// of its scope.
+layer Scripted: teams.net.Http needs { Server, std.sys.Clock, std.tasks.Tasks } {
+    fn send(req: teams.net.Request) -> teams.net.Response fails { teams.net.Error } {
+        let method = "${req.method}"
+        let range = teams.net.header(req.headers, "Content-Range") ?? ""
+        let found: Option<Reply> = .None
+        let held = false
+        Server.with { mut s =>
+            s.calls.push(ServerCall { method: method.clone(), url: req.url.clone(), range: range.clone(), token: teams.net.header(req.headers, "Authorization").is_some(), body: std.text.from_utf8_lossy(req.body) })
+            held = !s.hold.is_empty() && req.url.contains(s.hold)
+            for i in 0..s.replies.len() {
+                if found.is_none() && method.contains(s.replies[i].method) && (req.url.contains(s.replies[i].part) || range.contains(s.replies[i].part)) {
+                    found = s.replies.try_remove(i)
+                    break
+                }
+            }
+        }
+        while held {
+            if teams.net.cancelled() { fail .Closed }
+            std.time.sleep(std.time.millis(2))
+        }
+        let .Some(reply) = found else { fail .Other { message: "no reply for $method ${req.url}" } }
+        teams.net.Response { status: reply.status, headers: [teams.net.Header { name: "Content-Type", value: "application/json" }], body: std.bytes.of_str(reply.body), url: req.url.clone() }
+    }
+}
+
+fn json_of(text: str) -> std.json.Value { std.json.Value.parse(text) catch { _ => .Null } }
+
+/// A tab that is signed in. A script gets the answer whose text it contains, else a token.
+layer SignedInTab: teams.session.Transport needs { teams.session.State, std.sys.Clock, Server } {
+    fn check() -> () {}
+    fn open(_app: teams.session.App, with_events: bool) -> Option<teams.session.OpenedTab> {
+        let channel = teams.session.TabChannel.new(with_events)
+        .Some(teams.session.OpenedTab { control: channel.control, events: channel.events })
+    }
+    fn wake(_app: teams.session.App) -> () {}
+    fn diagnose(_apps: Vec<teams.session.App>) -> teams.session.Diagnosis { teams.session.Diagnosis {} }
+    fn pump(tab: u64, _seen: u64, _wait_ms: u64) -> bool {
+        let busy = false
+        let commands = teams.session.TabCommands { tab }
+        while commands.try_recv() is .Some(command) {
+            busy = true
+            if !command.begin_dispatch() { continue }
+            let script = "${command.params.encode()}"
+            let answer = ""
+            Server.with { mut s => for (part, found) in s.answers { if answer.is_empty() && script.contains(part) { answer = found.clone() } } }
+            if answer.is_empty() {
+                let expires = std.sys.Clock.wall().ns / 1_000_000_000 + 3600
+                answer = "\"e30.${std.enc.base64_str("{\"exp\":$expires}", .UrlNoPad)}.sig\""
+            }
+            command.clone().respond(.Ok(json_of("{\"result\":{\"value\":$answer}}")))
+        }
+        busy
+    }
+}
+
+const GTMS: str = r#"{"origin": "https://teams.cloud.microsoft", "regionGtms": {"chatServiceAfd": "https://teams.cloud.microsoft/api/chatsvc/amer/v1"}}"#
+const CHAT: str = "19:chat@thread.v2"
+const CHANNEL: str = "19:general@thread.tacv2"
+
+bundle Ground = { std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.Log.Null, teams.session.State.Live, teams.core.LocalTime.Utc, teams.store.Native, teams.image.Native, teams.chatsvc.OsNative, teams.base.Native, teams.base.Locale.Live, BoxWork.Live }
+bundle Engine = { SignedInTab, teams.chatsvc.SessionCache.Memory, teams.core.EngineState.Live, teams.core.Remote.Live, teams.core.FolderSource.Live }
+
+fn reply(method: str, part: str, status: u32, body: str) -> Reply { Reply { method: method.clone(), part: part.clone(), status, body: body.clone() } }
+fn server(replies: Vec<Reply>) -> ServerData { ServerData { replies: replies.clone(), answers: [("regionGtms", GTMS)] } }
+fn calls() -> Vec<ServerCall> needs { Server } {
+    let seen: Vec<ServerCall> = []
+    Server.with { mut s => seen = s.calls.clone() }
+    seen
+}
+fn asked(part: str) -> u64 needs { Server } { calls().filter({ c => c.url.contains(part) }).len() }
+
+/// Work for a store with one chat of three people and one channel, over the invented servers.
+fn live_work() -> LiveWork needs { teams.session.Io, teams.core.EngineState, teams.store.Native } fails { teams.session.Error, teams.store.Error } {
+    let store = teams.store.Store.open_in_memory()?
+    store.set_meta("me_user_id", "user-me")?
+    store.set_meta("me_home_tenant_id", "tenant-1")?
+    let people = [teams.store.MemberRecord { user_id: .Some("user-me"), display_name: "Alex Demo" }, teams.store.MemberRecord { user_id: .Some("user-ada"), display_name: "Ada Test" }, teams.store.MemberRecord { user_id: .Some("user-bob"), display_name: "Bob Test" }]
+    store.upsert_chats([teams.store.ChatRecord { id: CHAT, kind: "group", title: "Planning", members: people.to_vec() }])?
+    store.upsert_teams([teams.store.TeamRecord { id: "alpha", name: "Alpha" }])?
+    store.upsert_channels([teams.store.ChannelRecord { id: CHANNEL, team_id: "alpha", name: "General", membership_type: .Some("standard"), last_message_at: .None, unread: false }])?
+    let session = teams.session.Session.connect_with(teams.session.SessionConfig { native_http: true })?
+    let engine = teams.core.SyncEngine.new(teams.core.Connection.to(teams.graph.Graph.new(session)), store, teams.core.SyncConfig {})
+    LiveWork { owner: 1, store, engine: .Some(engine) }
+}
+fn offline_work() -> LiveWork needs { teams.store.Native } fails { teams.store.Error } { LiveWork { owner: 1, store: teams.store.Store.open_in_memory()? } }
+
+layer Kept(told: std.sync.Channel<(u64, Msg)>): Answers { fn tell(owner: u64, move msg: Msg) -> () { let _ = told.send((owner, msg)) } }
+/// `Answering` without where the answers go.
+bundle Asking = { BoxWork, teams.core.EngineIo, teams.chatsvc.OsNative, teams.net.Http, std.sys.Random, teams.base.Locale }
+fn LiveWork.ask(w: LiveWork, job: Job) -> Vec<Msg> needs { Asking } {
+    let told = std.sync.Channel.unbounded<(u64, Msg)>()
+    provide { Kept(told) } { w.answer(job) }
+    let said: Vec<Msg> = []
+    while told.try_recv() is .Ok(m) {
+        let (owner, msg) = m
+        if owner == w.owner { said.push(msg) }
+    }
+    told.release()
+    said
+}
+
+// ---- uploads ----
+
+const UPLOADED: str = r#"{"id":"item-1","name":"plan.pdf","webUrl":"https://files.example/web","webDavUrl":"https://files.example/dav","eTag":"\"{GUID-1},1\"","parentReference":{"driveId":"drive-1"}}"#
+fn upload_replies() -> Vec<Reply> {
+    [reply("Get", "/plan.pdf", 404, "{}"), reply("Post", "createUploadSession", 200, r#"{"uploadUrl":"https://up.example/1"}"#), reply("Put", "up.example", 201, UPLOADED)]
+}
+fn plan(kind: UploadKind) -> UploadJob { UploadJob { id: 7, name: "plan.pdf", bytes: std.bytes.of_str("%PDF-1.7"), kind: kind.clone() } }
+fn upload_job() -> Job { .Upload { conversation_id: CHAT, upload: plan(.Upload) } }
+fn result_of(said: Vec<Msg>) -> Option<UploadResult> {
+    for m in said { if m is .UploadDone { id: 7, result } { return .Some(result.clone()) } }
+    .None
+}
+
+test "an upload to a chat reports its progress and is shared with the others" {
+    let replies = upload_replies()
+    replies.push(reply("Post", "/invite", 200, r#"{"link":{"webUrl":"https://files.example/share"}}"#))
+    provide { Ground, Server.Of(server(replies)), Scripted } { provide { Engine } {
+        let said = live_work()?.ask(upload_job())
+        assert said[0] is .Progress { id: 7, percent: 0 }
+        assert said.any({ m => m is .Uploaded { id: 7, file } && file.item_id == "item-1" })
+        assert result_of(said) is .Some(.Done { file }) && file.reference.content_url == "https://files.example/share" && file.reference.attachment_id == "GUID-1" && file.uploaded.is_some()
+        let invite = calls().find({ c => c.url.contains("/invite") }).get()?
+        assert invite.body.contains("user-ada") && invite.body.contains("user-bob") && !invite.body.contains("user-me")
+        // The address of the upload is a secret of its own; the token does not go there.
+        assert calls().all({ c => c.token != c.url.contains("up.example") })
+    } }
+}
+
+test "a refused share still sends the file and a broken one can be tried again" {
+    let replies = upload_replies()
+    replies.push(reply("Post", "/invite", 403, r#"{"error":{"code":"sharingFailed"}}"#))
+    replies.push(reply("Post", "/invite", 500, "{}"))
+    replies.push(reply("Post", "/invite", 200, "{}"))
+    provide { Ground, Server.Of(server(replies)), Scripted } { provide { Engine } {
+        let w = live_work()?
+        let first = result_of(w.ask(upload_job()))
+        let .Some(.NotShared { file }) = first else { assert false; return }
+        let sent = file.uploaded.get()?
+        assert result_of(w.ask(.Upload { conversation_id: CHAT, upload: plan(.Share { file: sent.clone() }) })) is .Some(.ShareFailed { file: kept }) && kept == sent
+        assert result_of(w.ask(.Upload { conversation_id: CHAT, upload: plan(.Share { file: sent.clone() }) })) is .Some(.Done { .. })
+        // The file went up once.
+        assert asked("createUploadSession") == 1
+    } }
+}
+
+test "an upload fails without an engine or an answer" {
+    provide { Ground, Server.Of(server([])), Scripted } { provide { Engine } {
+        assert result_of(offline_work()?.ask(upload_job())) == .Some(.Failed)
+        assert result_of(live_work()?.ask(upload_job())) == .Some(.Failed)
+    } }
+}
+
+test "a file in a channel goes to its folder and is shared with nobody" {
+    let replies = upload_replies()
+    replies.push(reply("Get", "/filesFolder", 200, r#"{"id":"folder-1","name":"General","parentReference":{"driveId":"drive-1"}}"#))
+    provide { Ground, Server.Of(server(replies)), Scripted } { provide { Engine } {
+        assert result_of(live_work()?.ask(.Upload { conversation_id: CHANNEL, upload: plan(.Upload) })) is .Some(.Done { .. })
+        assert asked("/drives/drive-1/items/folder-1:/plan.pdf:/createUploadSession") == 1 && asked("/invite") == 0
+    } }
+}
+
+test "a removed file stops its upload and says nothing more" {
+    let data = server(upload_replies())
+    data.hold = "up.example"
+    provide { Ground, Server.Of(data), Scripted } { provide { Engine } {
+        let w = live_work()?
+        let start = std.sys.Clock.now()
+        let (said, _) = all {
+            w.ask(upload_job()),
+            {
+                while asked("up.example") == 0 { std.time.sleep(std.time.millis(2)) }
+                w.ask(.CancelUpload { id: 7 })
+            },
+        }
+        assert result_of(said).is_none() && !said.any({ m => m is .Uploaded { .. } })
+        assert std.sys.Clock.now() - start < 5_000_000_000
+        // A job that waited in the queue does not start at all; one of another box does.
+        let before = calls().len()
+        assert w.ask(upload_job()).is_empty() && calls().len() == before
+        Server.with { mut s => s.hold = "" }
+        let other = LiveWork { owner: 2, ..w.clone() }
+        assert !other.ask(upload_job()).is_empty()
+    } }
+}
+
+test "an upload nobody sends is deleted" {
+    provide { Ground, Server.Of(server([reply("Delete", "/drives/d/items/i", 204, "")])), Scripted } { provide { Engine } {
+        let w = live_work()?
+        assert w.ask(.Discard { files: [sample_upload()] }).is_empty()
+        assert calls().len() == 1 && w.store.pending_discards()?.is_empty()
+        // Without a network it waits in the store.
+        let _ = w.ask(.Discard { files: [sample_upload()] })
+        assert w.store.pending_discards()?.len() == 1
+    } }
+}
+
+test "removing a file whose upload just ended deletes the copy in the cloud" {
+    // The box and the answers together: the answer comes after the user removed the chip.
+    let (tray, id) = provide { teams.base.Native, teams.base.Locale.Live } { tray_with_file() }
+    let _ = tray.remove(id)
+    assert tray.mark_uploaded(id, sample_upload()) == .Some(sample_upload())
+}
+
+// ---- links ----
+
+const LINK_INFO: str = r#"{"title":"Release checklist","description":"What is left","thumbnail":{"href":"https://eu-prod.asyncgw.teams.microsoft.com/urlp/v1/url/image?url=x","width":320,"height":160}}"#
+
+test "a link is looked up by the chat service and never at its own host" {
+    provide { Ground, Server.Of(server([reply("Get", "", 200, LINK_INFO)])), Scripted } { provide { Engine } {
+        let w = live_work()?
+        let url = "https://contoso.example/page"
+        let said = w.ask(.LinkPreview { url: url.clone() })
+        assert said.len() == 1 && said[0] is .LinkFound { url: found, preview: .Some(preview) } && found == url && preview.title == .Some("Release checklist")
+        for c in calls() { assert !c.url.starts_with("https://contoso.example") }
+        // The same link again comes from memory.
+        let before = calls().len()
+        assert w.ask(.LinkPreview { url: url.clone() }).len() == 1 && calls().len() == before
+        // Addresses inside a network are nobody's business.
+        for private_ in ["http://localhost/x", "http://192.168.1.4/x", "file:///c:/x"] { let _ = w.ask(.LinkPreview { url: private_.clone() }) }
+        assert calls().len() == before
+    } }
+}
+
+// ---- GIFs ----
+
+const GIFS: str = r#"{"result":[{"result":[{"composeValue":"https://media.giphy.com/1.gif","fieldValues":[{"fieldName":"title","fieldValue":"Wave"},{"fieldName":"width","fieldValue":"200"},{"fieldName":"height","fieldValue":"100"}]}]}]}"#
+
+test "gifs come from teams and tell a refusal from a failure" {
+    provide { Ground, Server.Of(server([reply("Post", "giphy", 200, GIFS), reply("Post", "giphy", 403, "{}"), reply("Post", "giphy", 500, "{}")])), Scripted } { provide { Engine } {
+        let w = live_work()?
+        assert w.ask(.Gifs { generation: 3, query: "wave" })[0] is .Gifs { generation: 3, found: .Ready { gifs } } && gifs.len() == 1 && gifs[0].title == "Wave"
+        assert calls()[0].body.contains("\"value\":\"wave\"")
+        assert w.ask(.Gifs { generation: 4, query: "" })[0] is .Gifs { found: .Disabled, .. }
+        assert w.ask(.Gifs { generation: 5, query: "" })[0] is .Gifs { found: .Failed, .. }
+        assert offline_work()?.ask(.Gifs { generation: 5, query: "" })[0] is .Gifs { found: .Failed, .. }
+    } }
+}
+
+// ---- files in the cloud ----
+
+const ROW: str = r#"{"id":"item-1","name":"plan.pdf","size":12,"webUrl":"https://files.example/web","eTag":"\"{GUID-1},1\"","file":{},"parentReference":{"driveId":"drive-1"},"remoteItem":{"id":"item-1","name":"plan.pdf","size":12,"webUrl":"https://files.example/web","file":{},"parentReference":{"driveId":"drive-1"},"createdBy":{"user":{"displayName":"Ada Test"}}},"fileSystemInfo":{"lastAccessedDateTime":"2026-10-06T08:15:00Z"}}"#
+fn listed(said: Vec<Msg>) -> Option<Vec<str>> {
+    if said.len() == 1 && said[0] is .Cloud { msg: .Listed { entries: .Some(rows), .. } } { .Some([r.name.clone() for r in rows]) } else { .None }
+}
+
+test "recent files and the places of the picker are read" {
+    let replies = [
+        reply("Get", "/drive/recent", 200, "{\"value\":[$ROW]}"), reply("Get", "/drive/recent", 200, "{\"value\":[$ROW]}")
+        reply("Get", "/me/drive?", 200, r#"{"id":"drive-1"}"#), reply("Get", "/children", 200, r#"{"value":[{"id":"a","name":"b.txt","file":{}},{"id":"f","name":"Notes","folder":{"childCount":2}}]}"#)
+        reply("Get", "/sites/site-1/drive", 200, r#"{"id":"drive-2"}"#), reply("Get", "/children", 200, r#"{"value":[]}"#)
+        reply("Get", "/children", 200, r#"{"value":[{"id":"c","name":"c.txt","file":{}}]}"#)
+    ].to_vec()
+    provide { Ground, Server.Of(server(replies)), Scripted } { provide { Engine } {
+        let w = live_work()?
+        assert w.ask(.RecentFiles)[0] is .Files { generation: 0, files: .Some(files) } && files.len() == 1 && files[0].name == "plan.pdf"
+        assert listed(w.ask(.CloudPlace { generation: 1, place: .Home, site: .None })) == .Some(["plan.pdf"])
+        let mine = w.ask(.CloudPlace { generation: 2, place: .MyFiles, site: .None })
+        // Folders come first.
+        assert listed(mine) == .Some(["Notes", "b.txt"]) && mine[0] is .Cloud { msg: .Listed { generation: 2, root: .Some(root), .. } } && root.drive_id == "drive-1"
+        assert w.ask(.CloudPlace { generation: 3, place: .Site { index: 0 }, site: .Some("site-1") })[0] is .Cloud { msg: .Listed { root: .Some(root), .. } } && root.drive_id == "drive-2"
+        assert listed(w.ask(.CloudFolder { generation: 4, folder: teams.graph.DriveFolder { drive_id: "drive-1", item_id: "f" } })) == .Some(["c.txt"])
+        // No answer is a failure, not an empty folder.
+        assert w.ask(.CloudPlace { generation: 5, place: .Shared, site: .None })[0] is .Cloud { msg: .Listed { generation: 5, root: .None, entries: .None } }
+        assert w.ask(.RecentFiles)[0] is .Files { files: .None, .. }
+    } }
+}
+
+test "a cloud file is attached with access for the chat" {
+    let replies = [reply("Get", "/items/item-1", 200, UPLOADED), reply("Get", "/shares/", 200, UPLOADED), reply("Post", "/invite", 200, "{}")].to_vec()
+    provide { Ground, Server.Of(server(replies)), Scripted } { provide { Engine } {
+        let w = live_work()?
+        let file = teams.graph.CloudFile { name: "plan.pdf", web_url: "https://files.example/web", size: 12, drive_id: .Some("drive-1"), item_id: .Some("item-1"), last_opened: .None }
+        assert w.ask(.AttachCloudFile { conversation_id: CHAT, file: file.clone() })[0] is .CloudFile { reference: .Some(found), .. } && found.attachment_id == "GUID-1"
+        assert asked("/invite") == 1
+        let lost = teams.graph.CloudFile { drive_id: .None, item_id: .None, ..file.clone() }
+        Server.with { mut s => s.replies.clear() }
+        assert w.ask(.AttachCloudFile { conversation_id: CHAT, file: lost })[0] is .CloudFile { reference: .None, .. }
+    } }
+}
+
+test "all searches of a box share one search session" {
+    provide { Ground, Server.Of(server([])), Scripted } { provide { Engine } {
+        let w = live_work()?
+        assert w.ask(.SearchFiles { generation: 9, text: "plan" })[0] is .Files { generation: 9, files: .None }
+        let ids: Vec<Option<str>> = []
+        BoxWork.with { mut d => ids.push(if d.searches.get_cloned(1) is .Some(s) { .Some(s.correlation_id()) } else { .None }) }
+        let _ = w.ask(.SearchFiles { generation: 10, text: "plans" })
+        BoxWork.with { mut d => ids.push(if d.searches.get_cloned(1) is .Some(s) { .Some(s.correlation_id()) } else { .None }) }
+        assert ids[0].is_some() && ids[0] == ids[1]
+    } }
+}
+
+// ---- rewriting ----
+
+const REWRITTEN: str = r#"{"results":[{"status":200,"body":[{"messageId":"c1"},{"annotationType":"AugLoop_TeamsCopilot_TeamsCopilotComposeRewriteStreamingAnnotation","ops":[{"items":[{"body":{"status":0,"answer":"<p>Hallo <b>zusammen</b></p>","isCompleted":true}}]}]}]}]}"#
+fn rewrite_job() -> Job { .Rewrite { generation: 2, chat_id: CHAT, html: "<p>hallo</p>", action: .Rewrite, writer: .None, instruction: "Rewrite this.\n\nhallo" } }
+
+test "copilot rewrites the draft with its formats" {
+    let data = server([])
+    data.answers.push(("TeamsCopilotComposeRewriteSignal", REWRITTEN))
+    provide { Ground, Server.Of(data), Scripted } { provide { Engine } {
+        let said = live_work()?.ask(rewrite_job())
+        assert said[0] is .Rewritten { generation: 2, answer: .Ready { draft } }
+            && draft.text() == "Hallo zusammen" && draft.to_html().contains("<b>zusammen</b>")
+    } }
+}
+test "a failed rewrite names the writer and advises to change it" {
+    provide { Ground, Server.Of(server([])), Scripted } { provide { Engine } {
+        assert live_work()?.ask(rewrite_job())[0] is .Rewritten { answer: .Failed { reason }, .. }
+            && reason.starts_with(teams.base.ui_locale.tr_with("composer.rewrite.failed", [("name", "Copilot")])) && reason.ends_with(teams.base.ui_locale.tr("composer.rewrite.switch_hint"))
+    } }
+}
+
+// ---- pasted pictures ----
+
+test "a pasted picture is in the text or fetched through teams" {
+    provide { Ground, Server.Of(server([])), Scripted } { provide { Engine } {
+        let bytes = png(3, 2)
+        let inside = "data:image/png;base64,${std.enc.base64_str(bytes, .Standard)}"
+        assert offline_work()?.ask(.FetchPicture { id: 4, source: inside, destination: .Chat })[0] is .Read { id: 4, loaded: .Ok(loaded) } && loaded.bytes == bytes
+        assert calls().is_empty()
+        assert live_work()?.ask(.FetchPicture { id: 5, source: "https://pictures.example/a.png", destination: .Chat })[0] is .Read { loaded: .Err(why), .. } && !why.is_empty()
+        // The host itself never sees the reader.
+        for c in calls() { assert !c.url.starts_with("https://pictures.example") }
+    } }
+}
+
+// ---- drafts ----
+
+fn saved(text: str, sequence: u64) -> Job { .SaveDraft { key: CHAT, outgoing: teams.state.Outgoing { draft: teams.core.Draft.plain(text) }, preview: text.clone(), sequence, text_only: false } }
+
+test "a late save never brings back a draft that was sent" {
+    provide { Ground } { provide { Server.Of(server([])) } { provide { Scripted } { provide { Engine } {
+        let w = offline_work()?
+        assert w.ask(saved("first", 1))[0] is .DraftStored { sequence: 1, saved: true }
+        assert w.ask(.LoadDraft { key: CHAT })[0] is .DraftLoaded { found: .Some(found), .. } && found.draft.text() == "first"
+        let _ = w.ask(.DeleteDraft { key: CHAT, sequence: 3 })
+        assert w.ask(saved("late", 2)).is_empty()
+        assert w.ask(.LoadDraft { key: CHAT })[0] is .DraftLoaded { found: .None, .. }
+        // The numbers of another box are its own.
+        let other = LiveWork { owner: 2, ..w.clone() }
+        assert other.ask(saved("other", 1)).len() == 1
+        let _ = all { for i in 10..40u64 { let _ = w.ask(saved("a$i", i * 2)) }, for i in 10..40u64 { let _ = w.ask(saved("b$i", i * 2 + 1)) } }
+        assert w.store.draft(CHAT)? is .Some(last) && last.preview == "b39"
+    } } } }
+}
+
+// ---- people ----
+
+test "people of the chat are found without a server" {
+    provide { Ground, Server.Of(server([])), Scripted } { provide { Engine } {
+        let said = live_work()?.ask(.Mentions { conversation_id: CHAT, query: "ada", lookup: 6 })
+        assert said[0] is .Found { lookup: 6, candidates, .. } && candidates.any({ c => c.display_name() == "Ada Test" })
+        assert offline_work()?.ask(.Mentions { conversation_id: CHAT, query: "ada", lookup: 6 }).is_empty()
+    } }
+}
+
+// ---- a server on 127.0.0.1 ----
+
+/// Sends every request to a server on this computer, with the real client.
+layer ToLoopback(move base: str): teams.net.Http needs { teams.net.Sys, std.sys.Clock, std.tasks.Tasks } {
+    fn send(req: teams.net.Request) -> teams.net.Response fails { teams.net.Error } {
+        let rest = teams.core.cut(req.url, "://") ?? ("", req.url.clone())
+        provide { teams.net.Http.Live } { teams.net.Http.send(teams.net.Request { url: "$base/${rest.1}", ..req.clone() })? }
+    }
+}
+/// Answers from the table of [[Server]], one connection for each request.
+fn serve(listener: std.os.Fd) needs { Server, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    while !teams.net.cancelled() { let _: Result<(), std.sys.IoError> = try serve_one(listener) }
+}
+fn serve_one(listener: std.os.Fd) needs { Server, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let peer = teams.net.loopback.accept(listener)?
+    defer peer.close()
+    let request = peer.read_request()?
+    let head = request.split("
+")
+    let words = head[0].split(" ")
+    if words.len() < 2 { return }
+    let found: Option<Reply> = .None
+    Server.with { mut s =>
+        s.calls.push(ServerCall { method: words[0].clone(), url: words[1].clone(), range: "", token: std.text.ascii_lower_str(request).contains("authorization: bearer"), body: request.clone() })
+        for i in 0..s.replies.len() {
+            if found.is_none() && words[0] == std.text.ascii_upper_str(s.replies[i].method) && request.contains(s.replies[i].part) {
+                found = s.replies.try_remove(i)
+                break
+            }
+        }
+    }
+    if found is .Some(r) { peer.reply("${r.status} OK", "Content-Type: application/json\r\n", r.body)? } else { peer.reply("404 Not Found", "", "{}")? }
+}
+
+test "an upload in parts, its share and a link go over real connections" {
+    let replies = [
+        reply("Get", "/plan.pdf", 404, "{}"), reply("Post", "createUploadSession", 200, r#"{"uploadUrl":"https://up.example/1"}"#)
+        reply("Put", "bytes 0-", 202, "{}"), reply("Put", "bytes 1310720-", 201, UPLOADED), reply("Post", "/invite", 200, "{}"), reply("Get", "contoso.example", 200, LINK_INFO)
+    ].to_vec()
+    provide { Ground, teams.net.Sys, std.sys.Net.Live, Server.Of(server(replies)) } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { ToLoopback(teams.net.loopback.base(listener)?) } { provide { Engine } {
+            scope {
+                let running = fork { serve(listener) }
+                defer std.tasks.Task.cancel(move running)
+                let w = live_work()?
+                let large = UploadJob { bytes: Vec.filled<u8>(1_400_000, 120u8), ..plan(.Upload) }
+                let said = w.ask(.Upload { conversation_id: CHAT, upload: large })
+                assert result_of(said) is .Some(.Done { file }) && file.reference.content_url == "https://files.example/dav"
+                let steps: Vec<u8> = []
+                for m in said { if m is .Progress { percent, .. } { steps.push(percent) } }
+                assert steps == [0, 93, 100]
+                assert w.ask(.LinkPreview { url: "https://contoso.example/page" })[0] is .LinkFound { preview: .Some(p), .. } && p.title == .Some("Release checklist")
+                assert calls().all({ c => c.token != c.url.contains("up.example") })
+            }
+        } }
+    }
+}

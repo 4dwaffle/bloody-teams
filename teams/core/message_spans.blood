@@ -1,0 +1,197 @@
+/// The body of a stored message as spans, with its quotes, forwards and mentions.
+namespace teams.core
+
+pub const PROFILE_LINK_PREFIX: str = "teams-profile:"
+
+pub fn message_spans(record: teams.store.MessageRecord) -> Vec<Span> needs { LocalTime } { spans_with_mentions(record, mentions(record)) }
+
+/// Like `message_spans`, with the id of each user mention replaced by a profile link.
+pub fn linked_message_spans(record: teams.store.MessageRecord) -> Vec<Span> needs { LocalTime } {
+    linked_message_spans_with(record, { _ => .None }, { _ => ForwardHeader {} })
+}
+
+/// Like `linked_message_spans`, but a quote shows `quoted_text(message_id)` when known instead of the one-line server preview, and a forward shows `forward_header(forward)` above the original.
+pub fn linked_message_spans_with(
+    record: teams.store.MessageRecord,
+    quoted_text: str -> Option<str>,
+    forward_header: ForwardInfo -> ForwardHeader,
+) -> Vec<Span> needs { LocalTime } {
+    let infos = mentions(record)
+    let html = inline_forwards(record, with_inline_quotes(record, quoted_text), forward_header)
+    link_user_mentions(merge_split_mentions(html_to_spans(html), infos), infos)
+}
+
+/// The spans of `record` with its body replaced by the translated html.
+pub fn translated_spans(record: teams.store.MessageRecord, translated_html: str, forward_header: ForwardInfo -> ForwardHeader) -> Vec<Span> needs { LocalTime } {
+    let translated = record.clone()
+    translated.body_html = translated_html.clone()
+    linked_message_spans_with(translated, { _ => .None }, forward_header)
+}
+
+fn spans_with_mentions(record: teams.store.MessageRecord, infos: Vec<MentionInfo>) -> Vec<Span> needs { LocalTime } {
+    merge_split_mentions(html_to_spans(with_inline_quotes(record, { _ => .None })), infos)
+}
+
+/// Which change `each_level` makes to the spans of one level.
+@derive(Copy, Eq) enum LevelChange { MergeMentions, LinkMentions }
+
+/// `spans` with the change made on every level, the deepest first.
+priv fn each_level(move spans: Vec<Span>, infos: Vec<MentionInfo>, change: LevelChange) -> Vec<Span> {
+    let done: Vec<Span> = Vec.with_capacity(spans.len())
+    for span in move spans {
+        let changed: Span = match move span {
+            .Bold(children) => .Bold(each_level(children, infos, change)),
+            .Italic(children) => .Italic(each_level(children, infos, change)),
+            .Strike(children) => .Strike(each_level(children, infos, change)),
+            .Superscript(children) => .Superscript(each_level(children, infos, change)),
+            .Subscript(children) => .Subscript(each_level(children, infos, change)),
+            .Sized(size, children) => .Sized(size, each_level(children, infos, change)),
+            .Underline(children) => .Underline(each_level(children, infos, change)),
+            .Colored { color, background, children } => .Colored { color, background, children: each_level(children, infos, change) },
+            .Indent { level, children } => .Indent { level, children: each_level(children, infos, change) },
+            .Heading { level, children } => .Heading { level, children: each_level(children, infos, change) },
+            .Quote { message_id, children } => .Quote { message_id, children: each_level(children, infos, change) },
+            .BlockQuote(children) => .BlockQuote(each_level(children, infos, change)),
+            .Link { url, children } => .Link { url, children: each_level(children, infos, change) },
+            .List { ordered, start, items } => {
+                let changed_items: Vec<Vec<Span>> = []
+                for item in move items { changed_items.push(each_level(item, infos, change)) }
+                .List { ordered, start, items: changed_items }
+            }
+            .Table { header_rows, aligns, rows } => {
+                let changed_rows: Vec<Vec<Vec<Span>>> = []
+                for row in move rows {
+                    let cells: Vec<Vec<Span>> = []
+                    for cell in move row { cells.push(each_level(cell, infos, change)) }
+                    changed_rows.push(cells)
+                }
+                .Table { header_rows, aligns, rows: changed_rows }
+            }
+            other => other,
+        }
+        if change == .MergeMentions { push_merged(mut done, changed, infos) } else { done.push(linked_mention(changed, infos)) }
+    }
+    done
+}
+
+/// The mention of the message that the id of a mention span names.
+fn mention_for(infos: Vec<MentionInfo>, id: Option<str>) -> Option<MentionInfo> from {} {
+    let parsed = parse_signed(id.clone()?)?
+    infos.find { info => info.id == .Some(parsed) }
+}
+
+priv fn linked_mention(move span: Span, infos: Vec<MentionInfo>) -> Span {
+    if span is .Mention { name, id } && mention_for(infos, id) is .Some(info) && info.user_id is .Some(user_id) {
+        return .Mention { name: name.clone(), id: .Some("${PROFILE_LINK_PREFIX}${user_id}") }
+    }
+    span
+}
+
+priv fn link_user_mentions(move spans: Vec<Span>, infos: Vec<MentionInfo>) -> Vec<Span> { each_level(spans, infos, .LinkMentions) }
+
+/// Teams sends the first and last name of a person as two mentions; they are one.
+priv fn merge_split_mentions(move spans: Vec<Span>, infos: Vec<MentionInfo>) -> Vec<Span> { each_level(spans, infos, .MergeMentions) }
+
+priv fn mention_target(infos: Vec<MentionInfo>, id: Option<str>) -> Option<str> from {} { mention_for(infos, id)?.target_id.clone() }
+
+priv fn push_merged(mut merged: Vec<Span>, move span: Span, infos: Vec<MentionInfo>) {
+    let count = merged.len()
+    if span is .Mention { name, id } && count >= 2 {
+        if merged[count - 1] is .Text(gap) && merged[count - 2] is .Mention { name: previous_name, id: previous_id } {
+            let target = mention_target(infos, id)
+            if is_blank_str(gap) && target.is_some() && mention_target(infos, previous_id) == target {
+                let joined: Span = .Mention { name: "${previous_name} $name", id: previous_id.clone() }
+                merged.truncate(count - 2)
+                merged.push(joined)
+                return
+            }
+        }
+    }
+    merged.push(span)
+}
+
+priv fn has_inline_reply_quote(html: str, message_id: str) -> bool {
+    if !html.contains("Reply") { return false }
+    let h = teams.core.html.parse_fragment(html)
+    h.elements(teams.core.html.ROOT).any { element => is_reply_blockquote(h, element) && h.has_attr(element, "itemid", message_id) }
+}
+
+/// `html` with the first `old` replaced.
+fn replaced_once(html: str, old: str, new: str) -> str from {} {
+    if find_in(html, old, 0) is .Some(at) { with_range(html, Range { start: at, end: at + old.len() }, new) } else { html.clone() }
+}
+
+fn with_inline_quotes(record: teams.store.MessageRecord, quoted_text: str -> Option<str>) -> str from {} {
+    let html = record.body_html.clone()
+    for attachment in attachments(record) {
+        let .Some(found) = attachment.quote else { continue }
+        let quote = found.clone()
+        if quoted_text(quote.message_id) is .Some(text) && !is_blank_str(text) { quote.preview = text.clone() }
+        let tag = "<attachment id=\"${attachment.id ?? quote.message_id}\"></attachment>"
+        let block = quote_html(quote)
+        if html.contains(tag) {
+            html = replaced_once(html, tag, block)
+        } else if !has_inline_reply_quote(html, quote.message_id) {
+            html = "$block$html"
+        }
+    }
+    html
+}
+
+pub fn quote_html(quote: QuoteInfo) -> str from {} {
+    let html = "<blockquote itemscope=\"\" itemtype=\"http://schema.skype.com/Reply\" itemid=\"${escape_html(quote.message_id)}\">"
+    if quote.sender_name is .Some(name) { html.push("<strong itemprop=\"mri\">${escape_html(name)}</strong>") }
+    if quote_millis(quote.message_id) is .Some(millis) { html.push(" <span itemprop=\"time\" itemid=\"$millis\"></span>") }
+    let preview = plain_text_to_html(trimmed(quote.preview))
+    html.push("<p itemprop=\"preview\">$preview</p></blockquote>")
+    html
+}
+
+/// The mentions of people and bots, to send back with an edit.
+pub fn editable_mention_inputs(record: teams.store.MessageRecord) -> Vec<MentionInput> from {} needs { LocalTime } {
+    let infos = mentions(record)
+    let found: Vec<Span> = []
+    collect_mentions(spans_with_mentions(record, infos), mut found)
+    let inputs: Vec<MentionInput> = []
+    for span in found {
+        let .Mention { name, id } = span else { continue }
+        let .Some(info) = mention_for(infos, id) else { continue }
+        if info.user_id is .Some(user_id) {
+            inputs.push(MentionInput.user(user_id, name))
+        } else if info.bot_id() is .Some(bot_id) {
+            inputs.push(MentionInput.bot(bot_id, .None, name))
+        }
+    }
+    inputs
+}
+
+/// The mention spans on every level, in order.
+priv fn collect_mentions(spans: Vec<Span>, mut found: Vec<Span>) {
+    for span in spans {
+        match span {
+            .Mention { .. } => found.push(span.clone()),
+            .Bold(children) => collect_mentions(children, mut found),
+            .Italic(children) => collect_mentions(children, mut found),
+            .Strike(children) => collect_mentions(children, mut found),
+            .Superscript(children) => collect_mentions(children, mut found),
+            .Subscript(children) => collect_mentions(children, mut found),
+            .Sized(_, children) => collect_mentions(children, mut found),
+            .Underline(children) => collect_mentions(children, mut found),
+            .Colored { children, .. } => collect_mentions(children, mut found),
+            .Indent { children, .. } => collect_mentions(children, mut found),
+            .Heading { children, .. } => collect_mentions(children, mut found),
+            .Quote { children, .. } => collect_mentions(children, mut found),
+            .BlockQuote(children) => collect_mentions(children, mut found),
+            .Link { children, .. } => collect_mentions(children, mut found),
+            .List { items, .. } => {
+                for item in items { collect_mentions(item, mut found) }
+            }
+            .Table { rows, .. } => {
+                for row in rows {
+                    for cell in row { collect_mentions(cell, mut found) }
+                }
+            }
+            _ => {}
+        }
+    }
+}

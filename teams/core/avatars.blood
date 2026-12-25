@@ -1,0 +1,206 @@
+/// Pictures of people, teams, bots and group chats.
+namespace teams.core
+
+priv const AVATAR_MAX_AGE_NS: i64 = 604_800_000_000_000
+/// Photos asked for together. Each is a request of its own and the session sends six at once, so a smaller batch costs nothing and the
+/// first faces show after two answers instead of ten.
+priv const AVATAR_BATCH: u64 = 12
+priv const TEAM_AVATAR_PREFIX: str = "team:"
+priv const CHAT_PICTURE_PREFIX: str = "chat-picture:"
+/// A picture that could not be fetched is asked for again after this long, not on every sidebar render.
+priv const CHAT_PICTURE_RETRY_NS: i64 = 3_600_000_000_000
+priv const CHAT_PICTURES_IN_FLIGHT: u64 = 4
+priv const SET_PICTURE_GRACE_NS: u64 = 120_000_000_000
+
+@derive(Eq) pub struct Avatar { pub bytes: Vec<u8>, pub content_type: str }
+
+pub fn SyncEngine.avatar(e: SyncEngine, user_id: str) -> Option<Avatar> needs { teams.store.Native } {
+    let record = (e.store.avatar(user_id) ?? .None)?
+    .Some(Avatar { bytes: record.bytes.clone()?, content_type: record.content_type.clone() })
+}
+
+pub fn SyncEngine.fetch_avatars(e: SyncEngine, user_ids: Vec<str>) needs { EngineIo } fails { Error } {
+    // In the order they were asked for, which is the one on screen.
+    let unique: Vec<str> = []
+    for id in user_ids { if !unique.contains(id) { unique.push(id.clone()) } }
+    let wanted = stored(try e.store.avatar_ids_needing_fetch(unique, avatar_cutoff(std.sys.Clock.wall())))?
+    let claimed: Vec<str> = []
+    EngineState.with(e.id) { mut s =>
+        for id in wanted {
+            if s.avatars_in_flight.insert(id.clone()) { claimed.push(id.clone()) }
+        }
+    }
+    let fetched = try e.fetch_claimed_avatars(claimed)
+    EngineState.with(e.id) { mut s =>
+        for id in claimed { let _ = s.avatars_in_flight.remove(id) }
+    }
+    fetched?
+}
+
+/// The first error of several requests, and whether any of them answered.
+priv struct FetchOutcome { first_error: Option<Error> = .None, fetched_any: bool = false }
+
+priv fn FetchOutcome.failed(mut outcome: FetchOutcome, error: Error) {
+    if outcome.first_error.is_none() { outcome.first_error = .Some(error.clone()) }
+}
+
+/// Fails when nothing answered; else reports the error as one about `what`.
+priv fn SyncEngine.settle(e: SyncEngine, outcome: FetchOutcome, what: str) needs { EngineState } fails { Error } {
+    if outcome.first_error is .Some(error) {
+        if !outcome.fetched_any { fail error.clone() }
+        e.report("some $what could not be fetched: $error")
+    }
+}
+
+priv fn SyncEngine.avatars_changed(e: SyncEngine, user_ids: Vec<str>) needs { EngineState } {
+    if !user_ids.is_empty() { e.emit(.AvatarsChanged { user_ids: user_ids.clone() }) }
+}
+
+/// `items` in parts of at most `size`.
+fn in_parts(items: Vec<str>, size: u64) -> Vec<Vec<str>> from {} {
+    let parts: Vec<Vec<str>> = []
+    for item in items {
+        if parts.is_empty() || parts[parts.len() - 1].len() == size { parts.push([]) }
+        parts[parts.len() - 1].push(item.clone())
+    }
+    parts
+}
+
+priv fn SyncEngine.fetch_claimed_avatars(e: SyncEngine, claimed: Vec<str>) needs { EngineIo } fails { Error } {
+    let outcome = FetchOutcome {}
+    let bots: Vec<str> = []
+    let pictures: Vec<str> = []
+    let team_keys: Vec<str> = []
+    let people: Vec<str> = []
+    for key in claimed {
+        if teams.store.is_bot_id(key) {
+            bots.push(key.clone())
+        } else if key.starts_with(CHAT_PICTURE_PREFIX) {
+            pictures.push(key.clone())
+        } else if key.starts_with(TEAM_AVATAR_PREFIX) {
+            team_keys.push(key.clone())
+        } else {
+            people.push(key.clone())
+        }
+    }
+    let parts: Vec<AvatarPart> = []
+    if !bots.is_empty() { parts.push(.Bots { keys: bots }) }
+    if !(team_keys.is_empty() && people.is_empty()) { parts.push(.Photos { team_keys, people }) }
+    if !pictures.is_empty() { parts.push(.ChatPictures { keys: pictures }) }
+    // Three services at once, so that none holds back the faces of another. Each gets no more at a time than before.
+    for one in std.tasks.par_map(parts, { part => try e.fetch_avatar_part(part) }) {
+        let done = one.clone()?
+        if done.first_error is .Some(error) { outcome.failed(error) }
+        outcome.fetched_any = outcome.fetched_any || done.fetched_any
+    }
+    e.settle(outcome, "avatars")?
+}
+
+/// The pictures of one service.
+priv enum AvatarPart { Bots { keys: Vec<str> }, Photos { team_keys: Vec<str>, people: Vec<str> }, ChatPictures { keys: Vec<str> } }
+
+priv fn SyncEngine.fetch_avatar_part(e: SyncEngine, part: AvatarPart) -> FetchOutcome needs { EngineIo } fails { Error } {
+    let outcome = FetchOutcome {}
+    match part {
+        .Bots { keys } => match (try e.fetch_bot_icons(keys)) {
+            .Ok(changed) => {
+                outcome.fetched_any = true
+                e.avatars_changed(changed)
+            }
+            .Err(error) => outcome.failed(error),
+        }
+        .Photos { team_keys, people } => {
+            for keys in in_parts(team_keys, AVATAR_BATCH) {
+                let team_ids = keys.map { key => cut_prefix(key, TEAM_AVATAR_PREFIX) ?? key.clone() }
+                e.keep_photos(keys, try Remote.team_photos(e.connection, team_ids), mut outcome)?
+            }
+            for keys in in_parts(people, AVATAR_BATCH) { e.keep_photos(keys, try Remote.user_photos(e.connection, keys), mut outcome)? }
+        }
+        .ChatPictures { keys } => match (try e.fetch_chat_pictures(keys)) {
+            .Ok(_) => outcome.fetched_any = true,
+            .Err(error) => outcome.failed(error),
+        }
+    }
+    outcome
+}
+
+priv fn SyncEngine.keep_photos(e: SyncEngine, keys: Vec<str>, answer: Result<Vec<Result<Option<teams.graph.Photo>, Error>>, Error>, mut outcome: FetchOutcome) needs { EngineIo } fails { Error } {
+    if answer is .Err(error) { outcome.failed(error) }
+    let .Ok(photos) = answer else { return () }
+    let changed: Vec<str> = []
+    for i in 0..std.num.min(keys.len(), photos.len()) {
+        match photos[i] {
+            .Err(error) => outcome.failed(error),
+            .Ok(photo) => {
+                outcome.fetched_any = true
+                let record = teams.store.AvatarRecord { user_id: keys[i].clone(), bytes: .None, content_type: "", fetched_at: std.sys.Clock.wall() }
+                if photo is .Some(found) {
+                    record.bytes = .Some(found.bytes.clone())
+                    record.content_type = found.content_type.clone()
+                    changed.push(keys[i].clone())
+                }
+                stored(try e.store.upsert_avatar(record))?
+            }
+        }
+    }
+    e.avatars_changed(changed)
+}
+
+priv fn SyncEngine.fetch_chat_picture(e: SyncEngine, key: str) -> teams.graph.Photo from {} needs { Remote } fails { Error } {
+    let url = cut_prefix(key, CHAT_PICTURE_PREFIX) ?? key.clone()
+    if !teams.chatsvc.is_ams_object_url(url) { fail .Unsupported { what: "a chat picture outside the chat service" } }
+    Remote.hosted_content(e.connection, url)?
+}
+
+/// Each picture is one chat service image, a few at a time. A failed one is asked for again after `CHAT_PICTURE_RETRY_NS`.
+priv fn SyncEngine.fetch_chat_pictures(e: SyncEngine, keys: Vec<str>) needs { EngineIo } fails { Error } {
+    let outcome = FetchOutcome {}
+    let changed: Vec<str> = []
+    for some in in_parts(keys, CHAT_PICTURES_IN_FLIGHT) {
+        let photos = std.tasks.par_map(some, { key => try e.fetch_chat_picture(key) })
+        for i in 0..some.len() {
+            let now = std.sys.Clock.wall()
+            let record = teams.store.AvatarRecord { user_id: some[i].clone(), bytes: .None, content_type: "", fetched_at: now }
+            match photos[i] {
+                .Ok(photo) => {
+                    if fitted_picture(photo.bytes, photo.content_type) is .Some(fitted) {
+                        record.bytes = .Some(fitted.bytes.clone())
+                        record.content_type = fitted.content_type.clone()
+                        changed.push(some[i].clone())
+                    }
+                }
+                .Err(error) => {
+                    outcome.failed(error)
+                    record.fetched_at = std.time.Timestamp { ns: now.ns - AVATAR_MAX_AGE_NS + CHAT_PICTURE_RETRY_NS }
+                }
+            }
+            stored(try e.store.upsert_avatar(record))?
+        }
+        // Each few on their own, so a picture shows as soon as it is there.
+        outcome.fetched_any = outcome.fetched_any || !changed.is_empty()
+        e.avatars_changed(std.mem.replace(mut changed, []))
+    }
+    e.settle(outcome, "chat pictures")?
+}
+
+/// A listing within the grace time of a picture this app set may predate it: the set one stays.
+fn SyncEngine.keep_set_pictures(e: SyncEngine, mut records: Vec<teams.store.ChatRecord>) needs { EngineState, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let set: std.BTreeMap<str, str> = std.BTreeMap.new()
+    EngineState.with(e.id) { mut s =>
+        for entry in s.set_pictures.entries_cloned() {
+            if now - entry.1.1 < SET_PICTURE_GRACE_NS { set.insert(entry.0.clone(), entry.1.0.clone()) } else { let _ = s.set_pictures.remove(entry.0) }
+        }
+    }
+    for i in 0..records.len() {
+        if records[i].picture_known && set.get_cloned(records[i].id) is .Some(url) { records[i].picture_url = .Some(url.clone()) }
+    }
+}
+
+/// Keeps a picture this app just set, so the chat shows it without fetching it back.
+fn SyncEngine.cache_chat_picture(e: SyncEngine, picture_url: str, jpeg: Vec<u8>) needs { EngineIo } fails { Error } {
+    let .Some(fitted) = fitted_picture(jpeg, "image/jpeg") else { return () }
+    let key = chat_picture_key(picture_url)
+    stored(try e.store.upsert_avatar(teams.store.AvatarRecord { user_id: key.clone(), bytes: .Some(fitted.bytes.clone()), content_type: fitted.content_type.clone(), fetched_at: std.sys.Clock.wall() }))?
+    e.emit(.AvatarsChanged { user_ids: [key] })
+}

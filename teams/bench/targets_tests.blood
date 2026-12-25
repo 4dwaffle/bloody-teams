@@ -1,0 +1,119 @@
+/// Holds the targets of `docs/performance.md` that depend on waiting: how many answers of a server come one after the other. The engine of the app
+/// reads the account of `teams.core.scripted.busy_cloud` over a real session; each answer takes 150 ms of [[JumpingClock]], a token 30 ms more.
+/// What the program itself computes does not count here. `tools/bench.sh --targets` holds that.
+namespace teams.bench
+
+fn holds(target: str, ms: i64, limit: i64) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$target: $ms ms, ${if ms <= limit { "at most" } else { "INSTEAD OF at most" }} $limit")
+    ms <= limit
+}
+
+bundle Machine = { std.Log.Null, std.sys.Host, std.tasks.PoolTasks, teams.session.State.Live, teams.store.Native, teams.image.Native, teams.core.LocalTime.Utc, ClockNative }
+
+/// What a read of the account came to, in milliseconds from its first request.
+struct Read { first: i64, complete: i64, again: i64, new_chat: i64, requests: u64, requests_again: u64, chats: u64, lines: Vec<str> }
+
+fn rows(store: teams.store.Store) -> (u64, u64) needs { teams.store.Native } {
+    let sidebar = store.sidebar() ?? return (0, 0)
+    (sidebar.chats.len(), sidebar.teams.len())
+}
+
+fn ms_since(from: u64) -> i64 needs { std.sys.Clock } { ((std.sys.Clock.now() - from) / 1_000_000).to_i64() }
+
+/// Reads the account as the app does after a sign-in, then once more with what is stored, then opens a chat nobody has read.
+fn read_account(pace: teams.core.scripted.Pace) -> Read needs { std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks, teams.session.State, teams.store.Native, teams.image.Native, teams.core.LocalTime }
+    fails { teams.session.Error, teams.store.Error, teams.core.Error } {
+    let read = Read { first: -1, complete: 0, again: 0, new_chat: 0, requests: 0, requests_again: 0, chats: 0, lines: [] }
+    let start = teams.core.scripted.busy_cloud(std.sys.Clock.wall().ns / 1_000_000)
+    start.pace = pace
+    provide { teams.core.scripted.CloudState.Scripted(move start) } { provide { teams.core.scripted.CloudPage, teams.core.scripted.CloudWeb } {
+        let session = teams.session.Session.connect_with(teams.session.SessionConfig { native_http: true })?
+        provide { teams.chatsvc.SessionCache.Memory, teams.core.EngineState.Live, teams.core.Remote.Live, teams.core.FolderSource.Live } {
+            let store = teams.store.Store.open_in_memory()?
+            let engine = teams.core.SyncEngine.new(teams.core.Connection.to(teams.graph.Graph.new(session)), store, teams.core.SyncConfig {})
+            let from = std.sys.Clock.now()
+            let done = std.sync.Atomic.new(false)
+            scope {
+                // The window reads the store whenever the engine says that the list changed.
+                let window = fork {
+                    let events = engine.subscribe()
+                    let first: i64 = -1
+                    while first < 0 && !done.load(.Acquire) {
+                        if events.recv(std.time.millis(20)) is .Some(.SidebarChanged) {
+                            let at = ms_since(from)
+                            let shown = rows(store)
+                            if shown.0 >= 40 && shown.1 == teams.core.scripted.BUSY_TEAMS { first = at }
+                        }
+                    }
+                    events.close()
+                    first
+                }
+                let outcome = try engine.refresh_sidebar()
+                read.complete = ms_since(from)
+                done.store(true, .Release)
+                read.first = std.tasks.Task.join_ok(move window)
+                read.chats = rows(store).0
+                let _ = outcome?
+            }
+            // The end of the read is the last moment the window can hear of it.
+            if read.first < 0 { read.first = read.complete }
+            read.requests = teams.core.scripted.cloud().requests.len()
+            let next = std.sys.Clock.now()
+            let _ = engine.refresh_sidebar()?
+            read.again = ms_since(next)
+            read.requests_again = teams.core.scripted.cloud().requests.len() - read.requests
+            let click = std.sys.Clock.now()
+            let _ = engine.fetch_newer(teams.core.scripted.busy_chat_id(FAR_CHATS.0))?
+            read.new_chat = ms_since(click)
+            for step in engine.take_steps() { read.lines.push(step.1.clone()) }
+            for note in teams.session.take_time_notes() { read.lines.push(note.text.clone()) }
+            engine.close()
+            engine.connection.close()
+            store.close()
+        }
+        session.release()
+    } }
+    read
+}
+
+test "the waits of a start stay within the targets" {
+    provide { Machine } {
+        let read = provide { std.sys.Clock = JumpingClock } { read_account(teams.core.scripted.Pace { answer: 150, page: 30 })? }
+        assert read.chats >= teams.core.scripted.BUSY_CHATS
+        // Each is told, also when one before it is missed.
+        let kept: Vec<bool> = [
+            holds("the first chats and all teams", read.first, 2000)
+            holds("the complete list", read.complete, 8000)
+            holds("the list again, with everything stored", read.again, 1500)
+            holds("a click on a new chat", read.new_chat, 600)
+        ]
+        // The start commit needed this many. At once instead of one after the other is fine, more is not.
+        std.sys.Stdio.eprintln("requests: ${read.requests}, and ${read.requests_again} for the list again")
+        assert read.requests <= 129 && read.requests_again <= 5
+        assert !kept.contains(false)
+    }
+}
+
+test "the timeline tells the steps and the slow requests and nothing of the chats" {
+    provide { Machine } {
+        let read = provide { std.sys.Clock = JumpingClock } { read_account(teams.core.scripted.Pace { answer: 20, page: 30, every: 20, slow: 3500 })? }
+        for start in ["the teams are stored: 15 with 70 channels", "page 1 of the chats is stored, 50 chats", "page 4 of the chats", "the first read is complete: 200 chats in 4 pages", "first token for graph.microsoft.com", "slow request: GET "] {
+            assert read.lines.any({ line => line.starts_with(start) })
+        }
+        // The second read of the list is no start any more.
+        assert read.lines.filter({ line => line.starts_with("page 1 of") }).len() == 1
+        for line in read.lines { for secret in ["19:", "19%3A", "://", "@", "0000-", "cloud-me", "Ada", "Release", "Team "] { assert !line.contains(secret) } }
+    }
+}
+
+test "the busy account has the size it says" {
+    let cloud = teams.core.scripted.busy_cloud(1_797_984_000_000)
+    let org = cloud.orgs.get_cloned("") ?? fail std.NotFound {}
+    assert org.chats.len() == teams.core.scripted.BUSY_CHATS && cloud.orgs.len() == 3
+    let messages: u64 = 0
+    for chat in org.chats { messages += chat.messages.len() }
+    assert messages == teams.core.scripted.BUSY_MESSAGES
+    let channels: u64 = 0
+    for team in teams.core.list_field(org.teams.clone() ?? .Null, "teams") { channels += teams.core.list_field(team, "channels").len() }
+    assert channels == teams.core.scripted.BUSY_CHANNELS
+}

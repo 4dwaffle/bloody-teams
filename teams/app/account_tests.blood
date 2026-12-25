@@ -1,0 +1,208 @@
+/// The start with an account, against the scripted Teams of `teams.core.scripted` on 127.0.0.1 and with a store in memory. Nothing else is
+/// reached: the requests are guarded, and no web view exists.
+namespace teams.app
+
+bundle Machine = {
+    ui.WindowHost, ui.Waker, std.tasks.PoolTasks, std.sys.Host, std.Log.Null,
+    teams.ui_kit.assets.Embedded, teams.ui_kit.image_memory.Decoder, teams.ui_kit.theme.FolderWatch,
+    teams.base.Native, teams.image.Native, teams.base.Locale.Live, teams.store.Native, teams.core.LocalTime.Local, NoCalls, Desktop, teams.desktop.Native, NoClipboard,
+    teams.state.Backends.Live, teams.net.Live, teams.webview.Live, teams.session.State.Live, AgentsAtWork, teams.chatsvc.SessionCache.Memory, teams.chatsvc.RealtimeHub.Memory,
+    teams.chatsvc.KnownMris.Memory, teams.core.EngineState.Live, teams.state.CallService.Off, NoFileDialog, teams.viewers.Libmpv, CallParts, CallDevices,
+}
+
+const GUEST_TENANT: str = "00000000-0000-4000-8000-00000000fab1"
+
+fn two_organizations() -> teams.core.scripted.Cloud {
+    let start = teams.core.scripted.Cloud { accepts_writes: true }
+    start.orgs.insert("", teams.core.scripted.cloud_org(teams.core.scripted.CLOUD_CHAT, "Planning", "Ada Example", 12))
+    start.orgs.insert(GUEST_TENANT.clone(), teams.core.scripted.cloud_org("19:cloud-guests@thread.v2", "Guests of Fabrikam", "Grace Example", 3))
+    let tenants = teams.core.json("[{\"tenantId\":\"tenant-home\",\"tenantName\":\"Contoso\",\"userId\":\"cloud-me\",\"tenantType\":\"organization\",\"isInvitationRedeemed\":true},{\"tenantId\":\"$GUEST_TENANT\",\"tenantName\":\"Fabrikam\",\"userId\":\"cloud-me\",\"tenantType\":\"organization\",\"userType\":\"guest\",\"isInvitationRedeemed\":true}]")
+    start.rules.push(teams.core.scripted.CloudRule { method: "GET", url: "/beta/users/tenants", status: 200, body: tenants })
+    start
+}
+
+/// The loops of two organizations hold more connections at once than one `run_cloud` serves.
+fn serve_page(listener: std.os.Fd) needs { teams.core.scripted.CloudState, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let (_, _, _, _, _, _) = all { teams.core.scripted.run_cloud(listener), teams.core.scripted.run_cloud(listener), teams.core.scripted.run_cloud(listener), teams.core.scripted.run_cloud(listener), teams.core.scripted.run_cloud(listener), teams.core.scripted.run_cloud(listener) }
+}
+
+/// Opens an account on the scripted browser and runs the window until `stop`.
+fn trial(start_org: Option<teams.base.orgs.Org>, seen: |State| -> bool) -> bool needs { AccountIo, std.sys.Net } fails { std.sys.IoError, teams.store.Error } {
+    let ok = false
+    provide { teams.core.scripted.CloudState = teams.core.scripted.CloudState.Scripted(two_organizations()) } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        // The caches of guests are files beside the one of the account.
+        let folder = std.r#test.TempDir.with_prefix("teams-app")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let store = teams.store.Store.open_in_memory()?
+        let account = teams.store.account.Account.below(folder.path())
+        std.sys.Fs.make_dir_all(account.data_local_dir() ?? "")?
+        let orgs = teams.base.orgs.Orgs.empty()
+        if start_org is .Some(org) { orgs.list = [teams.base.orgs.Org { id: "tenant-home", name: "Contoso", guest: false }, org.clone()] }
+        let session = teams.app_session.AccountSession { account, mode: std.Default.default(), store, root: "", orgs, start_org: start_org.clone(), database: .Some(std.path.join(folder.path(), "trial.sqlite3")) }
+        let run = AccountRun { startup: std.Default.default(), window: Run { headless: true, shot: "", keeps_place: false, follows_themes: false, hidden: false }, options: .Some(teams.state.BackendOptions { session: teams.core.scripted.cloud_config(), native_live: false }) }
+        let url = teams.net.loopback.base(listener)?
+        scope {
+            let server = fork { serve_page(listener) }
+            let started = wall_ms()
+            let _ = with_browser(session, .Endpoint { url }, run) { s, mut _posts =>
+                ok = seen(s)
+                ok || wall_ms() - started > 20000
+            }
+            std.tasks.Task.cancel(move server)
+        }
+    }
+    ok
+}
+
+test "an account signs in and its chats come into the window" {
+    provide { Machine, teams.state.calendar_sync.FakeKeyring([]), SignInPages(true), teams.media.segmentation.Models.Fake(0), teams.media.host.MediaHost.Live(""), teams.call_shell.PreviewDesk.Live() } {
+        assert trial(.None, { s => s.app.sidebar.chats.any({ chat => chat.id == teams.core.scripted.CLOUD_CHAT }) && !s.splash.is_up() && s.app.connection is .Online })?
+    }
+}
+
+test "the guest organization of the last run opens again and syncs on the session of the home one" {
+    let fabrikam = teams.base.orgs.Org { id: GUEST_TENANT, name: "Fabrikam", guest: true }
+    provide { Machine, teams.state.calendar_sync.FakeKeyring([]), SignInPages(true), teams.media.segmentation.Models.Fake(0), teams.media.host.MediaHost.Live(""), teams.call_shell.PreviewDesk.Live() } {
+        assert trial(.Some(fabrikam), { s => s.shown != s.loaded.home_id() && s.parked.len() == 1 && s.app.sidebar.chats.any({ chat => chat.id == "19:cloud-guests@thread.v2" }) })?
+    }
+}
+
+fn press(mut p: teams.ui_kit.testing.Probe<Msg, Job>, id: ui.Id, mut s: State) needs { OnUi } { p.click(id, mut s, draw, { mut s, move m, mut fx => on(mut s, move m, 1240.0, mut fx) }) }
+
+/// Chooses an organization in the account menu.
+fn go_to(mut s: State, name: str, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { OnUi } {
+    let cx = teams.state.Cx.new()
+    for org in s.app.switchable_orgs() { if org.name == name { s.app.switch_org(org, .None, mut cx) } }
+    s.settle(move cx, .Nothing, mut fx)
+}
+
+test "another organization keeps its screens while it is away" {
+    provide { Around } {
+        let p = open(1240.0)
+        let s = demo_shell()?
+        p.deliver(Msg.Start, mut s, draw, { mut s, move m, mut fx => on(mut s, move m, 1240.0, mut fx) })
+        let home = s.shown
+        assert s.account is .Some(d) && d.orgs.len() == 3
+        p.deliver(Msg.Finished, mut s, draw, { mut s, move _m, mut fx => go_to(mut s, "Fabrikam", mut fx) })
+        let guest = s.shown
+        assert guest != home && s.pane.conversation_id() != .Some("demo-chat-release")
+        assert p.texts().contains("Fabrikam rollout")
+        p.deliver(Msg.Finished, mut s, draw, { mut s, move _m, mut fx => go_to(mut s, "Contoso", mut fx) })
+        assert s.shown == home && s.pane.conversation_id() == .Some("demo-chat-release")
+        p.deliver(Msg.Finished, mut s, draw, { mut s, move _m, mut fx => go_to(mut s, "Fabrikam", mut fx) })
+        assert s.shown == guest && s.parked.len() == 1
+    }
+}
+
+test "a first start asks for the email and offers nothing else" {
+    provide { Around } {
+        let p = open(1240.0)
+        let s = a_shell(built_in())?
+        s.email = .Some(teams.app_session.EmailPrompt.new(email_id()))
+        p.show(s, draw)
+        assert p.texts().contains(s.strings.tr("auth.email_prompt.title"))
+        assert !p.has(islands_id())
+        assert !p.has(root().child("all").child("title-bar").child("search-place"))
+        // The menu of the window still works, so the program is not stuck in a wrong language or theme.
+        press(mut p, more_id(), mut s)
+        assert s.menu.is_some()
+    }
+}
+
+test "signing out asks first and says why it cannot" {
+    provide { Around } {
+        let s = a_shell(built_in())?
+        let cx = teams.state.Cx.new()
+        s.ask_sign_out(mut cx)
+        assert !s.signing_out && s.app.notice.is_some()
+        s.app.mode.demo = false
+        s.no_sign_out = .Some("sign_out.custom_session")
+        s.ask_sign_out(mut cx)
+        assert !s.signing_out
+        s.no_sign_out = .None
+        s.ask_sign_out(mut cx)
+        assert s.signing_out
+        let p = open(1240.0)
+        p.show(s, draw)
+        p.deliver(Msg.SignOut { msg: .Cancel }, mut s, draw, { mut s, move m, mut fx => on(mut s, move m, 1240.0, mut fx) })
+        assert !s.signing_out && s.asks.is_empty()
+        s.signing_out = true
+        p.deliver(Msg.SignOut { msg: .Confirm }, mut s, draw, { mut s, move m, mut fx => on(mut s, move m, 1240.0, mut fx) })
+        assert s.asks == [WindowAsk.SignOut { state: s.shown }]
+    }
+}
+
+test "closing the window ends the program, but a call is asked about first" {
+    provide { Around } {
+        let p = open(1240.0)
+        let s = a_shell(built_in())?
+        p.deliver(Msg.CloseAsked, mut s, draw, { mut s, move m, mut fx => on(mut s, move m, 1240.0, mut fx) })
+        assert s.asks == [WindowAsk.Quit]
+        s.asks = []
+        s.app.call = .Some(teams.call_model.ActiveCall.new(1, teams.call_model.CallModel.meeting("Standup", false), .None))
+        p.deliver(Msg.CloseAsked, mut s, draw, { mut s, move m, mut fx => on(mut s, move m, 1240.0, mut fx) })
+        assert s.asks.is_empty() && s.quit is .Asking { .. }
+        assert p.texts().contains(s.strings.tr("quit.hang_up_and_quit"))
+        p.deliver(Msg.Quit { msg: .Cancel }, mut s, draw, { mut s, move m, mut fx => on(mut s, move m, 1240.0, mut fx) })
+        assert s.quit is .Idle && s.app.in_call()
+    }
+}
+
+test "a trial run reaches only this computer" {
+    for url in ["http://127.0.0.1:9222/json/list", "ws://127.0.0.1:40/devtools/page/1"] { assert is_loopback(url) }
+    for url in ["https://teams.microsoft.com/", "https://login.microsoftonline.com/", "http://127.0.0.1.example.com/", "http://127.0.0.1:80@example.com/", "http://localhost:80/", "http://127.0.0.1/", ""] { assert !is_loopback(url) }
+}
+
+test "the running program is found under names of its own" {
+    provide { Around } {
+        let account = teams.store.account.Account.default()
+        assert instance_name(account, false) == "bloody-teams"
+        assert instance_name(account, true) == "bloody-teams-trial"
+        assert instance_name(teams.store.account.Account.named("work")?, false) != "bloody-teams"
+    }
+}
+
+test "a link goes to the running program" {
+    let a = parse_arguments(["--open-link", "msteams:/l/chat/0/0"]) catch { _ => assert false }
+    assert command_of(a) == "open-link msteams:/l/chat/0/0"
+    assert command_of(std.Default.default()) == ""
+}
+
+test "only a full path of this computer is opened" {
+    provide { Desktop, std.sys.Host } {
+        for path in ["", "calc.exe", "..\\calc.exe", "\\\\server\\share\\x.exe", "https://example.com/", "C:\\does\\not\\exist.bin"] { assert !open_with_system(path) }
+    }
+}
+
+test "the calendar of an account has the session once it is signed in" {
+    provide { Machine, teams.state.calendar_sync.FakeKeyring([]), SignInPages(true), teams.media.segmentation.Models.Fake(0), teams.media.host.MediaHost.Live(""), teams.call_shell.PreviewDesk.Live() } {
+        // Nothing sounds and nothing goes into the tray without a screen.
+        assert trial(.None, { s => s.parts_ix() is .Some(ix) && s.org_parts[ix].calendar.calendar.has_session && !s.tray_holds })?
+    }
+}
+
+test "the answer to the question for the email goes on in this program on the work path, and starts again for a personal account" {
+    provide { Around } {
+        let folder = std.r#test.TempDir.with_prefix("teams-email")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        for (kind, stays) in [(teams.session.RealmKind.Personal, false), (.Unknown, true), (.Work, true)] {
+            let account = teams.store.account.Account.below(std.path.join(folder.path(), "$kind"))
+            let p = open(1240.0)
+            let s = a_shell(built_in())?
+            s.app.set_account(account)
+            s.app.mode.needs_email_prompt = true
+            s.email = .Some(teams.app_session.EmailPrompt.new(email_id()))
+            let home = teams.state.open_home_later(true)
+            s.prepared = true
+            s.loaded.set_home(home)
+            p.deliver(Msg.Realm { email: "ada@example.com", kind }, mut s, draw, { mut s, move m, mut fx => on(mut s, move m, 1240.0, mut fx) })
+            let waits = true
+            teams.state.Backends.look(home) { mut b => waits = b.waits }
+            assert s.email.is_none() == stays && waits != stays && s.asks.is_empty() == stays && s.splash.is_up() == stays && s.app.mode.needs_email_prompt != stays
+            let saved = teams.state.AccountContext.load(std.path.join(account.data_local_dir() ?? "", teams.state.CONTEXT_FILE))
+            assert saved.context == (if stays { teams.state.TeamsContext.Work } else { .Personal }) && saved.account_key == "ada@example.com"
+        }
+    }
+}

@@ -1,0 +1,247 @@
+/// Which person segmentation model runs where.
+namespace teams.media.segmentation
+
+const BUDGET: u64 = 35_000_000
+const GPU_BUDGET: u64 = 50_000_000
+const BEHIND: u64 = 70_000_000
+const PROBE_RUNS: u64 = 5
+const TIMING_WINDOW: u64 = 20
+const PP_HUMANSEG_CPU_THREADS: u32 = 2u32
+
+// ---- models ----
+
+@derive(Copy, Eq, Show) pub enum InputRange { Unit, Signed }
+@derive(Copy, Eq, Show) pub enum Network { MediaPipe, PpHumanSeg }
+@derive(Eq, Show) pub struct ModelSpec { pub name: str, pub network: Network, pub width: u64, pub height: u64, pub range: InputRange }
+
+pub const MEDIAPIPE: ModelSpec = ModelSpec { name: "mediapipe-256x144", network: .MediaPipe, width: 256, height: 144, range: .Unit }
+pub const PP_HUMANSEG: ModelSpec = ModelSpec { name: "pp-portrait-320x192", network: .PpHumanSeg, width: 320, height: 192, range: .Signed }
+
+/// The planar picture the model wants, whatever the size of the frame.
+pub fn ModelSpec.input(spec: ModelSpec, frame: teams.media.webrtc.I420Buffer) -> Vec<f32> {
+    let w = spec.width.to_u32()
+    let h = spec.height.to_u32()
+    if frame.width == w && frame.height == h { return spec.input_from_rgba(teams.media.yuv.i420_to_abgr(frame)) }
+    spec.input_from_rgba(teams.media.yuv.i420_to_abgr(teams.media.yuv.scale_i420(frame, w, h)))
+}
+
+pub fn ModelSpec.input_from_rgba(spec: ModelSpec, rgba: [u8]) -> Vec<f32> {
+    let (scale, offset) = match spec.range { .Unit => (1.0f32 / 255.0f32, 0.0f32), .Signed => (2.0f32 / 255.0f32, -1.0f32) }
+    let plane = spec.width * spec.height
+    let data: Vec<f32> = Vec.with_capacity(3 * plane)
+    for channel in 0..3u64 { for i in 0..plane { data.push(rgba[i * 4 + channel].to_f32() * scale + offset) } }
+    data
+}
+
+/// `None` when the output does not have the size of this model.
+pub fn ModelSpec.mask(spec: ModelSpec, output: [f32]) -> Option<teams.media.mask.Mask> {
+    let cells = spec.width * spec.height
+    // PP-HumanSeg answers two planes, background first.
+    let planes: u64 = if spec.network == .PpHumanSeg { 2 } else { 1 }
+    if output.len() != planes * cells { return .None }
+    let person = output[(planes - 1) * cells..]
+    let values = [std.f32.clamp(v, 0.0f32, 1.0f32) for v in person]
+    let mask = teams.media.mask.Mask.new(spec.width, spec.height, move values)
+    .Some(if spec.network == .PpHumanSeg { mask.into_tight() } else { mask })
+}
+
+// ---- running a model ----
+
+@derive(Copy, Eq, Show) pub enum Device { Cpu { threads: u32 }, Gpu }
+
+@derive(Eq, Show) pub struct ModelError { pub message: str }
+
+pub shareable extern service Native {
+    priv fn available() -> i32 = "rt_media_onnx_available"
+    priv fn gpu() -> i32 = "rt_media_onnx_gpu"
+    priv fn open(model: [u8], threads: u32, width: u32, height: u32, mut message: [u8]) -> u64 = "rt_media_onnx_open"
+    priv fn run(session: u64, input: [f32], mut output: [f32], mut message: [u8]) -> u64 = "rt_media_onnx_run"
+    priv fn close(session: u64) -> () = "rt_media_onnx_close"
+    priv fn gpu_open() -> u64 = "rt_media_gpu_open"
+    priv fn gpu_close(id: u64) -> () = "rt_media_gpu_close"
+    priv fn gpu_describe(id: u64, mut out: [u8]) -> u64 = "rt_media_gpu_describe"
+    priv fn gpu_mark_failed(id: u64) -> () = "rt_media_gpu_mark_failed"
+    priv fn gpu_compose(
+        id: u64, picture: u64, sizes: [u32], numbers: [f32], coefficients: [f32], prior: [f32], back_y: [u8], back_u: [u8], back_v: [u8], soft_y: [f32], soft_u: [f32], soft_v: [f32]
+        mut y: [u8], mut u: [u8], mut v: [u8]
+    ) -> i32 = "rt_media_gpu_compose"
+}
+
+/// Whether ONNX Runtime could be loaded. Without it there is no segmentation:
+/// the app relies on the library Windows brings.
+pub fn onnx_runtime_available() -> bool needs { Native } { Native.available() != 0i32 }
+pub fn gpu_available() -> bool needs { Native } { Native.gpu() != 0i32 }
+
+/// Opens and runs models, and composes on the GPU what they found. A service, so tests can stand in for the models; a
+/// layer that says nothing about the GPU has none, and the CPU composes.
+pub shareable service Models {
+    fn open(spec: ModelSpec, device: Device) -> u64 fails { ModelError }
+    fn run(id: u64, spec: ModelSpec, input: Vec<f32>) -> Vec<f32> fails { ModelError }
+    fn close(id: u64) -> ()
+    /// The models of `ladder` for this computer: [[any_rungs]] becomes what it can run. The first call loads libraries, so it is not for the
+    /// start of the program.
+    fn usable(ladder: Vec<Rung>) -> Vec<Rung> { ladder.clone() }
+    /// 0 without a GPU. Behind [[teams.media.gpu_effects.GpuEffects]], as the rest here.
+    fn open_gpu() -> u64 { 0 }
+    fn close_gpu(_id: u64) -> () {}
+    fn describe_gpu(_id: u64) -> Option<str> { .None }
+    fn mark_gpu_failed(_id: u64) -> () {}
+    fn compose(_id: u64, _job: teams.media.gpu_effects.GpuJob, _picture: Option<view teams.media.composite.PicturePlanes>, _picture_id: u64, mut _frame: teams.media.webrtc.I420Buffer) -> teams.media.gpu_effects.GpuAnswer { .Off }
+}
+
+priv fn read_message(raw: [u8], fallback: str) -> str {
+    let len: u64 = 0
+    while len < raw.len() && raw[len] != 0u8 { len += 1 }
+    if len == 0 { fallback.clone() } else { std.text.from_utf8_lossy(raw[0..len]) }
+}
+
+pub layer Models.Onnx: Models needs { Native, teams.media.noise_stage.Native } {
+    fn open(spec: ModelSpec, device: Device) -> u64 fails { ModelError } {
+        let message = Vec.filled(512u64, 0u8)
+        let file = teams.media.noise_stage.embedded_model(if spec.network == .MediaPipe { 1i32 } else { 2i32 })
+        let threads = match device { .Cpu { threads } => std.num.max(threads, 1u32), .Gpu => 0u32 }
+        let id = Native.open(file, threads, spec.width.to_u32(), spec.height.to_u32(), mut message)
+        if id == 0 { fail ModelError { message: read_message(message, "onnx runtime unavailable") } }
+        id
+    }
+    fn run(id: u64, spec: ModelSpec, input: Vec<f32>) -> Vec<f32> fails { ModelError } {
+        let message = Vec.filled(512u64, 0u8)
+        let output = Vec.filled(2 * spec.width * spec.height, 0.0f32)
+        let count = Native.run(id, input, mut output, mut message)
+        if count == 0 { fail ModelError { message: read_message(message, "inference failed") } }
+        output.truncate(count)
+        output
+    }
+    fn close(id: u64) -> () { Native.close(id) }
+    fn usable(ladder: Vec<Rung>) -> Vec<Rung> { if ladder == any_rungs() { rungs(onnx_runtime_available(), gpu_available()) } else { ladder.clone() } }
+    fn open_gpu() -> u64 { Native.gpu_open() }
+    fn close_gpu(id: u64) -> () { Native.gpu_close(id) }
+    fn describe_gpu(id: u64) -> Option<str> {
+        let out = Vec.filled(256u64, 0u8)
+        let n = Native.gpu_describe(id, mut out)
+        if n == 0 { .None } else { .Some(std.text.from_utf8_lossy(out[0..n])) }
+    }
+    fn mark_gpu_failed(id: u64) -> () { Native.gpu_mark_failed(id) }
+    fn compose(id: u64, job: teams.media.gpu_effects.GpuJob, picture: Option<view teams.media.composite.PicturePlanes>, picture_id: u64, mut frame: teams.media.webrtc.I420Buffer) -> teams.media.gpu_effects.GpuAnswer {
+        if picture is .Some(p) {
+            return teams.media.gpu_effects.answer_of(Native.gpu_compose(id, picture_id, job.sizes, job.numbers, job.coefficients, job.prior, p.y.plane, p.u.plane, p.v.plane, p.y.soft, p.u.soft, p.v.soft, mut frame.y, mut frame.u, mut frame.v))
+        }
+        let bytes: Vec<u8> = []
+        let floats: Vec<f32> = []
+        teams.media.gpu_effects.answer_of(Native.gpu_compose(id, 0, job.sizes, job.numbers, job.coefficients, job.prior, bytes, bytes, bytes, floats, floats, floats, mut frame.y, mut frame.u, mut frame.v))
+    }
+}
+
+// ---- choosing a model ----
+
+@derive(Eq, Show) pub struct Rung { pub spec: ModelSpec, pub device: Device }
+
+/// One model for every computer that can run it. MediaPipe covers the start of a call
+/// and computers without ONNX Runtime or too slow for more.
+pub fn rungs(onnx_runtime: bool, gpu: bool) -> Vec<Rung> {
+    let out = [Rung { spec: MEDIAPIPE, device: .Cpu { threads: 1u32 } }]
+    if onnx_runtime { out.push(Rung { spec: PP_HUMANSEG, device: if gpu { .Gpu } else { .Cpu { threads: PP_HUMANSEG_CPU_THREADS } } }) }
+    out
+}
+
+/// The best models of all, for a program that has not looked yet what its computer can run. [[Models.usable]] looks.
+pub fn any_rungs() -> Vec<Rung> { rungs(true, true) }
+
+priv fn budget(device: Device) -> u64 { match device { .Gpu => GPU_BUDGET, .Cpu { .. } => BUDGET } }
+
+priv fn median(timings: Vec<u64>) -> u64 {
+    if timings.len() == 0 { return 0 }
+    let sorted = timings.clone()
+    sorted.sort()
+    sorted[sorted.len() / 2]
+}
+
+/// How long a frame typically takes, after one run to warm up.
+pub fn probe(rung: Rung, id: u64) -> u64 needs { Models, std.sys.Clock } fails { ModelError } {
+    let grey = teams.media.webrtc.I420Buffer.new_black(64u32, 36u32)
+    for i in 0..grey.y.len() { grey.y[i] = 128u8 }
+    let input = rung.spec.input(grey)
+    let _ = Models.run(id, rung.spec, input)?
+    let timings: Vec<u64> = []
+    for _ in 0..PROBE_RUNS {
+        let started = std.sys.Clock.now()
+        let _ = Models.run(id, rung.spec, input)?
+        timings.push(std.sys.Clock.now() - started)
+    }
+    median(timings)
+}
+
+/// The best rung above the first that keeps its budget, opened and warm. It takes up to seconds,
+/// so it runs in a task of its own while the first rung serves.
+pub fn choose(ladder: Vec<Rung>) -> Option<(u64, u64)> needs { Models, std.sys.Clock } {
+    let index = ladder.len()
+    while index > 1 {
+        index -= 1
+        let id = try { Models.open(ladder[index].spec, ladder[index].device)? } catch { ModelError { .. } => continue }
+        let typical = try { probe(ladder[index], id)? } catch { ModelError { .. } => std.u64.MAX }
+        if typical <= budget(ladder[index].device) { return .Some((index, id)) }
+        Models.close(id)
+    }
+    .None
+}
+
+/// Serves with the smallest model until `adopt` brings a better one, and steps down when a
+/// model falls behind for `TIMING_WINDOW` frames.
+pub struct LadderSegmenter { priv rungs: Vec<Rung>, priv open: Vec<Option<u64>>, priv active: u64, priv timings: Vec<u64> }
+
+pub fn LadderSegmenter.new(ladder: Vec<Rung>) -> LadderSegmenter needs { Models } fails { ModelError } {
+    if ladder.len() == 0 { fail ModelError { message: "segmentation: no model" } }
+    let open: Vec<Option<u64>> = [Option<u64>.None for _r in ladder]
+    open[0] = .Some(Models.open(ladder[0].spec, ladder[0].device)?)
+    LadderSegmenter { rungs: ladder.clone(), open, active: 0, timings: [] }
+}
+
+/// Changes to the model `choose` found.
+pub fn LadderSegmenter.adopt(mut s: LadderSegmenter, index: u64, id: u64) {
+    s.open[index] = .Some(id)
+    s.active = index
+}
+pub fn LadderSegmenter.active(s: LadderSegmenter) -> ModelSpec { s.rungs[s.active].spec.clone() }
+/// A model on the GPU takes no CPU from the frames, so it may segment every frame.
+pub fn LadderSegmenter.accelerated(s: LadderSegmenter) -> bool { s.rungs[s.active].device == .Gpu }
+
+pub fn LadderSegmenter.infer(mut s: LadderSegmenter, frame: teams.media.webrtc.I420Buffer) -> teams.media.mask.Mask needs { Models, std.sys.Clock } fails { ModelError } {
+    let spec = s.active()
+    let input = spec.input(frame)
+    let .Some(id) = s.open[s.active] else { fail ModelError { message: "segmentation: runner missing" } }
+    let started = std.sys.Clock.now()
+    let output = Models.run(id, spec, input)?
+    s.record(std.sys.Clock.now() - started)
+    let .Some(mask) = spec.mask(output) else { fail ModelError { message: "segmentation output has ${output.len()} values" } }
+    mask
+}
+
+pub fn LadderSegmenter.record(mut s: LadderSegmenter, elapsed: u64) needs { Models } {
+    if s.active == 0 { return }
+    s.timings.push(elapsed)
+    if s.timings.len() > TIMING_WINDOW { s.timings.drop_front(1) }
+    if s.timings.len() == TIMING_WINDOW && median(s.timings) > BEHIND { s.step_down() }
+}
+
+pub fn LadderSegmenter.step_down(mut s: LadderSegmenter) needs { Models } {
+    s.timings.clear()
+    let index = s.active
+    while index > 0 {
+        index -= 1
+        if s.open[index].is_none() {
+            let id = try { Models.open(s.rungs[index].spec, s.rungs[index].device)? } catch { ModelError { .. } => continue }
+            s.open[index] = .Some(id)
+        }
+        if s.open[s.active] is .Some(slow) { Models.close(slow) }
+        s.open[s.active] = .None
+        s.active = index
+        return
+    }
+}
+
+pub fn LadderSegmenter.close(mut s: LadderSegmenter) needs { Models } {
+    for i in 0..s.open.len() {
+        if s.open[i] is .Some(id) { Models.close(id) }
+        s.open[i] = .None
+    }
+}

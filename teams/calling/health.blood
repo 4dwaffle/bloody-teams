@@ -1,0 +1,192 @@
+namespace teams.calling
+
+const SUSTAIN: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+const HEALTH_RECOVERY: std.time.Duration = std.time.Duration { ns: 10_000_000_000 }
+const LIMIT_WINDOW: std.time.Duration = std.time.Duration { ns: 10_000_000_000 }
+
+@derive(Copy, Eq, Ord, Show)
+pub enum NetworkLevel { Good, Poor, Bad }
+
+@derive(Copy, Eq, Show)
+pub enum Limitation { None, Cpu, Bandwidth }
+
+@derive(Copy, Eq, Show)
+pub struct HealthSample {
+    pub loss_percent: f64 = 0.0
+    pub round_trip_ms: f64 = 0.0
+    pub jitter_ms: f64 = 0.0
+    pub sent_kbps: f64 = 0.0
+    pub received_kbps: f64 = 0.0
+    pub limitation: Limitation = .None
+}
+
+priv fn is_bad_sample(sample: HealthSample) -> bool { sample.loss_percent > 10.0 || sample.round_trip_ms > 500.0 }
+
+priv fn is_poor_sample(sample: HealthSample) -> bool {
+    is_bad_sample(sample) || sample.loss_percent > 5.0 || sample.round_trip_ms > 400.0 || sample.jitter_ms > 30.0
+}
+
+@derive(Eq, Show)
+pub struct TransportDetails {
+    pub dtls_state: str = ""
+    pub tls_version: str = ""
+    pub dtls_cipher: str = ""
+    pub srtp_cipher: str = ""
+    pub local_fingerprint: str = ""
+    pub remote_fingerprint: str = ""
+}
+
+@derive(Eq, Show)
+pub struct CallHealth { pub level: NetworkLevel, pub cpu_limited: bool, pub sample: HealthSample, pub transport: TransportDetails, pub path: MediaPath }
+
+@derive(Copy, Eq, Show)
+pub struct Quality { pub level: NetworkLevel, pub cpu_limited: bool }
+
+@derive(Eq, Show)
+pub struct QualityTracker {
+    priv level: NetworkLevel = .Good
+    priv poor_since: Option<std.time.Instant> = .None
+    priv bad_since: Option<std.time.Instant> = .None
+    priv recovering_since: Option<std.time.Instant> = .None
+    priv limits: Vec<(std.time.Instant, Limitation)> = []
+}
+
+priv fn run_since(mut since: Option<std.time.Instant>, present: bool, now: std.time.Instant) -> bool {
+    if !present {
+        since = .None
+        return false
+    }
+    if since.is_none() { since = .Some(now) }
+    elapsed(since ?? now, now) >= SUSTAIN
+}
+
+pub fn QualityTracker.observe(mut tracker: QualityTracker, now: std.time.Instant, sample: HealthSample) -> Quality {
+    tracker.limits.push((now, sample.limitation))
+    tracker.limits.retain { entry => elapsed(entry.0, now) <= LIMIT_WINDOW }
+    let bad = run_since(mut tracker.bad_since, is_bad_sample(sample), now)
+    let poor = run_since(mut tracker.poor_since, is_poor_sample(sample), now)
+    let target: NetworkLevel = if bad { .Bad } else if poor { .Poor } else { .Good }
+    let instant: NetworkLevel = if is_bad_sample(sample) { .Bad } else if is_poor_sample(sample) { .Poor } else { .Good }
+    if target > tracker.level {
+        tracker.level = target
+        tracker.recovering_since = .None
+    } else if instant < tracker.level {
+        if tracker.recovering_since.is_none() { tracker.recovering_since = .Some(now) }
+        if elapsed(tracker.recovering_since ?? now, now) >= HEALTH_RECOVERY {
+            tracker.level = if tracker.level == .Bad { .Poor } else { .Good }
+            tracker.recovering_since = .None
+        }
+    } else { tracker.recovering_since = .None }
+    Quality { level: tracker.level, cpu_limited: cpu_share(tracker, now) > 0.5 }
+}
+
+priv fn cpu_share(tracker: QualityTracker, now: std.time.Instant) -> f32 {
+    if tracker.limits.is_empty() || elapsed(tracker.limits[0].0, now) < SUSTAIN { return 0.0 }
+    let matching: u64 = 0
+    for entry in tracker.limits {
+        if entry.1 == .Cpu { matching += 1 }
+    }
+    matching.to_f32() / tracker.limits.len().to_f32()
+}
+
+@derive(Copy, Eq, Show)
+pub struct HealthCounters {
+    pub packets_received: u64 = 0
+    pub packets_lost: u64 = 0
+    pub bytes_sent: u64 = 0
+    pub bytes_received: u64 = 0
+    pub jitter_ms: f64 = 0.0
+    pub round_trip_ms: f64 = 0.0
+    pub outbound_loss_percent: f64 = 0.0
+    pub limitation: Limitation = .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct HealthSampler { priv previous: Option<(std.time.Instant, HealthCounters)> = .None }
+
+/// `newer - older`, or 0 when a counter restarted.
+pub fn grown(newer: u64, older: u64) -> u64 { if newer > older { newer - older } else { 0 } }
+
+pub fn HealthSampler.sample(mut sampler: HealthSampler, now: std.time.Instant, counters: HealthCounters) -> Option<HealthSample> {
+    let previous = sampler.previous
+    sampler.previous = .Some((now, counters))
+    let .Some(last) = previous else { return .None }
+    let seconds = elapsed(last.0, now).ns.to_f64() / 1_000_000_000.0
+    if seconds <= 0.0 { return .None }
+    let received = grown(counters.packets_received, last.1.packets_received)
+    let lost = grown(counters.packets_lost, last.1.packets_lost)
+    let inbound_loss = if received + lost == 0 { 0.0 } else { lost.to_f64() * 100.0 / (received + lost).to_f64() }
+    .Some(HealthSample {
+        loss_percent: larger(inbound_loss, counters.outbound_loss_percent),
+        round_trip_ms: counters.round_trip_ms,
+        jitter_ms: counters.jitter_ms,
+        sent_kbps: grown(counters.bytes_sent, last.1.bytes_sent).to_f64() * 8.0 / seconds / 1000.0,
+        received_kbps: grown(counters.bytes_received, last.1.bytes_received).to_f64() * 8.0 / seconds / 1000.0,
+        limitation: counters.limitation,
+    })
+}
+
+pub fn larger(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+priv fn worse_limitation(a: Limitation, b: Limitation) -> Limitation {
+    if a == .Cpu || b == .Cpu { .Cpu } else if a == .Bandwidth || b == .Bandwidth { .Bandwidth } else { .None }
+}
+
+pub fn health_from_stats(stats: Vec<RtcStats>) -> (HealthCounters, TransportDetails) {
+    let counters = HealthCounters {}
+    let details = TransportDetails {}
+    let local_certificate = ""
+    let remote_certificate = ""
+    let selected_pair = ""
+    let remote_round_trip_ms: f64 = 0.0
+    for entry in stats {
+        match entry {
+            .InboundRtp(inbound) => {
+                counters.packets_received += inbound.packets_received
+                if inbound.packets_lost > 0 { counters.packets_lost += inbound.packets_lost.to_u64() }
+                counters.bytes_received += inbound.bytes_received
+                if inbound.kind == .Audio { counters.jitter_ms = larger(counters.jitter_ms, inbound.jitter * 1000.0) }
+            },
+            .OutboundRtp(outbound) => {
+                counters.bytes_sent += outbound.bytes_sent
+                if outbound.kind == .Video && outbound.active {
+                    counters.limitation = worse_limitation(counters.limitation, match outbound.quality_limitation_reason {
+                        .Cpu => .Cpu,
+                        .Bandwidth => .Bandwidth,
+                        .None => .None,
+                        .Other => .None,
+                    })
+                }
+            },
+            .RemoteInboundRtp { fraction_lost, round_trip_time, .. } => {
+                counters.outbound_loss_percent = larger(counters.outbound_loss_percent, fraction_lost * 100.0)
+                remote_round_trip_ms = larger(remote_round_trip_ms, round_trip_time * 1000.0)
+            },
+            .Transport(found) => {
+                details.dtls_state = found.dtls_state.clone()
+                details.tls_version = found.tls_version.clone()
+                details.dtls_cipher = found.dtls_cipher.clone()
+                details.srtp_cipher = found.srtp_cipher.clone()
+                local_certificate = found.local_certificate_id.clone()
+                remote_certificate = found.remote_certificate_id.clone()
+                selected_pair = found.selected_candidate_pair_id.clone()
+            },
+            _ => (),
+        }
+    }
+    let pair_round_trip_ms: f64 = 0.0
+    for entry in stats {
+        match entry {
+            .Certificate { id, fingerprint_algorithm, fingerprint } => {
+                if id == local_certificate { details.local_fingerprint = "$fingerprint_algorithm $fingerprint" }
+                if id == remote_certificate { details.remote_fingerprint = "$fingerprint_algorithm $fingerprint" }
+            },
+            .CandidatePair { id, current_round_trip_time, .. } => {
+                if id == selected_pair { pair_round_trip_ms = current_round_trip_time * 1000.0 }
+            },
+            _ => (),
+        }
+    }
+    counters.round_trip_ms = if pair_round_trip_ms > 0.0 { pair_round_trip_ms } else { remote_round_trip_ms }
+    (counters, details)
+}

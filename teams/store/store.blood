@@ -1,0 +1,135 @@
+namespace teams.store
+
+pub const DATA_DIR_NAME: str = "bloody-teams"
+pub const LEGACY_DATA_DIR_NAME: str = "bloody-teams-old"
+const DATABASE_FILE: str = "cache.sqlite3"
+
+const WRITER: i32 = 0
+const READER: i32 = 1
+const SIDE: i32 = 2
+
+/// The account's cache. A `Store` is a small handle: copies name the same open database and may be
+/// used from any task. Call `close` once per `open`; `share` adds one more
+/// owner. A store used after its last `close` fails instead of reading freed memory.
+///
+/// One connection writes, behind a lock that serves in the order of asking. WAL lets read-only connections read
+/// meanwhile: three, and more when all of them are busy, so a read does not wait for others. An in-memory store
+/// has only the first. The WAL is copied into the database by a thread of its own, not by the write that fills it.
+@derive(Copy, Eq, Show)
+pub struct Store { priv raw: u64 }
+
+/// The messages this package had for the diagnostics log since the last call: slow locks and
+/// warnings.
+pub fn take_reports() -> Vec<str> needs { Native } {
+    let out: Vec<str> = []
+    let buffer: Vec<u8> = Vec.filled(1024, 0u8)
+    loop {
+        let len = Native.take_report(mut buffer.items.slice_mut(0, 1024))
+        if len < 0 { break }
+        out.push(std.text.from_utf8_lossy(buffer.view_of()[0..len.to_u64()]))
+    }
+    out
+}
+
+pub fn default_database_path(account: account.Account) -> str needs { Native, std.sys.Fs } fails { Error } {
+    let .Some(dirs) = account.dirs() else { fail Error.NoDataDirectory }
+    join_path(dirs.data_dir(), DATABASE_FILE)
+}
+
+pub fn Store.open_default(account: account.Account) -> Store needs { Native, std.sys.Fs } fails { Error } {
+    Store.open(default_database_path(account)?)?
+}
+
+pub fn Store.open(path: str) -> Store needs { Native, std.sys.Fs } fails { Error } {
+    let parent = parent_path(path)
+    if !parent.is_empty() {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            std.sys.IoError { kind, .. } => fail Error.DataDirectory { path: parent, source: "$kind" }
+        }
+    }
+    let raw = 0u64
+    let code = Native.open(path, false, mut raw)
+    if code != 0 { fail code_error(code) }
+    let store = Store { raw }
+    errdefer store.close()
+    store.prepare_writer(true)?
+    let readers = Native.add_readers(raw)
+    if readers != 0 { fail code_error(readers) }
+    store
+}
+
+pub fn Store.open_in_memory() -> Store needs { Native } fails { Error } {
+    let raw = 0u64
+    let code = Native.open("", true, mut raw)
+    if code != 0 { fail code_error(code) }
+    let store = Store { raw }
+    errdefer store.close()
+    store.prepare_writer(false)?
+    store
+}
+
+fn Store.prepare_writer(s: Store, wal: bool) needs { Native } fails { Error } {
+    {
+        let c = s.lock("open")?
+        defer Conn.unlock(move c)
+        if wal { c.execute_batch("PRAGMA journal_mode = WAL")? }
+        c.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;
+             PRAGMA journal_size_limit = 67108864;",
+        )?
+        migrate(c)?
+    }
+    let side = s.side("open")?
+    defer Conn.unlock(move side)
+    side.execute_batch(SIDE_SCHEMA)?
+}
+
+/// Another owner of the same open store, for a value that outlives the caller's.
+pub fn Store.share(s: Store) -> Store needs { Native } fails { Error } {
+    let code = Native.retain(s.raw)
+    if code != 0 { fail code_error(code) }
+    s
+}
+
+/// Gives up one owner. The last one closes the database once running reads and writes end.
+pub fn Store.close(s: Store) needs { Native } { Native.release(s.raw) }
+
+pub fn Store.schema_version(s: Store) -> i64 needs { Native } fails { Error } {
+    let c = s.lock("schema_version")?
+    defer Conn.unlock(move c)
+    c.query_int("PRAGMA user_version")?
+}
+
+fn Store.guard(s: Store, kind: i32, label: str) -> Conn needs { Native } fails { Error } {
+    let raw = 0u64
+    let code = Native.lock(s.raw, kind, label, mut raw)
+    if code != 0 { fail code_error(code) }
+    Conn { raw }
+}
+
+/// The writer. `label` names the caller in a slow lock report.
+fn Store.lock(s: Store, label: str) -> Conn needs { Native } fails { Error } { s.guard(WRITER, label)? }
+
+/// A read-only connection, so a long write elsewhere does not block the caller.
+fn Store.read(s: Store, label: str) -> Conn needs { Native } fails { Error } { s.guard(READER, label)? }
+
+/// The private in-memory database of this store, for secrets that must not reach the disk.
+fn Store.side(s: Store, label: str) -> Conn needs { Native } fails { Error } { s.guard(SIDE, label)? }
+
+fn json_ids(ids: [str]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for id in ids { w.str(id) }
+    w.end_array()
+    w.finish()
+}
+
+/// An empty map keyed by text from the server.
+fn new_map<V>() -> std.SecureMap<str, V> needs { Native } fails { Error } {
+    let key: [u8; 16] = [0u8; 16]
+    if Native.random(mut key) != 0 { fail Error.Sqlite { code: -1, message: "no random source" } }
+    std.SecureMap.with_key(std.crypto.SipKey.from_bytes(key))
+}

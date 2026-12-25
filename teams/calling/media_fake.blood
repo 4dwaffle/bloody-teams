@@ -1,0 +1,677 @@
+namespace teams.calling
+
+// A `MediaEngine` in memory. It keeps lines and descriptions the way WebRTC does, gives scripted events and
+// answers, and opens no device. Tests of other packages may use it too, so it is not in a test file.
+
+@derive(Eq, Show)
+pub struct FakeLine {
+    pub state: LineState
+    pub peer: u64
+    pub track: Option<u64>
+    pub stream: Option<str> = .None
+    pub active: bool = true
+    /// Both sides agreed on the mid. A rollback takes it from a line that was only offered.
+    pub settled: bool = false
+}
+
+pub struct FakePeer {
+    pub id: u64
+    pub state: PeerState
+    pub closed: bool = false
+    pub data_channel: Option<str> = .None
+    pub data_mid: Option<str> = .None
+    /// The offer that waits for its answer, which a rollback drops.
+    pub pending: Option<str> = .None
+    pub restarts: u64 = 0
+}
+
+/// Everything the fake keeps. A test reads it through `MediaScript.look` and changes it through the other calls.
+pub struct FakeMedia {
+    pub next_id: u64 = 1
+    pub peers: Vec<FakePeer> = []
+    pub lines: Vec<FakeLine> = []
+    pub events: Vec<MediaEvent> = []
+    pub video: LocalVideoState = LocalVideoState { available: true }
+    pub camera_line: Option<u64> = .None
+    pub share_line: Option<u64> = .None
+    pub microphone: MicrophoneState = MicrophoneState {}
+    pub devices: DeviceLists = DeviceLists {}
+    pub keeps_camera: bool = false
+    pub stats: Vec<RtcStats> = []
+    pub sources: Vec<RtpSource> = []
+    pub enabled_tracks: Vec<u64> = []
+    pub routes: Vec<(str, VideoKey)> = []
+    pub sending: bool = false
+    pub microphone_works: bool = true
+    pub warm_hangs: bool = false
+    /// The operation that fails the next time it is asked, by its name.
+    pub fail_next: str = ""
+    /// The operations that changed something, in order.
+    pub calls: Vec<str> = []
+}
+
+/// Steers `MediaEngine.Fake` from a test.
+pub shareable service MediaScript {
+    fn push(event: MediaEvent) -> ()
+    fn set_video(state: LocalVideoState) -> ()
+    fn set_microphone(state: MicrophoneState, works: bool, hangs: bool) -> ()
+    fn set_devices(lists: DeviceLists) -> ()
+    fn set_stats(stats: Vec<RtcStats>, sources: Vec<RtpSource>) -> ()
+    /// Moves the connection of a peer and tells the call.
+    fn connect(peer: u64, state: PeerConnectionState) -> ()
+    /// The peer is connected again, but the call has not been told.
+    fn recover_silently(peer: u64) -> ()
+    fn gather(peer: u64, candidates: Vec<str>, complete: bool) -> ()
+    fn fail_next(operation: str) -> ()
+    fn calls() -> Vec<str>
+    /// Events the call has not read yet.
+    fn waiting() -> u64
+    fn peers() -> u64
+    fn is_closed(peer: u64) -> bool
+    fn restarts(peer: u64) -> u64
+    fn enabled(track: u64) -> bool
+    fn is_sending() -> bool
+    fn line_track(line: u64) -> Option<u64>
+    fn route(mid: str) -> Option<VideoKey>
+}
+
+const FAKE_AUDIO_TRACK: u64 = 9001
+const FAKE_SOFTWARE_TRACK: u64 = 9002
+const FAKE_CAMERA_TRACK: u64 = 9003
+const FAKE_SHARE_TRACK: u64 = 9004
+
+priv fn peer_place(media: FakeMedia, peer: u64) -> Option<u64> { media.peers.find_index { own => own.id == peer } }
+
+priv fn line_place(media: FakeMedia, line: u64) -> Option<u64> { media.lines.find_index { own => own.state.line == line } }
+
+priv fn fake_note(mut media: FakeMedia, name: str) { media.calls.push(name.clone()) }
+
+/// Notes the operation and says whether the script makes it fail.
+priv fn fake_call(mut media: FakeMedia, name: str) -> bool {
+    media.calls.push(name.clone())
+    if media.fail_next != name { return false }
+    media.fail_next = ""
+    true
+}
+
+priv fn sends(direction: LineDirection) -> bool { direction is .SendRecv | .SendOnly }
+priv fn receives(direction: LineDirection) -> bool { direction is .SendRecv | .RecvOnly }
+
+priv fn direction_from(send: bool, receive: bool) -> LineDirection { if send && receive { .SendRecv } else if send { .SendOnly } else if receive { .RecvOnly } else { .Inactive } }
+
+pub fn LineDirection.name(direction: LineDirection) -> str {
+    match direction {
+        .SendRecv => "sendrecv",
+        .SendOnly => "sendonly",
+        .RecvOnly => "recvonly",
+        .Inactive => "inactive",
+        .Stopped => "inactive",
+    }
+}
+
+pub fn LineDirection.parse(name: str) -> LineDirection {
+    match name {
+        "sendonly" => .SendOnly,
+        "recvonly" => .RecvOnly,
+        "inactive" => .Inactive,
+        _ => .SendRecv,
+    }
+}
+
+const FAKE_HEAD: str = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=msid-semantic: WMS stream\r\n"
+
+priv fn fake_section(kind: MediaKind, mid: str, direction: LineDirection, port: str, setup: str, stream: Option<str>) -> str {
+    let msid = if stream is .Some(name) && sends(direction) { "a=msid:$name track\r\n" } else { "" }
+    let codec = if kind == .Audio { "111\r\nc=IN IP4 0.0.0.0\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;useinbandfec=1" } else { "102 103\r\nc=IN IP4 0.0.0.0\r\na=rtpmap:102 H264/90000\r\na=fmtp:102 profile-level-id=42e01f\r\na=rtpmap:103 rtx/90000\r\na=fmtp:103 apt=102" }
+    "m=${if kind == .Audio { "audio" } else { "video" }} $port UDP/TLS/RTP/SAVPF $codec\r\na=ice-ufrag:u\r\na=ice-pwd:p\r\na=fingerprint:sha-256 AA\r\na=setup:$setup\r\na=mid:$mid\r\na=${direction.name()}\r\n${msid}a=rtcp-mux\r\n"
+}
+
+/// An offer with every line of the peer in order; lines without a mid get the next free number.
+priv fn fake_offer(mut media: FakeMedia, peer: u64) -> Option<str> {
+    if fake_call(mut media, "create_offer") { return .None }
+    let body = ""
+    let mids: Vec<str> = []
+    for line in media.lines {
+        if line.peer == peer && line.state.mid is .Some(mid) { mids.push(mid.clone()) }
+    }
+    let group: Vec<str> = []
+    for at in 0..media.lines.len() {
+        if media.lines[at].peer != peer { continue }
+        if media.lines[at].state.mid.is_none() {
+            let number: u64 = 0
+            while mids.contains("$number") { number += 1 }
+            mids.push("$number")
+            media.lines[at].state.mid = .Some("$number")
+        }
+        let mid = media.lines[at].state.mid ?? ""
+        let stopped = media.lines[at].state.direction == .Stopped
+        if !stopped { group.push(mid.clone()) }
+        body.push(fake_section(media.lines[at].state.kind, mid, media.lines[at].state.direction, if stopped { "0" } else { "9" }, "actpass", media.lines[at].stream))
+    }
+    let own = peer_place(media, peer)
+    if own is .Some(place) {
+        if media.peers[place].data_channel.is_some() {
+            let number: u64 = 0
+            while mids.contains("$number") { number += 1 }
+            let data_mid = (media.peers[place].data_mid ?? "$number").clone()
+            media.peers[place].data_mid = .Some(data_mid.clone())
+            group.push(data_mid.clone())
+            body.push("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=mid:$data_mid\r\na=sctp-port:5000\r\n")
+        }
+    }
+    .Some("${FAKE_HEAD}a=group:BUNDLE ${std.text.join(group, " ")}\r\n$body")
+}
+
+/// Answers the remote offer line by line.
+priv fn fake_answer(mut media: FakeMedia, peer: u64) -> Option<str> {
+    if fake_call(mut media, "create_answer") { return .None }
+    let .Some(place) = peer_place(media, peer) else { return .None }
+    let offer = (media.peers[place].pending ?? "").clone()
+    let .Some(description) = try_parse_sdp(offer) else { return .None }
+    let body = ""
+    let group: Vec<str> = []
+    for section in description.media {
+        let mid = section.mid() ?? ""
+        if section.kind == "application" {
+            group.push(mid.clone())
+            body.push("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=mid:$mid\r\na=sctp-port:5000\r\n")
+            continue
+        }
+        let own: LineDirection = .Inactive
+        let stopped = section.port == "0"
+        for line in media.lines {
+            if line.peer == peer && holds(line.state.mid, mid) {
+                own = line.state.direction
+                stopped = stopped || own == .Stopped
+            }
+        }
+        let theirs = LineDirection.parse(section.direction() ?? "sendrecv")
+        let direction = if stopped { LineDirection.Inactive } else { direction_from(sends(own) && receives(theirs), receives(own) && sends(theirs)) }
+        if !stopped { group.push(mid.clone()) }
+        body.push(fake_section(if section.kind == "audio" { .Audio } else { .Video }, mid, direction, if stopped { "0" } else { "9" }, "active", .None))
+    }
+    .Some("${FAKE_HEAD}a=group:BUNDLE ${std.text.join(group, " ")}\r\n$body")
+}
+
+/// Whether the description turns the line off with port 0.
+priv fn fake_refuses(sdp: str, mid: str) -> bool {
+    let .Some(description) = try_parse_sdp(sdp) else { return false }
+    description.media.any({ section => section.port == "0" && holds(section.mid(), mid) })
+}
+
+/// Settles the current directions once both sides described the lines. `own` is this side's description.
+priv fn fake_settle(mut media: FakeMedia, peer: u64, own: str, remote: str) {
+    for at in 0..media.lines.len() {
+        if media.lines[at].peer != peer { continue }
+        let mid = media.lines[at].state.mid ?? ""
+        let .Some(ours) = direction_of(own, mid) else { continue }
+        let .Some(theirs) = direction_of(remote, mid) else { continue }
+        media.lines[at].settled = true
+        if fake_refuses(own, mid) || fake_refuses(remote, mid) {
+            media.lines[at].state.direction = .Stopped
+            media.lines[at].state.current_direction = .Some(.Stopped)
+            continue
+        }
+        let mine = LineDirection.parse(ours)
+        let other = LineDirection.parse(theirs)
+        media.lines[at].state.current_direction = .Some(direction_from(sends(mine) && receives(other), receives(mine) && sends(other)))
+    }
+}
+
+/// WebRTC writes the direction of every line it read, also the default one.
+priv fn fake_reads(sdp: str) -> str {
+    let .Some(description) = try_parse_sdp(sdp) else { return "" }
+    for at in 0..description.media.len() {
+        if description.media[at].direction().is_none() { description.media[at].attributes.push(Attribute.flag("sendrecv")) }
+    }
+    write_sdp(description)
+}
+
+priv fn fake_describe(mut media: FakeMedia, peer: u64, local: bool, kind: SdpType, text: str) -> bool {
+    let sdp = fake_reads(text)
+    let .Some(place) = peer_place(media, peer) else { return false }
+    if kind == .Rollback {
+        media.peers[place].pending = .None
+        media.peers[place].state.stable = true
+        for at in 0..media.lines.len() {
+            if media.lines[at].peer == peer && !media.lines[at].settled { media.lines[at].state.mid = .None }
+        }
+        // Lines the far side's offer brought go away with it.
+        if !local { media.lines.retain { line => line.peer != peer || line.settled || line.stream.is_some() } }
+        return true
+    }
+    if try_parse_sdp(sdp).is_none() { return false }
+    if kind == .Offer {
+        media.peers[place].pending = .Some(sdp.clone())
+        media.peers[place].state.stable = false
+        if local { return true }
+        for section in (try_parse_sdp(sdp) ?? SessionDescription { session: SdpSession {}, media: [] }).media {
+            let mid = section.mid() ?? ""
+            let known = false
+            for at in 0..media.lines.len() { known = known || (media.lines[at].peer == peer && holds(media.lines[at].state.mid, mid)) }
+            if known || section.kind == "application" { continue }
+            let line = media.next_id
+            media.next_id += 1
+            media.lines.push(FakeLine { peer, track: .None, state: LineState { line, mid: .Some(mid), kind: if section.kind == "audio" { .Audio } else { .Video }, direction: .RecvOnly, current_direction: .None } })
+        }
+        return true
+    }
+    let offer = (media.peers[place].pending ?? "").clone()
+    media.peers[place].pending = .None
+    media.peers[place].state.stable = true
+    media.peers[place].state.local_sdp = .Some(if local { sdp.clone() } else { offer.clone() })
+    media.peers[place].state.remote_sdp = .Some(if local { offer.clone() } else { sdp.clone() })
+    if local { fake_settle(mut media, peer, sdp, offer) } else { fake_settle(mut media, peer, offer, sdp) }
+    true
+}
+
+// An operation that can fail may not return an owned value out of a lock's closure, so these stand outside.
+priv fn offer_in(shared: std.sync.Mutex<FakeMedia>, peer: u64) -> Option<str> { shared.with { mut media => fake_offer(mut media, peer) } }
+priv fn answer_in(shared: std.sync.Mutex<FakeMedia>, peer: u64) -> Option<str> { shared.with { mut media => fake_answer(mut media, peer) } }
+priv fn fake_log(shared: std.sync.Mutex<FakeMedia>, name: str) { shared.with { mut media => fake_note(mut media, name) } }
+priv fn fake_fails(shared: std.sync.Mutex<FakeMedia>, name: str) -> bool { shared.with { mut media => fake_call(mut media, name) } }
+priv fn fake_has_no_lines(shared: std.sync.Mutex<FakeMedia>) -> bool { shared.with { mut media => media.camera_line.is_none() } }
+
+/// The getters of `LocalVideo`, from the scripted flags and the lines the camera and the share are bound to.
+priv fn fake_video(media: FakeMedia) -> LocalVideoState {
+    let video = media.video.clone()
+    video.portal_awaiting_start = video.portal_generation.is_some() || video.pick_waiting_for_line
+    video.share_live = video.sharing && !video.portal_awaiting_start
+    if media.camera_line is .Some(line) {
+        video.has_lines = true
+        if line_place(media, line) is .Some(place) { video.camera_mid = media.lines[place].state.mid.clone() }
+    }
+    if media.share_line is .Some(line) {
+        if line_place(media, line) is .Some(place) {
+            let state = media.lines[place].state.clone()
+            video.share_mid = state.mid.clone()
+            video.share_sending = sends(state.current_direction ?? .Inactive)
+            if state.direction != .Stopped {
+                video.has_share_line = true
+                video.share_line = .Some(line)
+            }
+        }
+    }
+    video
+}
+
+/// Puts a track on a line and lets the line send.
+priv fn fake_send_on(mut media: FakeMedia, line: u64, track: u64) {
+    let .Some(place) = line_place(media, line) else { return }
+    media.lines[place].track = .Some(track)
+    media.lines[place].active = true
+    if !sends(media.lines[place].state.direction) { media.lines[place].state.direction = .SendRecv }
+}
+
+/// New lines take over what is already captured.
+priv fn fake_carry(mut media: FakeMedia) {
+    if media.video.camera_on && media.camera_line is .Some(line) { fake_send_on(mut media, line, FAKE_CAMERA_TRACK) }
+    if fake_video(media).share_live && media.share_line is .Some(line) { fake_send_on(mut media, line, FAKE_SHARE_TRACK) }
+}
+
+priv fn stats_in(shared: std.sync.Mutex<FakeMedia>) -> Vec<RtcStats> { shared.with { mut media => media.stats.clone() } }
+
+pub layer MediaEngine.Fake(): MediaEngine, MediaScript {
+    let shared: std.sync.Mutex<FakeMedia> = std.sync.Mutex.new(FakeMedia {})
+
+    fn push(event: MediaEvent) -> () { shared.with { mut media => media.events.push(event.clone()) } }
+    fn set_video(state: LocalVideoState) -> () { shared.with { mut media => { media.video = state.clone() } } }
+    fn set_microphone(state: MicrophoneState, works: bool, hangs: bool) -> () {
+        shared.with { mut media =>
+            media.microphone = state
+            media.microphone_works = works
+            media.warm_hangs = hangs
+        }
+    }
+    fn set_devices(lists: DeviceLists) -> () { shared.with { mut media => { media.devices = lists.clone() } } }
+    fn set_stats(stats: Vec<RtcStats>, sources: Vec<RtpSource>) -> () {
+        shared.with { mut media =>
+            media.stats = stats.clone()
+            media.sources = sources.clone()
+        }
+    }
+    fn connect(peer: u64, state: PeerConnectionState) -> () {
+        shared.with { mut media =>
+            if peer_place(media, peer) is .Some(place) {
+                media.peers[place].state.connection = state
+                media.events.push(.Connection { peer, state })
+            }
+        }
+    }
+    fn recover_silently(peer: u64) -> () {
+        shared.with { mut media =>
+            if peer_place(media, peer) is .Some(place) { media.peers[place].state.connection = .Connected }
+        }
+    }
+    fn gather(peer: u64, candidates: Vec<str>, complete: bool) -> () {
+        shared.with { mut media =>
+            if peer_place(media, peer) is .Some(place) {
+                media.peers[place].state.candidates = candidates.clone()
+                media.peers[place].state.gathering_complete = complete
+            }
+        }
+    }
+    fn fail_next(operation: str) -> () { shared.with { mut media => { media.fail_next = operation.clone() } } }
+    fn calls() -> Vec<str> { shared.with { mut media => media.calls.clone() } }
+    fn waiting() -> u64 { shared.with { mut media => media.events.len() } }
+    fn peers() -> u64 { shared.with { mut media => media.peers.len() } }
+    fn is_closed(peer: u64) -> bool { shared.with { mut media => match peer_place(media, peer) { .Some(place) => media.peers[place].closed, .None => true } } }
+    fn restarts(peer: u64) -> u64 { shared.with { mut media => match peer_place(media, peer) { .Some(place) => media.peers[place].restarts, .None => 0 } } }
+    fn enabled(track: u64) -> bool { shared.with { mut media => media.enabled_tracks.contains(track) } }
+    fn is_sending() -> bool { shared.with { mut media => media.sending } }
+    fn line_track(line: u64) -> Option<u64> { shared.with { mut media => match line_place(media, line) { .Some(place) => media.lines[place].track, .None => .None } } }
+    fn route(mid: str) -> Option<VideoKey> {
+        shared.with { mut media =>
+            match media.routes.find_index({ entry => entry.0 == mid }) {
+                .Some(at) => .Some(media.routes[at].1.clone()),
+                .None => .None,
+            }
+        }
+    }
+
+    fn open_peer(ice: IceServer, data_channel: Option<str>) -> u64 fails { Error } {
+        let peer = shared.with { mut media =>
+            if fake_call(mut media, "open_peer") { return 0 }
+            let id = media.next_id
+            media.next_id += 1
+            media.peers.push(FakePeer { id, data_channel: data_channel.clone(), state: PeerState { connection: .New, stable: true, local_sdp: .None, remote_sdp: .None, candidates: [], gathering_complete: true } })
+            id
+        }
+        if peer == 0 { fail .Webrtc("open_peer") }
+        peer
+    }
+    fn close_peer(peer: u64) -> () {
+        shared.with { mut media =>
+            fake_note(mut media, "close_peer $peer")
+            if peer_place(media, peer) is .Some(place) {
+                media.peers[place].closed = true
+                media.peers[place].state.connection = .Closed
+            }
+        }
+    }
+    fn peer_state(peer: u64) -> PeerState {
+        shared.with { mut media =>
+            match peer_place(media, peer) {
+                .Some(place) => media.peers[place].state.clone(),
+                .None => PeerState { connection: .Closed, stable: true, local_sdp: .None, remote_sdp: .None, candidates: [], gathering_complete: true },
+            }
+        }
+    }
+    fn create_offer(peer: u64) -> str fails { Error } {
+        offer_in(shared, peer) ?? fail Error.Webrtc("create_offer")
+    }
+    fn create_answer(peer: u64) -> str fails { Error } {
+        answer_in(shared, peer) ?? fail Error.Webrtc("create_answer")
+    }
+    fn set_local_description(peer: u64, kind: SdpType, sdp: str) -> () fails { Error } {
+        let fits = shared.with { mut media => !fake_call(mut media, "set_local_description") && fake_describe(mut media, peer, true, kind, sdp) }
+        if !fits { fail .Webrtc("set_local_description") }
+    }
+    fn set_remote_description(peer: u64, kind: SdpType, sdp: str) -> () fails { Error } {
+        let fits = shared.with { mut media => !fake_call(mut media, "set_remote_description") && fake_describe(mut media, peer, false, kind, sdp) }
+        if !fits { fail .Webrtc("set_remote_description") }
+    }
+    fn restart_ice(peer: u64) -> () {
+        shared.with { mut media =>
+            if peer_place(media, peer) is .Some(place) { media.peers[place].restarts += 1 }
+        }
+    }
+    fn stats(peer: u64) -> Vec<RtcStats> fails { Error } { stats_in(shared) }
+    fn audio_sources(peer: u64) -> Vec<RtpSource> { shared.with { mut media => media.sources.clone() } }
+
+    fn add_line(peer: u64, init: LineInit) -> u64 fails { Error } {
+        let line = shared.with { mut media =>
+            if fake_call(mut media, "add_line") { return 0 }
+            let id = media.next_id
+            media.next_id += 1
+            media.lines.push(FakeLine { peer, track: init.track, stream: init.stream.clone(), state: LineState { line: id, mid: .None, kind: init.kind, direction: init.direction, current_direction: .None } })
+            id
+        }
+        if line == 0 { fail .Webrtc("add_line") }
+        line
+    }
+    fn add_track(peer: u64, track: u64, stream: str) -> () fails { Error } {
+        let kind: MediaKind = if track == FAKE_AUDIO_TRACK || track == FAKE_SOFTWARE_TRACK { .Audio } else { .Video }
+        shared.with { mut media =>
+            fake_note(mut media, "add_track")
+            for at in 0..media.lines.len() {
+                if media.lines[at].peer == peer && media.lines[at].state.kind == kind && media.lines[at].track.is_none() && media.lines[at].state.direction != .Stopped {
+                    media.lines[at].track = .Some(track)
+                    media.lines[at].state.direction = .SendRecv
+                    return
+                }
+            }
+            let line = media.next_id
+            media.next_id += 1
+            media.lines.push(FakeLine { peer, track: .Some(track), state: LineState { line, mid: .None, kind, direction: .SendRecv, current_direction: .None } })
+        }
+    }
+    fn lines(peer: u64) -> Vec<LineState> { shared.with { mut media => [line.state.clone() for line in media.lines if line.peer == peer] } }
+    fn set_line_direction(line: u64, direction: LineDirection) -> () fails { Error } {
+        shared.with { mut media =>
+            if line_place(media, line) is .Some(place) { media.lines[place].state.direction = direction }
+        }
+    }
+    fn stop_line(line: u64) -> () {
+        shared.with { mut media =>
+            if line_place(media, line) is .Some(place) { media.lines[place].state.direction = .Stopped }
+        }
+    }
+    fn set_line_track(line: u64, track: Option<u64>, share: bool) -> () fails { Error } {
+        shared.with { mut media =>
+            if line_place(media, line) is .Some(place) { media.lines[place].track = track }
+        }
+    }
+    fn set_line_active(line: u64, active: bool) -> () fails { Error } {
+        shared.with { mut media =>
+            if line_place(media, line) is .Some(place) { media.lines[place].active = active }
+        }
+    }
+    fn swap_audio_track(peer: u64, track: u64) -> () fails { Error } {
+        shared.with { mut media =>
+            fake_note(mut media, "swap_audio_track $track")
+            for at in 0..media.lines.len() {
+                if media.lines[at].peer == peer && media.lines[at].state.kind == .Audio { media.lines[at].track = .Some(track) }
+            }
+        }
+    }
+    fn set_track_enabled(track: u64, enabled: bool) -> () {
+        shared.with { mut media =>
+            media.enabled_tracks.retain { own => own != track }
+            if enabled { media.enabled_tracks.push(track) }
+        }
+    }
+
+    fn start_audio(request: AudioRequest) -> AudioStarted {
+        fake_log(shared, "start_audio")
+        let platform = request.mode == .Platform
+        AudioStarted { track: FAKE_AUDIO_TRACK, listen_only: false, microphone_pending: platform, uses_devices: platform, uses_platform_playout: platform, adm_state: "fake" }
+    }
+    fn stop_audio() -> () {
+        shared.with { mut media =>
+            fake_note(mut media, "stop_audio")
+            media.sending = false
+        }
+    }
+    fn set_audio_sending(enabled: bool) -> () { shared.with { mut media => { media.sending = enabled } } }
+    fn set_mic_settings(settings: MicSettings) -> () { fake_log(shared, "set_mic_settings") }
+    fn open_playout() -> () { fake_log(shared, "open_playout") }
+    fn warm_microphone(input: DeviceChoice) -> () { fake_log(shared, "warm_microphone") }
+    fn cool_microphone() -> () { fake_log(shared, "cool_microphone") }
+    fn warm_microphone_hangs() -> bool { shared.with { mut media => media.warm_hangs } }
+    fn microphone() -> MicrophoneState { shared.with { mut media => media.microphone } }
+    fn start_microphone(input: DeviceChoice) -> bool {
+        shared.with { mut media =>
+            fake_note(mut media, "start_microphone")
+            media.microphone.enabled = media.microphone_works
+            media.microphone.initialized = media.microphone_works
+            media.microphone_works
+        }
+    }
+    fn stop_microphone() -> () {
+        shared.with { mut media =>
+            fake_note(mut media, "stop_microphone")
+            media.microphone.enabled = false
+            media.microphone.initialized = false
+        }
+    }
+    fn devices() -> DeviceLists { shared.with { mut media => media.devices.clone() } }
+    fn system_default(flow: Flow) -> Option<str> { .None }
+    fn select_device(flow: Flow, index: u16) -> bool { shared.with { mut media => !fake_call(mut media, "select_device $flow $index") } }
+    fn start_software_audio(request: SoftwareAudioRequest) -> SoftwareAudioStarted fails { Error } {
+        if fake_fails(shared, "start_software_audio") { fail .Audio("start_software_audio") }
+        SoftwareAudioStarted { track: FAKE_SOFTWARE_TRACK, loopback: if request.computer_sound { .Some("fake") } else { .None }, warning: .None, microphone_source: .Some("fake microphone"), microphone_notice: .None }
+    }
+    fn stop_software_audio() -> () { fake_log(shared, "stop_software_audio") }
+    fn set_software_microphone_muted(muted: bool) -> () { fake_log(shared, "software_muted $muted") }
+
+    fn local_video() -> LocalVideoState { shared.with { mut media => fake_video(media) } }
+    fn local_track(source: SendSource) -> u64 { if source == .Camera { FAKE_CAMERA_TRACK } else { FAKE_SHARE_TRACK } }
+    fn bind_lines(peer: u64, lines: VideoLines) -> () fails { Error } {
+        shared.with { mut media =>
+            fake_note(mut media, "bind_lines")
+            media.video.has_lines = true
+            if line_place(media, lines.camera) is .Some(place) { media.video.camera_mid = media.lines[place].state.mid.clone() }
+            media.camera_line = .Some(lines.camera)
+            media.share_line = lines.share
+            fake_carry(mut media)
+        }
+    }
+    fn clear_lines() -> () {
+        shared.with { mut media =>
+            for bound in [media.camera_line, media.share_line] {
+                if bound is .Some(line) && line_place(media, line) is .Some(place) { media.lines[place].track = .None }
+            }
+            media.camera_line = .None
+            media.share_line = .None
+        }
+    }
+    fn add_share_line(line: u64, camera: Option<u64>) -> () fails { Error } {
+        let bound = shared.with { mut media =>
+            fake_note(mut media, "add_share_line")
+            if media.camera_line.is_none() { media.camera_line = camera }
+            if media.camera_line.is_some() { media.share_line = .Some(line) }
+            media.camera_line.is_some()
+        }
+        if !bound { fail .Webrtc("no video line negotiated") }
+    }
+    fn replace_unbound_share(line: u64) -> () fails { Error } {
+        shared.with { mut media =>
+            let .Some(kept) = media.share_line else { return }
+            let .Some(place) = line_place(media, kept) else { return }
+            if media.lines[place].state.mid.is_some() || media.lines[place].state.direction == .Stopped { return }
+            media.lines[place].state.direction = .Stopped
+            media.share_line = .Some(line)
+            fake_carry(mut media)
+        }
+    }
+    fn forget_stopped_share_line() -> () {
+        shared.with { mut media =>
+            if media.share_line is .Some(line) && line_place(media, line) is .Some(place) && media.lines[place].state.direction == .Stopped { media.share_line = .None }
+        }
+    }
+    fn share_offer_rolled_back() -> () { fake_log(shared, "share_offer_rolled_back") }
+    fn preview_camera(choice: DeviceChoice) -> () fails { Error } {
+        if fake_fails(shared, "preview_camera") { fail .Webrtc("camera busy") }
+        shared.with { mut media => { media.video.camera_previewing = true } }
+    }
+    fn camera_failed(reason: str) -> () {
+        shared.with { mut media =>
+            fake_note(mut media, "camera_failed $reason")
+            media.video.camera_on = false
+            media.video.camera_previewing = false
+        }
+    }
+    fn keeps_camera(choice: DeviceChoice, limit_ms: u64) -> bool { shared.with { mut media => media.keeps_camera } }
+    fn refresh_camera(choice: DeviceChoice) -> () fails { Error } {
+        if fake_fails(shared, "refresh_camera") { fail .Webrtc("camera busy") }
+    }
+    fn bind_preview_camera(key: str) -> () { fake_log(shared, "bind_preview_camera $key") }
+    fn release_preview_camera() -> () { fake_log(shared, "release_preview_camera") }
+    fn finish_camera_pick() -> () { fake_log(shared, "finish_camera_pick") }
+    fn start_camera(choice: DeviceChoice) -> () fails { Error } {
+        if fake_has_no_lines(shared) { fail .Webrtc("no video line negotiated") }
+        if fake_fails(shared, "start_camera") { fail .Webrtc("camera busy") }
+        shared.with { mut media =>
+            media.video.camera_on = true
+            media.video.camera_previewing = false
+            if media.camera_line is .Some(line) { fake_send_on(mut media, line, FAKE_CAMERA_TRACK) }
+        }
+    }
+    fn stop_camera() -> () {
+        shared.with { mut media =>
+            fake_note(mut media, "stop_camera")
+            media.video.camera_on = false
+            media.video.camera_previewing = false
+        }
+    }
+    fn start_share(source: ShareSource) -> () fails { Error } {
+        if fake_fails(shared, "start_share") { fail .Webrtc("source gone") }
+        if fake_has_no_lines(shared) { fail .Webrtc("no video line negotiated") }
+        let bound = shared.with { mut media =>
+            let .Some(line) = media.share_line else { return false }
+            media.video.sharing = true
+            media.video.portal_generation = .None
+            media.video.pick_waiting_for_line = false
+            fake_send_on(mut media, line, FAKE_SHARE_TRACK)
+            true
+        }
+        if !bound { fail .Webrtc("sharing needs a meeting") }
+    }
+    fn open_portal(kind: ShareKind) -> u64 fails { Error } {
+        if fake_fails(shared, "open_portal") { fail .Webrtc("no picker") }
+        shared.with { mut media =>
+            media.next_id += 1
+            media.video.portal_generation = .Some(media.next_id)
+            media.video.sharing = true
+            media.next_id
+        }
+    }
+    fn accept_portal(generation: u64) -> bool {
+        shared.with { mut media =>
+            if media.video.portal_generation != .Some(generation) { return false }
+            media.video.portal_generation = .None
+            media.video.pick_waiting_for_line = true
+            true
+        }
+    }
+    fn stop_share() -> () {
+        shared.with { mut media =>
+            fake_note(mut media, "stop_share")
+            media.video.sharing = false
+            media.video.portal_generation = .None
+            media.video.pick_waiting_for_line = false
+        }
+    }
+    fn settle_share_parameters() -> () fails { Error } {
+        if fake_fails(shared, "settle_share_parameters") { fail .Webrtc("sender is locked") }
+    }
+    fn refresh_send_limits() -> Vec<str> { [] }
+    fn take_effects_failure() -> bool { false }
+    fn disable_audio_devices() -> () { fake_log(shared, "disable_audio_devices") }
+    fn keep_awake(on: bool) -> bool { on }
+    fn host_load() -> Option<str> { .None }
+    fn apply_send_limit(source: SendSource, limits: Vec<SendLimit>) -> Option<str> fails { Error } {
+        fake_log(shared, "apply_send_limit $source ${limits.len()}")
+        .Some("${limits.len()} layer(s)")
+    }
+    fn cap_camera_bitrate(cap: Option<u64>) -> () fails { Error } { shared.with { mut media => { media.video.camera_bitrate_cap = cap } } }
+    fn set_video_quality(quality: VideoQuality) -> () { fake_log(shared, "set_video_quality") }
+    fn set_share_motion(motion: bool) -> () { fake_log(shared, "set_share_motion $motion") }
+    fn set_share_standout(standout: bool) -> () { fake_log(shared, "set_share_standout $standout") }
+    fn set_background(choice: BackgroundChoice) -> () { fake_log(shared, "set_background") }
+    fn set_camera_effects(effects: CameraEffects) -> () { fake_log(shared, "set_camera_effects") }
+    fn share_picker() -> SharePicker { .List }
+    fn refresh_cameras() -> () { fake_log(shared, "refresh_cameras") }
+    fn refresh_share_sources(thumbnails: bool) -> () { fake_log(shared, "refresh_share_sources $thumbnails") }
+
+    fn route_video(mid: str, key: Option<VideoKey>) -> () {
+        shared.with { mut media =>
+            media.routes.retain { entry => entry.0 != mid }
+            if key is .Some(own) { media.routes.push((mid.clone(), own.clone())) }
+        }
+    }
+    fn forget_picture(key: VideoKey) -> () { fake_log(shared, "forget_picture") }
+    fn video_counters() -> (u64, u64) { (0, 0) }
+    fn next_event(wait_ms: u64) -> Option<MediaEvent> { shared.with { mut media => media.events.try_remove(0) } }
+}

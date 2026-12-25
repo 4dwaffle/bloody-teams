@@ -1,0 +1,157 @@
+namespace teams.net
+
+priv fn wanted(url: str) -> Request { Request { method: .Get, url: url.clone(), headers: [], body: [], timeout_ms: 20_000 } }
+
+priv fn failed(result: Result<Response, Error>) -> Option<Error> { match result { .Ok(_) => .None, .Err(error) => .Some(error.clone()) } }
+
+test "download: a piece arrives before the server has sent the next" {
+    provide { Live, std.sys.Host, std.tasks.PoolTasks } {
+        let listener = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = loopback.base(listener)?
+        let got_first = std.sync.WaitFlag.new()
+        let done = std.sync.WaitFlag.new()
+        let pieces: std.sync.Channel<str> = std.sync.Channel.new(0)
+        defer std.sync.Channel.release(move pieces)
+        let (response, in_time) = all {
+            { defer done.notify_all(); Http.download(wanted(base), { part =>
+                match part {
+                    .Head { response } => pieces.try_send("head ${response.status} ${response.body.len()} ${response.url == "$base/file"}").is_ok(),
+                    .Body { bytes } => { got_first.notify_all(); pieces.try_send(std.text.from_utf8_lossy(bytes)).is_ok() }
+                }
+            })? },
+            {
+                let _ = script(listener, [moved(302, "/file")])?
+                let peer = loopback.accept(listener)?
+                defer peer.close()
+                let _ = peer.read_request()?
+                peer.send("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabc")?
+                let seen = got_first.wait_cancel(.Some(10_000_000_000))
+                peer.send("def")?
+                // The download ends with the last byte, not with the connection.
+                seen && done.wait_cancel(.Some(10_000_000_000))
+            },
+        }
+        assert in_time && response.status == 200 && response.body.is_empty()
+        assert pieces.recv()? == "head 200 0 true"
+        let whole = ""
+        while pieces.try_recv() is .Ok(piece) { whole.push(piece) }
+        assert whole == "abcdef"
+    }
+}
+
+test "download: a broken connection keeps the pieces, and a range goes on from there" {
+    provide { Live, std.sys.Host, std.tasks.PoolTasks } {
+        let listener = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = loopback.base(listener)?
+        let got: std.sync.Channel<str> = std.sync.Channel.new(0)
+        defer std.sync.Channel.release(move got)
+        let (broken, _) = all {
+            try Http.download(wanted(url), { part => if part is .Body { bytes } { let _ = got.try_send(std.text.from_utf8_lossy(bytes)) }; true }),
+            script(listener, ["HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabc"])?,
+        }
+        assert failed(broken) == .Some(.Closed)
+        let rest = wanted(url)
+        rest.headers.push(Header { name: "Range", value: "bytes=3-" })
+        let (response, seen) = all {
+            Http.download(rest, { part => if part is .Body { bytes } { let _ = got.try_send(std.text.from_utf8_lossy(bytes)) }; true })?,
+            script(listener, ["HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 3\r\nConnection: close\r\n\r\ndef"])?,
+        }
+        assert response.status == 206 && seen[0].contains("Range: bytes=3-\r\n")
+        let whole = ""
+        while got.try_recv() is .Ok(piece) { whole.push(piece) }
+        assert whole == "abcdef"
+    }
+}
+
+test "download: a body cut short is no answer, whole or in pieces" {
+    provide { Live, std.sys.Host, std.tasks.PoolTasks } {
+        let listener = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = loopback.base(listener)?
+        for cut in ["Content-Length: 6\r\n\r\nabc", "Transfer-Encoding: chunked\r\n\r\n6\r\nabc", "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n"] {
+            let answer = "HTTP/1.1 200 OK\r\nConnection: close\r\n$cut"
+            let (sent, _) = all { try Http.send(wanted(url)), script(listener, [answer.clone()])? }
+            assert failed(sent) == .Some(.Closed)
+            let (parts, _) = all { try Http.download(wanted(url), { _ => true }), script(listener, [answer.clone()])? }
+            assert failed(parts) == .Some(.Closed)
+        }
+        // These name a length without a body.
+        let head = wanted(url)
+        head.method = .Head
+        let (length_only, _) = all { Http.send(head)?, script(listener, ["HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\n"])? }
+        assert length_only.status == 200
+        let (unchanged, _) = all { Http.send(wanted(url))?, script(listener, ["HTTP/1.1 304 Not Modified\r\nContent-Length: 6\r\nConnection: close\r\n\r\n"])? }
+        assert unchanged.status == 304
+    }
+}
+
+test "download: a large body arrives whole while its reader is slow" {
+    provide { Live, std.sys.Host, std.tasks.PoolTasks } {
+        let listener = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = loopback.base(listener)?
+        let size: u64 = 24 * 1024 * 1024
+        let body = "0123456789abcdef".repeat(size / 16)
+        let total = std.sync.Atomic.new(0u64)
+        let wrong = std.sync.Atomic.new(0u64)
+        let (response, _) = all {
+            Http.download(wanted(url), { part =>
+                if part is .Body { bytes } {
+                    let at = total.fetch_add(bytes.len, .SeqCst)
+                    if bytes.len > PART_BYTES || bytes[0] != body.byte(at) || bytes[bytes.len - 1] != body.byte(at + bytes.len - 1) { let _ = wrong.fetch_add(1, .SeqCst) }
+                }
+                true
+            })?,
+            script(listener, ["HTTP/1.1 200 OK\r\nContent-Length: $size\r\nConnection: close\r\n\r\n$body"])?,
+        }
+        assert response.status == 200 && total.load(.SeqCst) == size && wrong.load(.SeqCst) == 0
+    }
+}
+
+test "download: the caller, a limit or silence ends it" {
+    provide { Live, std.sys.Host, std.tasks.PoolTasks } {
+        let listener = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = loopback.base(listener)?
+        let parts = std.sync.Atomic.new(0u64)
+        let answer = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabcdef"
+        // Not wanted after the head, not after the first piece.
+        let (_, _) = all { Http.download(wanted(url), { _ => let _ = parts.fetch_add(1, .SeqCst); false })?, script(listener, [answer.clone()])? }
+        assert parts.load(.SeqCst) == 1
+        let (_, _) = all { Http.download(wanted(url), { part => let _ = parts.fetch_add(1, .SeqCst); part is .Head { .. } })?, script(listener, [answer.clone()])? }
+        assert parts.load(.SeqCst) == 3
+        let small = wanted(url)
+        small.max_bytes = 4
+        let (over, _) = all { Http.download(small, { _ => true })?, script(listener, [answer.clone()])? }
+        assert over.over_limit == .Some(6)
+        let patient = wanted(url)
+        patient.idle_timeout_ms = 200
+        let done = std.sync.WaitFlag.new()
+        let (stalled, _) = all {
+            { defer done.notify_all(); try Http.download(patient, { _ => true }) },
+            {
+                let peer = loopback.accept(listener)?
+                defer peer.close()
+                let _ = peer.read_request()?
+                peer.send("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabc")?
+                done.wait_cancel(.None)
+            },
+        }
+        assert failed(stalled) == .Some(.Timeout)
+    }
+}
+
+test "download: a layer with only send hands out one piece" {
+    provide { Echo } {
+        let req = wanted("https://a.example")
+        req.body = std.bytes.of_str("hi")
+        let got = ""
+        let response = Http.download(req, { part =>
+            match part { .Head { response } => got.push("${response.status} ${response.body.len()} "), .Body { bytes } => got.push(std.text.from_utf8_lossy(bytes)) }
+            true
+        })?
+        assert got == "200 0 hi" && response.body.is_empty()
+    }
+}

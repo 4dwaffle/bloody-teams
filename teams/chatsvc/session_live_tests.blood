@@ -1,0 +1,224 @@
+/// The live layers over a real `teams.session.Session`, whose browser is a scripted server on 127.0.0.1.
+namespace teams.chatsvc
+
+/// What the browser saw. An evaluated script gets the answer of the first rule whose text it contains.
+struct BrowserData { rules: Vec<(str, str)>, calls: Vec<(str, str)> = [], events: Vec<str> = [] }
+
+shareable service Browser { fn with(body: |mut BrowserData| -> ()) -> () }
+
+layer Browser.Scripted(move start: BrowserData): Browser {
+    let data: std.sync.Shared<std.sync.Mutex<BrowserData>> = std.sync.Shared.new_mutex(move start)
+    fn with(body: |mut BrowserData| -> ()) -> () { std.sync.Shared.with_mutex(data, body) }
+}
+
+fn browser_calls() -> Vec<(str, str)> needs { Browser } {
+    let seen: Vec<(str, str)> = []
+    Browser.with { mut b => seen = b.calls.clone() }
+    seen
+}
+
+bundle Machine = { teams.session.State.Live, teams.net.Live, std.sys.Host, std.tasks.PoolTasks, std.Log.Null }
+
+fn run_browser(listener: std.os.Fd) needs { Browser, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let (_, _, _, _) = all { serve_tabs(listener), serve_tabs(listener), serve_tabs(listener), serve_tabs(listener) }
+}
+
+fn serve_tabs(listener: std.os.Fd) needs { Browser, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    while !teams.net.cancelled() { let _ended: Result<(), std.sys.IoError> = try serve_tab(listener) }
+}
+
+fn serve_tab(listener: std.os.Fd) needs { Browser, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let peer = teams.net.loopback.accept(listener)?
+    defer peer.close()
+    let request = peer.read_request()?
+    if request.starts_with("GET /json") {
+        let socket = "ws://127.0.0.1:${std.sys.Net.local_port(listener)?}/devtools/page/"
+        let targets: Vec<std.json.Value> = []
+        for url in ["https://teams.cloud.microsoft/v2/", "https://teams.live.com/v2/"] {
+            targets.push(json_object([("type", json_text("page")), ("url", json_text(url)), ("webSocketDebuggerUrl", json_text("${socket}${targets.len()}"))]))
+        }
+        peer.reply("200 OK", "", json_list(targets).encode())?
+        return
+    }
+    peer.upgrade(request)?
+    while peer.recv_frame()? is .Some(frame) {
+        let .Text { text } = frame else { return }
+        let call = js(text)
+        let method = text_at(call, "method") ?? ""
+        let result = json_object([])
+        let events: Vec<str> = []
+        Browser.with { mut b =>
+            let detail = text_at(call, "params/expression") ?? text_at(call, "params/identifier") ?? text_at(call, "params/name") ?? ""
+            b.calls.push((method.clone(), detail.clone()))
+            if method == "Runtime.evaluate" { result = json_object([("result", json_object([("value", answer_to(b.rules, detail))]))]) }
+            if method == "Runtime.addBinding" { events = b.events.clone() }
+        }
+        if method == "Page.addScriptToEvaluateOnNewDocument" { result = js(r#"{"identifier": "worker-7"}"#) }
+        peer.send_frame(.Text { text: json_object([("id", json_at(call, "id")), ("result", result)]).encode() })?
+        for payload in events {
+            let params = json_object([("name", json_at(call, "params/name")), ("payload", json_text(payload))])
+            peer.send_frame(.Text { text: json_object([("method", json_text("Runtime.bindingCalled")), ("params", params)]).encode() })?
+        }
+    }
+}
+
+fn answer_to(rules: Vec<(str, str)>, script: str) -> std.json.Value {
+    for (part, answer) in rules { if script.contains(part) { return js(answer) } }
+    .Null
+}
+
+fn live_config(native: bool) -> teams.session.SessionConfig {
+    teams.session.SessionConfig {
+        token_wait: std.time.millis(100),
+        token_poll: std.time.millis(20),
+        native_http: native,
+        apps: [teams.session.App.Teams, teams.session.App.Personal],
+    }
+}
+
+const GTMS: str = r#"{"origin": "https://teams.cloud.microsoft", "regionGtms": {"chatServiceAfd": "https://teams.cloud.microsoft/api/chatsvc/amer/v1"}}"#
+
+test "live: a message goes through the page to the region of the tenant" {
+    let rules: Vec<(str, str)> = [
+        ("regionGtms", GTMS),
+        ("/api/chatsvc/amer/", r#"{"results": [{"status": 201, "body": {"OriginalArrivalTime": 1727203440000}}]}"#),
+    ]
+    provide { Browser.Scripted(BrowserData { rules }), Machine } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoint = teams.net.loopback.base(listener)?
+        provide { teams.session.CdpTransport(endpoint) } {
+            scope {
+                let server = fork { run_browser(listener) }
+                defer std.tasks.Task.cancel(move server)
+                let session = teams.session.Session.connect_with(live_config(false))?
+                provide { SessionApi.Of(session.clone(), session.with_independent_page_queue()), SessionCache.Memory, std.sys.Random.Live } {
+                    provide { SessionMessageTransport(messages_scope()) } {
+                        let id = Messages.new().post_message(ConversationRef.chat("19:a@thread.v2"), "<p>hi</p>", "Ada", json_object([]))?
+                        assert id == "1727203440000"
+                    }
+                }
+                let script = browser_calls().filter { call => call.1.contains("/api/chatsvc/amer/") }
+                assert script.len() == 1 && script[0].1.contains("RichText/Html") && script[0].1.contains("Teams.AccessAsUser.All")
+                release_live(session)
+            }
+        }
+    }
+}
+
+fn release_live(session: teams.session.Session) needs { teams.session.Io } { provide { SessionCache.Memory } { release_session(session) } }
+
+test "live: an HTTP error and a refused sign-in keep their kind" {
+    let rules: Vec<(str, str)> = [
+        ("ChannelMessage.Send", r#"{"noToken": true, "refreshError": "invalid_grant: AADSTS50076"}"#),
+        ("graph.microsoft.com/v1.0/me", r#"{"results": [{"status": 403, "body": {"error": {"message": "Forbidden here"}}}]}"#),
+    ]
+    provide { Browser.Scripted(BrowserData { rules }), Machine } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoint = teams.net.loopback.base(listener)?
+        provide { teams.session.CdpTransport(endpoint) } {
+            scope {
+                let server = fork { run_browser(listener) }
+                defer std.tasks.Task.cancel(move server)
+                let session = teams.session.Session.connect_with(live_config(false))?
+                provide { SessionApi.Of(session.clone(), session.with_independent_page_queue()) } {
+                    let request = teams.session.Request.get("https://graph.microsoft.com/v1.0/me")
+                    let .Err(forbidden) = (try session_send(request, teams.session.Scope.graph("User.Read"))) else { assert false; return }
+                    assert error_status(forbidden) == .Some(403) && forbidden.to_string().contains("Forbidden here")
+                    let .Err(refused) = (try session_send(request, teams.session.Scope.graph("ChannelMessage.Send"))) else { assert false; return }
+                    assert refused.asks_for_sign_in() && !forbidden.asks_for_sign_in()
+                }
+            }
+        }
+    }
+}
+
+test "live: a personal page script and a long run answer beside each other" {
+    let rules: Vec<(str, str)> = [("return 1 + args.n", "3"), ("return token.length", "9")]
+    provide { Browser.Scripted(BrowserData { rules }), Machine } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoint = teams.net.loopback.base(listener)?
+        provide { teams.session.CdpTransport(endpoint) } {
+            scope {
+                let server = fork { run_browser(listener) }
+                defer std.tasks.Task.cancel(move server)
+                let session = teams.session.Session.connect_with(live_config(false))?
+                let long_runs = session.with_independent_page_queue()
+                provide { SessionApi.Of(session.clone(), long_runs.clone()) } {
+                    let key = SessionApi.cache_key()
+                    let args = json_object([("n", json_int(2))])
+                    assert SessionApi.run_page_script(.Personal, "return 1 + args.n;", args, NO_ALLOWANCE, false)? == json_int(3)
+                    assert SessionApi.run_page_script(.Personal, "return 1 + args.n;", args, std.time.seconds(30), true)? == json_int(3)
+                    let scope_ = teams.session.Scope.graph("User.Read")
+                    assert SessionApi.run_with_token_allowing(.Teams, scope_, "return token.length;", args, std.time.seconds(30), true)? == json_int(9)
+                    // A long run must not end the tokens held for the session.
+                    assert SessionApi.cache_key() == key && SessionApi.tenant() is .None && !SessionApi.is_native()
+                }
+                long_runs.close()
+                session.release()
+            }
+        }
+    }
+}
+
+test "live: a native session sends itself with the token of the page" {
+    // A session holds and uses a token only when it can read when it ends.
+    let token = "h.${base64_url_of(std.bytes.of_str(r#"{"exp":4102444800}"#))}.s"
+    provide { Browser.Scripted(BrowserData { rules: [("return token;", "\"${token}\"")] }), Machine } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoint = teams.net.loopback.base(listener)?
+        provide { teams.session.CdpTransport(endpoint) } {
+            scope {
+                let server = fork { run_browser(listener) }
+                defer std.tasks.Task.cancel(move server)
+                // Only the tab is asked over 127.0.0.1; requests to Microsoft end in the fake server.
+                provide { CannedWeb([(200, r#"{"value": [{"id": "e1"}]}"#)]) } {
+                    let session = teams.session.Session.connect_with(live_config(true))?
+                    provide { SessionApi.Of(session.clone(), session.with_independent_page_queue()), SessionCache.Memory } {
+                        provide { SessionCardTransport } {
+                            let answer = CardTransport.send(teams.session.Request.get("https://graph.microsoft.com/v1.0/me/events"), teams.session.Scope.graph("Calendars.Read"))?
+                            assert text_at(answer.body, "value/0/id") == .Some("e1")
+                        }
+                    }
+                    let sent = WebLog.requests().filter { request => request.url.ends_with("/v1.0/me/events") }
+                    assert sent.len() == 1 && web_header_of(sent[0], "authorization") == .Some("Bearer ${token}")
+                }
+            }
+        }
+    }
+}
+
+test "live: the page client reports from its tab and leaves it clean" {
+    let rules: Vec<(str, str)> = [("__chatsvcTrouter.ensure(", r#"{"state": "ok"}"#)]
+    let events: Vec<str> = [
+        r#"{"channel": "status", "kind": "connected", "detail": ""}"#,
+        r#"{"channel": "event", "resourceType": "NewMessage", "eventKind": "new_message", "conversationId": "19:abc@thread.v2", "messageId": "1", "receivedAt": 1791368146999}"#,
+    ]
+    provide { Browser.Scripted(BrowserData { rules, events }), Machine } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoint = teams.net.loopback.base(listener)?
+        provide { teams.session.CdpTransport(endpoint) } {
+            scope {
+                let server = fork { run_browser(listener) }
+                defer std.tasks.Task.cancel(move server)
+                let session = teams.session.Session.connect_with(live_config(false))?
+                provide { SessionApi.Of(session.clone(), session.with_independent_page_queue()), RealtimeTab.Of(session), SessionCache.Memory, RealtimeHub.Memory, std.sys.Random.Live } {
+                    let realtime = Realtime.start_with(page_config())?
+                    let run = fork { realtime.run() }
+                    assert realtime.recv() == .Some(.Status(StatusEvent { kind: .Connected, detail: "" }))
+                    assert (realtime.recv() is .Some(.Message { value }) && value.conversation_id == .Some("19:abc@thread.v2"))
+                    realtime.stop()
+                    std.tasks.Task.join_ok(move run)
+                }
+                let calls = browser_calls()
+                assert calls.contains(("Runtime.addBinding", "__chatsvcRealtime"))
+                assert calls[calls.len() - 2].1.contains("__chatsvcTrouter.stop()")
+                assert calls[calls.len() - 1] == ("Page.removeScriptToEvaluateOnNewDocument", "worker-7")
+            }
+        }
+    }
+}

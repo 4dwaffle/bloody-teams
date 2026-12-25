@@ -1,0 +1,82 @@
+/// The read receipts an engine knows and how it refreshes them.
+namespace teams.core
+
+/// Own messages in chats only. Unknown for others' messages, channels, deleted messages and disabled receipts.
+pub fn SyncEngine.receipt_state(e: SyncEngine, conversation_id: str, message_id: str) -> ReceiptState needs { EngineIo } {
+    if (try e.message(conversation_id, message_id)) is .Ok(.Some(record)) { e.receipt_state_for(record) } else { .Unknown }
+}
+
+/// Memory first; the stored horizons of a chat are read once per session, so receipts show before the refresh.
+pub fn SyncEngine.receipt_state_for(e: SyncEngine, record: teams.store.MessageRecord) -> ReceiptState needs { EngineIo } {
+    e.load_stored_receipts(record.conversation_id)
+    let known: Option<ConversationReceipts> = .None
+    EngineState.with(e.id) { mut s => known = s.receipts.get_cloned(record.conversation_id) ?? .None }
+    if known is .Some(receipts) { receipts.state_of(record) } else { .Unknown }
+}
+
+priv fn SyncEngine.load_stored_receipts(e: SyncEngine, conversation_id: str) needs { EngineIo } {
+    let wanted = false
+    EngineState.with(e.id) { mut s => wanted = s.receipts_from_store.insert(conversation_id.clone()) && !s.receipts.contains(conversation_id) }
+    if !wanted { return () }
+    let .Some(cached) = e.stored_receipts(conversation_id) else { return () }
+    EngineState.with(e.id) { mut s => if !s.receipts.contains(conversation_id) { s.receipts.insert(conversation_id.clone(), .Some(cached.clone())) } }
+}
+
+priv fn SyncEngine.stored_receipts(e: SyncEngine, conversation_id: str) -> Option<ConversationReceipts> needs { teams.store.Native } {
+    let horizons = e.store.read_horizons(conversation_id) ?? []
+    if horizons.is_empty() { return .None }
+    let my_user_id = e.known_meta(META_USER_ID)?
+    ConversationReceipts.build(my_user_id, horizons, e.known_chat(conversation_id)?.members)
+}
+
+/// Call when a chat opens. Channels are skipped.
+pub fn SyncEngine.refresh_receipts(e: SyncEngine, conversation_id: str) needs { EngineIo } fails { Error } {
+    if e.resolve(conversation_id)? != .Chat { return () }
+    let my_user_id = e.my_user_id()?
+    let horizons = Remote.consumption_horizons(e.connection, conversation_id)?.map { horizon =>
+        teams.store.ReadHorizonRecord { member_id: horizon.member_id.clone(), read_until: horizon.read_until, read_at: horizon.read_at }
+    }
+    stored(try e.store.set_read_horizons(conversation_id, horizons))?
+    EngineState.with(e.id) { mut s => let _ = s.receipts_from_store.insert(conversation_id.clone()) }
+    let members: Vec<teams.store.MemberRecord> = []
+    let is_meeting = false
+    if stored(try e.store.chat(conversation_id))? is .Some(chat) {
+        members = chat.members.clone()
+        is_meeting = chat.kind == MEETING_CHAT_KIND
+    }
+    let fresh = ConversationReceipts.build(my_user_id, horizons, members)
+    if fresh.is_none() && is_meeting { fresh = .Some(ConversationReceipts.sent_only(my_user_id)) }
+    let changed = false
+    EngineState.with(e.id) { mut s =>
+        changed = s.receipts.get_cloned(conversation_id) != .Some(fresh.clone())
+        s.receipts.insert(conversation_id.clone(), fresh.clone())
+    }
+    if changed { e.emit(.ReceiptsChanged { conversation_id: conversation_id.clone() }) }
+}
+
+/// Calls within the debounce window return at once, the first call does the single refresh.
+pub fn SyncEngine.refresh_receipts_debounced(e: SyncEngine, conversation_id: str) needs { EngineIo } fails { Error } {
+    let first = false
+    EngineState.with(e.id) { mut s => first = s.receipts_pending.insert(conversation_id.clone()) }
+    if !first { return () }
+    std.sys.Clock.sleep(e.config.receipt_debounce)
+    EngineState.with(e.id) { mut s => let _ = s.receipts_pending.remove(conversation_id) }
+    e.refresh_receipts(conversation_id)?
+}
+
+/// Only conversations opened before are refreshed. Opening a chat fetches anyway.
+pub fn SyncEngine.handle_receipt_event(e: SyncEngine, event: teams.chatsvc.MessageEvent) needs { EngineIo } {
+    if event.kind != .ReadReceipt { return () }
+    let .Some(conversation_id) = event.conversation_id else { return () }
+    let known = false
+    EngineState.with(e.id) { mut s => known = s.receipts.contains(conversation_id) }
+    if known { let _ = try e.refresh_receipts_debounced(conversation_id) }
+}
+
+/// Refetches every known conversation after a reconnect or lost messages.
+pub fn SyncEngine.handle_receipt_status(e: SyncEngine, status: teams.chatsvc.StatusEvent) needs { EngineIo } {
+    if status.kind != .Connected && status.kind != .MessageLoss { return () }
+    let known: Vec<str> = []
+    EngineState.with(e.id) { mut s => known = s.receipts.keys_cloned() }
+    for conversation_id in known { let _ = try e.refresh_receipts(conversation_id) }
+}

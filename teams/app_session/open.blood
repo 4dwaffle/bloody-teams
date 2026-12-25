@@ -1,0 +1,193 @@
+/// One Teams account's session: its context, organizations, cache and the browser it signs in with.
+namespace teams.app_session
+
+/// The product folder of this app in `%LOCALAPPDATA%`.
+pub const DATA_FOLDER: str = "bloody-teams"
+
+priv const WEBVIEW_FOLDER: str = "WebView2"
+priv const PERSONAL_WEBVIEW_FOLDER: str = "WebView2-personal"
+priv const STORE_OPEN_ATTEMPTS: u64 = 20
+priv const STORE_OPEN_INTERVAL: std.time.Duration = std.time.millis(500)
+priv const PROFILE_DROP_WAIT: std.time.Duration = std.time.seconds(10)
+priv const PROFILE_DROP_POLL: std.time.Duration = std.time.millis(250)
+
+/// What the command line says about the session.
+@derive(Eq, Show, std.Default)
+pub struct SessionArguments {
+    pub demo: bool
+    pub demo_personal: bool
+    /// Live personal Teams Free (`teams.live.com`).
+    pub personal: bool
+    pub read_only: bool
+    pub demo_sync: Option<std.time.Duration>
+    pub database: Option<str>
+    /// The debugging address of a browser the user started.
+    pub endpoint: Option<str>
+}
+
+/// The browser the account signs in with.
+@derive(Eq)
+pub enum SignInWith {
+    /// The demo, and a start that asks for the email first: nothing connects.
+    Nothing
+    /// The hidden web views of this program, which show themselves when Teams asks for a sign-in.
+    WebView { config: teams.webview.HostConfig }
+    /// A browser of the user, over its debugging port.
+    Endpoint { url: str }
+}
+
+pub struct AccountSession {
+    pub account: teams.store.account.Account
+    pub mode: teams.state.Mode
+    pub store: teams.store.Store
+    /// The folder with everything of the account.
+    pub root: str
+    pub orgs: teams.base.orgs.Orgs
+    /// The guest org the window showed when the app last ran; the home org is always loaded first.
+    pub start_org: Option<teams.base.orgs.Org> = .None
+    /// The account an automatic handoff expects the personal profile to be signed in with.
+    pub personal_account: Option<str> = .None
+    pub database: Option<str> = .None
+    endpoint: Option<str> = .None
+    pub os_sso: bool = true
+    /// The cache knows who is signed in, so the web views of the work path have been signed in before.
+    pub known_account: bool = false
+}
+
+/// Why the app does not start.
+@derive(Eq, Show)
+pub enum OpenError {
+    /// The account's folder is not one of this app. Nothing was read or written.
+    ForeignFolder { path: str }
+    Store { path: str, reason: str }
+}
+
+/// Whether `path` lies in a product folder of this app: `bloody-teams`, or `bloody-teams-<account>`.
+pub fn is_own_folder(path: str) -> bool {
+    for part in path.replace("\\", "/").split("/") { if part == DATA_FOLDER || part.starts_with("$DATA_FOLDER-") { return true } }
+    false
+}
+
+/// The account's folder, when it is one of this app.
+pub fn own_folder(account: teams.store.account.Account) -> str needs { teams.store.Native, std.sys.Fs } fails { OpenError } {
+    let path = account.data_local_dir() ?? ""
+    if !is_own_folder(path) { fail OpenError.ForeignFolder { path } }
+    path
+}
+
+/// Reads the account's context and organizations below `root` and opens its cache. Nothing connects yet. `root` is `own_folder`; the
+/// demo reads and writes nothing there.
+pub fn AccountSession.open(account: teams.store.account.Account, arguments: SessionArguments, root: str) -> AccountSession needs { teams.store.Native, teams.state.Diagnostics } fails { OpenError } {
+    if arguments.demo {
+        let store = match (try teams.store.Store.open_in_memory()) { .Ok(opened) => opened.clone(), .Err(error) => fail OpenError.Store { path: "memory", reason: "$error" } }
+        return AccountSession { account: account.clone(), mode: mode_of(arguments, if arguments.demo_personal { .Personal } else { .Work }, false), store: seeded(store, arguments.demo_personal), root: root.clone(), orgs: teams.base.orgs.Orgs.empty(), database: arguments.database.clone() }
+    }
+    let path = std.path.join(root, teams.state.CONTEXT_FILE)
+    // Cold start: with neither a saved context nor a browser profile, ask for an email before opening any browser.
+    let asks_email = false
+    let context: teams.state.AccountContext = std.Default.default()
+    if arguments.personal { context = teams.state.save_adopted(.Some(path), teams.state.AccountContext { context: .Personal, account_key: "", personal_account: .None }) ?? teams.state.AccountContext { context: .Personal, account_key: "", personal_account: .None } }
+    // A browser the app does not manage has no profile of ours to migrate from: assume work rather than ask for an email.
+    else if arguments.endpoint.is_some() { context = teams.state.load_or_assume_work_in(path) }
+    else if teams.state.load_or_detect_existing_in(path, .Some(root.clone())) is .Some(known) { context = known.clone() }
+    else { asks_email = true }
+    let personal = context.context is .Personal
+    // A refused consumer token on the work path left the Windows account signed in the work profile. Start without OS single
+    // sign-on and drop that profile once, so Microsoft's account picker shows instead of the same silent sign-in.
+    // The personal path keeps both: there the personal account is the point.
+    let os_sso = personal || !teams.state.os_sso_refused_in(root)
+    if arguments.database.is_none() && arguments.endpoint.is_none() && !os_sso && !teams.state.os_sso_profile_dropped_in(root) { drop_work_profile(root) }
+    let orgs = if personal { teams.base.orgs.Orgs.empty() } else { teams.base.orgs.Orgs.load(std.path.join(root, teams.base.orgs.ORGS_FILE)) }
+    let start_org = orgs.active_guest()
+    orgs.active = .None
+    let database = arguments.database.clone() ?? std.path.join(root, context.database_file_name())
+    let store = open_store(database)?
+    AccountSession {
+        known_account: !personal && teams.state.me(store).is_some()
+        account: account.clone(), mode: mode_of(arguments, context.context, asks_email), store, root: root.clone(), orgs, start_org
+        personal_account: if personal { context.personal_account.clone() } else { .None }, database: arguments.database.clone(), endpoint: arguments.endpoint.clone(), os_sso
+    }
+}
+
+priv fn mode_of(arguments: SessionArguments, context: teams.state.TeamsContext, asks_email: bool) -> teams.state.Mode {
+    teams.state.Mode { demo: arguments.demo, read_only: arguments.read_only, demo_sync: arguments.demo_sync, context, needs_email_prompt: asks_email, demo_downloads: true }
+}
+
+priv fn seeded(store: teams.store.Store, personal: bool) -> teams.store.Store needs { teams.store.Native, std.sys.Clock } {
+    let _ = if personal { try teams.state.seed_demo_personal(store) } else { try teams.state.seed_demo(store) }
+    store.clone()
+}
+
+/// The previous process may hold the cache a moment longer, hence the retries.
+pub fn open_store(path: str) -> teams.store.Store needs { teams.store.Native, std.sys.Fs, std.sys.Clock } fails { OpenError } {
+    let _ = try std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")
+    let reason = ""
+    for attempt in 0..STORE_OPEN_ATTEMPTS {
+        match (try teams.store.Store.open(path)) {
+            .Ok(store) => return store
+            .Err(error) => reason = "$error"
+        }
+        if attempt + 1 < STORE_OPEN_ATTEMPTS { std.time.sleep(STORE_OPEN_INTERVAL) }
+    }
+    fail OpenError.Store { path: path.clone(), reason }
+}
+
+/// Drops the work profile of the web views once, so Microsoft's account picker shows after a refused consumer token.
+priv fn drop_work_profile(root: str) needs { teams.state.Diagnostics } {
+    let folder = std.path.join(root, WEBVIEW_FOLDER)
+    let left = remove_all([folder], PROFILE_DROP_WAIT, PROFILE_DROP_POLL)
+    if !left.is_empty() { teams.base.diagnostics.record("os sso: the work profile could not be removed"); return }
+    // Keep OS SSO off, but do not drop a fresh sign-in on every later start.
+    teams.state.mark_os_sso_profile_dropped_in(root)
+}
+
+/// Which browser to sign in with. `window_title` is the title of the sign-in window, `loader` the place of WebView2Loader.dll or
+/// empty for the one beside the program.
+pub fn AccountSession.sign_in_with(s: AccountSession, window_title: str, loader: str) -> SignInWith {
+    if s.mode.demo || s.mode.needs_email_prompt { return .Nothing }
+    if s.endpoint is .Some(url) { return .Endpoint { url: url.clone() } }
+    s.web_view(window_title, loader)
+}
+
+/// The browser of the work path for a start that asks for the email, so it is ready when the user has answered. It signs nobody in before
+/// `SignInWindow.begin`. `.Nothing` when the start cannot go on in this program: then it starts again after the answer, as before.
+///
+/// The browser makes its profile now. The mark keeps a next start from taking that for a sign-in when the user quits without an answer;
+/// saving the answer removes it.
+pub fn AccountSession.prepare_sign_in(s: AccountSession, window_title: str, loader: str) -> SignInWith needs { teams.state.Diagnostics } {
+    if !s.mode.needs_email_prompt || s.mode.demo || s.database.is_some() || s.endpoint.is_some() { return .Nothing }
+    if teams.state.clear_and_skip_profile_detection_in(std.path.join(s.root, teams.state.CONTEXT_FILE)) is .Some(problem) {
+        teams.base.diagnostics.record(problem)
+        return .Nothing
+    }
+    let with = s.web_view(window_title, loader)
+    if with is .WebView { config } { return .WebView { config: teams.webview.HostConfig { prepares: true, ..config.clone() } } }
+    with
+}
+
+priv fn AccountSession.web_view(s: AccountSession, window_title: str, loader: str) -> SignInWith {
+    let personal = s.mode.context is .Personal
+    let beside = if s.database is .Some(path) { std.path.parent(path) ?? "." } else { s.root.clone() }
+    .WebView { config: teams.webview.HostConfig {
+        user_data_folder: std.path.join(beside, if personal { PERSONAL_WEBVIEW_FOLDER } else { WEBVIEW_FOLDER }), os_sso: s.os_sso, window_title: window_title.clone()
+        apps: [if personal { teams.session.App.Personal } else { teams.session.App.Teams }], loader: loader.clone()
+        known_account: s.known_account
+    } }
+}
+
+/// What `serve_account` starts the sync with. A personal account takes its own path there. `google` is the client compiled into the build.
+pub fn AccountSession.backend_options(s: AccountSession, google: Option<teams.chatsvc.GoogleOAuth>) -> teams.state.BackendOptions needs { teams.store.Native, std.sys.Fs, std.sys.Env } {
+    let options = teams.state.BackendOptions.of(s.account, google)
+    options.personal = s.mode.context is .Personal
+    options.read_only = s.mode.read_only
+    options.personal_account = s.personal_account.clone()
+    options
+}
+
+/// Puts the account, its organizations and what is known of the browser into the state of the home organization.
+pub fn AccountSession.connect(s: AccountSession, mut app: teams.state.AppState, with: SignInWith) needs { teams.state.Ui } {
+    app.set_account(s.account)
+    app.database = s.database.clone()
+    app.orgs = s.orgs.clone()
+    app.has_browser = with is .WebView { .. }
+}

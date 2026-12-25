@@ -18,6 +18,8 @@ extern "C" {
 #define UI_FACE_LIGHT        5u
 #define UI_FACE_TABULAR_MONO 6u
 #define UI_FACE_ICON         7u
+// Registered SVG icons: the run is one U+E000 + index scalar, centered in its rect.
+#define UI_FACE_SVG          8u
 #define UI_FACE_USER         16u
 #define UI_FACE_SLOTS        256u
 static inline uint32_t ui_win_sanitize_caller_face(uint32_t face) {
@@ -88,6 +90,10 @@ static inline float ui_win_srgb_to_lin(uint8_t c) {
 // -----------------------------------------------------------------------------
 typedef struct UiText UiText;
 
+// SVG icons registered with blood_ui_register_icon (icon_win.c).
+int32_t ui_icon_find(const uint8_t *name, uint64_t len);
+bool    ui_icon_raster(uint32_t ix, uint32_t px, uint8_t *out);
+
 UiText        *ui_text_create(float scale);
 void           ui_text_destroy(UiText *t);
 void           ui_text_set_scale(UiText *t, float scale);
@@ -124,6 +130,7 @@ float          ui_text_measure(
     float size_pt, uint32_t weight,
     const uint8_t *family, uint64_t family_len
 );
+bool           ui_text_offsets(UiText *t, const uint8_t *text, uint32_t len, float size_pt, uint32_t face, const uint64_t *bytes, uint64_t count, float *out);
 // out[0..4] = ascent, descent (positive), leading, cap height in points.
 bool           ui_text_font_metrics(UiText *t, float size_pt, uint32_t face, float out[4]);
 // Returns cumulative shaped-glyph cache hits and misses (reshapes).

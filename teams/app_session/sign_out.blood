@@ -1,0 +1,148 @@
+/// Sign out from the account menu, as in Teams.
+///
+/// The session lives in the profile of the web views, and the account's chats, drafts and settings live in the caches. Neither can be
+/// removed while this process holds them, so signing out leaves a marker file and restarts. The next start removes the profile and
+/// the account's files before it opens anything, then shows the sign-in as on a first start. During a call the app hangs up first.
+namespace teams.app_session
+
+/// Left in the data folder by a sign-out; the next start removes the account and then this file. It holds the number of tries.
+pub const SIGN_OUT_MARKER: str = "sign-out-pending"
+/// The account's files and folders besides the caches, of the work and the personal context.
+priv const ACCOUNT_ENTRIES: [str; 9] = ["orgs.json", "account-context.json", "account-context.json.tmp", "account-context.json.bak", "os-sso-refused", "images", "images-personal", "banners", "opened-pictures"]
+/// Start flags that point the app at a session or cache a sign-out does not know how to remove.
+priv const CUSTOM_SESSION_FLAGS: [str; 2] = ["--database", "--endpoint"]
+/// How long a sign-out waits for the call to end before it restarts anyway.
+pub const HANG_UP_WAIT_MS: i64 = 3000
+/// Files of the previous process may stay locked a moment after it exits. One limit for all of them, so a locked folder cannot
+/// hold the start for long.
+priv const REMOVE_WAIT: std.time.Duration = std.time.seconds(10)
+priv const REMOVE_POLL: std.time.Duration = std.time.millis(250)
+/// The credential store may wait on an unlock prompt; the start does not wait longer than this.
+priv const KEYRING_WAIT: std.time.Duration = std.time.seconds(5)
+/// A start that cannot finish the sign-out tries again on the next start, at most this often, so a file that never goes does not
+/// remove every new sign-in after it.
+priv const MAX_ATTEMPTS: u32 = 3
+
+/// The text key that says why this run cannot sign out.
+pub fn sign_out_unavailable(demo: bool, arguments: [str]) -> Option<str> { if demo { .Some("sign_out.demo") } else if custom_session(arguments) { .Some("sign_out.custom_session") } else { .None } }
+
+fn custom_session(arguments: [str]) -> bool { arguments.any({ argument => CUSTOM_SESSION_FLAGS[0] == argument || CUSTOM_SESSION_FLAGS[1] == argument }) }
+
+@derive(Eq, Show)
+pub enum SignOutMsg { Cancel, Confirm }
+
+/// The question before signing out. It says what goes away, and that a call ends.
+pub fn draw_sign_out(in_call: bool, app_name: str, mut v: ui.View<SignOutMsg>, key: str, e: teams.ui_kit.Env) {
+    let text = e.tr_with("sign_out.body", [("app", app_name.clone())])
+    if in_call { text = "$text\n\n${e.tr("sign_out.in_call")}" }
+    teams.people.alert(mut v, key, e.tr("sign_out.title"), text, e.tr("status_menu.sign_out"), true, e, SignOutMsg.Cancel, SignOutMsg.Cancel, SignOutMsg.Confirm)
+}
+
+/// Whether a sign-out still waits for the call that it hung up `waited_ms` ago.
+pub fn waits_for_call(app: teams.state.AppState, waited_ms: i64) -> bool { waited_ms < HANG_UP_WAIT_MS && (app.in_call() || app.call_reports_awaiting_diagnostics()) }
+
+/// Leaves the marker below `root` and starts the program again with `start`, which gives the reason when it could not. Without the new
+/// process nobody would finish the sign-out, and the next manual start would remove the account unasked, so the marker goes then.
+pub fn begin_sign_out(root: str, start: || -> Option<str>) -> Option<str> needs { std.sys.Fs } {
+    let marker = std.path.join(root, SIGN_OUT_MARKER)
+    let _ = try std.sys.Fs.make_dir_all(root)
+    if (try std.sys.write_text(marker, "")) is .Err(error) { return .Some("$error") }
+    let problem = start()
+    if problem.is_some() { let _ = try std.sys.Fs.remove(marker) }
+    problem
+}
+
+fn attempts(marker: str) -> u32 {
+    let first = marker.split("\n")[0]
+    std.num.parse_u32(first.trim()) catch { _ => 0 }
+}
+
+/// Runs at the start, before the store, the organizations and the web views open: after a sign-out, removes the session and the
+/// account's files of both contexts below `root`. Gives the text key of the notice the window shows then.
+pub fn finish_sign_out(root: str) -> Option<str> needs { teams.store.Native, teams.state.Diagnostics, std.tasks.Tasks } { finish_within(root, REMOVE_WAIT) }
+
+fn finish_within(root: str, limit: std.time.Duration) -> Option<str> needs { teams.store.Native, teams.state.Diagnostics, std.tasks.Tasks } {
+    let marker = std.path.join(root, SIGN_OUT_MARKER)
+    if !(std.sys.Fs.exists(marker) ?? false) { return .None }
+    let attempt = attempts(std.sys.Fs.read_text(marker) ?? "") + 1
+    teams.base.diagnostics.record("sign-out: finishing, attempt $attempt")
+    remove_calendar_credentials(root)
+    // Listed after the caches were read: opening one may have left its journal files.
+    let targets = account_paths(root)
+    targets.push(std.path.join(root, WEBVIEW_FOLDER))
+    targets.push(std.path.join(root, PERSONAL_WEBVIEW_FOLDER))
+    let left = remove_all(targets, limit, REMOVE_POLL)
+    if left.is_empty() {
+        let _ = try std.sys.Fs.remove(marker)
+        if teams.state.clear_and_skip_profile_detection_in(std.path.join(root, teams.state.CONTEXT_FILE)) is .Some(problem) { teams.base.diagnostics.record(problem) }
+        teams.base.diagnostics.record("sign-out: account removed from this device")
+        return .None
+    }
+    let failed = std.text.join(left, "; ")
+    if attempt < MAX_ATTEMPTS && (try std.sys.write_text(marker, "$attempt")).is_ok() {
+        teams.base.diagnostics.record("sign-out: tries again on the next start: $failed")
+        return .Some("sign_out.incomplete")
+    }
+    let _ = try std.sys.Fs.remove(marker)
+    teams.base.diagnostics.record("sign-out: given up: $failed")
+    .Some("sign_out.given_up")
+}
+
+/// The account's files and folders in the data folder. Logs, crash reports and caches that are not the account's stay.
+fn account_paths(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let names = [entry.name.clone() for entry in std.sys.Fs.list(root) ?? [] if is_account_entry(entry.name)]
+    names.sort()
+    [std.path.join(root, name) for name in names]
+}
+
+fn is_account_entry(name: str) -> bool { ACCOUNT_ENTRIES[0..9].any({ entry => entry == name }) || cache_suffix(name).is_some() }
+
+/// For a cache file of an organization, what follows `.sqlite3`: empty for the database itself.
+fn cache_suffix(name: str) -> Option<str> {
+    if !name.starts_with("cache") { return .None }
+    let at = name.find(".sqlite3") ?? return .None
+    let org: str = "${name[5..at]}"
+    let suffix: str = "${name[at + 8..name.len()]}"
+    if (org.is_empty() || org.starts_with("-")) && (suffix.is_empty() || suffix == "-wal" || suffix == "-shm" || suffix == "-journal") { .Some(suffix) } else { .None }
+}
+
+/// The secrets of calendar accounts are in the credential store, outside the files, for every organization.
+priv fn remove_calendar_credentials(root: str) needs { teams.store.Native, teams.state.Diagnostics, std.tasks.Tasks } {
+    let caldav: Vec<str> = []
+    let google: Vec<str> = []
+    for path in account_paths(root) {
+        if cache_suffix(std.path.file_name(path) ?? "") != .Some("") { continue }
+        let store = teams.store.Store.open(path) ?? continue
+        let kept = store.meta(teams.store.CALENDAR_ACCOUNTS_KEY) ?? Option<str>.None
+        store.close()
+        let accounts = teams.store.CalendarAccounts.from_json(kept ?? "") ?? continue
+        for account in accounts.caldav_accounts { caldav.push(account.id.clone()) }
+        for account in accounts.google_accounts { google.push(account.id.clone()) }
+    }
+    if caldav.is_empty() && google.is_empty() { return }
+    let answered: Result<(), std.tasks.Timeout> = try { with_timeout(KEYRING_WAIT) { forget_secrets(caldav, google) } }
+    if answered.is_err() { teams.base.diagnostics.record("sign-out: the keyring did not answer, passwords may stay") }
+}
+
+priv fn forget_secrets(caldav: Vec<str>, google: Vec<str>) needs { teams.store.Native, teams.state.Diagnostics } {
+    provide { teams.state.calendar_sync.Keyring.Live } {
+        for id in caldav { if (try teams.state.calendar_sync.delete_password(id)) is .Err(error) { teams.base.diagnostics.record("sign-out: CalDAV password not removed: ${error.message}") } }
+    }
+    for id in google { if (try teams.store.delete_google_refresh_token(id)) is .Err(error) { teams.base.diagnostics.record("sign-out: Google refresh token not removed: $error") } }
+}
+
+/// Removes every path, trying the ones that fail again until the time is up. Gives a line for each one that is left.
+fn remove_all(targets: Vec<str>, limit: std.time.Duration, poll: std.time.Duration) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    let remaining = targets.clone()
+    let started = teams.state.instant_now()
+    loop {
+        let failed: Vec<(str, str)> = []
+        for path in remaining { if remove_path(path) is .Some(reason) { failed.push((path.clone(), reason.clone())) } }
+        if failed.is_empty() || std.time.since(started, teams.state.instant_now()) >= limit { return ["${one.0}: ${one.1}" for one in failed] }
+        std.time.sleep(poll)
+        remaining = [one.0.clone() for one in failed]
+    }
+}
+
+/// Removes a file, or a folder with what is in it, without following links. Gives the reason when it could not.
+fn remove_path(path: str) -> Option<str> needs { std.sys.Fs } { if (try std.sys.Fs.remove_tree(path)) is .Err(error) { .Some("${error.kind}") } else { .None } }

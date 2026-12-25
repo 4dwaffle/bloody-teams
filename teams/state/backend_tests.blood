@@ -1,0 +1,199 @@
+namespace teams.state.backend_tests
+
+fn t(s: u64) -> std.time.Instant { std.time.Instant { ns: (1000 + s) * 1_000_000_000 } }
+
+fn renewal() -> teams.state.RenewalWait { std.Default.default() }
+
+fn contains(line: Option<str>, part: str) -> bool { if line is .Some(text) { text.contains(part) } else { false } }
+
+test "waits double up to the cap" {
+    let base = std.time.seconds(15)
+    let cap = std.time.seconds(300)
+    let waits = [teams.state.doubling(base, cap, failures).ns / 1_000_000_000 for failures in 1u32..=8]
+    assert waits == [15, 30, 60, 120, 240, 300, 300, 300]
+    assert teams.state.doubling(base, cap, 0) == base
+    assert teams.state.doubling(base, cap, std.u32.MAX) == cap
+}
+
+test "a wall clock far ahead of the timer is a resume" {
+    let slice = std.time.seconds(30)
+    assert !teams.state.resumed(slice, std.time.seconds(31))
+    assert !teams.state.resumed(slice, std.time.seconds(90))
+    assert teams.state.resumed(slice, std.time.seconds(20 * 60))
+}
+
+test "a plain wait runs to its end" {
+    provide { std.sys.Clock.Test } {
+        assert !teams.state.sleep_noticing_resume(std.time.seconds(95))
+        assert std.sys.Clock.now() == 95_000_000_000
+    }
+}
+
+test "jitter stays within a tenth" (seed: u64) {
+    let moved = teams.state.jittered(std.time.seconds(100), std.hash.mix64(seed))
+    assert moved >= std.time.seconds(90) && moved <= std.time.seconds(110)
+    assert teams.state.jittered(std.time.seconds(100), 0) == std.time.seconds(90)
+}
+
+test "personal hides work only surfaces" {
+    let caps = teams.state.Capabilities.personal()
+    assert !caps.teams_and_channels && !caps.guest_orgs && !caps.mcp_agents && caps.personal_chat
+    assert !caps.calendar() && !caps.calls()
+}
+
+test "work keeps existing surfaces" {
+    let caps = teams.state.Capabilities.work()
+    assert caps.teams_and_channels && caps.mcp_agents && caps.calendar() && caps.calls()
+}
+
+test "an expired session asks to sign in only after the wait" {
+    let w = renewal()
+    let first = w.expired(t(0))
+    assert first.state == .Connecting && contains(first.line, "waiting up to 2 min")
+    assert w.expired(t(119)) == teams.state.RenewalAnswer { state: .Connecting, line: .None }
+    let last = w.expired(t(120))
+    assert last.state == .LoginRequired && contains(last.line, "asking to sign in")
+    assert w.expired(t(240)) == teams.state.RenewalAnswer { state: .LoginRequired, line: .None }
+}
+
+test "a renewal is logged with how long it took" {
+    let w = renewal()
+    assert w.renewed(t(0)) == .None
+    let _ = w.expired(t(0))
+    assert w.renewed(t(13 * 60 + 30)) == .Some("session: renewed 13m 30s after it expired, without a sign-in")
+    assert w.renewed(t(120)) == .None
+    let _ = w.expired(t(0))
+    let _ = w.expired(t(120))
+    assert w.renewed(t(125)) == .Some("session: renewed 2m 05s after it expired, after the app asked to sign in")
+}
+
+test "a new expiry waits again" {
+    let w = renewal()
+    let _ = w.expired(t(0))
+    let _ = w.expired(t(120))
+    let _ = w.renewed(t(120))
+    assert w.expired(t(360)).state == .Connecting
+}
+
+test "refused continues only while waiting and abort stops the wait" {
+    let w = renewal()
+    assert w.refused(t(0)).state == .LoginRequired
+    assert w.expired(t(0)).state == .Connecting
+    assert w.refused(t(1)).state == .Connecting
+    w.abort()
+    assert w.refused(t(2)).state == .LoginRequired
+}
+
+test "the first line names the request that found no token" {
+    let w = renewal()
+    let line = w.expired_by(t(0), "no fresh token for https://x/Scope").line ?? ""
+    assert line.ends_with("(no fresh token for https://x/Scope)")
+    assert w.expired_by(t(1), "other").line == .None
+}
+
+test "only the active delete attempt can finish" {
+    provide { std.sys.Random.Fixed } {
+        let deletes = teams.state.RestorableDeletes.new()?
+        assert deletes.begin("19:a", "m1")
+        assert !deletes.begin("19:a", "m1")
+        deletes.finish("19:a", "m1", true)
+        assert deletes.can_undo("19:a", "m1", true, true)
+    }
+}
+
+test "only own messages deleted in this session can be undone" {
+    provide { std.sys.Random.Fixed } {
+        let deletes = teams.state.RestorableDeletes.new()?
+        deletes.remember("19:a", "m1")
+        assert deletes.can_undo("19:a", "m1", true, true)
+        assert !deletes.can_undo("19:a", "m1", false, true)
+        assert !deletes.can_undo("19:a", "m1", true, false)
+        assert !deletes.can_undo("19:b", "m1", true, true)
+        assert deletes.forget("19:a", "m1")
+        assert !deletes.can_undo("19:a", "m1", true, true)
+        assert !deletes.forget("19:a", "m1")
+    }
+}
+
+test "one read mark per conversation at a time" {
+    provide { std.sys.Random.Fixed } {
+        let marks = teams.state.WorkReadMarks.new()?
+        assert marks.begin("c1", t(0))
+        assert !marks.begin("c1", t(0))
+        assert marks.is_on_its_way("c1")
+        assert marks.begin("c2", t(0))
+        marks.finish("c1", true, t(0))
+        assert !marks.is_on_its_way("c1")
+        assert marks.begin("c1", t(0))
+    }
+}
+
+test "a failed read mark waits before the next try" {
+    provide { std.sys.Random.Fixed } {
+        let marks = teams.state.WorkReadMarks.new()?
+        assert marks.begin("c1", t(0))
+        marks.finish("c1", false, t(0))
+        assert !marks.begin("c1", t(30))
+        assert marks.begin("c1", t(60))
+        marks.finish("c1", false, t(0))
+        marks.connection_back()
+        assert marks.begin("c1", t(0))
+    }
+}
+
+fn failures() -> teams.state.Failures { std.Default.default() }
+
+test "a refused session is asked less and less often" {
+    let f = failures()
+    assert f.failed(true) == .Some(1)
+    assert f.wait() == teams.state.ORG_RETRY
+    let waits: Vec<i64> = []
+    for try_number in 2u32..=12 {
+        assert f.failed(true) == .Some(try_number)
+        waits.push(f.wait().ns / 1_000_000_000)
+    }
+    // Try 6 waits 30 s doubled five times (16 min); from try 7 the 30-minute cap.
+    assert waits == [60, 120, 240, 480, 960, 1800, 1800, 1800, 1800, 1800, 1800]
+}
+
+test "other failures back off to five minutes and are logged now and then" {
+    let f = failures()
+    assert f.recovered() == .None
+    assert f.wait() == teams.state.ORG_RETRY
+    let _ = f.failed(false)
+    assert f.wait() == std.time.seconds(30)
+    let _ = f.failed(false)
+    assert f.wait() == std.time.seconds(60)
+    let logged: Vec<u32> = []
+    for _ in 3..=9 { if f.failed(false) is .Some(tries) { logged.push(tries) } }
+    assert logged == [4, 6, 8]
+    assert f.wait() == teams.state.OTHER_RETRY_MAX
+    assert f.recovered() == .Some(9)
+    // A start that works starts over.
+    assert f.wait() == teams.state.ORG_RETRY
+}
+
+test "a resume from sleep starts the wait over" {
+    let f = failures()
+    for _ in 0..6 { let _ = f.failed(false) }
+    assert f.wait() == teams.state.OTHER_RETRY_MAX
+    f.resumed()
+    assert f.wait() == std.time.seconds(30)
+    let _ = f.failed(false)
+    assert f.wait() == std.time.seconds(60)
+}
+
+test "a change of kind starts over" {
+    let f = failures()
+    for _ in 0..5 { let _ = f.failed(true) }
+    assert f.wait() > std.time.seconds(60)
+    assert f.failed(false) == .Some(1)
+    assert f.wait() == std.time.seconds(30)
+    assert f.failed(true) == .Some(1)
+}
+
+test "channels and system threads are no chats" {
+    assert teams.state.is_chat("19:a@thread.v2")
+    assert !teams.state.is_chat("19:a@thread.tacv2")
+    assert !teams.state.is_chat("48:notes")
+}

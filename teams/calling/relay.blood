@@ -1,0 +1,217 @@
+namespace teams.calling
+
+pub const TOKENS_URL: str = "https://teams.microsoft.com/trap/tokens"
+/// Global Traffic Manager endpoint so DNS routes to the nearest Teams media relay pool by default.
+pub const DEFAULT_RELAY_HOST: str = "gateway-world.az.relay.teams.cloud.microsoft"
+pub const RELAY_HOST_ENV: str = "TEAMS_RELAY_HOST"
+const RELAY_PROBE_PORT: u16 = 443
+const RELAY_PROBE_TIMEOUT_MS: u64 = 800
+const RELAY_PROBE_GRACE: std.time.Duration = std.time.Duration { ns: 80_000_000 }
+const RELAY_PROBE_POLL: std.time.Duration = std.time.Duration { ns: 5_000_000 }
+const RELAY_HOST_CACHE_TTL: std.time.Duration = std.time.Duration { ns: 1_800_000_000_000 }
+
+pub fn relay_candidates() -> Vec<str> {
+    [
+        DEFAULT_RELAY_HOST,
+        "worldaz.tr.teams.microsoft.com",
+        "gateway-in.az.relay.teams.cloud.microsoft",
+        "gateway-eu.az.relay.teams.cloud.microsoft",
+        "gateway-us.az.relay.teams.cloud.microsoft",
+    ]
+}
+
+/// Without `Show`, so nothing prints the secrets; `text` names only the realm.
+@derive(Eq)
+pub struct RelayCredentials { pub realm: str, pub username: str, pub password: str }
+
+pub fn RelayCredentials.text(credentials: RelayCredentials) -> str { "RelayCredentials { realm: \"${credentials.realm}\", .. }" }
+
+@derive(Eq)
+pub struct RelayGrant { pub credentials: RelayCredentials, pub expires_in_seconds: u64 }
+
+pub fn RelayGrant.ice_server(grant: RelayGrant, relay_host: str) -> IceServer {
+    IceServer {
+        urls: ["turn:$relay_host:3478?transport=udp", "turn:$relay_host:443?transport=tcp", "turns:$relay_host:443"],
+        username: grant.credentials.username.clone(),
+        password: grant.credentials.password.clone(),
+    }
+}
+
+pub fn fetch_relay_grant() -> RelayGrant needs { SessionWire } fails { Error } {
+    let request = SessionRequest {
+        method: .Get,
+        url: TOKENS_URL,
+        headers: [
+            teams.net.Header { name: "api-version", value: "2" },
+            teams.net.Header { name: "X-MS-Migration", value: "True" },
+            teams.net.Header { name: "Accept", value: "application/json, text/javascript" },
+        ],
+    }
+    relay_grant_from(session_send(request, ic3_scope())?)?
+}
+
+priv fn relay_grant_from(response: ApiResponse) -> RelayGrant fails { Error } {
+    if json_at(response.body, "tokens").is_none() { fail .Signaling("trap/tokens answer: missing field `tokens`") }
+    let tokens = json_items(response.body, "tokens")
+    if tokens.is_empty() { fail .Signaling("trap/tokens returned no relay token") }
+    let .Some(username) = json_owned(tokens[0], "username") else { fail .Signaling("trap/tokens answer: missing field `username`") }
+    let .Some(password) = json_owned(tokens[0], "password") else { fail .Signaling("trap/tokens answer: missing field `password`") }
+    RelayGrant {
+        credentials: RelayCredentials { realm: json_text(tokens[0], "realm"), username, password },
+        expires_in_seconds: json_u64(response.body, "expires") ?? 0,
+    }
+}
+
+const MAX_REFRESH_MARGIN_S: u64 = 3600
+
+pub fn still_fresh(expires_in_seconds: u64, age: std.time.Duration) -> bool {
+    let half = expires_in_seconds * 1000 / 2
+    let margin = if half < MAX_REFRESH_MARGIN_S * 1000 { half } else { MAX_REFRESH_MARGIN_S * 1000 }
+    let age_ms = (if age.ns > 0 { age.ns } else { 0 }).to_u64() / 1_000_000
+    age_ms + margin < expires_in_seconds * 1000
+}
+
+/// How the relay host for a call was chosen.
+@derive(Copy, Eq, Show)
+pub enum RelaySource { Environment, Configured, Cached, AutoDetected, Fallback }
+
+/// Relay host selected for a call together with its measured TCP connect latency.
+@derive(Eq, Show)
+pub struct RelaySelection { pub host: str, pub rtt_ms: Option<u64>, pub source: RelaySource }
+
+/// Formats the selection for the call timeline.
+pub fn RelaySelection.describe(selection: RelaySelection) -> str {
+    let source = match selection.source {
+        .AutoDetected => "auto",
+        .Cached => "cached",
+        .Environment => "env $RELAY_HOST_ENV",
+        .Configured => "configured",
+        .Fallback => "fallback",
+    }
+    match selection.rtt_ms {
+        .Some(rtt) => "${selection.host} ($rtt ms, $source)",
+        .None => "${selection.host} ($source)",
+    }
+}
+
+pub fn override_selection(configured: str, env_value: Option<str>) -> Option<RelaySelection> {
+    let trimmed = configured.trim()
+    if !trimmed.is_empty() && trimmed != DEFAULT_RELAY_HOST { return .Some(RelaySelection { host: trimmed, rtt_ms: .None, source: .Configured }) }
+    let from_env = (env_value ?? "").trim()
+    if from_env.is_empty() { .None } else { .Some(RelaySelection { host: from_env, rtt_ms: .None, source: .Environment }) }
+}
+
+/// One probe: the place of the host in the candidate list, the host and its latency in nanoseconds.
+@derive(Eq, Show)
+pub struct RelayProbeResult { pub index: u64, pub host: str, pub rtt_ns: Option<u64> }
+
+pub fn select_fastest(results: Vec<RelayProbeResult>) -> Option<RelaySelection> {
+    let best: Option<(u64, u64, str)> = .None
+    for result in results {
+        let .Some(rtt) = result.rtt_ns else { continue }
+        let wins = match best {
+            .Some(known) => rtt < known.0 || (rtt == known.0 && result.index < known.1),
+            .None => true,
+        }
+        if wins { best = .Some((rtt, result.index, result.host.clone())) }
+    }
+    match best {
+        .Some(found) => .Some(RelaySelection { host: found.2.clone(), rtt_ms: .Some(found.0 / 1_000_000), source: .AutoDetected }),
+        .None => .None,
+    }
+}
+
+/// Time of a TCP connect, which carries nothing of the user.
+pub shareable service RelayProbe {
+    /// The fastest of the host's addresses, raced after the name is resolved; `.None` without an answer in time.
+    fn rtt_ns(host: str, port: u16, limit_ms: u64) -> Option<u64>
+}
+
+pub layer RelayProbe.Unavailable: RelayProbe {
+    fn rtt_ns(host: str, port: u16, limit_ms: u64) -> Option<u64> { .None }
+}
+
+priv fn note_probe(results: std.sync.Mutex<Vec<RelayProbeResult>>, move result: RelayProbeResult) { results.with { mut held => held.push(result.clone()) } }
+
+priv fn probe_one(results: std.sync.Mutex<Vec<RelayProbeResult>>, index: u64, host: str, port: u16) needs { RelayProbe } {
+    note_probe(results, RelayProbeResult { index, host: host.clone(), rtt_ns: RelayProbe.rtt_ns(host, port, RELAY_PROBE_TIMEOUT_MS) })
+}
+
+priv fn probes_done(results: std.sync.Mutex<Vec<RelayProbeResult>>) -> (u64, bool) { results.with { mut held => (held.len(), held.any({ result => result.rtt_ns.is_some() })) } }
+
+priv fn probe_all(results: std.sync.Mutex<Vec<RelayProbeResult>>, candidates: Vec<str>) needs { RelayProbe, std.tasks.Tasks } {
+    let _ = std.tasks.for_n_bounded<()>(candidates.len(), candidates.len()) { index => probe_one(results, index, candidates[index], RELAY_PROBE_PORT) }
+}
+
+/// Returns a short time after the first answer.
+priv fn watch_probes(results: std.sync.Mutex<Vec<RelayProbeResult>>, count: u64) needs { std.sys.Clock } {
+    let settle_at: Option<std.time.Instant> = .None
+    loop {
+        let (done, answered) = probes_done(results)
+        if done == count { return }
+        let now = clock_now()
+        if answered && settle_at.is_none() { settle_at = .Some(after(now, RELAY_PROBE_GRACE)) }
+        if settle_at is .Some(at) && now >= at { return }
+        std.sys.Clock.sleep(RELAY_PROBE_POLL)
+    }
+}
+
+/// Probes every candidate at once. The first answer leaves the others a short time to be faster.
+pub fn probe_candidates(candidates: Vec<str>) -> RelaySelection needs { RelayProbe, std.sys.Clock, std.tasks.Tasks } {
+    if candidates.is_empty() { return RelaySelection { host: DEFAULT_RELAY_HOST, rtt_ms: .None, source: .Fallback } }
+    let results: std.sync.Mutex<Vec<RelayProbeResult>> = std.sync.Mutex.new([])
+    race {
+        probe_all(results, candidates),
+        watch_probes(results, candidates.len()),
+    }
+    let found = std.sync.Mutex.into_inner(move results)
+    select_fastest(found) ?? RelaySelection { host: DEFAULT_RELAY_HOST, rtt_ms: .None, source: .Fallback }
+}
+
+/// One relay grant and auto-detected lowest-latency relay host per engine.
+pub shareable service RelayCache {
+    fn grant() -> RelayGrant fails { Error }
+    /// Respects a non-default `configured` host or `TEAMS_RELAY_HOST`, otherwise probes the candidates in
+    /// parallel and keeps the lowest-latency host.
+    fn resolve_host(configured: str) -> RelaySelection
+}
+
+priv struct RelayKept { grant: Option<(RelayGrant, std.time.Instant)> = .None, host: Option<(str, Option<u64>, std.time.Instant)> = .None }
+
+priv fn kept_grant(kept: std.sync.Mutex<RelayKept>, now: std.time.Instant) -> Option<RelayGrant> {
+    kept.with { mut held =>
+        let .Some(entry) = held.grant else { return .None }
+        if still_fresh(entry.0.expires_in_seconds, elapsed(entry.1, now)) { .Some(entry.0.clone()) } else { .None }
+    }
+}
+
+priv fn keep_grant(kept: std.sync.Mutex<RelayKept>, grant: RelayGrant, now: std.time.Instant) { kept.with { mut held => { held.grant = .Some((grant.clone(), now)) } } }
+
+priv fn kept_host(kept: std.sync.Mutex<RelayKept>, now: std.time.Instant) -> Option<RelaySelection> {
+    kept.with { mut held =>
+        let .Some(entry) = held.host else { return .None }
+        if elapsed(entry.2, now) < RELAY_HOST_CACHE_TTL { .Some(RelaySelection { host: entry.0.clone(), rtt_ms: entry.1, source: .Cached }) } else { .None }
+    }
+}
+
+priv fn keep_host(kept: std.sync.Mutex<RelayKept>, selection: RelaySelection, now: std.time.Instant) { kept.with { mut held => { held.host = .Some((selection.host.clone(), selection.rtt_ms, now)) } } }
+
+/// `env_value` is what `TEAMS_RELAY_HOST` holds, `candidates` normally `relay_candidates()`.
+pub layer RelayCache.Live(env_value: Option<str>, candidates: Vec<str>): RelayCache needs { SessionWire, RelayProbe, std.sys.Clock, std.tasks.Tasks } {
+    let kept: std.sync.Mutex<RelayKept> = std.sync.Mutex.new(RelayKept {})
+
+    fn grant() -> RelayGrant fails { Error } {
+        if kept_grant(kept, clock_now()) is .Some(grant) { return grant.clone() }
+        let grant = fetch_relay_grant()?
+        keep_grant(kept, grant, clock_now())
+        grant
+    }
+    fn resolve_host(configured: str) -> RelaySelection {
+        if override_selection(configured, env_value) is .Some(chosen) { return chosen.clone() }
+        if kept_host(kept, clock_now()) is .Some(known) { return known.clone() }
+        let selection = probe_candidates(candidates)
+        // A fallback does not poison the cache.
+        if selection.source == .AutoDetected { keep_host(kept, selection, clock_now()) }
+        selection
+    }
+}

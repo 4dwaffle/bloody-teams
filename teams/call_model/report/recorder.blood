@@ -1,0 +1,218 @@
+/// Writes down what happens in a call, for its report: `CallRecorder`.
+/// Names and addresses stay in here. The report holds only placeholders, see `Scrubber`.
+namespace teams.call_model
+
+pub const SETTING_META_KEY: str = "call_test_report"
+priv const UNEXPECTED_STOP: str = "The call stopped unexpectedly"
+
+@derive(Eq, Show) priv enum Outcome { Requested, Confirmed { at_ms: u64 }, Failed { message: str } }
+
+/// Why the report's call ended: the engine said so, or the app quit while it ran.
+@derive(Eq, Show) priv enum CallEnd { Engine { reason: teams.calling.EndReason }, AppQuit }
+
+@derive(Eq, Show) priv struct FeatureRecord { at_ms: u64, feature: str, detail: str, outcome: Outcome }
+
+@derive(Eq, Show) pub struct OwnIdentity { pub mri: str, pub display_name: str, pub email: str }
+
+pub struct CallRecorder {
+    priv started_at: std.time.Timestamp
+    priv started: std.time.Instant
+    priv kind: CallKind
+    priv incoming: bool
+    priv demo: bool
+    priv me: OwnIdentity
+    /// Mri and name.
+    priv people: Vec<(str, str)>
+    priv peak_participants: u64
+    priv states: Vec<(u64, str)>
+    priv connected_ms: Option<u64>
+    priv ended: Option<(u64, CallEnd)>
+    priv features: Vec<FeatureRecord>
+    priv notices: Vec<(u64, str)>
+    priv captions: u32
+    priv series: StatsSeries
+    priv others_unmuted: bool
+    priv own_unmuted: bool
+    priv paths: Vec<(u64, teams.calling.MediaPath)>
+    priv diagnostics: Option<teams.calling.CallDiagnostics>
+}
+
+/// Reports are on until the user turns them off.
+pub fn load_enabled(store: teams.store.Store) -> bool needs { teams.store.Native } { saved_meta(store, SETTING_META_KEY) != .Some("0") }
+
+priv fn on_off(on: bool) -> str { if on { "on" } else { "off" } }
+
+/// The bare name of an enum value: `AudioOnly` for `RecordingKind.AudioOnly`.
+priv fn variant_name(shown: str) -> str { shown[(shown.find(".") ?? 0u64) + 1u64..shown.len()].clone() }
+
+pub fn CallRecorder.begin(kind: CallKind, incoming: bool, demo: bool, move me: OwnIdentity, move people: Vec<(str, str)>) -> CallRecorder needs { std.sys.Clock } {
+    CallRecorder {
+        started_at: std.time.Timestamp { ns: std.time.wall_ns() }, started: instant_now(), kind, incoming, demo, me, people, peak_participants: 0u64,
+        states: [], connected_ms: .None, ended: .None, features: [], notices: [], captions: 0u32, series: StatsSeries.new(), others_unmuted: true,
+        own_unmuted: true, paths: [], diagnostics: .None,
+    }
+}
+
+priv fn CallRecorder.elapsed_ms(r: CallRecorder) -> u64 needs { std.sys.Clock } { teams.calling.elapsed_ms(r.started, instant_now()) }
+
+/// Something the user asked for that the call has yet to confirm.
+pub fn CallRecorder.feature(mut r: CallRecorder, feature: str, detail: str) needs { std.sys.Clock } {
+    r.features.push(FeatureRecord { at_ms: r.elapsed_ms(), feature: feature.clone(), detail: detail.clone(), outcome: .Requested })
+}
+
+/// Something that only happens here and so is confirmed at once.
+pub fn CallRecorder.local_feature(mut r: CallRecorder, feature: str, detail: str) needs { std.sys.Clock } {
+    r.feature(feature, detail)
+    r.confirm(feature)
+}
+
+pub fn CallRecorder.command(mut r: CallRecorder, command: teams.calling.CallCommand) needs { std.sys.Clock } {
+    if describe_command(command) is .Some(described) { r.feature(described.0, described.1) }
+}
+
+/// The latest open request of a feature gets its answer.
+priv fn CallRecorder.settle(mut r: CallRecorder, feature: str, move outcome: Outcome) {
+    let at = r.features.len()
+    while at > 0u64 {
+        at -= 1u64
+        if r.features[at].feature == feature && r.features[at].outcome == .Requested {
+            r.features[at].outcome = outcome
+            return
+        }
+    }
+}
+
+priv fn CallRecorder.confirm(mut r: CallRecorder, feature: str) needs { std.sys.Clock } { r.settle(feature, .Confirmed(r.elapsed_ms())) }
+
+pub fn CallRecorder.observe(mut r: CallRecorder, update: teams.calling.CallUpdate) needs { teams.base.Locale, std.sys.Clock } {
+    let at_ms = r.elapsed_ms()
+    match update {
+        .State(state) => r.note_state(state, at_ms)
+        .OwnIdentity(mri) => r.me.mri = mri.clone()
+        .Muted(muted) => {
+            r.own_unmuted = !muted
+            r.confirm("mute")
+        }
+        .Camera(_) => r.confirm("camera")
+        .LocalShare(_) | .ShareSound(_) => r.confirm("share")
+        .Hold(state) => {
+            r.states.push((at_ms, "hold ${match state { .Active => "active", .Local => "local", .Remote => "remote" }}"))
+            r.confirm("hold")
+        }
+        .Recording(_) => r.confirm("recording")
+        .OwnHand(_) => r.confirm("hand")
+        .Reaction { mri, .. } => if mri == r.me.mri { r.confirm("reaction") }
+        .Captions(state) => match state {
+            .Failed(message) => r.settle("captions", .Failed(teams.base.ui_locale.localize_notice(message)))
+            .On => r.confirm("captions")
+            _ => ()
+        }
+        .Caption(_) => r.captions += 1u32
+        .Organizer { status, error, .. } => if status is .Some(_) { r.confirm("people action") } else { r.settle("people action", .Failed(error.clone())) }
+        .Roster(entries) => r.note_roster(entries)
+        .Notice(payload) => r.notices.push((at_ms, teams.base.ui_locale.localize_notice(payload)))
+        .Health(health) => {
+            r.series.observe_health(health, at_ms)
+            let last = r.paths.len()
+            if last == 0u64 || r.paths[last - 1u64].1 != health.path { r.paths.push((at_ms, health.path)) }
+        }
+        .Sample(sample) => r.series.observe_sample(sample, r.others_unmuted, r.own_unmuted)
+        .Diagnostics(diagnostics) => {
+            r.diagnostics = .Some(diagnostics.clone())
+            let missing = missing_diagnostics_notice()
+            r.notices.retain({ notice => notice.1 != missing })
+        }
+        _ => ()
+    }
+}
+
+priv fn CallRecorder.note_roster(mut r: CallRecorder, entries: Vec<teams.calling.RosterEntry>) {
+    let present = 0u64
+    r.others_unmuted = false
+    for entry in entries {
+        if !r.people.any({ known => known.0 == entry.mri }) { r.people.push((entry.mri.clone(), entry.display_name.clone())) }
+        if entry.in_lobby { continue }
+        present += 1u64
+        if !entry.muted && entry.mri != r.me.mri { r.others_unmuted = true }
+    }
+    r.peak_participants = std.num.max(r.peak_participants, present)
+}
+
+/// Gives a call that never reported its end the reason the app shows for it.
+pub fn CallRecorder.end_if_open(mut r: CallRecorder) needs { std.sys.Clock } {
+    if r.ended is .None { r.note_state(.Ended(.Failed(UNEXPECTED_STOP)), r.elapsed_ms()) }
+}
+
+/// The app quits while the call still runs: the quit ends it, not an engine
+/// failure. A call that already ended keeps its reason.
+pub fn CallRecorder.end_on_quit(mut r: CallRecorder) needs { std.sys.Clock } {
+    if r.ended is .Some(_) { return }
+    let at_ms = r.elapsed_ms()
+    r.note_name("ended", at_ms)
+    r.ended = .Some((at_ms, CallEnd.AppQuit))
+}
+
+priv fn CallRecorder.note_name(mut r: CallRecorder, name: str, at_ms: u64) {
+    let last = r.states.len()
+    if last == 0u64 || r.states[last - 1u64].1 != name { r.states.push((at_ms, name.clone())) }
+}
+
+priv fn CallRecorder.note_state(mut r: CallRecorder, state: teams.calling.CallState, at_ms: u64) needs { std.sys.Clock } {
+    r.note_name(match state { .Idle => "idle", .Connecting => "connecting", .Connected(_) => "connected", .Reconnecting(_) => "reconnecting", .Ended(_) => "ended" }, at_ms)
+    if state is .Connected(_) && r.connected_ms is .None { r.connected_ms = .Some(at_ms) }
+    if state is .Ended(reason) {
+        if r.ended is .None {
+            r.ended = .Some((at_ms, CallEnd.Engine(reason.clone())))
+            r.confirm("hangup")
+        }
+    }
+}
+
+/// Feature and detail of a command the report names.
+priv fn describe_command(command: teams.calling.CallCommand) -> Option<(str, str)> {
+    let (feature, detail): (str, str) = match command {
+        .Mute(mute) => ("mute", std.text.ascii_lower_str(variant_name("$mute")))
+        .SetCamera(on) => ("camera", on_off(on))
+        .StartShare(source) => ("share", "start ${std.text.ascii_lower_str(variant_name("${source.kind}"))}")
+        .StopShare => ("share", "stop")
+        .SetShareSound(on) => ("share", "sound ${on_off(on)}")
+        .SetShareMotion(on) => ("share", "motion ${on_off(on)}")
+        .SetShareStandout(on) => ("share", "standout ${on_off(on)}")
+        .HoldForSwitch => ("hold", "hold for meeting switch")
+        .Hold(held) => ("hold", if held { "hold" } else { "resume" })
+        .Transfer { target, replaces } => ("transfer", "${if replaces is .Some(_) { "consulted" } else { "blind" }} to ${target.mri}")
+        .Invite { callees, group_thread } => ("add people", "${callees.len()} invited${if group_thread is .Some(_) { ", into a group chat" } else { "" }}")
+        .StartRecording { kind, .. } => ("recording", "start ${variant_name("$kind")}")
+        .StopRecording(scope) => ("recording", "stop ${variant_name("$scope")}")
+        .ConsentToRecording => ("recording", "consent")
+        .SetCaptions(on) => ("captions", on_off(on))
+        .SetCaptionLanguage(tag) => ("captions", "language $tag")
+        .SetHand(raised) => ("hand", on_off(raised))
+        .LowerHand(mri) => ("hand", "lower $mri")
+        .LowerAllHands => ("hand", "lower all")
+        .SendReaction(reaction) => ("reaction", reaction_name(reaction))
+        .Admit(mri) => ("people action", "admit $mri")
+        .AdmitAll => ("people action", "admit all")
+        .Deny(mri) => ("people action", "deny $mri")
+        .MuteParticipant(mri) => ("people action", "mute $mri")
+        .MuteAll => ("people action", "mute all")
+        .Spotlight(mri) => ("people action", "spotlight $mri")
+        .StopSpotlight(mri) => ("people action", "stop spotlight $mri")
+        .RemoveParticipant(mri) => ("people action", "remove $mri")
+        .SetLock(locked) => ("people action", "lock ${on_off(locked)}")
+        .SetRole { mri, role } => ("people action", "role ${variant_name("$role")} for $mri")
+        .SetAttendeeModality { mri, modality, allowed } => {
+            ("people action", "${variant_name("$modality")} ${if allowed { "allowed" } else { "blocked" }} for $mri")
+        }
+        .SetAttendeeRestrictions { mic_off, camera_off } => ("people action", "attendee restrictions mic_off=$mic_off camera_off=$camera_off")
+        .EndMeeting => ("people action", "end meeting for all")
+        .OpenWhiteboard { .. } => ("whiteboard", "open")
+        .Hangup => ("hangup", "local")
+        _ => return .None
+    }
+    .Some((feature, detail))
+}
+
+priv fn reaction_name(reaction: teams.calling.Reaction) -> str {
+    if reaction is .Other(name) { "Other(${std.json.encode<str>(name)})" } else { variant_name("$reaction") }
+}

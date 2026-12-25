@@ -1,0 +1,128 @@
+namespace teams.media.segmentation
+
+const LARGE: ModelSpec = ModelSpec { name: "large", network: .PpHumanSeg, width: 512, height: 288, range: .Signed }
+
+/// Models that answer at once with a half-visible person. The id is the width of the model.
+/// `Clock.Test` advances by the time `slow` stands for.
+layer Models.Fake(missing: u64): Models {
+    fn open(spec: ModelSpec, _device: Device) -> u64 fails { ModelError } {
+        if spec.width == missing { fail ModelError { message: "no memory" } }
+        spec.width
+    }
+    fn run(_id: u64, spec: ModelSpec, _input: Vec<f32>) -> Vec<f32> fails { ModelError } {
+        Vec.filled((if spec.network == .PpHumanSeg { 2u64 } else { 1u64 }) * spec.width * spec.height, 0.5f32)
+    }
+    fn close(_id: u64) -> () {}
+}
+
+fn three_rungs() -> Vec<Rung> {
+    [Rung { spec: MEDIAPIPE, device: .Cpu { threads: 1u32 } }, Rung { spec: PP_HUMANSEG, device: .Gpu }, Rung { spec: LARGE, device: .Gpu }]
+}
+fn frame() -> teams.media.webrtc.I420Buffer { teams.media.yuv.abgr_to_i420(Vec.filled(64 * 36 * 4, 128u8), 64 * 4, 64u32, 36u32) }
+
+test "inputs are planar and scaled to the model range" {
+    let tiny = ModelSpec { name: "tiny", network: .PpHumanSeg, width: 2, height: 1, range: .Signed }
+    let rgba = [255u8, 0u8, 51u8, 255u8, 0u8, 255u8, 102u8, 255u8]
+    let signed = tiny.input_from_rgba(rgba)
+    assert signed.len() == 6
+    assert std.f32.abs(signed[0] - 1.0f32) < 0.000001f32
+    assert std.f32.abs(signed[1] + 1.0f32) < 0.000001f32
+    assert std.f32.abs(signed[2] + 1.0f32) < 0.000001f32
+    let unit = ModelSpec { range: .Unit, ..tiny.clone() }.input_from_rgba(rgba)
+    assert std.f32.abs(unit[4] - 0.2f32) < 0.000001f32 && std.f32.abs(unit[5] - 0.4f32) < 0.000001f32
+    assert tiny.mask([0.5f32]).is_none()
+    // The background plane is left out.
+    let .Some(person) = tiny.mask([0.0f32, 1.0f32, 1.5f32, -0.2f32]) else { assert false; return }
+    assert person.values == [1.0f32, 0.0f32]
+    assert person.tight
+}
+
+test "the best rung within budget is chosen" {
+    provide { Models.Fake(0), std.sys.Clock.Test } {
+        // Every reading of the clock is one step later, so a run takes one step.
+        std.sys.Clock.Test.set_step(std.time.millis(50))
+        assert choose(three_rungs()) == .Some((2u64, 512u64))
+        std.sys.Clock.Test.set_step(std.time.millis(51))
+        assert choose(three_rungs()).is_none()
+        let cpu: Vec<Rung> = [Rung { spec: MEDIAPIPE, device: .Cpu { threads: 1u32 } }, Rung { spec: PP_HUMANSEG, device: .Cpu { threads: 4u32 } }]
+        std.sys.Clock.Test.set_step(std.time.millis(50))
+        assert choose(cpu).is_none()
+        std.sys.Clock.Test.set_step(std.time.millis(35))
+        assert choose(cpu) == .Some((1u64, 320u64))
+    }
+}
+
+test "a rung that does not load leaves the next one" {
+    provide { Models.Fake(512), std.sys.Clock.Test } {
+        assert choose(three_rungs()) == .Some((1u64, 320u64))
+    }
+}
+
+test "the smallest model serves until the choice is there" {
+    provide { Models.Fake(0), std.sys.Clock.Test } {
+        let ladder = LadderSegmenter.new(three_rungs())?
+        assert ladder.infer(frame())?.width == MEDIAPIPE.width
+        assert !ladder.accelerated()
+        ladder.adopt(2, 512)
+        assert ladder.infer(frame())?.width == LARGE.width
+        assert ladder.accelerated()
+        ladder.close()
+    }
+}
+
+test "sustained overload steps down until a model keeps up" {
+    provide { Models.Fake(0) } {
+        let ladder = LadderSegmenter { rungs: three_rungs(), open: [.Some(1u64), .Some(2u64), .Some(3u64)], active: 2, timings: [] }
+        for expected in [PP_HUMANSEG.width, MEDIAPIPE.width, MEDIAPIPE.width] {
+            for _ in 0..TIMING_WINDOW { ladder.record(BEHIND + 5_000_000) }
+            assert ladder.active().width == expected
+        }
+        assert ladder.open[1].is_none() && ladder.open[2].is_none()
+    }
+}
+
+test "a step down skips a model that does not load" {
+    provide { Models.Fake(320) } {
+        let ladder = LadderSegmenter { rungs: three_rungs(), open: [.Some(1u64), .None, .Some(3u64)], active: 2, timings: [] }
+        ladder.step_down()
+        assert ladder.active() == MEDIAPIPE
+    }
+}
+
+test "one model serves every computer with onnx runtime" {
+    let start = Rung { spec: MEDIAPIPE, device: .Cpu { threads: 1u32 } }
+    assert rungs(false, true) == [start.clone()]
+    assert rungs(true, true) == [start.clone(), Rung { spec: PP_HUMANSEG, device: .Gpu }]
+    assert rungs(true, false) == [start.clone(), Rung { spec: PP_HUMANSEG, device: .Cpu { threads: 2u32 } }]
+}
+
+test "every ladder model runs and answers one value per cell" {
+    provide { Models.Onnx, Native, teams.media.noise_stage.Native } {
+        assert onnx_runtime_available()
+        for spec in [MEDIAPIPE, PP_HUMANSEG] {
+            let id = Models.open(spec, .Cpu { threads: 2u32 })?
+            let output = Models.run(id, spec, spec.input(frame()))?
+            assert spec.mask(output).is_some()
+            Models.close(id)
+        }
+    }
+}
+
+test "the gpu answers like the cpu when there is one" {
+    provide { Models.Onnx, Native, teams.media.noise_stage.Native } {
+        if !gpu_available() { return }
+        for spec in [MEDIAPIPE, PP_HUMANSEG] {
+            let input = spec.input(frame())
+            // A machine without a graphics adapter has the library but cannot open a session.
+            let gpu = try { Models.open(spec, .Gpu)? } catch { ModelError { .. } => return }
+            let actual = try { Models.run(gpu, spec, input)? } catch { ModelError { .. } => return }
+            let cpu = Models.open(spec, .Cpu { threads: 2u32 })?
+            let expected = Models.run(cpu, spec, input)?
+            let sum: f32 = 0.0f32
+            for i in 0..actual.len() { sum += std.f32.abs(actual[i] - expected[i]) }
+            assert sum / actual.len().to_f32() < 0.02f32
+            Models.close(gpu)
+            Models.close(cpu)
+        }
+    }
+}

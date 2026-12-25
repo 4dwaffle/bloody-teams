@@ -1,0 +1,389 @@
+namespace teams.calling
+
+// Gets a call on its way.
+
+/// What `prepare` needs to know about the user.
+pub struct CallIdentity { pub object_id: str, pub display_name: str, pub endpoint_id: str }
+
+pub fn CallIdentity.own_mri(identity: CallIdentity) -> str { "8:orgid:${identity.object_id}" }
+
+pub fn CallIdentity.participant(identity: CallIdentity, participant_id: str) -> Participant {
+    Participant {
+        mri: identity.own_mri(),
+        display_name: identity.display_name.clone(),
+        endpoint_id: identity.endpoint_id.clone(),
+        participant_id: participant_id.clone(),
+        language_id: "en-gb",
+    }
+}
+
+priv fn setup_limit() -> StepLimit { StepLimit { limit: .Some(SETUP_STEP_TIMEOUT) } }
+
+/// A half-open socket would swallow the media answer.
+priv fn check_socket(mut control: CallControl, signaling: Signaling) needs { StepIo } fails { Error } {
+    let started = clock_now()
+    // Links of the same call id differ only in the address of the socket.
+    let before_links = CallRoutes.refresh("check")
+    let checked = control.wait_step(signaling, .ConfirmSocket, StepLimit {})?
+    let .Confirmed(found) = checked else { return }
+    let label = match found {
+        .Alive => "answered",
+        .Unsupported => "in-page socket, not checked",
+        .Unconfirmed => "no answer and no new socket, joining anyway",
+        .Reconnected => if CallRoutes.refresh("check") == before_links { "silent, reconnected, address unchanged" } else { "silent, reconnected, new address" },
+    }
+    Timeline.record("Trouter checked", "$label in ${elapsed_ms(started, clock_now())} ms")
+}
+
+/// The chat a call belongs to, which Teams needs when a bot or another person is added.
+priv fn people_thread(plan: CallPlan, own_object_id: str) -> Option<str> {
+    match plan {
+        .Outgoing(spec) => match spec {
+            .People { thread_id, .. } => if thread_id.is_empty() { .None } else { .Some(thread_id.clone()) },
+            _ => .None,
+        },
+        .Incoming(call) => {
+            let notification = call.notification.clone()
+            if notification.is_multi_party { return .None }
+            if notification.thread_id is .Some(thread) && thread != notification.caller.mri { return .Some(thread.clone()) }
+            one_to_one_thread(own_object_id, notification.caller.mri)
+        },
+    }
+}
+
+/// The audio engine of the call with its devices, muted until the setup is through.
+priv fn start_call_audio(mut control: CallControl, options: CallOptions, warm: bool) -> (AudioStarted, MicStart) needs { MediaEngine, CallPipe, std.sys.Clock } {
+    let audio = MediaEngine.start_audio(AudioRequest { mode: options.audio, tone_hz: options.tone_hz, input: options.input.clone(), output: options.output.clone(), mic: options.mic })
+    MediaEngine.set_audio_sending(false)
+    let now = clock_now()
+    if !audio.microphone_pending { return (audio, MicStart.settled(now)) }
+    if warm { return (audio, MicStart.opening(now)) }
+    // The unmute of the join dialog can arrive during the requests above.
+    if control.unmute_waits() {
+        MediaEngine.warm_microphone(options.input)
+        return (audio, MicStart.opening(now))
+    }
+    (audio, MicStart.released(now))
+}
+
+/// Fills in the devices and tells the app about them.
+priv fn announce_devices(mut s: CallLoop) needs { MediaEngine, CallPipe, Timeline } {
+    tell(.ListenOnly(s.audio.listen_only))
+    s.device_lists = MediaEngine.devices()
+    s.applied_input = applied_device(s.device_lists.inputs, present_or_default(s.device_lists.inputs, s.input), MediaEngine.system_default(.Capture))
+    record_missing_input(s.device_lists.inputs, .SystemDefault, s.input)
+    s.applied_output = applied_device(s.device_lists.outputs, s.output, MediaEngine.system_default(.Render))
+    Timeline.record("audio setup", "listen only ${s.audio.listen_only}, ${s.device_lists.inputs.len()} input(s), ${s.device_lists.outputs.len()} output(s); ${s.audio.adm_state}")
+    record_audio_devices(s.device_lists, s.applied_input, s.applied_output)
+    tell(.Devices(s.device_lists.clone()))
+    tell_selected(s)
+}
+
+/// The camera preview of a video call, with the background the app chose for it.
+priv fn start_preview(mut s: CallLoop, accepts_video: bool) needs { MediaEngine, CallPipe, Timeline } fails { Error } {
+    if s.options.wait_for_background && (s.options.start_camera || accepts_video) { MediaEngine.set_background(s.control.take_background()? ?? .Pending) }
+    if s.options.preview_camera.clone() is .Some(key) {
+        MediaEngine.bind_preview_camera(key)
+        s.camera_choice = .Device(key.clone())
+    }
+    if !s.options.start_camera { return }
+    let started = try MediaEngine.preview_camera(s.camera_choice)
+    if started is .Err(error) { Timeline.record("camera preview failed", error.text()) } else { tell(.Camera(true)) }
+}
+
+priv fn place_call(mut s: CallLoop, signaling: Signaling, spec: CallSpec, mut leaving: Leaving) needs { CallIo } fails { Error } {
+    let target = spec.target()
+    let direct_invite = target.is_one_to_one() && !s.options.concurrent
+    let offer_started = clock_now()
+    s.control.check_terminal(false)?
+    let media = create_offer(mut s.current, s.audio.track, s.layout, direct_invite)?
+    s.control.check_terminal(false)?
+    Timeline.record("offer created", "${elapsed_ms(offer_started, clock_now())} ms")
+    s.layout_plan = media.plan.clone()
+    if s.layout == .OneToOne { s.direct_video_mid = .Some(CAMERA_MID) }
+    Timeline.record("setLocalDescription", "${media.signaled.lines.len()} m-line(s) signaled")
+    Timeline.record_sdp("local offer", media.signaled.sdp)
+    Timeline.dump_sdp("1-browser-offer.sdp", media.browser_offer)
+    Timeline.dump_sdp("2-teams-offer.sdp", media.signaled.sdp)
+    let invitation = Invitation {
+        from: s.participant.clone(),
+        offer_sdp: media.signaled.sdp.clone(),
+        media_leg_id: s.media_leg_id.clone(),
+        callbacks: s.links.clone(),
+        target: target.clone(),
+        modalities: media.modalities.clone(),
+        direct: !s.options.concurrent,
+    }
+    let threadless = invitation.is_direct()
+    let step: CallStep = .Create(invitation.clone())
+    if target is .Meeting(meeting) {
+        let subscribed = s.control.wait_step(signaling, .Subscribe { from: s.participant.clone(), links: s.links.clone(), meeting: meeting.clone() }, StepLimit {})?
+        if subscribed is .Talk(conversation) { step = .Join { subscribed: conversation.clone(), invitation } }
+    }
+    let created = s.control.wait_step(signaling, step, setup_limit())?
+    let .Talk(conversation) = created else { return }
+    // People and the Echo test call share outgoing ringback while connecting.
+    if spec.is_people() || spec == .Echo { tell(.Progress(.Calling)) }
+    MediaEngine.open_playout()
+    if spec.is_people() { s.outgoing_deadline = .Some(after(clock_now(), if threadless { DIRECT_OUTGOING_TIMEOUT } else { OUTGOING_TIMEOUT })) }
+    bind_call_lines(s.current.peer, media.video)
+    s.offered = .Some(media)
+    s.remote = RemoteCall { conversation: conversation.clone(), participant: s.participant.clone(), threadless }
+    leaving.remote = .Some(s.remote.clone())
+}
+
+/// What answering a ring still has to do once the receive side of the call exists.
+@derive(Eq)
+priv struct AnsweredRing { sending_camera: bool = false, share_mid: Option<str> = .None, group_offer: Option<AnsweredMedia> = .None, from_mixer: bool = false }
+
+priv fn answer_ring(mut s: CallLoop, signaling: Signaling, call: IncomingCall, mut leaving: Leaving) -> AnsweredRing needs { CallIo } fails { Error } {
+    let attached = call.attached.clone()
+    let .Some(teams_offer) = attached.offer_sdp.clone() else { fail .Signaling("attach answer without an offer") }
+    let .Some(conversation) = attached.conversation.clone() else { fail .Signaling("attach answer without a conversation") }
+    s.remote = RemoteCall { conversation, participant: s.participant.clone(), threadless: call.notification.thread_id.is_none() }
+    leaving.remote = .Some(s.remote.clone())
+    let one_to_one = !attached.from_mixer && !call.notification.is_multi_party
+    s.layout = if one_to_one { .OneToOne } else { .Conference }
+    let sends_video = call.accept == .Video && MediaEngine.local_video().available
+    Timeline.dump_sdp("3-teams-offer.sdp", teams_offer)
+    // A group call's mixer offer is answered like an escalation's: every video mid stays
+    // (gallery, screen share). Rejecting them stops their transceivers for good, so no
+    // later renegotiation brings cameras or a shared screen back.
+    let wish = AnswerWish { track: .Some(s.audio.track), direct: one_to_one, keep_receive_slots: !one_to_one, mixer: !one_to_one && attached.from_mixer }
+    if sends_video { wish.camera = .Some(MediaEngine.local_track(.Camera)) }
+    let answered = answer_offer_with(mut s.current, teams_offer, wish)?
+    s.layout_plan = answered.remote.plan()
+    let ring = AnsweredRing { from_mixer: attached.from_mixer }
+    // The direct camera and share routing is one-to-one only; a group call routes its
+    // video through the slot table that negotiate_video_lines builds.
+    if one_to_one {
+        s.direct_video_mid = answered.camera_mid.clone()
+        ring.share_mid = answered.receiving_share_mid.clone()
+    } else { ring.group_offer = .Some(answered.clone()) }
+    Timeline.record("setRemoteDescription", "offer applied, ${answered.remote.lines.len()} signaled line(s)")
+    if one_to_one { Timeline.record("ice gathered", s.current.gathering_summary()) }
+    Timeline.record_sdp("remote offer", teams_offer)
+    Timeline.record_sdp("local answer", answered.answer_sdp)
+    Timeline.dump_sdp("4-teams-answer.sdp", answered.answer_sdp)
+    let .Some(url) = attached.links.get_cloned("acceptance") else { fail .Signaling("attach answer without an acceptance link") }
+    // The socket used for attach can change while ringing or gathering ICE.
+    s.links = CallRoutes.refresh(s.links.call_id())
+    let answer = CallAnswer {
+        from: s.participant.clone(),
+        answer_sdp: answered.answer_sdp.clone(),
+        media_leg_id: s.media_leg_id.clone(),
+        callbacks: s.links.clone(),
+        modalities: accepted_modalities(sends_video && answered.camera_mid.is_some()),
+    }
+    let acknowledged = s.control.wait_step(signaling, .Accept { url, answer }, setup_limit())?
+    s.negotiator.answered_incoming(attached.from_mixer)
+    s.remote_set = true
+    s.media_links.extend(attached.links.clone())
+    if acknowledged is .Links(links) { s.media_links.extend(links.clone()) }
+    ring.sending_camera = bind_ring_lines(mut s, answered, one_to_one, sends_video)?
+    s.keep_alive_link = s.media_links.get_cloned("callLeg")
+    s.remember_call_leg(s.keep_alive_link.clone())
+    s.keep_alive_at = .Some(after(clock_now(), keep_alive_period(.None)))
+    ring
+}
+
+/// A group call binds the camera and share lines like an escalation, so a camera
+/// or a share started later finds its line; a one-to-one call binds the camera only
+/// when it is sent. Says whether the camera sends now.
+priv fn bind_ring_lines(mut s: CallLoop, answered: AnsweredMedia, one_to_one: bool, sends_video: bool) -> bool needs { CallIo } fails { Error } {
+    if one_to_one && !sends_video { return false }
+    let found = video_lines_from_answer(s.current.peer, answered)
+    let .Some(lines) = found else {
+        if answered.camera_mid.is_some() || !one_to_one { Timeline.record("video lines not attached", "no transceiver for the camera line") }
+        return false
+    }
+    let bound = try MediaEngine.bind_lines(s.current.peer, VideoLines { camera: lines.camera, share: if one_to_one { .None } else { lines.share } })
+    if bound is .Err(error) {
+        Timeline.record("video lines not attached", error.text())
+        return false
+    }
+    if !sends_video { return false }
+    // Acceptance can take seconds. Keep the preview choice unless
+    // another one arrived while we were answering the offer.
+    if s.control.take_background()? is .Some(background) { MediaEngine.set_background(background) }
+    let started = try MediaEngine.start_camera(s.camera_choice)
+    let .Err(error) = started else { return true }
+    tell(.Notice(notice_with_detail(CAMERA_START_NOTICE, error.text())))
+    false
+}
+
+/// Mutes or opens the microphone the way the call starts, and tells the others.
+priv fn settle_first_mute(mut s: CallLoop, signaling: Signaling) needs { CallIo } fails { Error } {
+    if s.mic.pending() {
+        // Opens nothing yet. WebRTC clears a mute set in Windows on the selected device when the
+        // track is enabled, so that has to be the user's device, not the default one.
+        if input_index(s.device_lists.inputs, s.input, MediaEngine.system_default(.Capture)) is .Some(index) { MediaEngine.select_device(.Capture, index) }
+    }
+    let initial = MuteEffect.initial(s.is_meeting)
+    let silent = s.control.silence_waits(initial.muted)
+    s.muted = initial.muted
+    MediaEngine.set_audio_sending(initial.track_enabled && !silent)
+    if s.muted { tell(.Muted(true)) }
+    let told = try s.control.wait_step(signaling, .EndpointState { conversation: s.remote.conversation.clone(), participant: s.participant.clone(), muted: initial.endpoint_is_muted }, setup_limit())
+    if told is .Err(error) {
+        if error == .Cancelled { fail .Cancelled }
+        Timeline.record("updateEndpointState failed", error.text())
+    }
+}
+
+/// Places the call or answers the ring. `leaving` collects what has to be undone, also when this fails.
+pub fn prepare(identity: CallIdentity, options: CallOptions, plan: CallPlan, signaling: Signaling, move first_control: CallControl, mut leaving: Leaving) -> CallLoop needs { CallIo } fails { Error } {
+    let control = first_control
+    let own_mri = identity.own_mri()
+    tell(.OwnIdentity(own_mri.clone()))
+    let changes_seen = CallRoutes.changes()
+    let links = CallbackLinks.new("", "")
+    let participant = identity.participant("")
+    let accepts_video = false
+    let starts_muted = false
+    let is_echo = false
+    match plan {
+        .Incoming(call) => {
+            links = call.links.clone()
+            participant = call.participant.clone()
+            changes_seen = call.changes_seen
+            accepts_video = call.accept == .Video
+            leaving.route_id = .Some(links.call_id())
+            // An outgoing call records its own check below; a ring proves the socket by arriving on it.
+            Timeline.record("Trouter connected", "callback socket ready")
+        },
+        .Outgoing(spec) => {
+            check_socket(mut control, signaling)?
+            changes_seen = CallRoutes.changes()
+            links = CallRoutes.register()
+            participant = identity.participant(new_uuid())
+            leaving.route_id = .Some(links.call_id())
+            // A meeting starts muted, so it opens no microphone unless the user already asked to be heard.
+            starts_muted = spec.is_meeting() && !control.unmute_waits()
+            is_echo = spec == .Echo
+        },
+    }
+    // The user has accepted or placed the call by now. Nothing below waits for this.
+    let warm = options.audio == .Platform && !starts_muted
+    if warm { MediaEngine.warm_microphone(options.input) }
+    let echo_thread: Option<str> = .None
+    if is_echo {
+        if control.wait_step(signaling, .EchoChat(identity.object_id.clone()), StepLimit {})? is .Text(thread) {
+            Timeline.record("echo bot chat", thread)
+            echo_thread = .Some(thread.clone())
+        }
+    }
+    let ice = IceServer { urls: [], username: "", password: "" }
+    if control.wait_step(signaling, .RelayHost(options.relay_host.clone()), StepLimit {})? is .Host(selection) {
+        Timeline.record("relay host", selection.describe())
+        if control.wait_step(signaling, .RelayGrant, StepLimit {})? is .Grant(grant) {
+            Timeline.record("GET trap/tokens", "relay grant, expires in ${grant.expires_in_seconds} s")
+            ice = grant.ice_server(selection.host)
+        }
+    }
+    let (audio, mic) = start_call_audio(mut control, options, warm)
+    leaving.has_audio = true
+    let is_meeting = if plan is .Outgoing(spec) { spec.is_meeting() } else { false }
+    let opened = try open_session(ice, options.data_channel && is_meeting)
+    let session = match opened {
+        .Ok(found) => found.clone(),
+        .Err(error) => fail error.clone(),
+    }
+    leaving.peers.push(session.peer)
+    let call_started = clock_now()
+    let s = CallLoop {
+        options: options.clone(),
+        own_mri: own_mri.clone(),
+        links,
+        participant: participant.clone(),
+        ice,
+        remote: RemoteCall { conversation: Conversation { controller: "", links: StrMap.new<str>(), chat_thread: .None, roster: .None, meeting_state: .None }, participant, threadless: false },
+        current: session.clone(),
+        media_leg_id: new_media_leg_id(),
+        audio,
+        mic,
+        video: VideoReceive.new(own_mri),
+        stats_at: call_started,
+        control,
+        changes_seen,
+        peers: [session.peer],
+        input: options.input.clone(),
+        output: options.output.clone(),
+        mic_settings: options.mic,
+        camera_choice: options.camera.clone(),
+        is_meeting,
+        is_echo,
+        echo_thread,
+        roster: Roster.for_self(own_mri),
+    }
+    announce_devices(mut s)
+    start_preview(mut s, accepts_video)?
+    let ring = AnsweredRing {}
+    match plan {
+        .Outgoing(spec) => {
+            s.callee_gate = CalleeGate.new(spec.callee_count())
+            if spec is .Meeting(meeting) { s.meeting_target = .Some(meeting.clone()) }
+            if spec is .People { callees, .. } && callees.len() == 1 {
+                s.layout = .OneToOne
+                s.peer_mri = .Some(callees[0].mri.clone())
+            }
+            place_call(mut s, signaling, spec, mut leaving)?
+        },
+        .Incoming(call) => {
+            s.callee_gate = CalleeGate.new(0)
+            s.peer_mri = .Some(call.notification.caller.mri.clone())
+            ring = answer_ring(mut s, signaling, call, mut leaving)?
+            leaving.call_legs = s.call_legs.clone()
+        },
+    }
+    CallJobs.start(.Broker(s.remote.conversation.clone()))
+    settle_first_mute(mut s, signaling)?
+    // Only the menus need these lists, so they wait until the voice is signaled.
+    MediaEngine.refresh_cameras()
+    tell(.SharePicker(MediaEngine.share_picker()))
+    MediaEngine.refresh_share_sources(false)
+    s.stats_at = clock_now()
+    s.hard_deadline = match options.hard_limit {
+        .Some(limit) => .Some(after(call_started, limit)),
+        .None => .None,
+    }
+    s.leave_at = s.hard_deadline
+    let answered_roster = s.remote.conversation.roster.clone()
+    if answered_roster is .Some(snapshot) && s.roster.apply_snapshot(snapshot) {
+        let entries = s.roster.entries()
+        Timeline.record("roster", "${entries.len()} participant(s) from the conversation answer")
+        tell(.Roster(entries))
+    }
+    show_first_video(mut s, ring)
+    // Music mode opens its own capture once the device is open, see `settle_microphone`.
+    if !s.mic.pending() {
+        let wanted = software_wanted(s)
+        let muted = s.muted
+        sync_software_audio(mut s, muted, wanted, false)
+    }
+    s.meeting_chat = s.remote.conversation.chat_thread.clone()
+    if s.meeting_chat is .Some(thread) { tell(.MeetingChat(thread.clone())) }
+    if s.meeting_target is .Some(target) { tell(.MeetingTenant(target.tenant_id.clone())) }
+    if s.meeting_chat.is_none() { s.meeting_chat = people_thread(plan, identity.object_id) }
+    // A failed setup preview leaves the button off, so the video call queues nothing.
+    s.start_camera_pending = queued_camera_holds(options.start_camera, MediaEngine.local_video().camera_previewing)
+    // Acceptance may already use a newer address than attach.
+    if plan is .Incoming(call) && call.links != s.links { s.recovery.reconnect(s.is_meeting, clock_now()) }
+    let state_at_join = s.remote.conversation.meeting_state.clone()
+    if state_at_join is .Some(meeting_state) {
+        apply_conversation_update(mut s, meeting_state)
+        Timeline.record("meeting state from the conversation answer", "consent required: ${s.recording_status.consent_required}, recording: ${s.recording_status.active}, transcribing: ${s.recording_status.transcribing}")
+    }
+    s
+}
+
+priv fn show_first_video(mut s: CallLoop, ring: AnsweredRing) needs { CallIo } {
+    if s.direct_video_mid.clone() is .Some(mid) && s.peer_mri.clone() is .Some(mri) { s.video.route(mid, .Some(.Person(mri.clone()))) }
+    if ring.share_mid is .Some(mid) {
+        s.video.route(mid, .Some(.Screen))
+        tell(.ScreenShare(s.peer_mri.clone()))
+        s.remote_direct_share = .Some(mid.clone())
+    }
+    if ring.group_offer is .Some(answered) { negotiate_video_lines(mut s, answered.offer_sdp, answered.remote.lines, ring.from_mixer) }
+    if ring.sending_camera { tell(.Camera(true)) }
+}

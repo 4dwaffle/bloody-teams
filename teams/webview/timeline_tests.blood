@@ -1,0 +1,331 @@
+/// How long it takes from the start of the browser to the first answer of a server, on a clock that runs `SPEED` times as fast, with a browser that has the delays of
+/// a real one: 1 s to start, 4 s for a page of Teams, 0.3 s for a small static page, 0.6 s for a token, 150 ms for a server.
+namespace teams.webview
+
+/// The virtual clock has no memory for the scripts of so many calls, so time is real here, but faster.
+const SPEED: u64 = 4
+
+layer FastClock: std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() * SPEED }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(std.time.nanos((d.ns / SPEED.to_i64()).to_u64())) }
+}
+
+layer FastState: teams.session.State needs { teams.session.State } {
+    fn with(body: |mut teams.session.Data| -> ()) -> () { teams.session.State.with(body) }
+    fn generation() -> u64 { teams.session.State.generation() }
+    fn wait(seen: u64, timeout_ns: Option<u64>) -> () { teams.session.State.wait(seen, if timeout_ns is .Some(ns) { .Some(ns / SPEED + 1) } else { .None }) }
+}
+
+const BROWSER_MS: u64 = 1000
+const TEAMS_PAGE_MS: u64 = 4000
+const SMALL_PAGE_MS: u64 = 300
+const COMMIT_MS: u64 = 200
+const TOKEN_MS: u64 = 600
+const SERVER_MS: u64 = 150
+
+struct Later { at: u64, page: u64, event: Happened }
+
+struct Site {
+    events: Vec<Later> = []
+    /// Counts the navigations: what belongs to an older page never happens.
+    page: u64 = 0
+    url: str = ""
+    visible: bool = false
+    /// Microsoft's cookie: Teams signs in by itself.
+    cookie: bool = false
+    /// Since when the storage of Teams holds a refresh token.
+    signed_in_at: Option<u64> = .None
+    shown_at: Option<u64> = .None
+    hidden_at: Option<u64> = .None
+    teams_pages: u64 = 0
+    reloads: u64 = 0
+    token_requests: u64 = 0
+    creates: u64 = 0
+    /// The call that looks at the token cache.
+    watch: Option<u64> = .None
+    began: u64 = 0
+    /// When the user had signed in.
+    done_at: u64 = 0
+    /// When the first request and when all four were answered.
+    first: u64 = 0
+    all: u64 = 0
+}
+
+shareable service SiteState { fn with(body: |mut Site| -> ()) -> () }
+
+layer SiteState.Live(move start: Site): SiteState {
+    let data: std.sync.Shared<std.sync.Mutex<Site>> = std.sync.Shared.new_mutex(move start)
+    fn with(body: |mut Site| -> ()) -> () { std.sync.Shared.with_mutex(data, body) }
+}
+
+priv fn Site.later(mut s: Site, at: u64, event: Happened) { s.events.push(Later { at, page: s.page, event: event.clone() }) }
+
+/// The view goes to `url`, and with the cookie Teams signs in once it runs.
+priv fn Site.go(mut s: Site, now: u64, url: str) {
+    // Calls that run in the old page end with it.
+    for one in s.events.clone() { if one.page == s.page && one.event is .Answer { id, .. } { s.events.push(Later { at: now, page: 0, event: .Answer { id, ok: false, json: "", reason: "context destroyed" } }) } }
+    s.page += 1
+    s.watch = .None
+    s.later(now + COMMIT_MS * 1_000_000, .Source { view: 0, url: url.clone() })
+    let load = SMALL_PAGE_MS
+    if url == TEAMS {
+        load = TEAMS_PAGE_MS
+        s.teams_pages += 1
+    }
+    s.later(now + load * 1_000_000, .Loaded { view: 0 })
+}
+
+/// What the page does by itself once `event` happened to it.
+priv fn Site.follows(mut s: Site, now: u64, event: Happened) {
+    if event is .Source { url, .. } { s.url = url.clone() }
+    if !(event is .Loaded { .. }) || s.url != TEAMS || s.signed_in_at.is_some() { return }
+    if s.cookie {
+        s.signed_in_at = .Some(now + TOKEN_MS * 1_000_000)
+        if s.watch is .Some(id) { s.later(now + (TOKEN_MS + 100) * 1_000_000, .Answer { id, ok: true, json: r#"{"result":{"value":true}}"#, reason: "" }) }
+    } else { s.go(now, LOGIN) }
+}
+
+priv fn Site.next_at(s: Site) -> Option<u64> {
+    let next: Option<u64> = .None
+    for one in s.events { if (one.page == 0 || one.page == s.page) && (next is .None || one.at < (next ?? 0)) { next = .Some(one.at) } }
+    next
+}
+
+/// The oldest event whose time has come.
+priv fn Site.take_due(mut s: Site, now: u64) -> Option<Happened> {
+    let kept: Vec<Later> = []
+    for one in s.events { if one.page == 0 || one.page == s.page { kept.push(one.clone()) } }
+    s.events = kept
+    let first: Option<u64> = .None
+    for i in 0..s.events.len() { if s.events[i].at <= now && (first is .None || s.events[i].at < s.events[first ?? 0].at) { first = .Some(i) } }
+    let due = s.events.try_remove(first?)?
+    s.follows(now, due.event)
+    .Some(due.event.clone())
+}
+
+/// A token that lasts until 2100.
+const LONG_TOKEN: str = "e30.eyJleHAiOjQxMDI0NDQ4MDB9.sig"
+
+priv fn answer_to(params: str, signed_in: bool) -> str {
+    if !signed_in { return r#"{"result":{"value":{"noToken":true,"refreshError":null,"page":{"visibility":"visible","plain":0,"sealed":0,"opened":0}}}}"# }
+    if params.contains("return token;") { return "{\"result\":{\"value\":\"$LONG_TOKEN\"}}" }
+    r#"{"result":{"value":{"results":[{"status":200,"body":{"id":"me"}}]}}}"#
+}
+
+layer TimedWindows: Windows needs { SiteState, teams.session.State, std.sys.Clock } {
+    fn start(_title: str, _loader: str, _views: u32) -> Option<str> { .None }
+    fn order(what: Order) -> bool {
+        let now = std.sys.Clock.now()
+        SiteState.with { mut s =>
+            match what {
+                .Create { urls, .. } => {
+                    s.creates += 1
+                    s.page += 1
+                    s.url = ""
+                    s.events.push(Later { at: now + BROWSER_MS * 1_000_000, page: 0, event: .Ready })
+                    s.go(now + BROWSER_MS * 1_000_000, urls[0])
+                }
+                .Navigate { url, .. } => s.go(now, url),
+                .Reload { .. } => { s.reloads += 1; let url = s.url.clone(); s.go(now, url) }
+                .CloseViews => s.page += 1,
+                .Show { .. } => { s.visible = true; if s.shown_at is .None { s.shown_at = .Some(now) } }
+                .Hide { .. } => { if s.visible { s.hidden_at = .Some(now) }; s.visible = false }
+                .Call { id, params, .. } => {
+                    if params.contains("credentials()") {
+                        s.watch = .Some(id)
+                        if s.signed_in_at is .Some(at) && at > now { s.later(at + 100_000_000, .Answer { id, ok: true, json: r#"{"result":{"value":true}}"#, reason: "" }) }
+                        return
+                    }
+                    let on_teams = teams.session.App.Teams.is_app_url(s.url)
+                    let signed_in = on_teams && s.signed_in_at is .Some(at) && at <= now
+                    if signed_in { s.token_requests += 1 }
+                    s.later(now + (if signed_in { TOKEN_MS } else { 10 }) * 1_000_000, .Answer { id, ok: true, json: answer_to(params, signed_in), reason: "" })
+                }
+                _ => (),
+            }
+        }
+        teams.session.State.with { mut d => d.changed = true }
+        true
+    }
+    fn next() -> Option<Happened> {
+        let now = std.sys.Clock.now()
+        let next: Option<Happened> = .None
+        SiteState.with { mut s => next = s.take_due(now) }
+        next
+    }
+    fn visible(_view: u64) -> bool { site().visible }
+    fn polled() -> bool { false }
+    fn stop() -> () {}
+}
+
+/// Wakes the host when something of the site is due. Sleeps until then, because the memory of a test on the virtual clock is limited.
+priv fn run_site() needs { SiteState, teams.session.State, std.sys.Clock, std.tasks.Tasks } {
+    while !teams.net.cancelled() {
+        let seen = teams.session.State.generation()
+        let next: Option<u64> = .None
+        SiteState.with { mut s => next = s.next_at() }
+        let now = std.sys.Clock.now()
+        if next is .Some(at) && at <= now { teams.session.State.with { mut d => d.changed = true }; std.time.sleep(std.time.millis(1)) }
+        else { teams.session.State.wait(seen, if next is .Some(at) { .Some(at - now) } else { .None }) }
+    }
+}
+
+priv fn site() -> Site needs { SiteState } {
+    let found = Site {}
+    SiteState.with { mut s => found = s.clone() }
+    found
+}
+
+/// A server that answers everything after its delay.
+layer SlowServer: teams.net.Http needs { std.sys.Clock } {
+    fn send(_req: teams.net.Request) -> teams.net.Response fails { teams.net.Error } {
+        std.time.sleep(std.time.millis(SERVER_MS.to_i64()))
+        teams.net.Response { status: 200, headers: [], body: std.bytes.of_str("{}") }
+    }
+}
+
+bundle RealTime = { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, teams.session.State.Live }
+bundle Machine = { TimedWindows, Ui.Live, SlowServer }
+
+bundle SessionNeeds = { teams.session.Io, SiteState }
+
+priv fn scopes() -> Vec<teams.session.Scope> { [teams.session.Scope.graph("User.ReadBasic.All"), teams.session.Scope.new(teams.session.IC3, "Teams.AccessAsUser.All"), teams.session.Scope.new(teams.session.SPACES, "user_impersonation"), teams.session.Scope.new("https://chatsvcagg.teams.microsoft.com", "user_impersonation")] }
+
+/// Asks as the sync does: again after `CONNECT_RETRY` when it failed.
+priv fn keep_asking(session: teams.session.Session, scope_: teams.session.Scope) needs { SessionNeeds } {
+    for _ in 0..20u64 {
+        let seen = session.sign_in_news()
+        let answer = try session.request(.Get, "${scope_.resource}/x", scope_, .None)
+        if answer.is_ok() { return }
+        if answer is .Err(error) { let _ = dbg("TIMELINE at ${site().after(std.sys.Clock.now())}: $error") }
+        // As `after_failed_sync` of `teams.state`: a sign-in that is done ends the pause.
+        let until = std.sys.Clock.now() + 8_000_000_000
+        while std.sys.Clock.now() < until && session.sign_in_news().returned == seen.returned {
+            let generation = teams.session.State.generation()
+            teams.session.State.wait(generation, .Some(100_000_000))
+        }
+        session.end_token_cooldowns()
+    }
+}
+
+/// The first request alone, then one for each other service, all at once, as `refresh_sidebar` does.
+priv fn sync_like(session: teams.session.Session) needs { SessionNeeds } {
+    let wanted = scopes()
+    keep_asking(session, wanted[0])
+    SiteState.with { mut s => s.first = std.sys.Clock.now() - s.began }
+    let (_, _, _) = all { keep_asking(session, wanted[1]), keep_asking(session, wanted[2]), keep_asking(session, wanted[3]) }
+    SiteState.with { mut s => s.all = std.sys.Clock.now() - s.began }
+}
+
+/// `pause` of `teams.session` waits on a token of the scope, which knows no clock.
+priv fn keep_warm(session: teams.session.Session) needs { SessionNeeds } {
+    let lists: Vec<Vec<teams.session.Scope>> = [[one.clone()] for one in scopes()]
+    let seen = session.sign_in_news()
+    let _ = session.warm_tokens(lists)
+    while session.next_sign_in_news(seen) is .Some(news) {
+        if news.found != seen.found { let _ = session.warm_tokens(lists) }
+        seen = news
+    }
+}
+
+priv fn config_of_app() -> teams.session.SessionConfig { teams.session.SessionConfig { native_http: true, token_poll: std.time.millis(3000 / SPEED.to_i64()) } }
+
+/// Milliseconds after the start; 0 for never.
+priv fn Site.after(s: Site, at: u64) -> u64 { if at > s.began { (at - s.began) / 1_000_000 } else { 0 } }
+
+priv fn tell(what: str) needs { SiteState } {
+    let s = site()
+    let line = "user done ${s.after(s.done_at)}, window ${s.after(s.shown_at ?? 0)}..${s.after(s.hidden_at ?? 0)}, teams pages ${s.teams_pages}, reloads ${s.reloads}, token requests ${s.token_requests}"
+    let _ = dbg("TIMELINE $what: first answer ${s.first / 1_000_000} ms, all services ${s.all / 1_000_000} ms, $line")
+}
+
+bundle Whole = { SessionNeeds, HostIo }
+
+/// Plays a start until the first requests are answered.
+priv fn play(what: str, setting: HostConfig) -> Site needs { Whole } {
+    SiteState.with { mut s => s.began = std.sys.Clock.now() }
+    race {
+        serve_webviews(setting),
+        run_site(),
+        until_signed_in(),
+        {
+            if setting.prepares {
+                // The user types the address for ten seconds, and Microsoft says whose it is.
+                std.time.sleep(std.time.seconds(10))
+                SiteState.with { mut s => s.began = std.sys.Clock.now() }
+                std.time.sleep(std.time.millis(SERVER_MS.to_i64()))
+                begin_sign_in()
+            }
+            let session = teams.session.Session.connect_with(config_of_app()) catch { _ => assert false }
+            race { sync_like(session), keep_warm(session) }
+        },
+    }
+    tell(what)
+    site()
+}
+
+/// The person at the computer: 20 seconds after the page of Microsoft shows, it is done.
+priv fn until_signed_in() needs { SiteState, teams.session.State, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        let seen = teams.session.State.generation()
+        let there = false
+        SiteState.with { mut s => there = s.shown_at is .Some(_) && s.url == LOGIN }
+        if there { break }
+        if teams.net.cancelled() { return }
+        teams.session.State.wait(seen, .None)
+    }
+    std.time.sleep(std.time.seconds(20))
+    SiteState.with { mut s => s.cookie = true; s.go(std.sys.Clock.now(), TEAMS); s.done_at = std.sys.Clock.now() }
+    teams.session.State.with { mut d => d.changed = true }
+    while !teams.net.cancelled() { std.time.sleep(std.time.seconds(60)) }
+}
+
+test "timeline: a start with a session" {
+    provide { RealTime } {
+        provide { std.sys.Clock = FastClock, teams.session.State = FastState } {
+            provide { WebViewTransport(true), SiteState.Live(Site { cookie: true, signed_in_at: .Some(0) }), Machine } {
+                let s = play("later start", HostConfig { known_account: true, ..config() })
+                // Without a page of Teams, and with one lookup for each service.
+                assert s.teams_pages == 0 && s.token_requests == 4 && s.shown_at is .None
+            }
+        }
+    }
+}
+
+test "timeline: a start whose tokens ran out, but Microsoft's cookie is there" {
+    provide { RealTime } {
+        provide { std.sys.Clock = FastClock, teams.session.State = FastState } {
+            provide { WebViewTransport(true), SiteState.Live(Site { cookie: true }), Machine } {
+                let s = play("renewed by the page", HostConfig { known_account: true, ..config() })
+                assert s.teams_pages == 1 && s.reloads == 0 && s.shown_at is .None
+            }
+        }
+    }
+}
+
+test "timeline: a first sign-in, the user takes 20 seconds" {
+    provide { RealTime } {
+        provide { std.sys.Clock = FastClock, teams.session.State = FastState } {
+            provide { WebViewTransport(true), SiteState.Live(Site {}), Machine } {
+                let s = play("first sign-in", config())
+                // Once to be sent to the sign-in, and once after it.
+                assert s.teams_pages == 2 && s.reloads == 0 && !s.visible
+            }
+        }
+    }
+}
+
+test "timeline: a first start whose browser was prepared while the user typed the address" {
+    provide { RealTime } {
+        provide { std.sys.Clock = FastClock, teams.session.State = FastState } {
+            provide { WebViewTransport(true), SiteState.Live(Site {}), Machine } {
+                let s = play("prepared first sign-in, from the answer on", HostConfig { prepares: true, ..config() })
+                assert s.teams_pages == 2 && s.reloads == 0 && !s.visible
+                // The window is there before the page of Microsoft is, and goes before the lists are read.
+                assert s.shown_at is .Some(shown) && shown < s.done_at - 20_000_000_000 && s.hidden_at is .Some(hidden) && hidden > s.done_at
+            }
+        }
+    }
+}

@@ -1,0 +1,370 @@
+/// The tests that send requests. The delays and the retry state are tested in `backend_tests.blood`.
+namespace teams.state.presence_link_tests
+
+const PRESENCE: str = "https://presence.teams.microsoft.com/v1/me"
+
+struct Script { statuses: Vec<u32>, calls: Vec<str>, stall: bool }
+
+shareable service Sent {
+    /// Method, path, reporting and activity of each request.
+    fn calls() -> Vec<str>
+    /// Lets a removal that hangs go on.
+    fn release() -> ()
+}
+
+fn field(request: teams.session.Request, name: str) -> str {
+    let .Some(body) = request.body else { return "-" }
+    let value = body.get(name) ?? .Null
+    (value.as_str() ?? "-").clone()
+}
+
+fn note(mut st: Script, request: teams.session.Request) -> u32 {
+    let path = request.url.clone()
+    if path.starts_with(PRESENCE) { path = path[PRESENCE.len()..path.len()].clone() }
+    st.calls.push("${request.method.as_str()} $path ${field(request, "activityReporting")} ${field(request, "activity")}")
+    st.statuses.try_remove(0) ?? 200
+}
+
+fn script(move statuses: Vec<u32>, stall: bool) -> std.sync.Shared<std.sync.Mutex<Script>> { std.sync.Shared.new_mutex<Script>(Script { statuses, calls: [], stall }) }
+
+/// Answers with `statuses` in order, then 200. With `stall` the first removal hangs until its race is over.
+layer Scripted(move statuses: Vec<u32>, stall: bool): teams.chatsvc.CardTransport, Sent needs { std.sys.Clock, std.tasks.Tasks } {
+    let state: std.sync.Shared<std.sync.Mutex<Script>> = script(move statuses, stall)
+    fn send(request: teams.session.Request, scope_: teams.session.Scope) -> teams.session.ApiResponse fails { teams.chatsvc.Error } {
+        let status = std.sync.Shared.with_mutex<Script, u32>(state, { (mut st: Script) -> u32 => note(mut st, request) })
+        let is_delete = request.method is .Delete
+        while is_delete && !std.tasks.scope_cancelled() && std.sync.Shared.with_mutex<Script, bool>(state, { (mut st: Script) -> bool => st.stall }) { std.time.sleep(std.time.millis(5)) }
+        std.sync.Shared.with_mutex<Script, ()>(state, { mut st: Script => if is_delete { st.stall = false } })
+        teams.session.ApiResponse { status, body: .Null }
+    }
+    fn calls() -> Vec<str> { std.sync.Shared.with_mutex<Script, Vec<str>>(state, { (mut st: Script) -> Vec<str> => st.calls.clone() }) }
+    fn release() -> () { std.sync.Shared.with_mutex<Script, ()>(state, { mut st: Script => st.stall = false }) }
+}
+
+/// The presence service asks for no route here.
+layer NoSession: teams.chatsvc.SessionApi {
+    fn batch(requests: Vec<teams.session.Request>, scope_: teams.session.Scope) -> Vec<teams.session.ApiResponse> { [] }
+    fn access_token(app: teams.session.App, scope_: teams.session.Scope, force_refresh: bool) -> str { "" }
+    fn run_with_token(app: teams.session.App, scope_: teams.session.Scope, body: str, args: std.json.Value, force_refresh: bool, write: bool) -> std.json.Value { .Null }
+    fn run_with_token_allowing(app: teams.session.App, scope_: teams.session.Scope, body: str, args: std.json.Value, allowance: std.time.Duration, write: bool) -> std.json.Value { .Null }
+    fn run_page_script(app: teams.session.App, body: str, args: std.json.Value, allowance: std.time.Duration, write: bool) -> std.json.Value { .Null }
+    fn tenant() -> Option<str> { .None }
+    fn is_native() -> bool { true }
+    fn cache_key() -> (u64, u64) { (1u64, 0u64) }
+}
+
+fn new_link() -> teams.state.PresenceLink needs { teams.state.Backends } { teams.state.PresenceLink.new(teams.chatsvc.PresenceService.with_transport(), teams.state.Backends.open(.None, true)) }
+
+fn call(l: teams.state.PresenceLink, presence: teams.chatsvc.EndpointPresence) needs { teams.state.Backends } { teams.state.set_call_presence(l.backend, presence) }
+
+fn resent(l: teams.state.PresenceLink) -> bool needs { teams.state.Backends } {
+    let asked = false
+    teams.state.Backends.look(l.backend) { mut s => asked = s.take_resend() }
+    asked
+}
+
+fn retired(l: teams.state.PresenceLink) -> Vec<str> { l.retired_endpoints.map { entry => entry.id.clone() } }
+
+fn clear_retired(mut l: teams.state.PresenceLink) { for i in 0..l.retired_endpoints.len() { l.retired_endpoints[i].retry.clear_backoff() } }
+
+fn minutes(count: i64) -> std.time.Instant needs { std.sys.Clock } { teams.state.instant_after(teams.state.instant_now(), std.time.seconds(count * 60)) }
+
+bundle World = { NoSession, teams.chatsvc.SessionCache.Memory, teams.state.Backends.Live, teams.base.Native, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Random.Fixed }
+
+test "quitting before the link started does not wait" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Test, Scripted([], false), World } {
+        let _ = new_link()
+        teams.state.unregister_on_exit(std.time.seconds(5))
+        assert std.sys.Clock.now() == 0
+    }
+}
+
+test "a permanent failure retries only after half an hour or a new endpoint" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Test, Scripted([403], false), World } {
+        let l = new_link()
+        l.apply(.Endpoint { id: "a" })
+        l.reconcile(false)
+        assert Sent.calls().len() == 1
+        assert !l.retry.may_attempt(minutes(29)) && l.retry.may_attempt(minutes(31))
+        l.apply(.Endpoint { id: "b" })
+        assert Sent.calls().len() == 3
+    }
+}
+
+test "the same endpoint announced again is not registered again" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Test, Scripted([], false), World } {
+        let l = new_link()
+        l.apply(.Endpoint { id: "a" })
+        l.apply(.Endpoint { id: "a" })
+        l.apply(.Connected)
+        assert Sent.calls() == ["PUT /endpoints/ Transport Available"] && resent(l)
+    }
+}
+
+test "a new endpoint registers before removing the old one" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Test, Scripted([], false), World } {
+        let l = new_link()
+        l.apply(.Endpoint { id: "a" })
+        l.apply(.Endpoint { id: "b" })
+        assert Sent.calls() == [
+            "PUT /endpoints/ Transport Available",
+            "PUT /endpoints/ Transport Available",
+            "DELETE /endpoints/a - -",
+        ]
+    }
+}
+
+test "long downtime switches to direct reporting and a reconnect switches back" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Test, Scripted([], false), World } {
+        let l = new_link()
+        l.apply(.Endpoint { id: "a" })
+        assert resent(l)
+        l.down_since = .Some(teams.state.instant_now())
+        std.sys.Clock.sleep(std.time.seconds(130))
+        l.reconcile(false)
+        l.apply(.Connected)
+        assert Sent.calls() == [
+            "PUT /endpoints/ Transport Available",
+            "PUT /endpoints/ Direct Available",
+            "POST /reportmyactivity/ - -",
+            "PUT /endpoints/ Transport Available",
+        ]
+        assert resent(l)
+    }
+}
+
+test "a missing endpoint is registered again before the report is repeated" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Test, Scripted([404, 200, 200], false), World } {
+        let l = new_link()
+        call(l, .InACall)
+        l.report_with_recovery("epid-1", true)
+        assert l.registered && l.applied_presence == .Some(.InACall)
+        assert Sent.calls() == [
+            "POST /reportmyactivity/ - -",
+            "PUT /endpoints/ Direct InACall",
+            "POST /reportmyactivity/ - -",
+        ]
+    }
+}
+
+test "call presence transitions republish the endpoint and restore available" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Test, Scripted([], false), World } {
+        let l = new_link()
+        l.apply(.Endpoint { id: "a" })
+        assert resent(l)
+        call(l, .InACall)
+        l.reconcile(false)
+        call(l, .Presenting)
+        l.reconcile(false)
+        call(l, .InAConferenceCall)
+        l.reconcile(false)
+        // Registering a new endpoint during a call keeps the presence of the call.
+        l.apply(.Endpoint { id: "b" })
+        assert resent(l)
+        call(l, .Available)
+        l.reconcile(false)
+        assert resent(l)
+        assert Sent.calls() == [
+            "PUT /endpoints/ Transport Available",
+            "PUT /endpoints/ Transport InACall",
+            "PUT /endpoints/ Transport Presenting",
+            "PUT /endpoints/ Transport InAConferenceCall",
+            "PUT /endpoints/ Transport InAConferenceCall",
+            "DELETE /endpoints/a - -",
+            "PUT /endpoints/ Transport Available",
+        ]
+    }
+}
+
+test "a failed presence put still reconciles back to available" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Test, Scripted([200, 500, 200], false), World } {
+        let l = new_link()
+        l.apply(.Endpoint { id: "a" })
+        assert resent(l)
+        call(l, .Presenting)
+        l.reconcile(false)
+        assert l.applied_presence == .None
+        call(l, .Available)
+        l.retry.clear_backoff()
+        l.reconcile(false)
+        assert l.applied_presence == .Some(.Available) && resent(l)
+        assert Sent.calls() == [
+            "PUT /endpoints/ Transport Available",
+            "PUT /endpoints/ Transport Presenting",
+            "PUT /endpoints/ Transport Available",
+        ]
+    }
+}
+
+test "a failed successor put keeps the predecessor registered" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Test, Scripted([200, 403], false), World } {
+        let l = new_link()
+        l.apply(.Endpoint { id: "a" })
+        l.apply(.Endpoint { id: "b" })
+        assert Sent.calls() == [
+            "PUT /endpoints/ Transport Available",
+            "PUT /endpoints/ Transport Available",
+        ]
+        assert retired(l) == ["a"]
+    }
+}
+
+test "a periodic check does not swallow a hangup behind a permanent backoff" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Test, Scripted([200, 200, 403, 200], false), World } {
+        let l = new_link()
+        l.apply(.Endpoint { id: "a" })
+        call(l, .InACall)
+        l.on_call_presence_changed()
+        call(l, .Presenting)
+        l.on_call_presence_changed()
+        assert l.retry.permanent
+        // The check, not the change, sees the hangup first.
+        call(l, .Available)
+        l.reconcile(false)
+        assert l.applied_presence == .Some(.Available)
+        let sent = Sent.calls()
+        assert sent[sent.len() - 1] == "PUT /endpoints/ Transport Available"
+        // A check with no new presence still respects a backoff.
+        let _ = l.retry.failed(teams.state.instant_now(), .Some(403), "refused")
+        l.applied_presence = .None
+        l.reconcile(false)
+        assert Sent.calls().len() == sent.len()
+    }
+}
+
+test "a failed predecessor delete is retried after current endpoint updates" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Test, Scripted([200, 200, 200, 500, 200, 200], false), World } {
+        let l = new_link()
+        l.apply(.Endpoint { id: "a" })
+        call(l, .Presenting)
+        l.on_call_presence_changed()
+        l.apply(.Endpoint { id: "b" })
+        assert retired(l) == ["a"]
+        call(l, .Available)
+        clear_retired(mut l)
+        l.on_call_presence_changed()
+        assert retired(l).is_empty()
+        assert Sent.calls() == [
+            "PUT /endpoints/ Transport Available",
+            "PUT /endpoints/ Transport Presenting",
+            "PUT /endpoints/ Transport Presenting",
+            "DELETE /endpoints/a - -",
+            "PUT /endpoints/ Transport Available",
+            "DELETE /endpoints/a - -",
+        ]
+    }
+}
+
+test "returning to available or changing call state bypasses a permanent backoff" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Test, Scripted([200, 200, 403, 403, 200], false), World } {
+        let l = new_link()
+        l.apply(.Endpoint { id: "a" })
+        assert resent(l)
+        call(l, .InACall)
+        l.on_call_presence_changed()
+        call(l, .Presenting)
+        l.on_call_presence_changed()
+        assert l.retry.permanent && !l.retry.may_attempt(minutes(29))
+        // Stopping the share tries at once instead of waiting 30 minutes.
+        call(l, .InACall)
+        l.on_call_presence_changed()
+        assert l.retry.permanent
+        call(l, .Available)
+        l.on_call_presence_changed()
+        assert l.applied_presence == .Some(.Available) && !l.retry.permanent && resent(l)
+        assert Sent.calls() == [
+            "PUT /endpoints/ Transport Available",
+            "PUT /endpoints/ Transport InACall",
+            "PUT /endpoints/ Transport Presenting",
+            "PUT /endpoints/ Transport InACall",
+            "PUT /endpoints/ Transport Available",
+        ]
+    }
+}
+
+test "a presence change interrupts a slow retired delete and keeps it queued" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, Scripted([], true), World } {
+        let l = new_link()
+        l.apply(.Endpoint { id: "a" })
+        call(l, .InACall)
+        l.on_call_presence_changed()
+        let backend = l.backend
+        scope {
+            let hangup = fork {
+                while !Sent.calls().contains("DELETE /endpoints/a - -") { std.time.sleep(std.time.millis(5)) }
+                teams.state.set_call_presence(backend, .Available)
+            }
+            l.apply(.Endpoint { id: "b" })
+            std.tasks.Task.join_ok(move hangup)
+        }
+        assert l.applied_presence == .Some(.Available) && retired(l).is_empty()
+        assert Sent.calls() == [
+            "PUT /endpoints/ Transport Available",
+            "PUT /endpoints/ Transport InACall",
+            "PUT /endpoints/ Transport InACall",
+            "DELETE /endpoints/a - -",
+            "PUT /endpoints/ Transport Available",
+            "DELETE /endpoints/a - -",
+        ]
+    }
+}
+
+test "a permanently failed retired delete stays queued without blocking others" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Test, Scripted([200, 200, 403, 200, 200], false), World } {
+        let l = new_link()
+        l.apply(.Endpoint { id: "a" })
+        l.apply(.Endpoint { id: "b" })
+        assert retired(l) == ["a"] && l.retired_endpoints[0].retry.permanent
+        l.apply(.Endpoint { id: "c" })
+        assert retired(l) == ["a"]
+        assert Sent.calls() == [
+            "PUT /endpoints/ Transport Available",
+            "PUT /endpoints/ Transport Available",
+            "DELETE /endpoints/a - -",
+            "PUT /endpoints/ Transport Available",
+            "DELETE /endpoints/b - -",
+        ]
+    }
+}
+
+test "a later failed put still retries the predecessor delete" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Test, Scripted([200, 200, 200, 500, 403, 200], false), World } {
+        let l = new_link()
+        l.apply(.Endpoint { id: "a" })
+        call(l, .InACall)
+        l.on_call_presence_changed()
+        l.apply(.Endpoint { id: "b" })
+        assert retired(l) == ["a"]
+        call(l, .Available)
+        clear_retired(mut l)
+        l.retry.clear_backoff()
+        l.on_call_presence_changed()
+        assert retired(l).is_empty()
+        let sent = Sent.calls()
+        assert sent[sent.len() - 1] == "DELETE /endpoints/a - -"
+    }
+}
+
+test "stopping the organization or quitting unregisters the endpoint" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, Scripted([], false), World } {
+        let l = new_link()
+        let backend = l.backend
+        scope {
+            let running = fork {
+                let mine = teams.state.PresenceLink.new(teams.chatsvc.PresenceService.with_transport(), backend)
+                mine.run()
+            }
+            teams.state.Backends.with(backend) { mut s => s.signals.push(.Endpoint { id: "a" }) }
+            while Sent.calls().is_empty() { std.time.sleep(std.time.millis(5)) }
+            teams.state.unregister_on_exit(std.time.seconds(20))
+            assert Sent.calls() == ["PUT /endpoints/ Transport Available", "DELETE /endpoints/a - -"]
+            teams.state.stop_backend(backend)
+            std.tasks.Task.join_ok(move running)
+        }
+        assert Sent.calls() == [
+            "PUT /endpoints/ Transport Available",
+            "DELETE /endpoints/a - -",
+            "DELETE /endpoints/a - -",
+        ]
+    }
+}

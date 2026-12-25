@@ -1,0 +1,194 @@
+namespace teams.calling
+
+/// A moment long after the clock began, so tests can go back as well.
+fn moment() -> std.time.Instant { std.time.Instant { ns: 1_000_000_000_000 } }
+fn later(at: std.time.Instant, ms: u64) -> std.time.Instant { std.time.Instant { ns: at.ns + ms * 1_000_000 } }
+
+test "only a waiting share is carried" {
+    let idle: ShareCarry = .Idle
+    let offered = idle.offered()
+    assert idle.step(true, false, false) == .Nothing
+    assert offered.step(true, false, false) == .Nothing
+    assert idle.deadline() == .None
+    assert offered.deadline() == .None
+}
+
+test "a share that lost its line is offered once nothing else negotiates" {
+    let idle: ShareCarry = .Idle
+    let carry = idle.lost_line(moment())
+    assert carry.deadline() == .Some(later(moment(), 3000))
+    assert carry.may_offer_early()
+    assert carry.step(true, false, false) == .Offer
+}
+
+test "a share stopped meanwhile is forgotten" {
+    let idle: ShareCarry = .Idle
+    let carry = idle.lost_line(moment())
+    assert carry.step(false, false, false) == .Forget
+    assert carry.step(false, true, true) == .Forget
+}
+
+test "a held call stops the share instead of upgrading" {
+    let idle: ShareCarry = .Idle
+    assert idle.lost_line(moment()).step(true, true, false) == .GiveUp
+}
+
+test "waiting for another negotiation is not counted for a share" {
+    let idle: ShareCarry = .Idle
+    let carry = idle.lost_line(moment())
+    for _ in 0..10 {
+        assert carry.step(true, false, true) == .WaitAgain
+        carry = carry.wait_again(moment())
+    }
+    assert carry == idle.lost_line(moment())
+}
+
+test "failed upgrades are retried with spacing then given up" {
+    let idle: ShareCarry = .Idle
+    let carry = idle.lost_line(moment())
+    for _ in 1..MAX_CARRY_ATTEMPTS.to_u64() {
+        carry = carry.offered().after_failed_attempt(moment())
+        assert carry.deadline() == .Some(later(moment(), 3000))
+        assert !carry.may_offer_early()
+        assert carry.step(true, false, false) == .Offer
+    }
+    carry = carry.offered().after_failed_attempt(moment())
+    assert carry.exhausted()
+    assert carry.step(true, false, false) == .GiveUp
+}
+
+test "a new escalation from teams keeps the failed attempts" {
+    let idle: ShareCarry = .Idle
+    let yielded = idle.lost_line(moment()).offered().after_failed_attempt(moment())
+    assert yielded.lost_line(moment()) == yielded
+    assert yielded.offered().lost_line(moment()) == yielded
+}
+
+fn refusal(mid: str, request_id: u32, resends: u8, retargets_before: u32) -> Refusal { Refusal { mid: mid.clone(), request_id, resends, retargets_before } }
+
+test "a camera refused before retarget completion waits for it" {
+    let requests = DescriptionRequests.new(1)
+    let request_id = requests.next_for("2")
+    let resend = DescriptionResend {}
+    let refused = refusal("2", request_id, 0, requests.retargets)
+    assert resend.refused(refused, requests, moment()) == .Waiting
+    assert resend.deadline() == .Some(later(moment(), 20_000))
+    requests.retarget_completed()
+    assert resend.step(false) == .Send
+    assert resend.take_due(requests) == [refused.clone()]
+    assert resend.deadline() == .None
+    assert resend.step(false) == .Nothing
+}
+
+test "a refusal that comes back after retarget completion is sent again soon" {
+    let requests = DescriptionRequests.new(1)
+    let request_id = requests.next_for("2")
+    let retargets_before = requests.retargets
+    requests.retarget_completed()
+    let resend = DescriptionResend {}
+    resend.refused(refusal("2", request_id, 0, retargets_before), requests, moment())
+    assert resend.deadline() == .Some(later(moment(), 1000))
+}
+
+test "a camera turned off or on meanwhile is not sent again" {
+    let requests = DescriptionRequests.new(1)
+    let refused = requests.next_for("2")
+    let resend = DescriptionResend {}
+    resend.refused(refusal("2", refused, 0, 0), requests, moment())
+    requests.next_for("2")
+    assert resend.take_due(requests).is_empty()
+    let refused_late = requests.next_for("2")
+    requests.next_for("2")
+    assert resend.refused(refusal("2", refused_late, 0, 0), requests, moment()) == .Superseded
+    assert resend.step(false) == .Nothing
+}
+
+test "another line does not supersede the camera" {
+    let requests = DescriptionRequests.new(1)
+    let camera = requests.next_for("2")
+    let share = requests.next_for("11")
+    let resend = DescriptionResend {}
+    resend.refused(refusal("2", camera, 0, 0), requests, moment())
+    resend.refused(refusal("11", share, 0, 0), requests, moment())
+    assert resend.take_due(requests) == [refusal("11", share, 0, 0), refusal("2", camera, 0, 0)]
+}
+
+test "the earliest deadline wins" {
+    let requests = DescriptionRequests.new(1)
+    let camera = requests.next_for("2")
+    let share = requests.next_for("11")
+    requests.retarget_completed()
+    let resend = DescriptionResend {}
+    resend.refused(refusal("2", camera, 0, 1), requests, moment())
+    resend.refused(refusal("11", share, 0, 0), requests, moment())
+    assert resend.deadline() == .Some(later(moment(), 1000))
+}
+
+test "repeated refusals give up" {
+    let requests = DescriptionRequests.new(1)
+    let resend = DescriptionResend {}
+    for resends in 0..MAX_RESENDS {
+        let request_id = requests.next_for("2")
+        assert resend.refused(refusal("2", request_id, resends, 0), requests, moment()) == .Waiting
+        assert resend.take_due(requests).len() == 1
+    }
+    let request_id = requests.next_for("2")
+    assert resend.refused(refusal("2", request_id, MAX_RESENDS, 0), requests, moment()) == .GaveUp
+    assert resend.step(false) == .Nothing
+    assert resend.deadline() == .None
+}
+
+test "waiting for another negotiation is not counted" {
+    let after_ten = later(moment(), 10_000)
+    let requests = DescriptionRequests.new(1)
+    let request_id = requests.next_for("2")
+    let resend = DescriptionResend {}
+    resend.refused(refusal("2", request_id, 0, 0), requests, moment())
+    assert resend.step(true) == .WaitAgain
+    resend.wait_again(after_ten)
+    assert resend.deadline() == .Some(later(after_ten, 3000))
+    assert resend.take_due(requests) == [refusal("2", request_id, 0, 0)]
+}
+
+test "request ids keep counting from the first one" {
+    let requests = DescriptionRequests.new(1)
+    assert requests.next_for("2") == 2
+    assert requests.next_id() == 3
+    assert requests.next_for("11") == 4
+}
+
+test "a refused admit all says so once" {
+    let notices = AdmitNotices {}
+    notices.clicked(.All)
+    assert notices.refused(moment()) == .Some(ADMIT_ALL_FAILED_NOTICE)
+    // The other guests of the same click are refused right after: no second notice.
+    let soon = later(moment(), 300)
+    assert notices.refused(soon) == .None
+    assert notices.refused(soon) == .None
+}
+
+test "a later refusal shows again worded for the last click" {
+    let notices = AdmitNotices {}
+    notices.clicked(.One)
+    assert notices.refused(moment()) == .Some(ADMIT_FAILED_NOTICE)
+    notices.clicked(.One)
+    let second = after(moment(), ADMIT_NOTICE_WINDOW)
+    assert notices.refused(second) == .Some(ADMIT_FAILED_NOTICE)
+    // An "Admit all" whose request already failed shows its notice once, not again
+    // for the guests the server took before the error and refuses later.
+    notices.clicked(.All)
+    let failed = after(second, ADMIT_NOTICE_WINDOW)
+    notices.shown(failed)
+    assert notices.refused(later(failed, 1000)) == .None
+    // A new click right after a refusal still gets its own notice, in its own words.
+    notices.clicked(.One)
+    let next = later(failed, 2000)
+    assert notices.refused(next) == .Some(ADMIT_FAILED_NOTICE)
+    notices.clicked(.All)
+    let all = later(next, 1000)
+    assert notices.refused(all) == .Some(ADMIT_ALL_FAILED_NOTICE)
+    assert notices.refused(later(all, 200)) == .None
+    // Nothing clicked yet: a refusal still says that someone was not let in.
+    let fresh = AdmitNotices {}
+    assert fresh.refused(moment()) == .Some(ADMIT_FAILED_NOTICE)
+}

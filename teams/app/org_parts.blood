@@ -1,0 +1,152 @@
+/// The calendar and the activity feed of every loaded organization, and the notifications of all of them: how they follow the app states.
+///
+/// Unlike the screens in `Screens` they go on while another organization is in the window: reminders, toasts and the counts come from there too.
+namespace teams.app
+
+/// What goes on for one organization whether the window shows it or not.
+struct OrgParts {
+    state: teams.state.StateId
+    calendar: teams.calendar_shell.State
+    feed: teams.sidebar.ActivityCenter
+    activity: teams.sidebar.ActivityPanel
+}
+
+fn OrgParts.new(state: teams.state.StateId, mut app: teams.state.AppState, mut cx: teams.state.Cx) -> OrgParts needs { teams.state.Ui } {
+    OrgParts { state, calendar: teams.calendar_shell.State.new(app, calendar_over_id()), feed: teams.sidebar.ActivityCenter.new(mut app, mut cx), activity: teams.sidebar.ActivityPanel.new(app) }
+}
+
+fn OrgParts.activity_on(mut p: OrgParts, move msg: teams.sidebar.ActivityMsg, mut app: teams.state.AppState, mut cx: teams.state.Cx) -> Vec<teams.sidebar.ActivityAction> needs { teams.state.Ui } { p.activity.on(move msg, mut p.feed, mut app, mut cx) }
+
+fn OrgParts.refresh_activity(mut p: OrgParts, move proposals: Vec<teams.sidebar.ProposalLine>, mut app: teams.state.AppState, mut cx: teams.state.Cx) needs { teams.state.Ui } { p.activity.refresh(p.feed, move proposals, mut app, mut cx) }
+
+fn parts_of(all: Vec<OrgParts>, id: teams.state.StateId) -> Option<u64> { all.find_index({ one => one.state == id }) }
+
+/// The parts of the organization in the window. None before the loop started.
+fn State.parts_ix(s: State) -> Option<u64> { parts_of(s.org_parts, s.shown) }
+
+/// Gives every loaded organization its parts and takes those of a closed one away.
+priv fn State.keep_org_parts(mut s: State, mut out: teams.app_session.Outcome) needs { OnUi } {
+    let loaded = s.loaded.states()
+    for id in loaded {
+        if parts_of(s.org_parts, id).is_some() { continue }
+        let home = id == s.loaded.home_id()
+        open_parts(mut s.loaded, mut s.org_parts, mut s.notes, id, home, mut out)
+    }
+    if s.org_parts.len() == loaded.len() { return }
+    for one in s.org_parts { if !loaded.contains(one.state) { s.notes.forget_org(one.state) } }
+    s.org_parts.retain({ one => loaded.contains(one.state) })
+}
+
+priv fn open_parts(mut loaded: teams.app_session.LoadedOrgs, mut all: Vec<OrgParts>, mut notes: teams.notify_shell.State, id: teams.state.StateId, home: bool, mut out: teams.app_session.Outcome) needs { OnUi } {
+    loaded.with(id, mut out) { mut app, mut cx =>
+        all.push(OrgParts.new(id, mut app, mut cx))
+        // The notifications know the home organization from their start.
+        if !home && (try notes.watch_org(id, app)).is_err() { std.Log.warn("notifications: an organization is not watched") }
+    }
+}
+
+/// What the state of one organization told since the last look.
+priv struct Told { org: teams.state.StateId, events: Vec<teams.state.AppEvent>, answers: Vec<teams.state.ScreenAnswer> }
+
+/// Hands the events of every organization to its parts and to the notifications, and does what the cards and the tray ask for, until nothing
+/// is left. Everything it causes goes into `out`. The shown state is among the loaded ones meanwhile.
+fn State.follow_orgs(mut s: State, mut out: teams.app_session.Outcome, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { OnUi } {
+    s.keep_org_parts(mut out)
+    let seen: u64 = 0
+    for _ in 0..EVENT_ROUNDS {
+        let told: Vec<Told> = []
+        while seen < out.asked.len() {
+            let events = out.asked[seen].1.events.clone()
+            let answers = out.asked[seen].1.answers.clone()
+            if !events.is_empty() || !answers.is_empty() { told.push(Told { org: out.asked[seen].0, events, answers }) }
+            seen += 1
+        }
+        let wishes = s.notes.take_wishes()
+        if told.is_empty() && wishes.is_empty() { break }
+        let shown = s.loaded.shown_id()
+        for one in told {
+            let read = tell_parts(mut s.loaded, mut s.org_parts, mut s.notes, one, s.pane.window_active && one.org == shown, mut out, mut fx)
+            // The agents work in the home organization, and so do their proposals.
+            if one.org == s.loaded.home_id() { for what in read { s.proposals_read(what) } }
+        }
+        for wish in move wishes { for left in grant(mut s.loaded, mut s.notes, move wish, mut out, mut fx) { s.grant_rest(left, mut out) } }
+    }
+    // The sounds of a call follow the organization that holds it.
+    let holder = s.loaded.call_holder() ?? s.loaded.home_id()
+    if s.notes.call_org() != holder { follow_call(mut s.loaded, mut s.notes, holder, mut out) }
+    s.count_activity()
+}
+
+priv fn follow_call(mut loaded: teams.app_session.LoadedOrgs, mut notes: teams.notify_shell.State, holder: teams.state.StateId, mut out: teams.app_session.Outcome) needs { OnUi } { loaded.with(holder, mut out) { mut app, mut _cx => notes.follow_call(holder, app) } }
+
+/// The badge of the taskbar button counts the activity of the shown organization.
+priv fn State.count_activity(mut s: State) {
+    let .Some(ix) = parts_of(s.org_parts, s.loaded.shown_id()) else { return }
+    if s.notes.feed == s.org_parts[ix].feed.feed { return }
+    s.notes.feed = s.org_parts[ix].feed.feed.clone()
+    s.notes.note_badge(s.loaded.shown_app())
+}
+
+/// Gives back which proposals of agents were read with it.
+priv fn tell_parts(mut loaded: teams.app_session.LoadedOrgs, mut all: Vec<OrgParts>, mut notes: teams.notify_shell.State, told: Told, foreground: bool, mut out: teams.app_session.Outcome, mut fx: teams.ui_kit.Fx<Msg, Job>) -> Vec<teams.sidebar.ProposalsSeen> needs { OnUi } {
+    let read: Vec<teams.sidebar.ProposalsSeen> = []
+    let org = told.org
+    let .Some(ix) = parts_of(all, org) else { return read }
+    for event in told.events {
+        loaded.with(org, mut out) { mut app, mut cx =>
+            let what = all[ix].hear(event, foreground, mut app, mut cx, mut fx)
+            if !(what is .None) { read.push(what) }
+            notes_hear(mut notes, org, app, event, mut fx)
+        }
+    }
+    if told.answers.is_empty() { return read }
+    fx.scope({ move m => Msg.Calendar { state: org, msg: m } }, { move job => Job.Calendar { state: org, job } }) { mut inner => all[ix].calendar.answered(told.answers, mut inner) }
+    fx.scope({ move m => Msg.Notes { msg: m } }, { move _j: () => no_job() }) { mut inner => notes.answered(org, told.answers, mut inner) }
+    read
+}
+
+priv fn OrgParts.hear(mut p: OrgParts, event: teams.state.AppEvent, foreground: bool, mut app: teams.state.AppState, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) -> teams.sidebar.ProposalsSeen needs { OnUi } {
+    let state = p.state
+    fx.scope({ move m => Msg.Calendar { state, msg: m } }, { move job => Job.Calendar { state, job } }) { mut inner => p.calendar.on_app_event(mut app, event, mut cx, mut inner) }
+    p.feed.on_event(event, foreground, mut app, mut cx)
+}
+
+priv fn notes_hear(mut notes: teams.notify_shell.State, org: teams.state.StateId, app: teams.state.AppState, event: teams.state.AppEvent, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { OnUi } {
+    fx.scope({ move m => Msg.Notes { msg: m } }, { move _j: () => no_job() }) { mut inner => notes.on_app_event(org, app, event, mut inner) }
+}
+
+priv fn notes_apply(mut notes: teams.notify_shell.State, org: teams.state.StateId, mut app: teams.state.AppState, work: teams.notify_shell.OrgWork, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) -> Vec<teams.notify_shell.Request> needs { OnUi } {
+    let left: Vec<teams.notify_shell.Request> = []
+    fx.scope({ move m => Msg.Notes { msg: m } }, { move _j: () => no_job() }) { mut inner => left = notes.apply(org, mut app, work.clone(), mut cx, mut inner) }
+    left
+}
+
+/// The notifications have no work of their own for a worker; their `Fx` needs a job all the same.
+fn no_job() -> Job { .Load { key: "" } }
+
+/// Does one wish of the notifications. What is left is not for the state of its organization.
+priv fn grant(mut loaded: teams.app_session.LoadedOrgs, mut notes: teams.notify_shell.State, move wish: teams.notify_shell.Wish, mut out: teams.app_session.Outcome, mut fx: teams.ui_kit.Fx<Msg, Job>) -> Vec<teams.notify_shell.Request> needs { OnUi } {
+    let teams.notify_shell.Wish { org, work } = move wish
+    let left: Vec<teams.notify_shell.Request> = []
+    loaded.with(org, mut out) { mut app, mut cx => left = notes_apply(mut notes, org, mut app, work, mut cx, mut fx) }
+    left
+}
+
+priv fn State.grant_rest(mut s: State, what: teams.notify_shell.Request, mut out: teams.app_session.Outcome) needs { OnUi } {
+    match what {
+        .Quit => { s.quit_wanted = true }
+        .RetryRun { run_id } => {
+            s.agents.retry_run(s.loaded.app_of(s.loaded.home_id()), run_id)
+            s.agents_left()
+        }
+        .OpenSession { session_id } => {
+            s.agents.open_session(session_id)
+            s.agents_left()
+        }
+        .ProposalSeen { id } => {
+            s.agents.proposal_seen(id)
+            s.agents_left()
+        }
+        .CallMessage { org, conversation_id, message_id, sender, text } => s.loaded.with(org, mut out) { mut app, mut cx => app.note_call_chat_message(conversation_id, message_id, sender.user_id, sender.name, text, mut cx) }
+    }
+}

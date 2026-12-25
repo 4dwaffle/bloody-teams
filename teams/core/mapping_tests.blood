@@ -1,0 +1,352 @@
+namespace teams.core
+
+fn mp_record_with_subject(subject: std.json.Value) -> Option<str> needs { LocalTime } fails { std.NotFound } { mp_record([("subject", subject.clone())]).get()?.subject.clone() }
+
+test "importance is read from graph" {
+    provide { LocalTime.Utc } {
+        assert mp_importance(json_str("high"))? == teams.store.MessageImportance.High
+        assert mp_importance(json_str("urgent"))? == teams.store.MessageImportance.Urgent
+        assert mp_importance(json_str("normal"))? == teams.store.MessageImportance.Normal
+        assert mp_importance(std.json.Value.Null)? == teams.store.MessageImportance.Normal
+    }
+}
+
+test "subject is kept trimmed and blank ones are dropped" {
+    provide { LocalTime.Utc } {
+        assert mp_record_with_subject(json_str("  Release plan "))? == .Some("Release plan")
+        assert mp_record_with_subject(json_str("   "))? == .None
+        assert mp_record_with_subject(std.json.Value.Null)? == .None
+    }
+}
+
+fn mp_user(id: str) -> std.json.Value { object_of([("user", object_of([("id", json_str(id)), ("displayName", json_str("Name $id"))]))]) }
+
+fn mp_call_record(message_type: str, detail: std.json.Value) -> Option<teams.store.MessageRecord> needs { LocalTime } {
+    mp_record([
+        ("messageType", json_str(message_type)), ("from", std.json.Value.Null), ("eventDetail", detail.clone()),
+        ("body", json(r#"{"contentType":"html","content":"<systemEventMessage/>"}"#)),
+    ])
+}
+
+fn mp_ended(initiator: str, participants: Vec<str>, duration: str) -> std.json.Value {
+    object_of([
+        ("@odata.type", json_str("#microsoft.graph.callEndedEventMessageDetail")), ("callId", json_str("call-1")), ("callEventType", json_str("call")),
+        ("callDuration", json_str(duration)), ("initiator", mp_user(initiator)),
+        ("callParticipants", json_list(participants.map({ id => object_of([("participant", mp_user(id))]) }))),
+    ])
+}
+
+fn mp_event_of(record: teams.store.MessageRecord) -> CallEvent fails { std.NotFound } { call_event(record).get()? }
+
+test "call ended by me is kept with duration and participants" {
+    provide { LocalTime.Utc } {
+        let record = mp_call_record(
+            "unknownFutureValue",
+            mp_ended("me", ["me", "other"], "PT12M3S"),
+        ).get()?
+        let event = mp_event_of(record)?
+        assert event.phase == CallPhase.Ended
+        assert event.call_type == CallType.Call
+        assert event.call_id == "call-1"
+        assert event.duration_seconds == .Some(723)
+        assert event.initiator_id == .Some("me")
+        assert event.initiator_name == .Some("Name me")
+        assert event.participant_ids == ["me", "other"]
+        assert !event.missed(.Some("me"))
+        assert record.body_html.is_empty()
+        assert record.sender_id == .None
+    }
+}
+
+test "call ended by other with both participants is not missed" {
+    provide { LocalTime.Utc } {
+        let record = mp_call_record(
+            "systemEventMessage",
+            mp_ended("other", ["other", "me"], "PT46S"),
+        ).get()?
+        assert !mp_event_of(record)?.missed(.Some("me"))
+    }
+}
+
+test "unanswered incoming call is missed" {
+    provide { LocalTime.Utc } {
+        let record = mp_call_record("unknownFutureValue", mp_ended("other", ["other"], "PT1M")).get()?
+        let event = mp_event_of(record)?
+        assert event.missed(.Some("me"))
+        assert event.title(true) == "Missed call"
+        assert event.duration_seconds == .Some(60)
+        assert !event.missed(.None)
+    }
+}
+
+test "guest participant counts for an answered call" {
+    provide { LocalTime.Utc } {
+        let detail = with_field(mp_ended("other", ["other"], "PT2M"), "callParticipants", json_list([
+            object_of([("participant", mp_user("other"))]), json(r#"{"participant":{"guest":{"id":"guest-1","displayName":"Guest"}}}"#),
+        ]))
+        let event = mp_event_of(mp_call_record("unknownFutureValue", detail).get()?)?
+        assert event.participant_ids == ["other", "guest-1"]
+        assert !event.missed(.Some("me"))
+    }
+}
+
+test "unanswered own call is not missed" {
+    provide { LocalTime.Utc } {
+        let record = mp_call_record("unknownFutureValue", mp_ended("me", ["me"], "PT1M")).get()?
+        let event = mp_event_of(record)?
+        assert !event.missed(.Some("me"))
+        assert event.plain_text() == "Call ended 1m"
+    }
+}
+
+test "call started is kept without duration" {
+    provide { LocalTime.Utc } {
+        let record = mp_call_record(
+            "unknownFutureValue",
+            json(r##"{"@odata.type":"#microsoft.graph.callStartedEventMessageDetail","callId":"call-1","callEventType":"call","initiator":{"user":{"id":"other","displayName":null}}}"##),
+        ).get()?
+        let event = mp_event_of(record)?
+        assert event.phase == CallPhase.Started
+        assert event.initiator_id == .Some("other")
+        assert event.initiator_name == .None
+        assert event.duration_seconds == .None
+        assert event.plain_text() == "Call started"
+    }
+}
+
+test "meeting ended keeps the meeting type" {
+    provide { LocalTime.Utc } {
+        let detail = mp_ended("me", ["me", "a", "b"], "PT1H2M3S")
+        detail = with_field(detail, "callEventType", json(r#""meeting""#))
+        let event = mp_event_of(mp_call_record("unknownFutureValue", detail).get()?)?
+        assert event.call_type == CallType.Meeting
+        assert event.duration_seconds == .Some(3723)
+        assert event.plain_text() == "Meeting ended 1h 2m 3s"
+    }
+}
+
+test "screen share is treated as a call" {
+    provide { LocalTime.Utc } {
+        let detail = mp_ended("me", ["me", "a"], "PT5S")
+        detail = with_field(detail, "callEventType", json(r#""screenShare""#))
+        let event = mp_event_of(mp_call_record("unknownFutureValue", detail).get()?)?
+        assert event.call_type == CallType.Call
+    }
+}
+
+test "other system events are still dropped" {
+    provide { LocalTime.Utc } {
+        let detail = json(r##"{"@odata.type":"#microsoft.graph.membersAddedEventMessageDetail","members":[]}"##)
+        assert mp_call_record("unknownFutureValue", detail).is_none()
+        assert mp_call_record("systemEventMessage", json(r#"null"#)).is_none()
+    }
+}
+
+test "member changes are kept as roster events" {
+    provide { LocalTime.Utc } {
+        let detail = json(r##"{"@odata.type":"#microsoft.graph.membersAddedEventMessageDetail","members":[{"id":"user-ann","displayName":"Ann"}],"initiator":{"user":{"id":"me","displayName":"Damian"}}}"##)
+        let record = mp_call_record("systemEventMessage", detail).get()?
+        assert record.body_html.is_empty()
+        let event = teams.core.roster_event.roster_event(record).get()?
+        assert event.member_ids == ["user-ann"]
+        assert call_event(record).is_none()
+    }
+}
+
+test "regular messages never become call events" {
+    provide { LocalTime.Utc } {
+        let record = mp_call_record("message", mp_ended("me", ["me"], "PT1M")).get()?
+        assert record.call_event_json == .None
+    }
+}
+
+test "durations parse from iso 8601" {
+    assert parse_duration_seconds("PT46S") == .Some(46)
+    assert parse_duration_seconds("PT1M") == .Some(60)
+    assert parse_duration_seconds("PT1M18S") == .Some(78)
+    assert parse_duration_seconds("PT1H2M3S") == .Some(3723)
+    assert parse_duration_seconds("PT40M19.26S") == .Some(2419)
+    assert parse_duration_seconds("P1DT1S") == .Some(86_401)
+    for garbage in ["", "P", "PT", "46S", "PT1X", "PTM", "PT12", "nonsense"] {
+        assert parse_duration_seconds(garbage) == .None
+    }
+}
+
+test "durations format like teams" {
+    assert format_duration(3723) == "1h 2m 3s"
+    assert format_duration(723) == "12m 3s"
+    assert format_duration(45) == "45s"
+    assert format_duration(60) == "1m"
+    assert format_duration(3600) == "1h"
+    assert format_duration(3605) == "1h 0m 5s"
+    assert format_duration(0) == "0s"
+}
+
+test "unparseable duration leaves no duration" {
+    provide { LocalTime.Utc } {
+        let record = mp_call_record("unknownFutureValue", mp_ended("me", ["me", "a"], "soon")).get()?
+        let event = mp_event_of(record)?
+        assert event.duration_seconds == .None
+        assert event.plain_text() == "Call ended"
+    }
+}
+
+fn mp_mentions_of(mentioned: std.json.Value) -> Vec<MentionInfo> needs { LocalTime } fails { std.NotFound } {
+    let mention = object_of([("id", json_u64(0)), ("mentionText", json_str("Target")), ("mentioned", mentioned.clone())])
+    mentions(mp_record([("mentions", json_list([mention]))]).get()?)
+}
+
+test "channel team and tag mentions are group mentions" {
+    provide { LocalTime.Utc } {
+        let kinds: Vec<GroupMentionKind> = [.Channel, .Team, .Tag]
+        let mentioned = [
+            json(r#"{"conversation":{"id":"19:chan@thread.tacv2","conversationIdentityType":"channel"}}"#),
+            json(r#"{"conversation":{"id":"team-1","conversationIdentityType":"team"}}"#),
+            json(r#"{"tag":{"id":"tag-1"}}"#),
+        ]
+        for i in 0..3 {
+            let found = mp_mentions_of(mentioned[i])?[0].clone()
+            assert found.group
+            assert found.group_kind == .Some(kinds[i])
+            assert found.user_id == .None
+            assert found.target_id.is_some()
+        }
+    }
+}
+
+test "user and application mentions are not group mentions" {
+    provide { LocalTime.Utc } {
+        assert !mp_mentions_of(json(r#"{"user":{"id":"u1"}}"#))?[0].group
+        assert !mp_mentions_of(json(r#"{"application":{"id":"bot-1"}}"#))?[0].group
+    }
+}
+
+fn mp_text_message_record(content: str, attached: std.json.Value) -> teams.store.MessageRecord needs { LocalTime } fails { std.NotFound } {
+    let body = object_of([("contentType", json_str("text")), ("content", json_str(content))])
+    mp_record([("messageType", json_str("message")), ("body", body), ("attachments", attached.clone())]).get()?
+}
+
+test "text body keeps the attachment marker raw" {
+    provide { LocalTime.Utc } {
+        let record = mp_text_message_record(r#"<attachment id="a1"></attachment>"#, json(r#"[]"#))?
+        assert record
+                .body_html.contains(r#"<attachment id="a1"></attachment>"#)
+        assert !record.body_html.contains("&lt;")
+        let spans = html_to_spans(record.body_html)
+        assert !"${spans}".contains("attachment")
+    }
+}
+
+test "text body keeps text escaped next to the attachment marker" {
+    provide { LocalTime.Utc } {
+        let record =
+            mp_text_message_record("look <b>\n<attachment id=\"a1\"></attachment>", json(r#"[]"#))?
+        assert record.body_html == r#"look &lt;b&gt;<br><attachment id="a1"></attachment>"#
+    }
+}
+
+test "text body escapes a hostile attachment tag" {
+    provide { LocalTime.Utc } {
+        let record = mp_text_message_record(
+            r#"<attachment id="x" onclick="y"></attachment><b>hi</b>"#,
+            json(r#"[]"#),
+        )?
+        assert !record.body_html.contains("<")
+        let nested = mp_text_message_record(
+            r#"<attachment id="a&quot;><script>"></attachment>"#,
+            json(r#"[]"#),
+        )?
+        assert !nested.body_html.contains("<attachment")
+        assert !nested.body_html.contains("<script")
+    }
+}
+
+test "text body keeps onedrive bang attachment marker raw" {
+    provide { LocalTime.Utc } {
+        let marker = r#"<attachment id="0000000000000000!s1234567890abcdef"></attachment>"#
+        let record = mp_text_message_record(marker, json(r#"[]"#))?
+        assert record.body_html == marker
+        assert !record.body_html.contains("&lt;")
+    }
+}
+
+test "text body with only a file marker previews as a sent file" {
+    provide { LocalTime.Utc } {
+        let record = mp_text_message_record(
+            r#"<attachment id="a1"></attachment>"#,
+            json(r#"[{"id":"a1","contentType":"reference","name":"plan.pdf"}]"#),
+        )?
+        let preview = OwnedPreview.from_record(record)
+        assert preview.text == .Some(FILE_PREVIEW)
+    }
+}
+
+fn mp_record(fields: Vec<(str, std.json.Value)>) -> Option<teams.store.MessageRecord> needs { LocalTime } {
+    let message = object_of([("id", json_str("1")), ("createdDateTime", json_str("2026-10-06T09:00:00Z"))])
+    for entry in fields { message = with_field(message, entry.0, entry.1.clone()) }
+    message_record("c", graph_message_of(message)?)
+}
+
+fn mp_importance(value: std.json.Value) -> teams.store.MessageImportance needs { LocalTime } fails { std.NotFound } {
+    mp_record([("messageType", json_str("message")), ("importance", value.clone()), ("body", json(r#"{"contentType":"html","content":"<p>hi</p>"}"#))]).get()?.importance
+}
+
+fn mp_chat(fields: Vec<(str, std.json.Value)>) -> teams.store.ChatRecord needs { LocalTime } fails { std.NotFound } {
+    let chat = object_of([("id", json_str("19:meeting@thread.v2")), ("chatType", json_str("meeting"))])
+    for entry in fields { chat = with_field(chat, entry.0, entry.1.clone()) }
+    chat_record(graph_chat_of(chat).get()?, "me")
+}
+
+test "a chat without messages dates from its creation not its last change" {
+    provide { LocalTime.Utc } {
+        let record = mp_chat([("createdDateTime", json_str("2025-03-21T10:00:00Z")), ("lastUpdatedDateTime", json_str("2026-11-02T14:41:00Z"))])?
+        assert record.last_message_at == parse_time("2025-03-21T10:00:00Z") && record.last_message_at.is_some()
+        assert record.without_last_message
+    }
+}
+
+test "a listed departure or rename keeps the stored line" {
+    provide { LocalTime.Utc } {
+        for detail in [
+            "{\"@odata.type\":\"#microsoft.graph.membersLeftEventMessageDetail\",\"members\":[{\"id\":\"u\"}]}",
+            "{\"@odata.type\":\"#microsoft.graph.membersDeletedEventMessageDetail\",\"members\":[{\"id\":\"u\"}]}",
+            "{\"@odata.type\":\"#microsoft.graph.chatRenamedEventMessageDetail\",\"chatDisplayName\":\"Daily\"}",
+        ] {
+            let preview = json(r#"{"id":"1","messageType":"systemEventMessage","createdDateTime":"2026-11-02T14:41:00Z"}"#)
+            let record = mp_chat([("lastMessagePreview", with_field(preview, "eventDetail", json(detail)))])?
+            assert record.keeps_stored_preview
+            assert record.last_message_preview == .None
+            assert record.preview_at == .None
+        }
+    }
+}
+
+fn mp_chat_with_preview(preview: str) -> teams.store.ChatRecord needs { LocalTime } fails { std.NotFound } {
+    mp_chat([("viewpoint", json(r#"{"lastMessageReadDateTime":"2026-10-06T09:00:00Z"}"#)), ("lastMessagePreview", json(preview))])?
+}
+
+test "system event after the read marker is not unread" {
+    provide { LocalTime.Utc } {
+        let record = mp_chat_with_preview(r#"{"id":"1","messageType":"unknownFutureValue","createdDateTime":"2026-10-06T10:00:00Z","from":null}"#)?
+        assert !record.unread
+        assert record.last_event_system
+    }
+}
+
+test "regular message after the read marker is unread" {
+    provide { LocalTime.Utc } {
+        let record = mp_chat_with_preview(r#"{"id":"1","messageType":"message","createdDateTime":"2026-10-06T10:00:00Z","from":{"user":{"id":"other"}}}"#)?
+        assert record.unread
+        assert !record.last_event_system
+    }
+}
+
+test "a member without name or email is an unknown user" {
+    provide { LocalTime.Utc } {
+        let members = json(r#"[{"userId":"me","displayName":"Damian"},{"userId":"gone","displayName":null,"email":""},{"userId":"mail","displayName":" ","email":"anna@example.com"}]"#)
+        let record = mp_chat([("chatType", json_str("group")), ("members", members)])?
+        assert record.members.map({ member => member.display_name.clone() }) == ["Damian", "Unknown User", "anna@example.com"]
+        assert record.title == "Unknown User, anna@example.com"
+        assert teams.graph.UNKNOWN_USER_NAME == teams.store.UNKNOWN_USER_NAME
+    }
+}

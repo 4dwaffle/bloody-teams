@@ -1,0 +1,479 @@
+/// The message box: what it remembers, what happens in it and what it asks for.
+namespace teams.composer
+
+const MIN_ROWS: u64 = 1
+const MAX_ROWS: u64 = 8
+const HISTORY_LIMIT: u64 = 200
+const IMAGE_TOKEN_PREFIX: str = "image-"
+const TABLE_TOKEN_PREFIX: str = "table-"
+const RULE_TOKEN_PREFIX: str = "rule-"
+const CODE_TOKEN_PREFIX: str = "code-header-"
+const EMOJI_TOKEN_PREFIX: str = "custom-emoji:"
+pub const MENTION_LIMIT: u64 = 8
+
+@derive(Copy, Eq, Show) pub enum EnterKey { Send, NewLine }
+@derive(Copy, Eq, Show) pub enum UpArrow { EditLastMessage, NavigateToMessages, StayInCompose }
+
+/// What the app knows about the open conversation.
+@derive(Eq, Show) pub struct ChatFacts {
+    /// The chat is in the list of chats.
+    pub known: bool = false
+    pub group: bool = false
+    pub notes: bool = false
+    pub muted: bool = false
+    /// The user is one of its members.
+    pub member: bool = false
+    pub member_count: u64 = 0
+    /// Someone from another organization is in it, so it takes no files.
+    pub external: bool = false
+    pub channel: bool = false
+    pub title: str = ""
+    /// Teams may rewrite a draft in this chat.
+    pub urgent: teams.state.UrgentAvailability = .Hidden
+}
+
+/// What the message box reads and does not own. The shell builds one for each frame and message.
+pub struct App {
+    pub now_ms: i64
+    pub chat: ChatFacts = ChatFacts {}
+    /// Messages go out as Markdown text; nothing is formatted while typing.
+    pub markdown_mode: bool = false
+    pub enter_key: EnterKey = .Send
+    pub up_arrow: UpArrow = .EditLastMessage
+    pub skin_tone: u8 = 0
+    /// Two letters, for the names of emoji.
+    pub language: str = "en"
+    /// The keys of the org's own emoji, sorted.
+    pub custom_emoji: view Vec<str>
+    pub custom_emoji_loading: bool = false
+    pub emoji: view teams.state.EmojiIndex
+    pub emoticons: view teams.ui_kit.emoticons.Catalog
+    pub stickers: view teams.state.StickerCatalog
+    /// Where the pictures of the stickers are.
+    pub sticker_base: str = ""
+    /// Nothing may be sent from this start of the app, and it is no demo.
+    pub read_only: bool = false
+    pub spellcheck: bool = false
+    pub can_rewrite: bool = false
+    /// The local agent that rewrites drafts instead of Copilot.
+    pub local_writer: Option<str> = .None
+    /// The file shows as the author of a post.
+    /// People, their pictures and who is from outside.
+    pub directory: view teams.state.Directory
+    pub my_name: str = ""
+    pub my_user_id: str = ""
+}
+
+// ---- popups ----
+
+@derive(Eq, Show) pub struct MentionPopup {
+    pub range: teams.core.Range
+    pub query: str
+    pub candidates: Vec<teams.core.MentionCandidate>
+    /// Offers "Add someone to the chat" as the row below the candidates.
+    pub add_someone: bool
+    /// `None` while nobody matches: Enter then sends the message, the arrow keys reach the row.
+    pub highlighted: Option<u64>
+}
+fn MentionPopup.row_count(p: MentionPopup) -> u64 { p.candidates.len() + (if p.add_someone { 1 } else { 0 }) }
+
+@derive(Eq, Show) pub struct EmojiPopup { pub range: teams.core.Range, pub query: str, pub matches: Vec<Suggestion>, pub highlighted: u64, pub skin_tone: u8, moved: bool = false }
+
+// ---- history ----
+
+/// An automatic edit Backspace takes back while nothing changed since.
+struct Conversion { value: str, cursor: u64, before: teams.core.Draft, restore: Vec<teams.core.Edit> }
+
+@derive(Copy, Eq, Show) enum StepKind {
+    Typing { at: u64, after_space: bool }
+    Deleting { start: u64, end: u64 }
+    CellTyping { table: u64, row: u64, column: u64 }
+    /// A picture of a rich paste arriving after its text; it joins the paste's step.
+    PastedImage
+    Other
+}
+
+/// One state of the composer's undo history: text, tokens, formatting and marked text.
+struct HistoryStep { draft: teams.core.Draft, tokens: Vec<teams.composer.box.Token>, selection: (u64, u64), kind: StepKind }
+
+// ---- tables ----
+
+pub struct TableView { pub id: str, pub cells: Vec<Vec<teams.composer.box.TextBox>>, pub header_rows: u64 }
+@derive(Eq, Show) pub struct CellAt { pub table: str, pub cell: teams.core.Cell }
+@derive(Copy, Eq, Show) pub enum TableLine { Row { row: u64 }, Column { column: u64 } }
+
+/// Which control has the keyboard.
+@derive(Eq, Show) pub enum Focus {
+    Nothing
+    Text
+    Cell { at: CellAt }
+    Field { id: FieldId }
+}
+
+/// The small text fields. Each keeps its own history, so Ctrl+Z in one leaves the message alone.
+@derive(Copy, Eq, Show) pub enum FieldId { Link, Subject, Headline, Time, AttachSearch, Prompt, FunSearch }
+const FIELD_COUNT: u64 = 7
+fn FieldId.ix(id: FieldId) -> u64 { match id { .Link => 0, .Subject => 1, .Headline => 2, .Time => 3, .AttachSearch => 4, .Prompt => 5, .FunSearch => 6 } }
+
+@derive(Eq, Show) pub struct LinkEditor { pub range: (u64, u64), pub refused: bool = false }
+
+pub struct State {
+    /// Where the parent draws the message box, for the keyboard focus: the path of keys to it.
+    pub root: ui.Id
+    /// The same for `overlay`, which the parent draws over the window.
+    pub overlay_root: ui.Id
+    /// Where the box stands in the window; what floats is placed by it.
+    pub at: ui.Rect = ui.Rect.zero()
+    /// The same for the format bar.
+    pub bar_at: ui.Rect = ui.Rect.zero()
+    /// The rows of the open popup, and which popup they belong to.
+    popup_list: teams.ui_kit.widgets.List
+    popup_seen: PopupLook = PopupLook {}
+    /// Why the time of the custom form cannot be taken.
+    time_problem: Option<str> = .None
+    /// Files hang over the box.
+    pub dropping: bool = false
+    /// When the scheduled message under change is sent.
+    edit_time: str = ""
+    pub input: teams.composer.box.TextBox
+    pub focus: Focus = .Nothing
+    pub conversation_id: Option<str> = .None
+    /// The post a thread of a channel answers.
+    pub draft_thread: Option<str> = .None
+    /// The reply box of a channel post, which sits inside the list of messages.
+    pub inline: bool = false
+    pub reply: Option<teams.state.ReplyPreview> = .None
+    pub editing: Option<teams.state.EditPreview> = .None
+    placeholder: Option<str> = .None
+    mention_inputs: Vec<(str, teams.core.MentionInput)> = []
+    counter: u64 = 0
+    pub popup: Option<MentionPopup> = .None
+    /// The lookup that may still answer; an older one is ignored.
+    lookup: u64 = 0
+    lookup_running: bool = false
+    /// The list only changes behind the same query: the picked row stays.
+    lookup_keeps: bool = false
+    pub emoji_popup: Option<EmojiPopup> = .None
+    emoji_dismissed_at: Option<u64> = .None
+    /// From a completed shortcode's closing colon (exclusive) to the caret.
+    pending_shortcode: Option<(u64, u64)> = .None
+    pub slash_popup: Option<SlashPopup> = .None
+    slash_dismissed: bool = false
+    pub recent_emoji: teams.state.RecentEmoji
+    conversion: Option<Conversion> = .None
+    undone_value: Option<str> = .None
+    previous_value: str = ""
+    typing_sent_at: Option<i64> = .None
+    pub draft: teams.core.Draft
+    pending_style: Option<teams.core.TypingStyle> = .None
+    history: Vec<HistoryStep> = []
+    history_index: u64 = 0
+    /// The history step of a rich paste whose pictures are still loading.
+    paste_step: Option<u64> = .None
+    pasted_markdown: Option<str> = .None
+    paste_hint: Option<u64> = .None
+    copied: Option<(str, Vec<teams.core.DraftLine>)> = .None
+    toolbar_dismissed: Option<(u64, u64)> = .None
+    pub link_editor: Option<LinkEditor> = .None
+    pub tray: AttachmentTray = AttachmentTray {}
+    pending_anchors: Vec<(u64, u64)> = []
+    /// The next drafts of this conversation are the pictures of the one before.
+    carry_images_into: Option<str> = .None
+    preserve_stored_draft: Option<str> = .None
+    kept_target_draft: Option<str> = .None
+    /// Set while a save waits for the pause in typing.
+    draft_save: Option<u64> = .None
+    /// Set while the stored draft of a conversation is read.
+    loading_draft: Option<str> = .None
+    saved_images: Option<str> = .None
+    /// With the pictures in it and the places of those still loading.
+    draft_before_edit: Option<(teams.state.Outgoing, Vec<u64>, Vec<(u64, u64)>)> = .None
+    pub tables: Vec<TableView> = []
+    pub active_cell: Option<CellAt> = .None
+    pub table_selection: Option<(str, TableLine)> = .None
+    cell_style: Option<(CellAt, teams.core.TypingStyle)> = .None
+    caret_before_table: u64 = 0
+    caret_text: str = ""
+    /// The first line of the code block whose language menu is open.
+    pub code_language_menu: Option<u64> = .None
+    /// The conversations whose box is expanded.
+    format_bar: Vec<str> = []
+    pub importance: teams.store.MessageImportance = .Normal
+    fields: Vec<teams.ui_kit.widgets.Edit>
+    pub table_picker: Option<(u64, u64)> = .None
+    pub table_menu: Option<TableMenu> = .None
+    pub format_popup: Option<FormatPopup> = .None
+    pub format_overflow: bool = false
+    pub post: Option<PostDraft> = .None
+    /// How many people read the channel.
+    pub audience: Option<(str, u64)> = .None
+    pub link: ComposeLink = ComposeLink {}
+    /// Links that came with a loaded text. They get no preview of their own: looking one up would tell its host that the
+    /// text was opened, and the user neither typed nor pasted it.
+    loaded_links: Vec<str> = []
+    /// The first change since the last save.
+    draft_waits: Option<u64> = .None
+    /// The newest write of a draft.
+    last_write: u64 = 0
+    pub schedule: Option<SchedulePopover> = .None
+    /// What was handed over for later and is not confirmed yet, and its conversation.
+    scheduling: Option<str> = .None
+    scheduling_for: Option<str> = .None
+    pub delivery_menu: bool = false
+    pub plus_menu: bool = false
+    pub rewrite: RewritePanel = RewritePanel {}
+    pub attach: AttachMenu = AttachMenu {}
+    pub cloud: Option<CloudPicker> = .None
+    pub fun: Option<FunPicker> = .None
+    /// The tab the picker opens with.
+    pub fun_tab: FunTab = .Emoji
+    pub spelling: Spelling = Spelling {}
+    pub menu: Option<teams.ui_kit.widgets.Menu<MenuAction>> = .None
+    generation: u64 = 0
+    /// The text changed since the popups last looked.
+    dirty: bool = false
+    pub out: Out = Out {}
+}
+
+/// What the last message asked for.
+pub struct Out {
+    pub actions: Vec<Action> = []
+    pub jobs: Vec<Job> = []
+    pub timers: Vec<(u64, Msg)> = []
+    pub focus: Option<Focus> = .None
+    /// The same wish again, now that the control is drawn.
+    again: Option<Focus> = .None
+    pub clip: Option<teams.ui_kit.clipboard.Clip> = .None
+}
+
+/// What the parent does after a message.
+pub enum Action {
+    Submit { outgoing: teams.state.Outgoing }
+    Schedule { outgoing: teams.state.Outgoing, send_at: std.time.Timestamp }
+    EditLast
+    /// Escape, and nothing in the box had a use for it.
+    Escaped
+    FocusMessages
+    /// The user types or stopped typing, for the other side.
+    Typing { on: bool }
+    Edited
+    ClosePost
+    RestorePost { subject: Option<str> }
+    /// Store `State.recent_emoji`.
+    RecentEmoji
+    SkinTone { tone: u8 }
+    /// Store the tab of the picker.
+    FunTab { tab: FunTab }
+    /// The org's emoji are needed.
+    LoadCustomEmoji
+    AddPeople { chat_id: str }
+    OpenSwitcher
+    Slash { command: SlashCommand }
+    /// The mention list needs pictures of these bots.
+    RequestAvatars { mris: Vec<str> }
+    /// Move through the messages: the box has no use for the key.
+    ScrollMessages { by: Paging }
+    /// Ask the user for files, or for one picture behind the headline.
+    PickFiles
+    PickBannerImage
+    NewMeeting
+    /// A draft was stored or deleted: the chat list shows the stored drafts.
+    DraftsChanged
+    OpenLink { url: str }
+    AddWord { word: str }
+}
+@derive(Copy, Eq, Show) pub enum Paging { PageUp, PageDown, Top, Bottom }
+
+/// Work for a background thread: `LiveWork.answer` does it, `Demo.answer` in demo mode. The answer is the message named
+/// here.
+pub enum Job {
+    /// Who can be mentioned: `Msg.Found`.
+    Mentions { conversation_id: str, query: str, lookup: u64 }
+    LoadDraft { key: str }
+    /// This and `DeleteDraft`: `Msg.DraftStored`.
+    SaveDraft { key: str, outgoing: teams.state.Outgoing, preview: str, sequence: u64, text_only: bool }
+    DeleteDraft { key: str, sequence: u64 }
+    ReadFiles { files: Vec<(u64, str)> }
+    PreparePicture { id: u64, png: Vec<u8>, destination: Destination }
+    /// A picture of pasted HTML: `data:` or an address.
+    FetchPicture { id: u64, source: str, destination: Destination }
+    Upload { conversation_id: str, upload: UploadJob }
+    CancelUpload { id: u64 }
+    /// Uploaded files nobody sends.
+    Discard { files: Vec<teams.graph.UploadedFile> }
+    /// `Msg.LinkFound`.
+    LinkPreview { url: str }
+    /// How many people a channel has: `Msg.AudienceFound`.
+    Audience { conversation_id: str }
+    /// `Msg.Rewritten`. `writer` is the local agent that does it, with `instruction`; else Copilot with the HTML.
+    Rewrite { generation: u64, chat_id: str, html: str, action: teams.chatsvc.ComposeAction, writer: Option<str>, instruction: str }
+    /// `Msg.Files`.
+    RecentFiles
+    SearchFiles { generation: u64, text: str }
+    /// Gives the chat's people access to a file in the cloud: `Msg.CloudFile`.
+    AttachCloudFile { conversation_id: str, file: teams.graph.CloudFile }
+    /// `Msg.Cloud`.
+    CloudSites
+    CloudPlace { generation: u64, place: Place, site: Option<str> }
+    CloudFolder { generation: u64, folder: teams.graph.DriveFolder }
+    /// `Msg.Gifs`; an empty query asks for the trending ones.
+    Gifs { generation: u64, query: str }
+    /// `Msg.Spelled`, with the words the dictionary does not know.
+    Spell { generation: u64, text: str }
+    /// `Msg.Suggested`.
+    Suggest { generation: u64, words: Vec<str> }
+}
+
+pub enum Msg {
+    Text { ev: teams.composer.box.BoxEvent }
+    Cell { at: CellAt, ev: teams.composer.box.BoxEvent }
+    Field { id: FieldId, ev: teams.ui_kit.widgets.EditMsg }
+    Placed { rect: ui.Rect }
+    /// The control that gets the keyboard is on the screen by now.
+    Refocus { to: Focus }
+    /// A control lost the keyboard a moment ago; a press of one of our own buttons gives it back before this.
+    FocusGone { from: Focus }
+    BarPlaced { rect: ui.Rect }
+    PopupList { msg: teams.ui_kit.widgets.ListMsg }
+    Dropping { over: bool }
+    AttachScroll { to: f32 }
+    /// Escape in a small field or a dialog.
+    Escape
+    Submit
+    PickMention { row: u64 }
+    PickEmoji { row: u64 }
+    PickSlash { row: u64 }
+    Found { lookup: u64, query: str, candidates: Vec<teams.core.MentionCandidate> }
+    /// The app's list of the org's emoji changed.
+    CustomEmojiLoaded
+    /// The language of the app changed: names of emoji are searched again.
+    LanguageChanged
+    HintOver { generation: u64 }
+    SaveDue { generation: u64 }
+    /// The first change that is not saved yet is this old now, also when the user never stopped typing.
+    SaveLatest { generation: u64 }
+    DraftLoaded { key: str, found: Option<teams.state.Outgoing> }
+    CloseReply
+    CancelEdit
+    Read { id: u64, loaded: Result<LoadedFile, str> }
+    Progress { id: u64, percent: u8 }
+    Uploaded { id: u64, file: teams.graph.UploadedFile }
+    UploadDone { id: u64, result: UploadResult }
+    RemoveAttachment { id: u64 }
+    RetryAttachment { id: u64 }
+    RemovePicture { id: u64 }
+    ToggleFormatBar
+    CodeMenu { line: Option<u64> }
+    CodeLanguage { at: u64, id: str }
+    Format { button: FormatButton }
+    PickColor { popup: FormatPopup, color: Option<u32> }
+    PickSize { step: Option<teams.core.SizeStep> }
+    PickParagraph { level: Option<u8> }
+    CloseFormatMenus
+    /// The size the pointer rests on in the table picker, and the one it clicked.
+    TableSize { rows: u64, columns: u64 }
+    InsertTable { rows: u64, columns: u64 }
+    EditTable { edit: teams.core.TableEdit }
+    SelectLine { at: CellAt, line: TableLine }
+    ApplyLink
+    OpenSchedule { picker: bool }
+    CloseSchedule
+    SchedulePreset { row: u64 }
+    ScheduleCustom
+    ScheduleDay { date: std.time.Date }
+    ScheduleConfirm
+    TogglePlus
+    Plus { action: PlusAction }
+    ClosePlus
+    PickImportance { importance: teams.store.MessageImportance }
+    ToggleAnnouncement
+    BannerColor { color: str }
+    PickBanner
+    /// The file the user chose and the app prepared.
+    BannerImage { path: str }
+    ClosePost
+    AudienceFound { conversation_id: str, count: u64 }
+    LinkDue { url: str }
+    LinkFound { url: str, preview: Option<teams.core.LinkPreview> }
+    DismissLink
+    LinkMenu { url: str, x: f32, y: f32 }
+    /// The small button for a table while the format bar is closed.
+    ToggleTableRemove
+    OpenLink { url: str }
+    /// The agents of the chat changed; an open list is asked for again.
+    MentionsChanged { conversation_id: str }
+    DraftStored { sequence: u64, saved: bool }
+    MentionsDue { lookup: u64, query: str }
+    ToggleRewrite
+    CloseRewrite
+    ToggleAdjust
+    AskRewrite { action: teams.chatsvc.ComposeAction }
+    OpenPrompt
+    Rewritten { generation: u64, answer: RewriteAnswer }
+    ReplaceDraft
+    ToggleAttach
+    CloseAttach
+    /// The answer to `RecentFiles` (generation 0) and `SearchFiles`; `None` when it failed.
+    Files { generation: u64, files: Option<Vec<teams.graph.CloudFile>> }
+    SearchDue { generation: u64, text: str }
+    PickFile { file: teams.graph.CloudFile }
+    CloudFile { conversation_id: str, file: teams.graph.CloudFile, reference: Option<teams.graph.FileReference> }
+    PickLocal
+    /// Files the user chose or dropped here.
+    Paths { paths: Vec<str> }
+    OpenCloud
+    Cloud { msg: CloudMsg }
+    Fun { msg: FunMsg }
+    GifsDue { generation: u64 }
+    Gifs { generation: u64, found: GifState }
+    SpellDue { generation: u64 }
+    /// The speller or the user's own words changed.
+    SpellingChanged
+    Spelled { generation: u64, words: Vec<(u64, u64)> }
+    Suggested { generation: u64, found: Vec<(str, Vec<str>)> }
+    Menu { msg: teams.ui_kit.widgets.MenuMsg }
+}
+
+pub fn State.new() -> State {
+    let s = State { root: ui.key("composer"), overlay_root: ui.key("composer-over"), popup_list: teams.ui_kit.widgets.List.new(32.0, false), input: teams.composer.box.TextBox.new(), recent_emoji: teams.state.RecentEmoji.new(), fields: [teams.ui_kit.widgets.Edit.of("") for _ in 0..FIELD_COUNT], draft: teams.core.Draft.plain("") }
+    s.history.push(HistoryStep { draft: s.draft.clone(), tokens: [], selection: (0, 0), kind: .Other })
+    s
+}
+
+pub fn State.selection(s: State) -> teams.core.Range {
+    let (a, b) = s.input.selection()
+    teams.core.Range { start: a, end: b }
+}
+/// The text of the box and the draft say the same.
+fn State.in_step(s: State) -> bool { s.input.text == s.draft.text() }
+fn State.next_id(mut s: State) -> u64 {
+    s.counter += 1
+    s.counter
+}
+fn State.next_generation(mut s: State) -> u64 {
+    s.generation += 1
+    s.generation
+}
+
+/// The keyboard goes to `to`: at once for what the next key does, and for the window after this message.
+fn State.focus_on(mut s: State, to: Focus) {
+    s.input.focused = to == .Text
+    for t in mut s.tables { for r in mut t.cells { for c in mut r { c.focused = false } } }
+    if to is .Cell { at } { s.set_cell_focused(at) }
+    s.focus = to.clone()
+    s.out.focus = .Some(to.clone())
+}
+priv fn State.set_cell_focused(mut s: State, at: CellAt) {
+    for t in mut s.tables {
+        if t.id == at.table && at.cell.row < t.cells.len() && at.cell.column < t.cells[at.cell.row].len() { t.cells[at.cell.row][at.cell.column].focused = true }
+    }
+}
+/// Puts the caret into the message box.
+pub fn State.focus_text(mut s: State) { s.focus_on(.Text) }
+pub fn State.has_focus(s: State) -> bool { s.input.focused || s.cell_focused() }
+
+/// Whether an input method is composing in the box or the cell that has the keyboard.
+pub fn State.is_composing(s: State) -> bool {
+    if s.focus is .Cell { at } { return if s.cell_input(at) is .Some(c) { c.composing.is_some() } else { false } }
+    s.input.composing.is_some()
+}

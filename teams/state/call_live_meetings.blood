@@ -1,0 +1,128 @@
+/// Which meetings run now in the chats and channels.
+namespace teams.state
+
+const MEETING_KIND: str = "meeting"
+const DEMO_LIVE_MINUTES: i64 = 60
+
+fn now_unix() -> i64 needs { std.sys.Clock } { std.i64.div_floor(now_utc().ns, 1_000_000_000) }
+
+pub fn AppState.running_meeting(s: AppState, conversation_id: str) -> Option<teams.calling.LiveMeeting> needs { std.sys.Clock } {
+    let .Some(meeting) = s.live_meetings.get_cloned(conversation_id) else { return .None }
+    if meeting.is_running(now_unix()) && meeting.target().is_some() { .Some(meeting) } else { .None }
+}
+
+pub fn AppState.demo_live_meetings(mut s: AppState) needs { std.sys.Clock } {
+    let channel = "demo-channel-1-1"
+    for conversation_id in ["demo-chat-meeting-standup", DEMO_LOBBY_MEETING, channel.clone()] {
+        let here = conversation_id == channel
+        let people = [teams.calling.LiveAttendee { user_id: .None, name: guest.1.clone() } for guest in teams.call_model.demo_guests(2)]
+        s.live_meetings.insert(conversation_id.clone(), teams.calling.LiveMeeting {
+            subject: if here { .Some("Release 42 rollout") } else { .None },
+            started_at: .Some(now_unix() - 453),
+            attendance: teams.calling.LiveAttendance { count: if conversation_id == DEMO_LOBBY_MEETING { DEMO_SMALL_MEETING } else { DEMO_CROWD }, people },
+            thread_id: conversation_id.clone(),
+            message_id: if here { .Some("t3") } else { .None },
+            conversation_url: .None,
+            expiration: .Some(now_unix() + DEMO_LIVE_MINUTES * 60),
+            organizer_id: .Some("demo-jonas"),
+            tenant_id: .Some("demo-tenant"),
+            meeting_code: .None,
+            passcode: .None,
+        })
+    }
+}
+
+pub fn AppState.watches_live_meeting(s: AppState, conversation_id: str) -> bool {
+    if s.sidebar.chats.any({ chat => chat.id == conversation_id && std.text.eq_ignore_ascii_case(chat.kind, MEETING_KIND) }) { return true }
+    selection_for(s.sidebar, conversation_id) is .Some(.Channel { .. })
+}
+
+pub fn AppState.refresh_live_meeting(mut s: AppState, conversation_id: str, mut cx: Cx) {
+    if s.live_refreshing.contains(conversation_id) {
+        // The current snapshot might predate this thread event. Coalesce
+        // bursts into one follow-up; periodic polls alone don't queue work.
+        s.live_refreshing.insert(conversation_id.clone(), true)
+    } else if s.watches_live_meeting(conversation_id) {
+        s.fetch_live_meeting(conversation_id, mut cx)
+    }
+}
+
+pub fn AppState.fetch_live_meeting(mut s: AppState, conversation_id: str, mut cx: Cx) {
+    if s.mode.demo || s.live_refreshing.contains(conversation_id) || !s.calls_ready { return }
+    s.live_refreshing.insert(conversation_id.clone(), false)
+    s.ask_calls(.LiveMeeting { engine: s.engine ?? EngineId { raw: 0 }, conversation_id: conversation_id.clone() }, .LiveMeeting { conversation_id: conversation_id.clone() }, mut cx)
+}
+
+/// Part of a job: what the stored post adds to a meeting.
+/// A channel's anchor can be the actual call-start event, or an
+/// earlier scheduled post. Only the former dates the live session.
+/// The Live layer of [[Calls]] calls it for `CallAsk.LiveMeeting`.
+pub fn complete_live_meeting(mut meeting: teams.calling.LiveMeeting, store: teams.store.Store, conversation_id: str) needs { teams.store.Native, std.sys.Clock, std.sys.Random } {
+    let .Some(post) = meeting.message_id else { return }
+    if post == "0" || (meeting.subject.is_some() && meeting.started_at.is_some()) { return }
+    let posts = store.messages_by_id(conversation_id, [post.clone()]) ?? return
+    let .Some(record) = posts.get_cloned(post) else { return }
+    if record.deleted { return }
+    if meeting.subject.is_none() && record.subject is .Some(subject) && !subject.trim().is_empty() { meeting.subject = .Some(subject.clone()) }
+    let started = std.i64.div_floor(record.created_at.ns, 1_000_000_000)
+    let is_start = if teams.core.call_event(record) is .Some(event) { event.phase == .Started } else { false }
+    if is_start && started <= now_unix() && meeting.started_at.is_none() { meeting.started_at = .Some(started) }
+}
+
+fn AppState.finish_live_meeting(mut s: AppState, conversation_id: str, answer: Answer, mut cx: Cx) needs { std.sys.Clock } {
+    let again = s.live_refreshing.remove(conversation_id) == .Some(true)
+    if answer is .LiveMeeting { meeting } { s.apply_live_meeting(conversation_id, meeting, mut cx) }
+    // A failed read is not a meeting-ended signal.
+    else { s.retry_live_discovery(conversation_id) }
+    if again { s.fetch_live_meeting(conversation_id, mut cx) }
+}
+
+pub fn AppState.apply_live_meeting(mut s: AppState, conversation_id: str, meeting: Option<teams.calling.LiveMeeting>, mut cx: Cx) needs { std.sys.Clock } {
+    s.anchor_started_channel_meeting(conversation_id, meeting, mut cx)
+    let changed = false
+    if meeting is .Some(found) {
+        let next = found.clone()
+        let old = s.live_meetings.get_cloned(conversation_id)
+        // A refresh must not restart the clock when the server omits startTime.
+        if next.started_at.is_none() {
+            if old is .Some(known) && known.message_id == next.message_id && known.conversation_url == next.conversation_url && known.is_running(now_unix()) {
+                next.started_at = known.started_at
+            }
+            if next.started_at.is_none() { next.started_at = .Some(now_unix()) }
+        }
+        changed = old != .Some(next.clone())
+        s.live_meetings.insert(conversation_id.clone(), next)
+    } else {
+        changed = s.live_meetings.remove(conversation_id).is_some()
+    }
+    if changed {
+        cx.emit(.LiveMeeting)
+        cx.notify()
+    }
+}
+
+/// A channel meeting started here has no post yet: the calling service posts "Meeting
+/// started" once the call runs. Its id anchors the meeting chat and a later rejoin, which
+/// without it would start another meeting. Only a meeting we organize is ours: another
+/// meeting running in the same channel keeps its own post. A call held for another one is
+/// anchored too, so its chat works once it is resumed.
+fn AppState.anchor_started_channel_meeting(mut s: AppState, conversation_id: str, meeting: Option<teams.calling.LiveMeeting>, mut cx: Cx) {
+    let .Some(live) = meeting else { return }
+    let .Some(message_id) = real_post(live.message_id) else { return }
+    let anchored = s.with_call({ mut call => anchor_call(mut call, conversation_id, live, message_id) }) ?? false
+    if !anchored { anchored = s.with_held_call({ mut call => anchor_call(mut call, conversation_id, live, message_id) }) ?? false }
+    if !anchored { return }
+    cx.emit(.Call)
+    cx.notify()
+}
+
+fn anchor_call(mut call: teams.call_model.ActiveCall, conversation_id: str, live: teams.calling.LiveMeeting, message_id: str) -> bool {
+    let .Some(target) = call.meeting_target else { return false }
+    if target.thread_id != conversation_id || target.message_id.is_some() || !organized_by(live, target.organizer_id) { return false }
+    let found = target.clone()
+    found.message_id = .Some(message_id.clone())
+    call.meeting_target = .Some(found)
+    true
+}
+
+pub fn AppState.on_thread_changed(mut s: AppState, conversation_id: str, mut cx: Cx) { s.refresh_live_meeting(conversation_id, mut cx) }

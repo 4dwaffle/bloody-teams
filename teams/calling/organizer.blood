@@ -1,0 +1,190 @@
+namespace teams.calling
+
+@derive(Copy, Eq, Show)
+pub enum RecorderOption { OrganizersAndPresenters, OrganizersOnly, Nobody }
+
+@derive(Copy, Eq, Show)
+pub struct MeetingCapability {
+    pub locked: bool = false
+    pub attendee_mic_off: bool = false
+    pub attendee_camera_off: bool = false
+    pub recorder_option: RecorderOption = .OrganizersAndPresenters
+    pub allow_cloud_recording: Option<bool> = .None
+    pub allow_transcription: Option<bool> = .None
+}
+
+pub fn MeetingCapability.apply(mut capability: MeetingCapability, body: std.json.Value) -> bool {
+    let .Some(found) = find_key(body, "meetingCapability") else { return false }
+    let old = capability
+    if json_bool(found, "lockMeeting") is .Some(locked) { capability.locked = locked }
+    if json_owned(found, "attendeeRestrictions") is .Some(restrictions) {
+        // The live service reports both as `DisableAv`.
+        let both = restrictions.contains("DisableAv")
+        capability.attendee_mic_off = both || restrictions.contains("DisableAudio")
+        capability.attendee_camera_off = both || restrictions.contains("DisableVideo")
+    }
+    if json_owned(found, "recorderOption") is .Some(option) {
+        capability.recorder_option = match option {
+            "None" => .Nobody,
+            "OrganizerAndCoOrganizersOnly" => .OrganizersOnly,
+            _ => .OrganizersAndPresenters,
+        }
+    }
+    let recording = json_bool(found, "allowCloudRecording")
+    if recording.is_some() { capability.allow_cloud_recording = recording }
+    let transcription = json_bool(found, "allowTranscription")
+    if transcription.is_some() { capability.allow_transcription = transcription }
+    capability != old
+}
+
+pub fn restrictions_value(mic_off: bool, camera_off: bool) -> str {
+    if mic_off && camera_off { "DisableAudio,DisableVideo" }
+    else if mic_off { "DisableAudio" }
+    else if camera_off { "DisableVideo" }
+    else { "UnRestricted" }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Modality { Mic, Camera }
+
+@derive(Eq, Show)
+pub enum StateStep { Publish { state_type: str }, Remove { state_id: str } }
+
+priv fn attendees_off(modality: Modality, capability: MeetingCapability) -> bool {
+    match modality {
+        .Mic => capability.attendee_mic_off,
+        .Camera => capability.attendee_camera_off,
+    }
+}
+
+priv fn state_id_of(state: Option<PublishedState>) -> Option<str> {
+    match state {
+        .Some(published) => .Some(published.state_id.clone()),
+        .None => .None,
+    }
+}
+
+/// The ids of the state that blocks one person and of the one that frees them.
+priv fn modality_states(modality: Modality, limits: AttendeeLimits) -> (Option<str>, Option<str>) {
+    match modality {
+        .Mic => (state_id_of(limits.mic_blocked), state_id_of(limits.mic_released)),
+        .Camera => (state_id_of(limits.camera_blocked), state_id_of(limits.camera_released)),
+    }
+}
+
+pub fn modality_allowed(modality: Modality, capability: MeetingCapability, limits: AttendeeLimits) -> bool {
+    let (blocked, released) = modality_states(modality, limits)
+    blocked.is_none() && (!attendees_off(modality, capability) || released.is_some())
+}
+
+pub fn modality_steps(modality: Modality, allowed: bool, capability: MeetingCapability, limits: AttendeeLimits) -> Vec<StateStep> {
+    let (blocked, released) = modality_states(modality, limits)
+    let off = attendees_off(modality, capability)
+    let steps: Vec<StateStep> = []
+    if allowed {
+        if blocked is .Some(state_id) { steps.push(.Remove(state_id.clone())) }
+        if off && released.is_none() { steps.push(.Publish(if modality == .Mic { "attendeeModalitiesUnrestricted" } else { "attendeeVideoUnrestricted" })) }
+    } else {
+        if released is .Some(state_id) { steps.push(.Remove(state_id.clone())) }
+        if !off && blocked.is_none() { steps.push(.Publish(if modality == .Mic { "attendeeAudioRestricted" } else { "attendeeVideoRestricted" })) }
+    }
+    steps
+}
+
+@derive(Eq, Show)
+pub struct OrganizerTarget { pub mri: str, pub display_name: str }
+
+priv fn target_people(move from: std.json.Value, target: OrganizerTarget) -> std.json.Value {
+    jo([("from", from), ("to", ja([jo([("id", js(target.mri)), ("displayName", js(target.display_name))])]))])
+}
+
+pub fn admit_body(move from: std.json.Value, target: OrganizerTarget, callbacks: CallbackLinks, cause_id: str) -> std.json.Value needs { std.sys.Random } {
+    jo([
+        ("participants", target_people(from, target)),
+        ("links", jo([
+            ("admitFailure", js(callbacks.conversation("admitParticipantFailure"))),
+            ("admitSuccess", js(callbacks.conversation("admitParticipantSuccess"))),
+        ])),
+        ("debugContent", jo([("causeId", js(cause_id))])),
+    ])
+}
+
+pub fn remove_participant_body(move from: std.json.Value, target: OrganizerTarget, callbacks: CallbackLinks) -> std.json.Value needs { std.sys.Random } {
+    jo([
+        ("participants", target_people(from, target)),
+        ("links", conversation_link_map(callbacks, ["removeParticipantSuccess", "removeParticipantFailure"])),
+    ])
+}
+
+pub fn mute_participants_body(move from: std.json.Value, mris: Vec<str>) -> std.json.Value {
+    jo([
+        ("from", from),
+        ("scope", js("specified")),
+        ("muteParticipants", ja([jo([("id", js(mri))]) for mri in mris])),
+        ("mediaTypes", ja([js("audio")])),
+    ])
+}
+
+/// Scope `all` answers 202 but mutes nobody live; `specified` with everyone listed works.
+pub fn mute_everyone_body(move from: std.json.Value, others: Vec<str>) -> std.json.Value { mute_participants_body(from, others) }
+
+priv fn published_user_state(state_type: str, sequence_number: u32) -> std.json.Value {
+    jo([("stateType", js(state_type)), ("level", js("user")), ("content", jo([])), ("sequenceNumber", ju(sequence_number.to_u64()))])
+}
+
+pub fn spotlight_body(move from: std.json.Value, sequence_number: u32, mri: str, own_mri: str) -> std.json.Value {
+    let body = jo([("from", from), ("publishedState", published_user_state("spotlight", sequence_number))])
+    if mri != own_mri {
+        json_set(mut body, "scope", js("specified"))
+        json_set(mut body, "to", ja([jo([("id", js(mri))])]))
+    }
+    body
+}
+
+pub fn lock_body(move from: std.json.Value, locked: bool, sequence_number: u32) -> std.json.Value {
+    jo([("from", from), ("meetingSettings", jo([("lockMeeting", jb(locked))])), ("sequenceNumber", ju(sequence_number.to_u64()))])
+}
+
+pub fn role_body(move from: std.json.Value, mri: str, role: MeetingRole) -> std.json.Value {
+    jo([("from", from), ("scope", js("specified")), ("to", ja([jo([("id", js(mri)), ("meetingRole", js(role.wire()))])]))])
+}
+
+pub fn attendee_state_body(move from: std.json.Value, state_type: str, sequence_number: u32, mri: str) -> std.json.Value {
+    jo([
+        ("from", from),
+        ("publishedState", published_user_state(state_type, sequence_number)),
+        ("scope", js("specified")),
+        ("to", ja([jo([("id", js(mri))])])),
+    ])
+}
+
+@derive(Eq, Show)
+pub struct Invitee { pub callee: Callee, pub participant_id: str }
+
+pub fn group_chat_for(thread_id: str, meeting: bool) -> std.json.Value {
+    jo([("threadId", js(thread_id)), ("messageId", if meeting { js(MEETING_MESSAGE_ID) } else { jnull() })])
+}
+
+pub fn add_link_name(has_thread: bool) -> str { if has_thread { "addParticipantAndModality" } else { "addParticipant" } }
+
+pub fn add_participants_body(move from: std.json.Value, invitees: Vec<Invitee>, move group_chat: std.json.Value, meeting: Option<MeetingTarget>, callbacks: CallbackLinks) -> std.json.Value needs { std.sys.Random } {
+    let to: Vec<std.json.Value> = []
+    for invitee in invitees {
+        let person = jo([("id", js(invitee.callee.mri)), ("displayName", js(invitee.callee.display_name)), ("participantId", js(invitee.participant_id))])
+        if meeting.is_some() { json_set(mut person, "invitationPreferences", jo([("requestedMeetingRoles", ja([js("presenter")]))])) }
+        to.push(person)
+    }
+    let invitation_data = match meeting {
+        .Some(target) => jo([("invitationData", jo([("meetingInfo", jo([("organizerId", js(target.organizer_id)), ("tenantId", js(target.tenant_id))]))]))]),
+        .None => jo([]),
+    }
+    jo([
+        ("disableUnmute", jb(false)),
+        ("participants", jo([("from", from), ("to", ja(to))])),
+        ("participantInvitationData", invitation_data),
+        ("replacementDetails", jnull()),
+        ("groupContext", jnull()),
+        ("groupChat", group_chat),
+        ("links", conversation_link_map(callbacks, ["addParticipantSuccess", "addParticipantFailure"])),
+    ])
+}

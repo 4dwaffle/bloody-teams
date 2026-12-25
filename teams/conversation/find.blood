@@ -1,0 +1,211 @@
+/// Searching one conversation: what a hit is, how the filters choose, and how hits of this computer and of the
+/// server become one list.
+namespace teams.conversation
+
+priv const LOCAL_LIMIT: u64 = 100
+priv const FILTER_SCAN_LIMIT: u64 = 500
+priv const SENDER_SCAN_LIMIT: u64 = 200
+priv const ORG_PREFIX: str = "8:orgid:"
+
+@derive(Eq, Show)
+pub struct FindHit {
+    pub message_id: str
+    pub root_message_id: Option<str> = .None
+    pub sent_at: std.time.Timestamp
+    pub sender_name: str = ""
+    pub sender_id: Option<str> = .None
+    pub text: str = ""
+    pub highlights: Vec<teams.chatsvc.TextRange> = []
+    pub mentions_me: bool = false
+    pub has_attachment: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum DateRange { Today, Yesterday, ThisWeek, ThisMonth }
+
+pub const DATE_RANGES: [DateRange; 4] = [DateRange.Today, DateRange.Yesterday, DateRange.ThisWeek, DateRange.ThisMonth]
+
+pub fn DateRange.label(r: DateRange) -> str needs { teams.base.Locale } {
+    teams.base.ui_locale.tr(match r { .Today => "regional.today", .Yesterday => "regional.yesterday", .ThisWeek => "status.duration_this_week", .ThisMonth => "state.find.this_month" })
+}
+
+priv fn day_number(d: std.time.Date) -> i64 { std.time.days_from_civil(d) }
+
+pub fn DateRange.contains(r: DateRange, date: std.time.Date, today: std.time.Date) -> bool {
+    let ago = day_number(today) - day_number(date)
+    match r {
+        .Today => ago == 0
+        .Yesterday => ago == 1
+        .ThisWeek => ago >= 0 && ago <= teams.base.format.days_from_monday(std.time.weekday(today)).to_i64()
+        .ThisMonth => date.year == today.year && date.month == today.month
+    }
+}
+
+@derive(Eq, Show)
+pub struct Sender { pub user_id: str, pub name: str }
+
+@derive(Eq, Show, std.Default)
+pub struct FindFilters { pub from: Option<Sender>, pub date: Option<DateRange>, pub has_attachment: bool, pub mentions_me: bool }
+
+pub fn FindFilters.is_active(f: FindFilters) -> bool { f.from.is_some() || f.date.is_some() || f.has_attachment || f.mentions_me }
+
+pub fn FindFilters.admits(f: FindFilters, hit: FindHit, today: std.time.Date, zone: teams.base.format.Zone) -> bool needs { std.sys.Clock } {
+    if f.from is .Some(sender) && !(match hit.sender_id { .Some(id) => same_user(id, sender.user_id), .None => false }) { return false }
+    if f.date is .Some(range) && !range.contains(zone.at(hit.sent_at).date, today) { return false }
+    (!f.has_attachment || hit.has_attachment) && (!f.mentions_me || hit.mentions_me)
+}
+
+/// What the server is asked to filter. It knows no date, so `admits` looks at that afterwards.
+pub fn FindFilters.server_filters(f: FindFilters, selection: teams.state.Selection) -> Vec<teams.chatsvc.MessageFilter> {
+    let out: Vec<teams.chatsvc.MessageFilter> = [match selection {
+        .Chat { id } => teams.chatsvc.MessageFilter.InChat { thread_id: id.clone() }
+        .Channel { id } => teams.chatsvc.MessageFilter.InChannel { thread_id: id.clone() }
+    }]
+    if f.from is .Some(sender) { out.push(.FromSender { mri: user_mri(sender.user_id) }) }
+    if f.has_attachment { out.push(.HasAttachment) }
+    if f.mentions_me { out.push(.MentionsMe) }
+    out
+}
+
+priv fn bare_user_id(user_id: str) -> str { std.text.ascii_lower_str((try std.text.strip_prefix(user_id, ORG_PREFIX)).ok() ?? user_id.clone()) }
+
+pub fn same_user(first: str, second: str) -> bool { bare_user_id(first) == bare_user_id(second) }
+
+pub fn user_mri(user_id: str) -> str { if user_id.contains(":") { user_id.clone() } else { "${ORG_PREFIX}${user_id}" } }
+
+/// A snippet of the local search without its marks, and where they were.
+fn parse_local_snippet(snippet: str) -> (str, Vec<teams.chatsvc.TextRange>) {
+    let text = ""
+    let highlights: Vec<teams.chatsvc.TextRange> = []
+    let start: Option<u64> = .None
+    let at: u64 = 0
+    while at < snippet.len() {
+        let next = at + std.text.scalar_len(snippet.byte(at))
+        let one: str = "${snippet[at..next]}"
+        if one == teams.store.HIGHLIGHT_START { start = .Some(text.len()) }
+        else if one == teams.store.HIGHLIGHT_END {
+            if start is .Some(begin) { highlights.push(teams.chatsvc.TextRange { start: begin, end: text.len() }) }
+            start = .None
+        } else { text.push(one) }
+        at = next
+    }
+    (text, highlights)
+}
+
+pub fn from_local(hit: teams.store.SearchHit, record: Option<teams.store.MessageRecord>, my_id: Option<str>) -> FindHit {
+    let (text, highlights) = parse_local_snippet(hit.snippet)
+    let found = FindHit { message_id: hit.message_id.clone(), sent_at: hit.created_at, sender_name: hit.sender_name.clone() ?? "", text, highlights }
+    if record is .Some(r) {
+        found.root_message_id = r.reply_to_id.clone()
+        found.sender_id = r.sender_id.clone()
+        found.mentions_me = mentions_user(r, my_id)
+        found.has_attachment = has_attachment(r)
+    }
+    found
+}
+
+pub fn from_record(record: teams.store.MessageRecord, my_id: Option<str>) -> FindHit needs { teams.core.LocalTime } {
+    FindHit {
+        message_id: record.message_id.clone(), root_message_id: record.reply_to_id.clone(), sent_at: record.created_at
+        sender_name: record.sender_name.clone() ?? "", sender_id: record.sender_id.clone()
+        text: teams.core.preview_text(record.body_html) ?? ""
+        mentions_me: mentions_user(record, my_id), has_attachment: has_attachment(record)
+    }
+}
+
+pub fn from_server(message: teams.chatsvc.SearchMessage) -> Option<FindHit> needs { teams.core.LocalTime } {
+    let .Some(sent_at) = message.sent_at else { return .None }
+    let shown = teams.core.search_message_preview(message.highlighted_summary, message.preview)
+    .Some(FindHit {
+        message_id: message.message_id.clone(), root_message_id: message.root_message_id.clone(), sent_at
+        sender_name: message.sender_name.clone() ?? "", sender_id: message.sender_mri.clone()
+        text: shown.text.clone(), highlights: shown.hits.clone(), mentions_me: message.is_mentioned, has_attachment: message.has_attachments
+    })
+}
+
+/// The hits of a search in `conversation_id`. The server may answer with messages of others too.
+pub fn server_hits(messages: Vec<teams.chatsvc.SearchMessage>, conversation_id: str) -> Vec<FindHit> needs { teams.core.LocalTime } {
+    let out: Vec<FindHit> = []
+    for m in messages { if m.conversation_id == conversation_id && from_server(m) is .Some(hit) { out.push(hit.clone()) } }
+    out
+}
+
+priv fn mentions_user(record: teams.store.MessageRecord, my_id: Option<str>) -> bool {
+    let .Some(me) = my_id else { return false }
+    teams.core.mentions(teams.state.core_message(record)).any({ m => match m.user_id { .Some(id) => same_user(id, me), .None => false } })
+}
+
+priv fn has_attachment(record: teams.store.MessageRecord) -> bool {
+    let r = teams.state.core_message(record)
+    !teams.core.files(r).is_empty() || !teams.core.images(r).is_empty()
+}
+
+/// The hits of this computer. Without a query, every recent message counts as one, for the filters to choose.
+pub fn local_hits(store: teams.store.Store, conversation_id: str, query: str, my_id: Option<str>) -> Vec<FindHit> needs { teams.store.Native, teams.core.LocalTime } {
+    if query.is_empty() {
+        let all = store.messages(conversation_id, .None, FILTER_SCAN_LIMIT) catch { _ => [] }
+        return [from_record(r, my_id) for r in all if !r.deleted]
+    }
+    let found = store.search_messages(query, .Some(conversation_id.clone()), LOCAL_LIMIT) catch { _ => [] }
+    let ids: Vec<str> = [h.message_id.clone() for h in found]
+    let out: Vec<FindHit> = []
+    match (try store.messages_by_id(conversation_id, ids)) {
+        .Ok(records) => { for h in found { out.push(from_local(h, records.get_cloned(h.message_id), my_id)) } }
+        .Err(_) => { for h in found { out.push(from_local(h, .None, my_id)) } }
+    }
+    out
+}
+
+/// Who can be chosen under "From": the members, then who wrote lately, without the user.
+pub fn senders_of(store: teams.store.Store, members: Vec<teams.state.MemberRow>, conversation_id: str, my_id: Option<str>) -> Vec<Sender> needs { teams.store.Native } {
+    let out: Vec<Sender> = []
+    for m in members { if m.user_id is .Some(id) { add_sender(mut out, id, m.name, my_id) } }
+    let recent = store.messages(conversation_id, .None, SENDER_SCAN_LIMIT) catch { _ => [] }
+    recent.reverse()
+    for r in recent { if r.sender_id is .Some(id) && r.sender_name is .Some(name) { add_sender(mut out, id, name, my_id) } }
+    out.sort_by({ a, b => std.Ord.cmp(teams.store.name_sort_key(a.name), teams.store.name_sort_key(b.name)) })
+    out
+}
+
+priv fn add_sender(mut all: Vec<Sender>, user_id: str, name: str, my_id: Option<str>) {
+    if name.is_empty() || (match my_id { .Some(me) => same_user(me, user_id), .None => false }) || all.any({ s => same_user(s.user_id, user_id) }) { return }
+    all.push(Sender { user_id: user_id.clone(), name: name.clone() })
+}
+
+/// Both lists as one, the newest first. A message in both is the one of `local`.
+pub fn merge(local: Vec<FindHit>, server: Vec<FindHit>) -> Vec<FindHit> {
+    let seen: Set<str> = Set.new<str>()
+    let out: Vec<FindHit> = []
+    for h in local { if seen.insert(h.message_id.clone()) { out.push(h.clone()) } }
+    for h in server { if seen.insert(h.message_id.clone()) { out.push(h.clone()) } }
+    out.sort_by({ a, b => if a.sent_at == b.sent_at { std.Ord.cmp(b.message_id, a.message_id) } else { std.Ord.cmp(b.sent_at.ns, a.sent_at.ns) } })
+    out
+}
+
+pub fn month_label(date: std.time.Date, today: std.time.Date) -> str needs { teams.base.Locale } {
+    let ago = (today.year.to_i64() * 12 + today.month.to_i64()) - (date.year.to_i64() * 12 + date.month.to_i64())
+    if ago == 0 { teams.base.ui_locale.tr("state.find.this_month") }
+    else if ago == 1 { teams.base.ui_locale.tr("state.find.last_month") }
+    else { teams.base.format.month_year_label(date) }
+}
+
+@derive(Eq, Show)
+pub struct MonthGroup { pub label: str, pub hits: Vec<FindHit> }
+
+pub fn group_by_month(hits: Vec<FindHit>, today: std.time.Date, zone: teams.base.format.Zone) -> Vec<MonthGroup> needs { teams.base.Locale, std.sys.Clock } {
+    let out: Vec<MonthGroup> = []
+    for h in hits {
+        let label = month_label(zone.at(h.sent_at).date, today)
+        if out.is_empty() || out[out.len() - 1].label != label { out.push(MonthGroup { label, hits: [] }) }
+        out[out.len() - 1].hits.push(h.clone())
+    }
+    out
+}
+
+pub fn step_index(current: Option<u64>, count: u64, backwards: bool) -> Option<u64> {
+    if count == 0 { return .None }
+    .Some(match current {
+        .None => if backwards { count - 1 } else { 0 }
+        .Some(ix) => if backwards { (ix + count - 1) % count } else { (ix + 1) % count }
+    })
+}

@@ -1,0 +1,206 @@
+/// DirectShow cameras: which of them Media Foundation already lists, which format to take, and raw
+/// frames as I420. `native/camera_dshow.c` talks to DirectShow.
+namespace teams.media.camera_dshow
+
+pub const DSHOW_KEY_PREFIX: str = "dshow:"
+const CAPTURE_FPS: u32 = 30u32
+
+/// OBS Studio's legacy DirectShow virtual camera filter CLSID. OBS v30+ also
+/// registers a Media Foundation virtual camera with the same friendly name, so
+/// this specific pair is known to refer to the same virtual camera.
+const OBS_VIRTUAL_CAM_DSHOW_CLSID: str = "{A3FCE0F5-3493-419F-958A-ABA1250EC20B}"
+const VIDEO_INPUT_CATEGORY_CLSID: str = "{860BB310-5D01-11D0-BD3B-00A0C911CE86}"
+
+@derive(Eq, Show) pub struct DShowDeviceInfo { pub display_name: str, pub friendly_name: str, pub device_path: Option<str> }
+
+pub fn DShowDeviceInfo.key(d: DShowDeviceInfo) -> str { "$DSHOW_KEY_PREFIX${d.display_name}" }
+pub fn DShowDeviceInfo.to_camera_device(d: DShowDeviceInfo) -> teams.media.camera.CameraDevice { teams.media.camera.CameraDevice { key: d.key(), name: d.friendly_name.clone(), dshow_alias: .None } }
+
+/// Without ASCII case, as Windows compares device names.
+pub fn same(a: str, b: str) -> bool { a.len() == b.len() && std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b) }
+
+pub fn is_dshow_key(key: str) -> bool { std.text.ascii_lower_str(key).starts_with(DSHOW_KEY_PREFIX) }
+pub fn strip_dshow_key_prefix(key: str) -> Option<str> { if is_dshow_key(key) { .Some(key[DSHOW_KEY_PREFIX.len()..key.len()].clone()) } else { .None } }
+
+/// Extracts the DirectShow filter CLSID (`{...}`) from a software moniker
+/// display name such as `@device:sw:{860BB310-...}\{clsid}` or a bare `{clsid}`.
+priv fn dshow_filter_clsid(display_name: str) -> Option<str> {
+    let start = std.text.rfind(display_name, "{") ?? return .None
+    let end = std.text.find_from(display_name, "}", start) ?? return .None
+    let guid = display_name[start..end + 1].clone()
+    if guid.len() != 38 || same(guid, VIDEO_INPUT_CATEGORY_CLSID) { .None } else { .Some(guid) }
+}
+
+/// Strips the trailing `#{guid}...` device interface suffix so a Media Foundation
+/// symbolic link (`KSCATEGORY_VIDEO_CAMERA`) matches its DirectShow `DevicePath`
+/// (`KSCATEGORY_VIDEO`) for the same physical or WDM camera.
+pub fn without_interface_guid(path: str) -> str {
+    let trimmed = path.trim()
+    let at = std.text.rfind(trimmed, "#{") ?? return trimmed
+    let close = std.text.find_from(trimmed, "}", at) ?? return trimmed
+    if trimmed[close + 1..trimmed.len()].contains("#") { trimmed } else { trimmed[0..at].clone() }
+}
+
+/// The place in the list of the Media Foundation camera that is this same camera.
+pub fn matching_media_foundation_camera(cameras: Vec<teams.media.camera.CameraDevice>, candidate: DShowDeviceInfo) -> Option<u64> {
+    if candidate.device_path is .Some(raw) {
+        let path = without_interface_guid(raw)
+        if path != "" { for i in 0..cameras.len() { if same(without_interface_guid(cameras[i].key), path) { return .Some(i) } } }
+    }
+    // Pathless DirectShow virtual cameras are deduplicated only when a
+    // corroborating filter CLSID matches a Media Foundation symbolic link or a
+    // known dual-registration mapping confirms they are the same camera.
+    let .Some(clsid) = dshow_filter_clsid(candidate.display_name) else { return .None }
+    let wanted = std.text.ascii_lower_str(clsid)
+    for i in 0..cameras.len() { if std.text.ascii_lower_str(cameras[i].key).contains(wanted) { return .Some(i) } }
+    if same(clsid, OBS_VIRTUAL_CAM_DSHOW_CLSID) { for i in 0..cameras.len() { if same(cameras[i].name.trim(), "OBS Virtual Camera") { return .Some(i) } } }
+    .None
+}
+
+/// Notes on each Media Foundation camera the DirectShow key of the same camera, so a choice saved
+/// with that key still finds it.
+pub fn note_dshow_aliases(mut cameras: Vec<teams.media.camera.CameraDevice>, devices: Vec<DShowDeviceInfo>) {
+    for device in devices { if matching_media_foundation_camera(cameras, device) is .Some(at) { cameras[at].dshow_alias = .Some(device.key()) } }
+}
+
+/// Filters DirectShow devices down to those not already exposed by Media
+/// Foundation, rejecting ambiguous entries that share a duplicate `display_name`.
+pub fn unique_dshow_devices(cameras: Vec<teams.media.camera.CameraDevice>, devices: Vec<DShowDeviceInfo>) -> Vec<DShowDeviceInfo> {
+    let kept: Vec<DShowDeviceInfo> = []
+    for device in devices {
+        let display = device.display_name.trim()
+        if device.friendly_name.trim() == "" || display == "" { continue }
+        let count: u64 = 0
+        for other in devices { if same(other.display_name.trim(), display) { count += 1 } }
+        if count > 1 || matching_media_foundation_camera(cameras, device).is_some() { continue }
+        kept.push(device.clone())
+    }
+    kept
+}
+
+@derive(Copy, Eq, Show) pub enum DShowPixelFormat { I420, Nv12, Yuy2, Rgb32, Argb32, Rgb24, Mjpeg }
+
+pub fn DShowPixelFormat.short_name(p: DShowPixelFormat) -> str { match p { .I420 => "I420", .Nv12 => "NV12", .Yuy2 => "YUY2", .Rgb32 => "RGB32", .Argb32 => "ARGB32", .Rgb24 => "RGB24", .Mjpeg => "MJPG" } }
+pub fn DShowPixelFormat.rank(p: DShowPixelFormat) -> u64 { match p { .I420 => 6, .Nv12 => 5, .Yuy2 => 4, .Rgb32 => 3, .Argb32 => 3, .Rgb24 => 2, .Mjpeg => 1 } }
+
+@derive(Copy, Eq, Show) pub struct DShowVideoFormat {
+    pub pixel_format: DShowPixelFormat
+    pub width: u32
+    pub height: u32
+    /// Pixel stride of the source buffer, which may exceed the visible `width`.
+    pub stride_pixels: u32
+    /// Full height of the source buffer, which may exceed the visible `height`.
+    pub buffer_height: u32
+    pub frame_rate: u32
+    pub bottom_up: bool
+}
+
+pub fn DShowVideoFormat.label(f: DShowVideoFormat) -> str { "${f.pixel_format.short_name()} ${f.width}x${f.height} @${f.frame_rate}" }
+pub fn DShowVideoFormat.is_valid_size(f: DShowVideoFormat) -> bool {
+    let planar = f.pixel_format == .I420 || f.pixel_format == .Nv12
+    if planar && (f.stride_pixels % 2u32 != 0u32 || f.buffer_height % 2u32 != 0u32) { return false }
+    f.width >= 2u32 && f.height >= 2u32 && f.width % 2u32 == 0u32 && f.height % 2u32 == 0u32 && f.stride_pixels >= f.width && f.buffer_height >= f.height
+}
+
+/// How a format compares, the most important first.
+priv fn rank_key(f: DShowVideoFormat, quality: teams.media.video_quality.VideoQuality) -> [u64; 7] {
+    let wanted = quality.capture_height()
+    let fast = f.frame_rate >= CAPTURE_FPS
+    let bounded = f.height <= wanted || (teams.media.camera.is_widescreen(f.width, f.height) && f.height <= quality.largest_sensor_height())
+    [
+        (if fast { 2u64 } else { 0u64 }) + (if bounded { 1u64 } else { 0u64 })
+        // Fast modes prefer the lowest rate >=30 fps (30 over 60); slow modes
+        // prefer the highest available rate.
+        if fast { 0u64 } else { f.frame_rate.to_u64() }
+        teams.media.camera.widescreen_tier(f.width, f.height, wanted)
+        1000000 - teams.media.camera.apart(f.height, wanted)
+        f.pixel_format.rank()
+        1000000 - std.num.min(f.frame_rate.to_u64(), 1000000u64)
+        f.width.to_u64()
+    ]
+}
+priv fn better(a: [u64; 7], b: [u64; 7]) -> bool {
+    for i in 0..7u64 { if a[i] != b[i] { return a[i] > b[i] } }
+    false
+}
+
+/// Ranks all valid format indices in descending preference order for `quality`:
+/// >=30 fps within the capture height cap, then >=30 fps out of cap, then slower
+/// modes within cap, then remaining valid modes.
+pub fn ranked_dshow_format_indices(formats: Vec<DShowVideoFormat>, quality: teams.media.video_quality.VideoQuality) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..formats.len() {
+        if !formats[i].is_valid_size() { continue }
+        let key = rank_key(formats[i], quality)
+        // Equal ones stay in the order of the camera.
+        let at = out.len()
+        out.push(i)
+        while at > 0 && better(key, rank_key(formats[out[at - 1]], quality)) {
+            out[at] = out[at - 1]
+            at -= 1
+        }
+        out[at] = i
+    }
+    out
+}
+
+pub fn offered_dshow_label(formats: Vec<DShowVideoFormat>) -> str {
+    let sizes: Vec<(str, u32, u32, u32)> = []
+    for f in formats { if f.is_valid_size() { teams.media.camera.note_size(mut sizes, f.pixel_format.short_name(), f.width, f.height, f.frame_rate) } }
+    teams.media.camera.sizes_label(sizes)
+}
+
+priv fn i420_from_planar(data: [u8], f: DShowVideoFormat) -> Option<teams.media.webrtc.I420Buffer> {
+    let stride = f.stride_pixels.to_u64()
+    let luma = stride * f.buffer_height.to_u64()
+    let half = stride / 2
+    if data.len() < luma + luma / 2 { return .None }
+    let out = teams.media.webrtc.I420Buffer.new(f.width, f.height)
+    let width = f.width.to_u64()
+    for row in 0..f.height.to_u64() { std.buf.copy_from_slice(mut out.y.items, row * width, data, row * stride, width) }
+    for row in 0..f.height.to_u64() / 2 {
+        std.buf.copy_from_slice(mut out.u.items, row * (width / 2), data, luma + row * half, width / 2)
+        std.buf.copy_from_slice(mut out.v.items, row * (width / 2), data, luma + luma / 4 + row * half, width / 2)
+    }
+    .Some(out)
+}
+
+/// Windows bitmaps store blue first and, with a positive height, the lowest row first; the rows
+/// that are padding then come before the picture.
+priv fn i420_from_rgb(data: [u8], f: DShowVideoFormat, bytes: u64) -> Option<teams.media.webrtc.I420Buffer> {
+    let row_bytes = (f.stride_pixels.to_u64() * bytes + 3) / 4 * 4
+    let rows = f.buffer_height.to_u64()
+    if data.len() < row_bytes * rows { return .None }
+    let width = f.width.to_u64()
+    if bytes == 4 && !f.bottom_up { return .Some(teams.media.yuv.argb_to_i420(data, row_bytes, f.width, f.height)) }
+    let bgra = Vec.filled(width * f.height.to_u64() * 4, 255u8)
+    for row in 0..f.height.to_u64() {
+        let from = (if f.bottom_up { rows - 1 - row } else { row }) * row_bytes
+        if bytes == 4 {
+            std.buf.copy_from_slice(mut bgra.items, row * width * 4, data, from, width * 4)
+            continue
+        }
+        let to = bgra.slice_mut(row * width * 4, (row + 1) * width * 4)
+        for x in 0..width {
+            to[x * 4] = data[from + x * 3]
+            to[x * 4 + 1] = data[from + x * 3 + 1]
+            to[x * 4 + 2] = data[from + x * 3 + 2]
+        }
+    }
+    .Some(teams.media.yuv.argb_to_i420(bgra, width * 4, f.width, f.height))
+}
+
+/// `None` for a frame that is shorter than its format says, or no whole picture.
+pub fn dshow_frame_to_i420(f: DShowVideoFormat, data: [u8]) -> Option<teams.media.webrtc.I420Buffer> needs { teams.media.background.Native } {
+    if !f.is_valid_size() { return .None }
+    let stride = f.stride_pixels.to_u64()
+    let rows = f.buffer_height.to_u64()
+    match f.pixel_format {
+        .I420 => i420_from_planar(data, f)
+        .Nv12 => if data.len() < stride * rows * 3 / 2 { .None } else { .Some(teams.media.yuv.nv12_to_i420(data, stride, data[stride * rows..data.len()], stride, f.width, f.height)) }
+        .Yuy2 => if data.len() < stride * 2 * rows { .None } else { .Some(teams.media.yuv.yuy2_to_i420(data, stride * 2, f.width, f.height)) }
+        .Rgb32 | .Argb32 => i420_from_rgb(data, f, 4)
+        .Rgb24 => i420_from_rgb(data, f, 3)
+        .Mjpeg => teams.media.camera.i420_from_mjpeg(data)
+    }
+}

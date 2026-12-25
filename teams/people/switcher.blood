@@ -1,0 +1,518 @@
+/// The search in the title bar: jump to a chat, channel, person or message.
+namespace teams.people
+
+priv const MAX_RESULTS: u64 = 9
+priv const MAX_RESULTS_WITH_MESSAGES: u64 = 5
+pub const MAX_MESSAGE_SUGGESTIONS: u64 = 5
+/// Shorter queries search neither messages nor the server.
+priv const MIN_QUERY_CHARS: u64 = 2
+priv const MAX_PEOPLE_RESULTS: u64 = 4
+priv const SERVER_DEBOUNCE_MS: i64 = 200
+priv const MESSAGE_QUERY_DEBOUNCE_MS: i64 = 450
+priv const PREVIEW_DELAY_MS: i64 = 500
+priv const SWITCHER_WIDTH: f32 = 520.0
+priv const SWITCHER_TOP: f32 = 6.0
+priv const SWITCHER_MAX_HEIGHT: f32 = 640.0
+priv const FIELD_HEIGHT: f32 = 44.0
+priv const FOOTER_HEIGHT: f32 = 32.0
+priv const HEADER_HEIGHT: f32 = 30.0
+priv const RESULT_HEIGHT: f32 = 44.0
+priv const MESSAGE_HEIGHT: f32 = 52.0
+priv const LIST_PAD: f32 = 3.5
+
+@derive(Eq, Show)
+pub struct MessageResult {
+    pub jump: teams.state.MessageJump
+    pub author: str
+    pub conversation: str
+    pub date: str
+    pub snippet: str
+    pub matches: Vec<(u64, u64)>
+}
+
+fn MessageResult.key(m: MessageResult) -> (str, str) { (m.jump.selection.conversation_id(), m.jump.message_id.clone()) }
+
+@derive(Eq, Show)
+pub enum CandidateAvatar { Chat { spec: teams.state.AvatarSpec }, Team { name: str, key: str } }
+
+@derive(Eq, Show)
+pub struct Candidate { pub title: str, pub subtitle: str, pub avatar: CandidateAvatar, pub selection: teams.state.Selection }
+
+@derive(Eq, Show)
+pub struct PersonResult { pub user_id: str, pub name: str, pub subtitle: str }
+
+pub struct Switcher {
+    pub query: str = ""
+    candidates: Vec<(str, Candidate)>
+    results: Vec<Candidate> = []
+    people: Vec<PersonResult> = []
+    local_messages: Vec<MessageResult> = []
+    suggested_messages: Vec<MessageResult> = []
+    queried_messages: Vec<MessageResult> = []
+    messages: Vec<MessageResult> = []
+    /// The page of messages for the query is not here yet.
+    message_search: bool = false
+    generation: u64 = 0
+    highlighted: u64 = 0
+    navigated: bool = false
+    face: Option<str> = .None
+    list: teams.ui_kit.widgets.List
+    /// Who can answer: the engine of a work account, or the search of a personal one.
+    source: SearchSource
+    my_user_id: Option<str>
+    at: ui.Id
+}
+
+@derive(Copy, Eq, Show)
+pub enum SearchSource { None, Engine, Personal }
+
+@derive(Eq)
+pub enum SwitcherMsg {
+    Query { text: str }
+    Step { down: bool }
+    Accept
+    PickRow { ix: u64 }
+    Close
+    ServerDue { generation: u64 }
+    MessagesDue { generation: u64 }
+    /// What the store found: the answer to `SearchLocal`.
+    Local { generation: u64, hits: Vec<teams.store.SearchHit> }
+    /// The answer to `SearchSuggestions`. A failed one is not sent.
+    Suggestions { generation: u64, people: Vec<teams.chatsvc.SearchPerson>, messages: Vec<teams.chatsvc.SearchMessage> }
+    /// The answer to `QueryMessages`, empty when it failed.
+    Messages { generation: u64, messages: Vec<teams.chatsvc.SearchMessage> }
+    PersonalPeople { generation: u64, people: Vec<teams.chatsvc.PersonalPerson> }
+    Face { user_id: str, at: ui.Rect }
+    FaceDue { user_id: str, at: ui.Rect }
+    FaceLeft
+    List { msg: teams.ui_kit.widgets.ListMsg }
+}
+
+@derive(Eq)
+pub enum SwitcherAction {
+    Pick { selection: teams.state.Selection }
+    PickMessage { jump: teams.state.MessageJump }
+    PickPerson { user_id: str }
+    Close
+    /// `Store.search_messages` with `MAX_MESSAGE_SUGGESTIONS`.
+    SearchLocal { generation: u64, query: str }
+    /// `Engine.server_suggestions`.
+    SearchSuggestions { generation: u64, query: str }
+    /// `Engine.server_query` for messages.
+    QueryMessages { generation: u64, query: str }
+    /// `personal.search_people`.
+    SearchPersonal { generation: u64, query: str }
+    PreviewProfile { user_id: str, at: ui.Rect }
+    EndProfilePreview
+}
+
+/// The chats, then the channels under "team / channel".
+pub fn candidates_from(sidebar: teams.store.Sidebar, me: Option<teams.state.Person>) -> Vec<(str, Candidate)> needs { teams.base.Locale } {
+    let out: Vec<(str, Candidate)> = []
+    for chat in sidebar.chats {
+        let title = teams.state.chat_title(chat)
+        let subtitle = if teams.state.is_one_on_one(chat) { teams.base.ui_locale.tr("common.chat") } else { teams.base.ui_locale.tr_with("switcher.group_chat_subtitle", [("count", "${chat.members.len()}")]) }
+        out.push((title.clone(), Candidate { title: title.clone(), subtitle, avatar: .Chat { spec: teams.state.avatar_for(chat, me) }, selection: .Chat { id: chat.id.clone() } }))
+    }
+    for team in sidebar.teams {
+        for channel in team.channels {
+            let avatar = CandidateAvatar.Team { name: team.team.name.clone(), key: team.team.id.clone() }
+            out.push(("${team.team.name} / ${channel.name}", Candidate { title: channel.name.clone(), subtitle: team.team.name.clone(), avatar, selection: .Channel { id: channel.id.clone() } }))
+        }
+    }
+    out
+}
+
+/// The text of a stored snippet and the places of its matches.
+pub fn parse_snippet(snippet: str) -> (str, Vec<(u64, u64)>) {
+    let text = ""
+    let matches: Vec<(u64, u64)> = []
+    let start: Option<u64> = .None
+    for c in snippet.chars() {
+        let one = std.text.from_scalar(c)
+        if one == teams.store.HIGHLIGHT_START { start = .Some(text.len()) }
+        else if one == teams.store.HIGHLIGHT_END {
+            if start is .Some(from) && from < text.len() { matches.push((from, text.len())) }
+            start = .None
+        } else { text.push(if c == 10 || c == 13 { " " } else { one }) }
+    }
+    (text, matches)
+}
+
+priv fn Switcher.conversation(s: Switcher, id: str) -> Option<(str, teams.state.Selection)> {
+    for one in s.candidates { if one.1.selection.conversation_id() == id { return .Some((one.0.clone(), one.1.selection.clone())) } }
+    .None
+}
+
+fn Switcher.message_results(s: Switcher, hits: Vec<teams.store.SearchHit>, today: std.time.Date, zone: teams.base.format.Zone) -> Vec<MessageResult> needs { teams.base.Locale, std.sys.Clock } {
+    let out: Vec<MessageResult> = []
+    for hit in hits {
+        let .Some(known) = s.conversation(hit.conversation_id) else { continue }
+        let (snippet, matches) = parse_snippet(hit.snippet)
+        out.push(MessageResult {
+            jump: teams.state.MessageJump { selection: known.1.clone(), message_id: hit.message_id.clone(), root_message_id: .None }
+            author: hit.sender_name.clone() ?? teams.base.ui_locale.tr("switcher.unknown_sender"), conversation: known.0.clone()
+            date: teams.base.format.list_time_label(hit.created_at, today, zone), snippet, matches
+        })
+    }
+    out
+}
+
+fn Switcher.server_message_results(s: Switcher, messages: Vec<teams.chatsvc.SearchMessage>, today: std.time.Date, zone: teams.base.format.Zone) -> Vec<MessageResult> needs { teams.base.Locale, std.sys.Clock, teams.core.LocalTime } {
+    let out: Vec<MessageResult> = []
+    for message in messages {
+        let .Some(known) = s.conversation(message.conversation_id) else { continue }
+        let shown = teams.core.search_message_preview(message.highlighted_summary, message.preview)
+        out.push(MessageResult {
+            jump: teams.state.MessageJump { selection: known.1.clone(), message_id: message.message_id.clone(), root_message_id: message.root_message_id.clone() }
+            author: message.sender_name.clone() ?? teams.base.ui_locale.tr("switcher.unknown_sender"), conversation: known.0.clone()
+            date: if message.sent_at is .Some(at) { teams.base.format.list_time_label(at, today, zone) } else { "" }
+            snippet: shown.text.replace("\n", " ").replace("\r", " "), matches: [(hit.start, hit.end) for hit in shown.hits]
+        })
+    }
+    out
+}
+
+/// What the server knows best first, each message once. `preview_limit` must not cut the ranked page.
+fn merge_messages(local: Vec<MessageResult>, suggestions: Vec<MessageResult>, queried: Vec<MessageResult>, preview_limit: u64) -> Vec<MessageResult> {
+    let out: Vec<MessageResult> = []
+    for message in queried { push_message(mut out, message) }
+    for message in suggestions { push_message(mut out, message) }
+    for message in local { push_message(mut out, message) }
+    out.truncate(std.num.max<u64>(preview_limit, queried.len()))
+    out
+}
+
+priv fn push_message(mut out: Vec<MessageResult>, message: MessageResult) { if !out.any({ known => known.key() == message.key() }) { out.push(message.clone()) } }
+
+fn person_subtitle(person: teams.chatsvc.SearchPerson) -> str {
+    let job = person.job_title.clone() ?? ""
+    let mail = if person.email_addresses.is_empty() { "" } else { person.email_addresses[0].clone() }
+    let company = person.company_name.clone() ?? ""
+    let extra = if company.is_empty() && !job.is_empty() { person.department.clone() ?? "" } else { company }
+    joined(if job.is_empty() { mail } else { job }, extra)
+}
+
+priv fn joined(a: str, b: str) -> str { if a.is_empty() { b.clone() } else if b.is_empty() { a.clone() } else { "$a, $b" } }
+
+/// People the results do not show already as a chat, without the user.
+fn people_results(people: Vec<teams.chatsvc.SearchPerson>, shown_titles: Vec<str>, my_user_id: Option<str>, limit: u64) -> Vec<PersonResult> {
+    let out: Vec<PersonResult> = []
+    for person in people {
+        let .Some(user_id) = person.user_id else { continue }
+        if out.len() == limit { break }
+        if my_user_id == .Some(user_id.clone()) || shown_titles.contains(person.display_name) { continue }
+        out.push(PersonResult { user_id: user_id.clone(), name: person.display_name.clone(), subtitle: person_subtitle(person) })
+    }
+    out
+}
+
+/// Opens with `initial_query`. `at` is the id of the scope the parent draws `draw_switcher` in. Hand the actions on
+/// and give the focus to `input_id`.
+pub fn Switcher.new<Job>(candidates: Vec<(str, Candidate)>, initial_query: str, source: SearchSource, my_user_id: Option<str>, at: ui.Id, mut fx: teams.ui_kit.Fx<SwitcherMsg, Job>) -> (Switcher, Vec<SwitcherAction>) {
+    let s = Switcher { candidates: candidates.clone(), list: teams.ui_kit.widgets.List.new(RESULT_HEIGHT, false), source, my_user_id: my_user_id.clone(), at }
+    let asked = s.refresh(initial_query, mut fx)
+    fx.focus(s.input_id())
+    (move s, asked)
+}
+
+pub fn Switcher.input_id(s: Switcher) -> ui.Id { s.at.child("switcher").child("card").child("field").child("input") }
+
+fn is_chat(candidate: Candidate) -> bool { candidate.selection is .Chat { .. } }
+
+fn Switcher.refresh<Job>(mut s: Switcher, query: str, mut fx: teams.ui_kit.Fx<SwitcherMsg, Job>) -> Vec<SwitcherAction> {
+    let trimmed = teams.ui_kit.own(query.trim())
+    let searches = std.text.char_count(trimmed) >= MIN_QUERY_CHARS
+    let ranked = teams.base.fuzzy.rank(query, s.candidates, if searches { MAX_RESULTS_WITH_MESSAGES } else { MAX_RESULTS })
+    s.query = query.clone()
+    s.results = [one.clone() for one in ranked if is_chat(one)]
+    for one in ranked { if !is_chat(one) { s.results.push(one.clone()) } }
+    s.people = []
+    s.local_messages = []
+    s.suggested_messages = []
+    s.queried_messages = []
+    s.messages = []
+    s.message_search = false
+    s.highlighted = 0
+    s.navigated = false
+    s.generation += 1
+    s.list.scroll_to(0.0)
+    s.place_rows()
+    if !searches { return [] }
+    let generation = s.generation
+    if s.source is .Engine {
+        // Typeahead can omit channel posts. Ask for the page of messages once typing pauses, whether or not
+        // suggestions came back.
+        s.message_search = true
+        s.place_rows()
+        fx.after(std.time.millis(MESSAGE_QUERY_DEBOUNCE_MS), .MessagesDue { generation })
+    }
+    if s.source is .Engine || (s.source is .Personal && trimmed.contains("@")) { fx.after(std.time.millis(SERVER_DEBOUNCE_MS), .ServerDue { generation }) }
+    [SwitcherAction.SearchLocal { generation, query: query.clone() }]
+}
+
+fn Switcher.result_count(s: Switcher) -> u64 { s.results.len() + s.people.len() + s.messages.len() }
+
+/// The rows of the list: titles of groups, and what can be chosen by its number.
+@derive(Copy, Eq, Show)
+enum SwitcherRow { Chats, Channels, People, Messages, Searching, Choice { ix: u64 } }
+
+fn Switcher.rows(s: Switcher) -> Vec<SwitcherRow> {
+    let rows: Vec<SwitcherRow> = []
+    for ix in 0..s.results.len() {
+        let chat = is_chat(s.results[ix])
+        if ix == 0 || is_chat(s.results[ix - 1]) != chat { rows.push(if chat { .Chats } else { .Channels }) }
+        rows.push(.Choice { ix })
+    }
+    if !s.people.is_empty() { rows.push(.People) }
+    for ix in 0..s.people.len() { rows.push(.Choice { ix: s.results.len() + ix }) }
+    if !s.messages.is_empty() { rows.push(.Messages) }
+    for ix in 0..s.messages.len() { rows.push(.Choice { ix: s.results.len() + s.people.len() + ix }) }
+    if s.message_search { rows.push(.Searching) }
+    rows
+}
+
+fn Switcher.row_height(s: Switcher, row: SwitcherRow) -> f32 {
+    if row is .Choice { ix } { if ix >= s.results.len() + s.people.len() { MESSAGE_HEIGHT } else { RESULT_HEIGHT } } else { HEADER_HEIGHT }
+}
+
+priv fn row_key(row: SwitcherRow) -> u64 { match row { .Chats => 1, .Channels => 2, .People => 3, .Messages => 4, .Searching => 5, .Choice { ix } => 100 + ix } }
+
+fn Switcher.place_rows(mut s: Switcher) { s.list.set_rows([row_key(row) for row in s.rows()]) }
+
+priv fn Switcher.shown_titles(s: Switcher) -> Vec<str> { [one.title.clone() for one in s.results] }
+
+priv fn Switcher.refresh_messages(mut s: Switcher, previous_people: u64) {
+    let before = s.results.len() + previous_people
+    let held: Option<MessageResult> = if s.navigated && s.highlighted >= before && s.highlighted - before < s.messages.len() { .Some(s.messages[s.highlighted - before].clone()) } else { .None }
+    s.messages = merge_messages(s.local_messages, s.suggested_messages, s.queried_messages, MAX_MESSAGE_SUGGESTIONS)
+    if held is .Some(message) {
+        let place = s.messages.find_index({ one => one.key() == message.key() })
+        if place is .None {
+            // A full ranked page can displace the preview row under the keyboard cursor.
+            s.messages.push(message.clone())
+            place = .Some(s.messages.len() - 1)
+        }
+        s.highlighted = s.results.len() + s.people.len() + (place ?? 0)
+        s.place_rows()
+        s.list.reveal(100 + s.highlighted)
+        return
+    }
+    s.clamp()
+}
+
+priv fn Switcher.clamp(mut s: Switcher) {
+    s.highlighted = clamp_highlight(s.highlighted, 0, s.result_count())
+    s.place_rows()
+}
+
+/// Handles `msg` and gives what the app has to do.
+pub fn Switcher.on<Job>(mut s: Switcher, move msg: SwitcherMsg, mut fx: teams.ui_kit.Fx<SwitcherMsg, Job>) -> Vec<SwitcherAction> needs { teams.base.Locale, std.sys.Clock, teams.core.LocalTime } {
+    let zone: teams.base.format.Zone = .Local
+    let today = zone.at(teams.state.now_utc()).date
+    match move msg {
+        .Query { text } => return s.refresh(text, mut fx)
+        .Step { down } => {
+            s.highlighted = clamp_highlight(s.highlighted, if down { 1 } else { -1 }, s.result_count())
+            s.navigated = true
+            // The title of a group comes along with its first row.
+            if s.highlighted == 0 { s.list.scroll_to(0.0) } else { s.list.reveal(100 + s.highlighted) }
+        }
+        .Accept => return s.pick(s.highlighted)
+        .PickRow { ix } => return s.pick(ix)
+        .Close => return [SwitcherAction.Close]
+        .ServerDue { generation } => {
+            if generation != s.generation { return [] }
+            let query = teams.ui_kit.own(s.query.trim())
+            return [if s.source is .Engine { SwitcherAction.SearchSuggestions { generation, query } } else { SwitcherAction.SearchPersonal { generation, query } }]
+        }
+        .MessagesDue { generation } => { if generation == s.generation { return [SwitcherAction.QueryMessages { generation, query: s.query.clone() }] } }
+        .Local { generation, hits } => {
+            if generation != s.generation { return [] }
+            s.local_messages = s.message_results(hits, today, zone)
+            s.refresh_messages(s.people.len())
+        }
+        .Messages { generation, messages } => {
+            if generation != s.generation { return [] }
+            s.message_search = false
+            s.queried_messages = s.server_message_results(messages, today, zone)
+            s.refresh_messages(s.people.len())
+        }
+        .Suggestions { generation, people, messages } => {
+            if generation != s.generation { return [] }
+            let previous = s.people.len()
+            s.people = people_results(people, s.shown_titles(), s.my_user_id, MAX_PEOPLE_RESULTS)
+            s.suggested_messages = s.server_message_results(messages, today, zone)
+            s.refresh_messages(previous)
+        }
+        .PersonalPeople { generation, people } => {
+            if generation != s.generation { return [] }
+            let titles = s.shown_titles()
+            s.people = []
+            for person in people {
+                if s.people.len() == MAX_PEOPLE_RESULTS { break }
+                if s.my_user_id == .Some(person.user_id.clone()) || titles.contains(person.display_name) { continue }
+                s.people.push(PersonResult { user_id: person.user_id.clone(), name: person.display_name.clone(), subtitle: joined(person.email.clone() ?? "", person.organization.clone() ?? "") })
+            }
+            s.clamp()
+        }
+        .Face { user_id, at } => {
+            s.face = .Some(user_id.clone())
+            fx.after(std.time.millis(PREVIEW_DELAY_MS), .FaceDue { user_id, at })
+        }
+        .FaceDue { user_id, at } => { if s.face == .Some(user_id.clone()) { return [SwitcherAction.PreviewProfile { user_id, at }] } }
+        .FaceLeft => { s.face = .None; return [SwitcherAction.EndProfilePreview] }
+        .List { msg } => s.list.on(move msg)
+    }
+    []
+}
+
+priv fn Switcher.pick(s: Switcher, ix: u64) -> Vec<SwitcherAction> {
+    if ix < s.results.len() { return [SwitcherAction.Pick { selection: s.results[ix].selection.clone() }] }
+    let person = ix - s.results.len()
+    if person < s.people.len() { return [SwitcherAction.PickPerson { user_id: s.people[person].user_id.clone() }] }
+    let message = person - s.people.len()
+    if message < s.messages.len() { return [SwitcherAction.PickMessage { jump: s.messages[message].jump.clone() }] }
+    // Nothing found closes the search, but not while it still looks.
+    if s.message_search { [] } else { [SwitcherAction.Close] }
+}
+
+/// Draws the search over the window. Call it at the root, last. A click beside the card closes it.
+pub fn draw_switcher(s: Switcher, directory: teams.state.Directory, mut v: ui.View<SwitcherMsg>, e: teams.ui_kit.Env) {
+    let p = e.palette
+    let window = teams.ui_kit.widgets.window_size(mut v)
+    let width = std.f32.min(SWITCHER_WIDTH, window.w - 16.0)
+    let rows = s.rows()
+    let content = 2.0 * LIST_PAD
+    for row in rows { content += s.row_height(row) }
+    let list_height = std.f32.min(content, std.f32.min(SWITCHER_MAX_HEIGHT, window.h - 2.0 * SWITCHER_TOP) - FIELD_HEIGHT - FOOTER_HEIGHT)
+    let card = ui.Rect.new((window.w - width) / 2.0, SWITCHER_TOP, width, FIELD_HEIGHT + list_height + FOOTER_HEIGHT)
+    let back = v.style(ui.Style { overlay: true, blocks_input: true })
+    let g = v.open_stack("switcher", ui.Box { w: .Fixed(window.w), h: .Fixed(window.h), style: back })
+    let look = v.style(p.flyout_at(0).surface(ui.Style { overlay: true, blocks_input: false, radius: 10.0, clip_children: true, nudge_x: card.x, nudge_y: card.y }))
+    let c = v.open_col("card", ui.Box { w: .Fixed(card.w), h: .Fixed(card.h), style: look })
+    let field = v.open_row("field", ui.Box { h: .Fixed(FIELD_HEIGHT), gap: 8.0 + teams.ui_kit.widgets.INPUT_PAD_X, align: .Center, pad: ui.Insets { left: 12.0, right: 8.0 + teams.ui_kit.widgets.INPUT_PAD_X, top: 0.0, bottom: 0.0 } })
+    teams.ui_kit.widgets.icon(mut v, "icon", .Search, 14.0, p.text_muted())
+    plain_field(mut v, "input", e.tr("switcher.placeholder"), s.query, p, { move text => SwitcherMsg.Query { text } })
+    v.on_key(.Down, ui.Mods {}, SwitcherMsg.Step { down: true })
+    v.on_key(.Up, ui.Mods {}, SwitcherMsg.Step { down: false })
+    v.on_key(.Enter, ui.Mods {}, SwitcherMsg.Accept)
+    v.end(move field)
+    let body = v.open_col("body", ui.Box { h: .Fixed(list_height), pad: ui.Insets.xy(0.0, LIST_PAD) })
+    teams.ui_kit.widgets.draw_list(s.list, mut v, "list", p, { mut v, ix => draw_switcher_row(s, rows[ix], directory, width, mut v, e) }, { move msg => SwitcherMsg.List { msg } })
+    v.end(move body)
+    let foot = v.open_row("foot", ui.Box { h: .Fixed(FOOTER_HEIGHT), gap: 16.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) })
+    for key in ["switcher.hint_open", "switcher.hint_select", "switcher.hint_close"] { teams.ui_kit.widgets.label(mut v, key, e.tr(key), 11.0, teams.ui_kit.theme.FACE_REGULAR, p.text_muted()) }
+    v.end(move foot)
+    v.end(move c)
+    v.key(.Escape, ui.Mods {}, SwitcherMsg.Close)
+    v.end(move g)
+    if v.next_input() is .Some(ev) {
+        let inside = card.contains(ev.x, ev.y)
+        v.answer(match ev.kind { .Down { .. } if !inside => .Send(.Close), .Down { .. } | .Wheel { .. } => .Take, _ => .Pass })
+    }
+}
+
+priv fn draw_switcher_row(s: Switcher, row: SwitcherRow, directory: teams.state.Directory, width: f32, mut v: ui.View<SwitcherMsg>, e: teams.ui_kit.Env) {
+    let p = e.palette
+    let title: str = match row {
+        .Chats => "switcher.group_chats"
+        .Channels => "switcher.group_channels"
+        .People => "switcher.group_people"
+        .Messages => "switcher.group_messages"
+        .Searching => "new_chat.searching"
+        .Choice { .. } => ""
+    }
+    let .Choice { ix } = row else {
+        let g = v.open_row("title", ui.Box { h: .Fixed(HEADER_HEIGHT), align: .End, pad: ui.Insets { left: 12.0, right: 12.0, top: 0.0, bottom: 4.0 } })
+        teams.ui_kit.widgets.line(mut v, "text", e.tr(title), 11.0, teams.ui_kit.theme.FACE_SEMIBOLD, p.text_muted())
+        v.end(move g)
+        return
+    }
+    let place = v.open_col("place", ui.Box { h: .Fixed(s.row_height(row)), pad: ui.Insets.xy(6.0, 0.0) })
+    let st = v.style(ui.Style { radius: 6.0, bg: if ix == s.highlighted { .Some(p.popup_hover()) } else { .None }, hover_bg: .Some(p.popup_hover()), cursor: .Pointer })
+    let g = v.open_row("row", ui.Box { h: .Fill, gap: 10.0, align: .Center, style: st, pad: ui.Insets.xy(6.0, 0.0) })
+    let room = width - 24.0 - 28.0 - 10.0
+    let name = ""
+    if ix < s.results.len() {
+        let one = s.results[ix]
+        name = one.title.clone()
+        match one.avatar {
+            .Chat { spec } => teams.widgets.avatar.spec_avatar(mut v, "face", directory, spec, 28.0, p.popup(), e)
+            .Team { name: team, key } => teams.widgets.avatar.team_avatar(mut v, "face", team_picture(directory, key), team, key, 28.0, 7.0, e)
+        }
+        two_lines(one.title, one.subtitle, room - 24.0, mut v, e)
+        teams.ui_kit.widgets.icon(mut v, "kind", if is_chat(one) { .MessageCircle } else { .Hash }, 14.0, p.text_muted())
+    } else if ix < s.results.len() + s.people.len() {
+        let person = s.people[ix - s.results.len()]
+        name = person.name.clone()
+        draw_person_face(s, person, directory, mut v, e)
+        two_lines(person.name, person.subtitle, room - 24.0, mut v, e)
+        teams.ui_kit.widgets.icon(mut v, "kind", .User, 14.0, p.text_muted())
+    } else {
+        let message = s.messages[ix - s.results.len() - s.people.len()]
+        name = "${message.author}: ${message.snippet}"
+        teams.widgets.avatar.person_avatar(mut v, "face", directory, .None, message.author, 28.0, e)
+        draw_message(message, room, mut v, e)
+    }
+    v.end(move g)
+    v.describe(0, name)
+    if v.next_input() is .Some(ev) {
+        v.answer(match ev.kind {
+            .Down { button: .Left, .. } => .Take
+            .Up { button: .Left } if ev.x >= 0.0 && ev.y >= 0.0 && ev.x < ev.rect.w && ev.y < ev.rect.h => .Send(.PickRow { ix })
+            _ => .Pass
+        })
+    }
+    v.end(move place)
+}
+
+priv fn two_lines(title: str, subtitle: str, width: f32, mut v: ui.View<SwitcherMsg>, e: teams.ui_kit.Env) {
+    let g = v.open_col("lines", ui.Box { w: .Fixed(width) })
+    rich_line(mut v, "title", title, 14.0, teams.ui_kit.theme.FACE_REGULAR, e.palette.text(), width, e)
+    if !subtitle.is_empty() { rich_line(mut v, "subtitle", subtitle, 12.0, teams.ui_kit.theme.FACE_REGULAR, e.palette.text_muted(), width, e) }
+    v.end(move g)
+}
+
+priv fn draw_person_face(s: Switcher, person: PersonResult, directory: teams.state.Directory, mut v: ui.View<SwitcherMsg>, e: teams.ui_kit.Env) {
+    let g = v.open_stack("face", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0) })
+    teams.widgets.avatar.person_avatar(mut v, "picture", directory, .Some(person.user_id.clone()), person.name, 28.0, e)
+    v.end(move g)
+    if v.next_input() is .Some(ev) {
+        let resting = s.face == .Some(person.user_id.clone())
+        v.answer(match ev.kind {
+            .Move if !ev.held && !resting => .Send(.Face { user_id: person.user_id.clone(), at: ev.rect })
+            .Leave if resting => .Send(.FaceLeft)
+            _ => .Pass
+        })
+    }
+}
+
+/// The author, the conversation and the date over the snippet, whose matches are bold.
+priv fn draw_message(message: MessageResult, width: f32, mut v: ui.View<SwitcherMsg>, e: teams.ui_kit.Env) {
+    let p = e.palette
+    let regular = teams.ui_kit.theme.FACE_REGULAR
+    let strong = teams.ui_kit.theme.FACE_SEMIBOLD
+    let g = v.open_col("lines", ui.Box { w: .Fixed(width), gap: 1.0 })
+    let head = v.open_row("head", ui.Box { gap: 6.0, align: .Center })
+    let date = if message.date.is_empty() { 0.0 } else { v.measure_text(message.date, ui.Font.sized(11.0, regular)).ceil() + 7.0 }
+    let author = std.f32.min(v.measure_text(message.author, ui.Font.sized(13.0, strong)).ceil() + 1.0, width * 0.5)
+    rich_line(mut v, "author", message.author, 13.0, strong, p.text(), author, e)
+    rich_line(mut v, "conversation", e.tr_with("switcher.message_in_conversation", [("conversation", message.conversation.clone())]), 12.0, regular, p.text_muted(), width - author - date - 6.0, e)
+    if !message.date.is_empty() { teams.ui_kit.widgets.label(mut v, "date", message.date, 11.0, regular, p.text_muted()) }
+    v.end(move head)
+    let clip = v.style(ui.Style { clip_children: true })
+    let line = v.open_row("snippet", ui.Box { w: .Fixed(width), h: .Fixed(teams.ui_kit.widgets.line_height(12.5)), align: .Center, style: clip })
+    let done: u64 = 0
+    let n: u64 = 0
+    for hit in message.matches {
+        if hit.0 > done { teams.ui_kit.widgets.label(mut v, "text${n}", message.snippet[done..hit.0], 12.5, regular, p.text_soft()) }
+        teams.ui_kit.widgets.label(mut v, "match${n}", message.snippet[hit.0..hit.1], 12.5, teams.ui_kit.theme.FACE_BOLD, p.text())
+        done = hit.1
+        n += 1
+    }
+    if done == 0 { rich_line(mut v, "rest", message.snippet, 12.5, regular, p.text_soft(), width, e) }
+    else if done < message.snippet.len() { teams.ui_kit.widgets.label(mut v, "rest", message.snippet[done..message.snippet.len()], 12.5, regular, p.text_soft()) }
+    v.end(move line)
+    v.end(move g)
+}

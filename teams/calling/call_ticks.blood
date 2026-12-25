@@ -1,0 +1,353 @@
+namespace teams.calling
+
+// What the call loop does by the clock: the statistics, timeouts and the ICE restart.
+
+/// Direct calls may spend five seconds gathering ICE candidates before the signaling POST.
+const ICE_RESTART_OFFER_LIMIT: std.time.Duration = std.time.Duration { ns: 7_000_000_000 }
+const RESTART_RETRY_AFTER: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+const BLUR_TIMING_EVERY_TICKS: u32 = 10
+const HEALTH_EVERY_TICKS: u32 = 10
+
+/// `value` with one decimal digit, rounded.
+priv fn one_place(value: f64) -> str {
+    let negative = value < 0.0
+    let tenths = ((if negative { 0.0 - value } else { value }) * 10.0 + 0.5).to_u64()
+    "${if negative && tenths > 0 { "-" } else { "" }}${tenths / 10}.${tenths % 10}"
+}
+
+priv fn is_past(deadline: Option<std.time.Instant>, now: std.time.Instant) -> bool {
+    match deadline {
+        .Some(at) => now >= at,
+        .None => false,
+    }
+}
+
+priv fn report_speakers(mut s: CallLoop) needs { CallIo } {
+    let speaking = speaking_sources(MediaEngine.audio_sources(s.current.peer))
+    if speaking == s.speaking_sources { return }
+    if s.speaking_sources.is_empty() && !s.speaker_sources_seen {
+        s.speaker_sources_seen = true
+        Timeline.record("active speakers", "${speaking.len()} source(s) from RTP")
+    }
+    s.speaking_sources = speaking
+    let speakers = s.roster.mris_for_sources(s.speaking_sources)
+    if speakers.is_empty() && !s.speaking_sources.is_empty() && s.layout == .OneToOne {
+        speakers = [entry.mri.clone() for entry in s.roster.entries() if entry.mri != s.own_mri]
+    }
+    tell(.Speakers(speakers))
+}
+
+priv fn expire_bots(mut s: CallLoop, now: std.time.Instant) needs { CallIo } {
+    if is_past(s.caption_deadline, now) {
+        s.caption_deadline = .None
+        s.caption_flow.failed()
+        Timeline.record("captions", "did not start in time")
+        tell(.Captions(.Failed("Captions did not start")))
+    }
+    if is_past(s.recording_deadline, now) {
+        s.recording_deadline = .None
+        s.recording_flow.failed()
+        Timeline.record("recording", "did not start in time")
+        tell(.RecordingPending(false))
+        tell(.Notice(RECORDING_NOT_STARTED_NOTICE))
+    }
+}
+
+priv fn offer_send_capabilities(mut s: CallLoop, video: LocalVideoState) needs { CallIo } {
+    if s.layout != .Conference { return }
+    let .Some(size) = video.camera_size else { return }
+    let .Some(url) = s.media_links.get_cloned("applyChannelParameters") else { return }
+    if s.send_capabilities.body_for_mid(video.camera_mid ?? CAMERA_MID, size, s.video_quality) is .Some(body) { CallJobs.start(.SendCapabilities { url, body: body.clone(), size }) }
+}
+
+/// `last_error` keeps a failure that repeats out of the call report.
+pub fn record_bitrate_cap_result(failure: Option<Error>, cap: Option<u64>, mut last_error: Option<str>) needs { Timeline } {
+    match failure {
+        .Some(error) => {
+            let detail = error.text()
+            if holds(last_error, detail) { return }
+            last_error = .Some(detail.clone())
+            Timeline.record("bitrate cap failed", detail)
+        },
+        .None => {
+            last_error = .None
+            Timeline.record("bitrate cap", match cap { .Some(bps) => "${bps / 1000} kbit/s", .None => "cleared" })
+        },
+    }
+}
+
+priv fn govern_bitrate(mut s: CallLoop, snapshot: StatsSnapshot, sample: HealthSample, now: std.time.Instant) needs { CallIo } {
+    let video = MediaEngine.local_video()
+    if !video.camera_on {
+        s.bitrate_governor.reset()
+        s.last_bitrate_cap_error = .None
+        let _ = try MediaEngine.cap_camera_bitrate(.None)
+    } else if snapshot.camera_target_bitrate > 0 {
+        let changed = s.bitrate_governor.observe(now, snapshot.video.remote_round_trip_ms, sample.loss_percent, snapshot.camera_target_bitrate)
+        let cap = s.bitrate_governor.cap_bps
+        if changed || video.camera_bitrate_cap != cap {
+            let capped = try MediaEngine.cap_camera_bitrate(cap)
+            let failure: Option<Error> = if capped is .Err(error) { .Some(error.clone()) } else { .None }
+            record_bitrate_cap_result(failure, cap, mut s.last_bitrate_cap_error)
+        }
+    }
+}
+
+priv fn stats_line(snapshot: StatsSnapshot, capture: Option<str>) -> str {
+    let video = snapshot.video
+    let share = if snapshot.share_receive is .Some(found) && snapshot.share_inbound_packets > 0 { share_receive_summary(found) } else { "" }
+    let audio = "in packets=${snapshot.inbound_packets} bytes=${snapshot.inbound_bytes} level=${three_places(snapshot.audio_level)} out packets=${snapshot.outbound_packets} mic=${three_places(snapshot.local_level)} erle=${one_place(snapshot.echo_return_loss_enhancement)} dtls=${snapshot.dtls_state}"
+    let pictures = "video in packets=${video.inbound_packets} decoded=${video.inbound_frames_decoded} ${video.inbound_width}x${video.inbound_height} out packets=${video.outbound_packets} encoded=${video.outbound_frames_encoded} ${video.outbound_width}x${video.outbound_height} mixer reports ${video.remote_reports} (rtt ${(video.remote_round_trip_ms + 0.5).to_u64()} ms) out bytes=${snapshot.outbound_bytes}"
+    "$audio $pictures sources=[${std.text.join(snapshot.source_levels, ", ")}] video senders=[${std.text.join(snapshot.video_senders, ", ")}]$share${capture ?? ""}${snapshot.audio_receive_summary()}"
+}
+
+pub fn on_stats(mut s: CallLoop) needs { CallIo } {
+    if MediaEngine.take_effects_failure() {
+        Timeline.record("camera effects failed", "segmentation model did not load")
+        tell(.Notice(CAMERA_EFFECTS_FAILED_NOTICE))
+    }
+    report_speakers(mut s)
+    let snapshot = collect_stats(s.current.peer, s.layout_plan.screen_share_mids)
+    let now = clock_now()
+    s.ticks += 1
+    if !s.remote_audio_received && snapshot.inbound_packets > 0 {
+        s.remote_audio_received = true
+        Timeline.record("first remote audio", "received, ${snapshot.inbound_packets} packet(s) in")
+    }
+    expire_bots(mut s, now)
+    let video = MediaEngine.local_video()
+    offer_send_capabilities(mut s, video)
+    for line in MediaEngine.refresh_send_limits() { Timeline.record("send limits", "$line after a frame size change") }
+    if s.ticks % BLUR_TIMING_EVERY_TICKS == 0 && video.blur_average_ms is .Some(average_ms) {
+        tell(.BlurTiming(average_ms))
+        if video.blur_model is .Some(model) && !holds(s.segmentation_model, model) {
+            Timeline.record("segmentation model", "$model, effects ${one_place(average_ms.to_f64())} ms per frame")
+            s.segmentation_model = .Some(model.clone())
+        }
+    }
+    let counters = MediaEngine.video_counters()
+    let seen = VideoReport { frames_received: counters.0, frames_published: counters.1, ..snapshot.video }
+    if s.ticks % HEALTH_EVERY_TICKS == 0 {
+        if MediaEngine.host_load() is .Some(load) { Timeline.record("host load", load) }
+        tell(.Sample(StatsSample {
+            audio_in_packets: snapshot.inbound_packets,
+            audio_out_packets: snapshot.outbound_packets,
+            audio_in_level: s.in_level.level(snapshot.inbound_energy, snapshot.audio_level),
+            audio_out_level: s.out_level.level(snapshot.local_energy, snapshot.local_level),
+            video: seen,
+            share_in_packets: snapshot.share_inbound_packets,
+            share_out_packets: snapshot.share_outbound_packets,
+            audio: AudioCounters { collected_ms: if snapshot.collected { .Some(Timeline.elapsed_ms()) } else { .None }, ..snapshot.audio.clone() },
+        }))
+        if snapshot.selected_pair.is_some() && s.health_sampler.sample(now, snapshot.health) is .Some(sample) {
+            let quality = s.quality_tracker.observe(now, sample)
+            govern_bitrate(mut s, snapshot, sample, now)
+            tell(.Health(CallHealth { level: quality.level, cpu_limited: quality.cpu_limited, sample, transport: snapshot.transport.clone(), path: s.negotiator.path }))
+        }
+    }
+    let local_level = if s.muted && s.software.is_none() { 0.0 } else { snapshot.local_level }
+    tell(.Levels { local: local_level.to_f32(), remote: snapshot.audio_level.to_f32() })
+    if snapshot.selected_pair.is_some() {
+        s.report.selected_pair = snapshot.selected_pair.clone()
+        s.report.tls_version = snapshot.tls_version.clone()
+        s.report.dtls_cipher = snapshot.dtls_cipher.clone()
+        s.report.srtp_cipher = snapshot.srtp_cipher.clone()
+    }
+    s.report.inbound_packets = snapshot.inbound_packets
+    s.report.inbound_bytes = snapshot.inbound_bytes
+    s.report.outbound_packets = snapshot.outbound_packets
+    s.report.video = seen
+    if s.ticks % TICKS_PER_SECOND == 0 {
+        s.second += 1
+        if snapshot.inbound_packets > s.previous_packets { s.report.seconds_with_inbound_audio += 1 }
+        s.previous_packets = snapshot.inbound_packets
+        s.report.seconds.push(AudioSecond { second: s.second, packets: snapshot.inbound_packets, bytes: snapshot.inbound_bytes, audio_level: snapshot.audio_level })
+        tell(.Stats { inbound_packets: snapshot.inbound_packets, outbound_packets: snapshot.outbound_packets })
+        Timeline.record("stats", stats_line(snapshot, video.capture_summary))
+    }
+}
+
+/// Drops a queued share whose picker or pick still waits: its capture is gone.
+pub fn drop_queued_share(mut s: CallLoop) needs { MediaEngine, CallPipe, Timeline } {
+    if s.share_pending.take().is_some() && drop_unstarted_portal() { resync_audio(mut s) }
+}
+
+/// Only a replacement initiated by this recovery can trigger a retry. A planned
+/// mixer switch keeps its own failure handling and timeout.
+pub fn close_failed_peer(mut s: CallLoop, pending: NextPeer) needs { MediaEngine, std.sys.Clock } {
+    close_pending_peer(pending.session.peer)
+    if pending.recovery { s.restart_at = retry_restart_at(s.reconnect_deadline, clock_now()) }
+}
+
+pub fn on_next_peer_timeout(mut s: CallLoop) needs { CallIo } {
+    let .Some(pending) = s.next.clone() else { return }
+    if pending.connected && pending.offered.is_none() {
+        pending.retargeted = true
+        s.next = .Some(pending)
+        Timeline.record("escalation", "no retargetCompletion, switching anyway")
+        return
+    }
+    s.next = .None
+    close_failed_peer(mut s, pending)
+    s.negotiator.escalation_failed()
+    if pending.recovery {
+        Timeline.record("ICE restart", "replacement timed out, keeping the original peer")
+        return
+    }
+    s.start_camera_pending = false
+    drop_camera_preview()
+    drop_queued_share(mut s)
+    s.portal_pending = .None
+    settle_failed_escalation(pending.offered.is_none(), s.layout, mut s.negotiator, mut s.deferred_changes)
+    Timeline.record("escalation failed", "no answer for the new peer connection in time")
+    if !share_carry_failed(mut s) { tell(.Notice(VIDEO_FAILED_NOTICE)) }
+}
+
+pub fn on_glare(mut s: CallLoop, signaling: Signaling) -> DriveStep needs { CallIo } {
+    let .Some(resend) = s.glare_resend.take() else { return .Stay }
+    let holds_media = resend.change.is_hold_or_resume()
+    let changes_video = resend.change is .Camera { .. } | .Share { .. }
+    if resend.change == .IceRestart {
+        // Only retry glare on the failed leg, within its original recovery window.
+        if s.restart_attempted && s.reconnect_deadline.is_some() { s.restart_requested = true }
+        return .Stay
+    }
+    if s.same_peer.is_some() || s.next.is_some() {
+        Timeline.record("glare", "another change took over, ours is dropped")
+        undo_change(resend.change)
+        return .Stay
+    }
+    // The drive loop will negotiate the latest request instead.
+    if s.is_meeting && s.meeting_hold.requested.is_some() && holds_media { return .Stay }
+    if s.is_meeting && !s.meeting_hold.retry_glare(resend.change) {
+        Timeline.record("glare", "meeting hold retry limit reached")
+        undo_change(resend.change)
+        return .Stay
+    }
+    if s.layout == .OneToOne && s.negotiator.path == .Mixer && changes_video {
+        if s.negotiator.begin_conference_upgrade() { upgrade_for_video(mut s, signaling) } else { undo_change(resend.change) }
+        return .Stay
+    }
+    let video = MediaEngine.local_video()
+    let wanted = Wanted { hold: s.signaling_hold(), camera: video.camera_on, share: video.share_live }
+    if holds_media {
+        wanted.hold = resend.change is .Hold { .. }
+        wanted.camera = !wanted.hold && video.camera_on
+    }
+    let offered = try offer_same_peer(mut s, signaling, wanted, resend.change, OfferTerms { interruptible: s.is_meeting && holds_media })
+    let .Err(error) = offered else {
+        settle_share_line()
+        return .Stay
+    }
+    if error == .Cancelled {
+        if s.control.end_meeting_next() { return .Stay }
+        return hangup(mut s, signaling)
+    }
+    Timeline.record("offer after glare failed", error.text())
+    undo_change(resend.change)
+    .Stay
+}
+
+/// Right after our offer, before the answer starts sending.
+pub fn settle_share_line() needs { MediaEngine, Timeline } {
+    let settled = try MediaEngine.settle_share_parameters()
+    if settled is .Err(error) { Timeline.record("share parameters failed", error.text()) }
+}
+
+pub fn on_same_peer_timeout(mut s: CallLoop) needs { CallIo } {
+    s.same_peer_deadline = .None
+    let .Some(pending) = s.same_peer.clone() else { return }
+    if pending.change == .IceRestart {
+        s.same_peer = .None
+        Timeline.record("ICE restart", "no answer in time")
+        discard_restart_offer(s.current.peer, mut s.negotiator)
+        s.restart_at = retry_restart_at(s.reconnect_deadline, clock_now())
+    } else {
+        s.same_peer_grace_until = .Some(after(clock_now(), SAME_PEER_LATE_GRACE))
+        Timeline.record("same-peer offer", "no answer yet, waiting a little longer")
+    }
+}
+
+pub fn on_same_peer_grace(mut s: CallLoop) needs { CallIo } {
+    s.same_peer_grace_until = .None
+    let .Some(pending) = s.same_peer.take() else { return }
+    Timeline.record("same-peer offer", "no answer in time")
+    s.negotiator.same_peer_offer_failed()
+    rollback_offer(s.current.peer)
+    if !s.is_meeting || !s.meeting_hold.answer_missing(pending.change) { undo_change(pending.change) }
+}
+
+pub fn on_outgoing_timeout(mut s: CallLoop) -> DriveStep needs { CallIo } {
+    Timeline.record("no answer", "outgoing call timed out")
+    s.cancel_leave = true
+    advance(mut s.state, .RemoteEnd(.NoAnswer))
+    .Stop
+}
+
+/// A fresh conference offer sends audio. Held meetings must keep their
+/// inactive directions, and direct calls must keep their direct layout.
+pub fn begin_replacement(mut negotiator: MediaNegotiator, meeting: bool, layout: Layout, held: bool) -> bool {
+    meeting && layout == .Conference && !held && negotiator.begin_conference_upgrade()
+}
+
+priv fn send_restart_offer(mut s: CallLoop, signaling: Signaling, replace: bool, post_limit: std.time.Duration) needs { CallIo } fails { Error } {
+    if replace {
+        // Teams web resetReconnectSession creates a second media session and
+        // sends newOffer on the existing meeting leg. Promote only on Connected.
+        let links = s.media_links.clone()
+        let pending = start_escalation(mut s, signaling, links, s.current.data_channel, .Some(post_limit))?
+        pending.recovery = true
+        pending.deadline = .Some(after(clock_now(), ICE_RESTART_ANSWER_LIMIT))
+        if pending.offered is .Some(media) { Timeline.record_sdp("recovery offer", media.signaled.sdp) }
+        s.peers.push(pending.session.peer)
+        s.next = .Some(pending)
+        return
+    }
+    s.current.restart()
+    let video = MediaEngine.local_video()
+    let wanted = Wanted { hold: s.signaling_hold(), camera: video.camera_on, share: video.sharing }
+    offer_same_peer(mut s, signaling, wanted, .IceRestart, OfferTerms { post_limit: .Some(post_limit), answer_limit: ICE_RESTART_ANSWER_LIMIT })?
+}
+
+pub fn restart_ice(mut s: CallLoop, signaling: Signaling) -> DriveStep needs { CallIo } {
+    s.restart_requested = false
+    s.restart_attempted = true
+    s.restart_at = .None
+    let replace = begin_replacement(mut s.negotiator, s.is_meeting, s.layout, s.local_hold)
+    let detail = if replace { "replacing media connection inside meeting" } else { "attempting ICE restart" }
+    CallRoutes.note_recovery(detail)
+    Timeline.record("ICE restart", detail)
+    let started = clock_now()
+    let deadline = s.reconnect_deadline ?? after(started, RECONNECT_WINDOW)
+    let left = elapsed(started, deadline)
+    let limit = if left < ICE_RESTART_OFFER_LIMIT { left } else { ICE_RESTART_OFFER_LIMIT }
+    let sent = try send_restart_offer(mut s, signaling, replace, limit)
+    let .Err(error) = sent else { return .Stay }
+    if error == .Cancelled {
+        Timeline.record("ICE restart", "cancelled by hangup")
+        return hangup(mut s, signaling)
+    }
+    let now = clock_now()
+    if is_step_timeout(error) && now >= deadline {
+        advance(mut s.state, .ReconnectTimedOut)
+        return .Stop
+    }
+    if replace { s.negotiator.escalation_failed() } else { discard_restart_offer(s.current.peer, mut s.negotiator) }
+    if is_step_timeout(error) { Timeline.record("ICE restart offer timed out", "waiting for transport recovery") }
+    else { Timeline.record("ICE restart offer failed", error.text()) }
+    s.restart_at = retry_restart_at(s.reconnect_deadline, now)
+    .Stay
+}
+
+/// A restart that could not be offered or got no answer, as while the network is still changing,
+/// is asked for again as long as the reconnect window leaves room for it.
+pub fn retry_restart_at(reconnect_deadline: Option<std.time.Instant>, now: std.time.Instant) -> Option<std.time.Instant> {
+    let retry_at = after(now, RESTART_RETRY_AFTER)
+    let .Some(deadline) = reconnect_deadline else { return .None }
+    if retry_at < deadline { .Some(retry_at) } else { .None }
+}
+
+pub fn discard_restart_offer(peer: u64, mut negotiator: MediaNegotiator) needs { MediaEngine } {
+    negotiator.same_peer_offer_failed()
+    if !MediaEngine.peer_state(peer).stable { rollback_offer(peer) }
+}

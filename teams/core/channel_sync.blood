@@ -1,0 +1,187 @@
+/// The newer and older posts of a channel.
+namespace teams.core
+
+struct DeltaRun {
+    items: Vec<teams.graph.Message>
+    link: Option<str>
+    /// Whether every change was read; otherwise `link` continues at the next page.
+    complete: bool
+}
+
+enum DeltaStart { Link { link: str }, Since { time: std.time.Timestamp } }
+
+fn SyncEngine.fetch_newer_channel(e: SyncEngine, team_id: str, channel_id: str) -> Delta needs { EngineIo } fails { Error } {
+    let previous = e.sync_state(channel_id)? ?? teams.store.SyncState {}
+    if previous.delta_link is .Some(link) {
+        match (try e.fetch_channel_delta(team_id, channel_id, .Link { link: link.clone() })) {
+            .Ok(delta) => {
+                e.announce(channel_id, !delta.is_empty())
+                return delta
+            }
+            // Keep the link for the next sync unless it is refused, but still refresh the first page now
+            // so a delta that keeps failing (5xx, 429) does not freeze the channel.
+            .Err(error) => {
+                if is_invalid_delta(error) {
+                    stored(try e.store.update_sync_state(channel_id, { mut now => if now.delta_link == previous.delta_link { now.delta_link = .None } }))?
+                }
+            }
+        }
+    }
+    e.refresh_channel_first_page(team_id, channel_id)?
+}
+
+priv fn newest_of(records: Vec<teams.store.MessageRecord>) -> Option<std.time.Timestamp> {
+    let newest: Option<std.time.Timestamp> = .None
+    for record in records { newest = latest(newest, .Some(record.created_at)) }
+    newest
+}
+
+priv fn oldest_of(records: Vec<teams.store.MessageRecord>) -> Option<std.time.Timestamp> {
+    let oldest: Option<std.time.Timestamp> = .None
+    for record in records { oldest = earliest(oldest, .Some(record.created_at)) }
+    oldest
+}
+
+priv fn SyncEngine.refresh_channel_first_page(e: SyncEngine, team_id: str, channel_id: str) -> Delta needs { EngineIo } fails { Error } {
+    let started_at = std.sys.Clock.wall()
+    let page = Remote.channel_messages(e.connection, team_id, channel_id, std.num.min(e.config.page_size, e.config.channel_page_size))?
+    let records = thread_records(channel_id, page.items)
+    let newest_fetched = newest_of(records)
+    let oldest_fetched = oldest_of(records)
+    let delta = e.ingest(channel_id, e.with_known_reactions(channel_id, records))?
+    let since = stored(try e.store.update_sync_state(channel_id, { mut now =>
+        let start = bootstrap_start(now.newest_seen, started_at)
+        if now.newest_seen.is_none() {
+            now.newest_seen = newest_fetched
+            now.oldest_loaded = oldest_fetched
+            now.has_more = page.next_link.is_some()
+            now.older_cursor = page.next_link.clone()
+            now.delta_link = .None
+        }
+        start
+    }))?
+    e.announce(channel_id, !delta.is_empty())
+    let completed = e.ingest(channel_id, e.with_chat_emotions(channel_id, records))?
+    e.announce(channel_id, !completed.is_empty())
+    delta.then(completed)
+    if (try e.fetch_channel_delta(team_id, channel_id, .Since { time: since })) is .Ok(extra) {
+        e.announce(channel_id, !extra.is_empty())
+        delta.merge(extra)
+    }
+    delta
+}
+
+priv fn SyncEngine.fetch_channel_delta(e: SyncEngine, team_id: str, channel_id: str, start: DeltaStart) -> Delta needs { EngineIo } fails { Error } {
+    let run = e.run_delta(team_id, channel_id, start)?
+    let records = e.delta_records(team_id, channel_id, run.items)?
+    let newest: Option<std.time.Timestamp> = if run.complete { newest_of(records) } else { .None }
+    let delta = e.ingest(channel_id, e.with_known_reactions(channel_id, records))?
+    e.announce(channel_id, !delta.is_empty())
+    delta.then(e.ingest(channel_id, e.with_chat_emotions(channel_id, records))?)
+    stored(try e.store.update_sync_state(channel_id, { mut now =>
+        now.newest_seen = latest(now.newest_seen, newest)
+        now.delta_link = run.link.clone()
+    }))?
+    delta
+}
+
+priv fn SyncEngine.run_delta(e: SyncEngine, team_id: str, channel_id: str, start: DeltaStart) -> DeltaRun needs { EngineIo } fails { Error } {
+    let page = match start {
+        .Link { link } => Remote.channel_delta_at(e.connection, link)?,
+        .Since { time } => Remote.channel_delta(e.connection, team_id, channel_id, .Some(time))?,
+    }
+    let items: Vec<teams.graph.Message> = []
+    for _ in 1..std.num.max(e.config.max_delta_pages, 1) {
+        let .Some(next) = page.next_link.clone() else { break }
+        items.append_cloned(page.items)
+        page = Remote.channel_delta_at(e.connection, next)?
+    }
+    items.append_cloned(page.items)
+    DeltaRun { items, link: if page.delta_link.is_some() { page.delta_link.clone() } else { page.next_link.clone() }, complete: page.next_link.is_none() }
+}
+
+priv fn SyncEngine.delta_records(e: SyncEngine, team_id: str, channel_id: str, items: Vec<teams.graph.Message>) -> Vec<teams.store.MessageRecord> needs { EngineIo } fails { Error } {
+    let records: Vec<teams.store.MessageRecord> = []
+    let root_ids: Vec<str> = []
+    let vanished: Vec<str> = []
+    for message in items {
+        if message_record(channel_id, message) is .Some(record) {
+            records.push(record.clone())
+            if message.reply_to_id.is_none() && !message.is_deleted() { root_ids.push(message.id.clone()) }
+        } else if message.is_deleted() {
+            vanished.push(message.id.clone())
+        }
+    }
+    if !root_ids.is_empty() {
+        for listing in Remote.channel_replies(e.connection, team_id, channel_id, root_ids)? {
+            match listing {
+                .Ok(replies) => {
+                    for reply in replies {
+                        if message_record(channel_id, reply) is .Some(record) { records.push(record.clone()) }
+                    }
+                }
+                // This thread stays unreadable: failing the delta would stop the channel here.
+                .Err(error) => {
+                    if !is_refused(error) { fail error.clone() }
+                }
+            }
+        }
+    }
+    if !vanished.is_empty() {
+        for record in stored(try e.store.messages_by_id(channel_id, vanished))?.values() {
+            records.push(teams.store.MessageRecord { deleted: true, body_html: "", ..record.clone() })
+        }
+    }
+    records
+}
+
+fn SyncEngine.refresh_channel_thread(e: SyncEngine, team_id: str, channel_id: str, root_id: str) -> Delta needs { EngineIo } fails { Error } {
+    let records: Vec<teams.store.MessageRecord> = []
+    for listing in Remote.channel_replies(e.connection, team_id, channel_id, [root_id.clone()])? {
+        for reply in listing.clone()? {
+            if message_record(channel_id, reply) is .Some(record) { records.push(record.clone()) }
+        }
+    }
+    let delta = e.ingest(channel_id, e.with_known_reactions(channel_id, records))?
+    e.announce(channel_id, !delta.is_empty())
+    delta.then(e.ingest(channel_id, e.with_chat_emotions(channel_id, records))?)
+    delta
+}
+
+fn SyncEngine.load_older_channel(e: SyncEngine, channel_id: str, state: teams.store.SyncState) -> Vec<teams.store.MessageRecord> needs { EngineIo } fails { Error } {
+    let .Some(cursor) = state.older_cursor.clone() else {
+        stored(try e.store.update_sync_state(channel_id, { mut now => if now.older_cursor.is_none() && now.oldest_loaded == state.oldest_loaded { now.has_more = false } }))?
+        return []
+    }
+    let page = Remote.channel_messages_at(e.connection, cursor)?
+    let records = thread_records(channel_id, page.items)
+    let delta = e.ingest(channel_id, e.with_known_reactions(channel_id, records))?
+    let page_oldest = oldest_of(records)
+    // A link back to the same page would be asked for again and again.
+    let next_link: Option<str> = if page.next_link == .Some(cursor) { .None } else { page.next_link.clone() }
+    // A sync that ran meanwhile may have written newer fields; it wins if it moved the cursor.
+    stored(try e.store.update_sync_state(channel_id, { mut now =>
+        if now.older_cursor == state.older_cursor {
+            now.oldest_loaded = earliest(page_oldest, state.oldest_loaded)
+            now.has_more = next_link.is_some()
+            now.older_cursor = next_link.clone()
+        }
+    }))?
+    e.announce(channel_id, !delta.is_empty())
+    records = e.with_chat_emotions(channel_id, records)
+    let _ = e.ingest(channel_id, records)?
+    sorted_records(records)
+}
+
+/// The service refuses this one request, so asking again cannot help. Not an expired token, a
+/// timeout or throttling.
+priv fn is_refused(error: Error) -> bool {
+    let status = error.status() ?? 0
+    status == 400 || status == 403 || status == 404 || status == 410
+}
+
+/// The stored delta link can no longer be used (rejected/expired token, foreign link, or
+/// unsupported delta endpoint), so clearing it and falling back to a first-page refresh is safe.
+/// Transient network errors (status 0), an expired token (401), throttling (429) and 5xx keep
+/// `delta_link`. A 403 falls back too: the delta can be refused while the message list is readable.
+priv fn is_invalid_delta(error: Error) -> bool { error is .Unsupported { .. } | .Graph { error: .ForeignNextLink } || is_refused(error) }

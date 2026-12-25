@@ -1,0 +1,604 @@
+/// Background effects: what the user chose, the mask worker with its smoothing over time, and the
+/// stage that replaces the background.
+///
+/// The worker is a function a forked task runs, and two one-place mailboxes connect it to the frames:
+/// `inbox` carries the newest frame to it, `results` the newest mask back.
+namespace teams.media.blur
+
+const FOLLOW_TIME_CONSTANT: f32 = 0.020f32
+const LOSS_TIME_CONSTANT: f32 = 0.250f32
+const STILL_FLIP_TIME_CONSTANT: f32 = 0.200f32
+const LOSS_HOLD_CAP: f32 = 0.150f32
+const ESTABLISHED_TIME_CONSTANT: f32 = 1.0f32
+const ESTABLISHED: f32 = 0.4f32
+const PERSON: f32 = 0.5f32
+const STILL_LUMA: f32 = 3.0f32
+const FLIP: f32 = 0.25f32
+const MODEL_CROSSFADE: f32 = 0.3f32
+/// A frame waits for its own mask while the model and the rest of the effect fit into this,
+/// a little less than one frame at 30 fps.
+const FRAME_BUDGET_NS: u64 = 28_000_000
+const MASK_WAIT_NS: u64 = 30_000_000
+const SLOW_INFERENCE_NS: u64 = 22_000_000
+const VERY_SLOW_INFERENCE_NS: u64 = 45_000_000
+
+pub fn compose_i420(mut buffer: teams.media.webrtc.I420Buffer, mask: teams.media.mask.Mask) needs { std.tasks.Tasks } {
+    let matte = teams.media.matte.refine(mask, buffer)
+    teams.media.composite.composite(mut buffer, matte, .None)
+}
+
+/// Keeps the person (mask near 1) sharp and replaces the rest with a blurred copy.
+pub fn compose(rgba: [u8], width: u64, height: u64, mask: teams.media.mask.Mask) -> Vec<u8> needs { std.tasks.Tasks } {
+    let buffer = teams.media.yuv.abgr_to_i420(rgba, width * 4, width.to_u32(), height.to_u32())
+    compose_i420(mut buffer, mask)
+    teams.media.yuv.i420_to_abgr(buffer)
+}
+
+pub fn compose_image(rgba: [u8], width: u64, height: u64, matte: teams.media.matte.Matte, picture: teams.media.composite.PicturePlanes) -> Vec<u8> needs { std.tasks.Tasks } {
+    let buffer = teams.media.yuv.abgr_to_i420(rgba, width * 4, width.to_u32(), height.to_u32())
+    teams.media.composite.composite(mut buffer, matte, .Some(picture))
+    teams.media.yuv.i420_to_abgr(buffer)
+}
+
+// ---- settings ----
+
+@derive(Copy, Eq, Show) pub enum BackgroundMode { Off, Pending, Enabled }
+
+/// A choice of picture that is still being loaded.
+@derive(Copy, Eq) pub struct PictureLoad { priv request: u64 }
+
+/// Time the background spent per step, in nanoseconds, summed over `frames`.
+@derive(Copy) pub struct EffectSteps {
+    pub frames: u32 = 0u32
+    /// Taking the newest mask and moving it to the current frame.
+    pub mask: u64 = 0
+    /// Snapping the mask to the edges of the picture.
+    pub matte: u64 = 0
+    /// Blurring or replacing the background.
+    pub background: u64 = 0
+}
+
+pub fn EffectSteps.summary(s: EffectSteps, inference_ns: u64) -> Option<str> {
+    if s.frames == 0u32 { return .None }
+    let mask = per_frame(s.mask, s.frames)
+    let matte = per_frame(s.matte, s.frames)
+    let background = per_frame(s.background, s.frames)
+    .Some(" effects mask=${mask}ms matte=${matte}ms background=${background}ms inference=${per_frame(inference_ns, 1u32)}ms")
+}
+/// Milliseconds with one decimal.
+priv fn per_frame(total_ns: u64, frames: u32) -> str {
+    let tenths = std.f64.round(total_ns.to_f64() / 100000.0 / frames.to_f64()).to_u64()
+    "${tenths / 10}.${tenths % 10}"
+}
+
+pub struct SettingsState {
+    priv mode: BackgroundMode = .Off
+    priv picture: Option<teams.media.background.BackgroundPicture> = .None
+    /// Changes with the picture, so a stage can tell that its scaled copy is stale. 0: no picture.
+    priv picture_id: u64 = 0
+    priv request: u64 = 0
+    priv standout: bool = false
+    priv cutout: Option<teams.media.standout.Cutout> = .None
+    priv cutout_id: u64 = 0
+    priv next_id: u64 = 1
+    priv average_ms: f64 = 0.0
+    priv steps: EffectSteps = EffectSteps {}
+    priv inference_ns: u64 = 0
+    priv effects: teams.media.effects.CameraEffects = teams.media.effects.CameraEffects {}
+    priv model: str = ""
+    priv unavailable: bool = false
+    priv composed_on_gpu: bool = false
+    priv send_max_fs: u32 = 0u32
+}
+
+/// What `BlurSettings` looks at. Its owner releases it.
+pub fn settings_state() -> std.sync.Shared<std.sync.Mutex<SettingsState>> { std.sync.Shared.new_mutex(SettingsState {}) }
+
+/// Shared between the UI command and the camera task. A forked task borrows the bare state and
+/// makes its own view with `over`.
+pub struct BlurSettings { priv state: view std.sync.Shared<std.sync.Mutex<SettingsState>> }
+
+pub fn BlurSettings.over(state: std.sync.Shared<std.sync.Mutex<SettingsState>>) -> BlurSettings { BlurSettings { state } }
+
+pub fn BlurSettings.mark_unavailable(s: BlurSettings) { s.state.with_mutex() { mut v => v.unavailable = true } }
+pub fn BlurSettings.take_unavailable(s: BlurSettings) -> bool {
+    s.state.with_mutex() { mut v =>
+        let was = v.unavailable
+        v.unavailable = false
+        was
+    }
+}
+
+pub fn BlurSettings.set_enabled(s: BlurSettings, enabled: bool) { s.state.with_mutex() { mut v => v.mode = mode_for(enabled) } }
+priv fn mode_for(enabled: bool) -> BackgroundMode { if enabled { .Enabled } else { .Off } }
+
+pub fn BlurSettings.set_background(s: BlurSettings, enabled: bool, picture: Option<teams.media.background.BackgroundPicture>) {
+    s.state.with_mutex() { mut v =>
+        put_picture(mut v, picture)
+        v.mode = mode_for(enabled)
+    }
+}
+pub fn BlurSettings.set_picture(s: BlurSettings, picture: Option<teams.media.background.BackgroundPicture>) { s.state.with_mutex() { mut v => put_picture(mut v, picture) } }
+priv fn put_picture(mut v: SettingsState, picture: Option<teams.media.background.BackgroundPicture>) {
+    v.picture_id = if picture.is_some() { fresh_id(mut v) } else { 0 }
+    v.picture = picture.clone()
+}
+priv fn fresh_id(mut v: SettingsState) -> u64 {
+    v.next_id += 1
+    v.next_id
+}
+priv fn wait(mut v: SettingsState) {
+    v.request += 1
+    v.mode = .Pending
+    v.picture = .None
+    v.picture_id = 0
+}
+
+pub fn BlurSettings.wait_for_background(s: BlurSettings) { s.state.with_mutex() { mut v => wait(mut v) } }
+
+/// Covers the camera until this picture is there.
+pub fn BlurSettings.begin_picture_load(s: BlurSettings) -> PictureLoad {
+    s.state.with_mutex() { mut v =>
+        wait(mut v)
+        PictureLoad { request: v.request }
+    }
+}
+/// Ignores obsolete failures as well as pictures. Checks and installs under one lock, so a newer
+/// choice can't slip between the two. True when the failure is of the current choice and the user
+/// has to hear about it.
+pub fn BlurSettings.finish_picture_load(s: BlurSettings, load: PictureLoad, picture: Option<teams.media.background.BackgroundPicture>) -> bool { s.settle_picture_load(load, picture) && picture.is_none() }
+/// The same, but true for every answer to the current choice.
+pub fn BlurSettings.settle_picture_load(s: BlurSettings, load: PictureLoad, picture: Option<teams.media.background.BackgroundPicture>) -> bool {
+    s.state.with_mutex() { mut v =>
+        if v.mode != .Pending || v.request != load.request {
+            false
+        } else {
+            if picture.is_some() {
+                put_picture(mut v, picture)
+                v.mode = .Enabled
+            }
+            true
+        }
+    }
+}
+
+pub fn BlurSettings.background(s: BlurSettings) -> BackgroundMode { s.state.with_mutex() { mut v => v.mode } }
+pub fn BlurSettings.enabled(s: BlurSettings) -> bool { s.background() != .Off }
+
+pub fn BlurSettings.set_standout(s: BlurSettings, standout: bool) {
+    s.state.with_mutex() { mut v =>
+        v.standout = standout
+        if !standout {
+            v.cutout = .None
+            v.cutout_id = 0
+        }
+    }
+}
+pub fn BlurSettings.standout(s: BlurSettings) -> bool { s.state.with_mutex() { mut v => v.standout } }
+pub fn BlurSettings.set_cutout(s: BlurSettings, move cutout: Option<teams.media.standout.Cutout>) {
+    s.state.with_mutex() { mut v =>
+        v.cutout_id = if cutout.is_some() { fresh_id(mut v) } else { 0 }
+        v.cutout = cutout.clone()
+    }
+}
+/// 0 without a cutout, and another number for every new one.
+pub fn BlurSettings.cutout_id(s: BlurSettings) -> u64 { s.state.with_mutex() { mut v => v.cutout_id } }
+/// The newest cutout scaled for a frame of this size and where it goes.
+pub fn BlurSettings.placed_cutout(s: BlurSettings, frame_width: u64, frame_height: u64) -> Option<teams.media.standout.PlacedCutout> {
+    s.state.with_mutex() { mut v => if v.cutout is .Some(c) { c.placed(frame_width, frame_height) } else { .None } }
+}
+
+/// 0 without a picture, and another number for every new one.
+pub fn BlurSettings.picture_id(s: BlurSettings) -> u64 { s.state.with_mutex() { mut v => v.picture_id } }
+priv fn covering(s: BlurSettings, width: u64, height: u64) -> Option<Vec<u8>> {
+    s.state.with_mutex() { mut v => if v.picture is .Some(p) { .Some(p.covering(width, height)) } else { .None } }
+}
+
+pub fn BlurSettings.set_effects(s: BlurSettings, effects: teams.media.effects.CameraEffects) { s.state.with_mutex() { mut v => v.effects = effects } }
+pub fn BlurSettings.effects(s: BlurSettings) -> teams.media.effects.CameraEffects { s.state.with_mutex() { mut v => v.effects } }
+pub fn BlurSettings.active(s: BlurSettings) -> bool { s.enabled() || s.standout() || s.effects().alters_frame() }
+
+pub fn BlurSettings.average_ms(s: BlurSettings) -> f64 { s.state.with_mutex() { mut v => v.average_ms } }
+pub fn BlurSettings.set_average_ms(s: BlurSettings, average_ms: f64) { s.state.with_mutex() { mut v => v.average_ms = average_ms } }
+pub fn BlurSettings.model(s: BlurSettings) -> str { s.state.with_mutex() { mut v => v.model.clone() } }
+pub fn BlurSettings.set_model(s: BlurSettings, model: str) { s.state.with_mutex() { mut v => v.model = model.clone() } }
+/// Whether the last background was composed by [[teams.media.gpu_effects]].
+pub fn BlurSettings.set_composed_on_gpu(s: BlurSettings, on_gpu: bool) { s.state.with_mutex() { mut v => v.composed_on_gpu = on_gpu } }
+pub fn BlurSettings.composed_on_gpu(s: BlurSettings) -> bool { s.state.with_mutex() { mut v => v.composed_on_gpu } }
+
+pub fn BlurSettings.note_steps(s: BlurSettings, mask: u64, matte: u64, background: u64) {
+    s.state.with_mutex() { mut v =>
+        v.steps = EffectSteps { frames: v.steps.frames + 1u32, mask: v.steps.mask + mask, matte: v.steps.matte + matte, background: v.steps.background + background }
+    }
+}
+pub fn BlurSettings.set_inference(s: BlurSettings, inference_ns: u64) { s.state.with_mutex() { mut v => v.inference_ns = inference_ns } }
+/// The steps since the last call, for the stats line of the call report.
+pub fn BlurSettings.take_steps_summary(s: BlurSettings) -> Option<str> {
+    let (steps, inference) = s.state.with_mutex() { mut v =>
+        let taken = v.steps
+        v.steps = EffectSteps {}
+        (taken, v.inference_ns)
+    }
+    steps.summary(inference)
+}
+
+/// The largest frame the mixer takes, in macroblocks; 0 for no limit.
+pub fn BlurSettings.set_send_max_fs(s: BlurSettings, max_fs: u32) { s.state.with_mutex() { mut v => v.send_max_fs = max_fs } }
+pub fn BlurSettings.send_max_fs(s: BlurSettings) -> u32 { s.state.with_mutex() { mut v => v.send_max_fs } }
+
+// ---- replacing the background ----
+
+/// Replaces the background of a frame; keeps the chosen picture scaled for the current frame size.
+pub struct BlurStage { priv covered: Option<teams.media.composite.PicturePlanes>, priv covered_id: u64 }
+
+pub fn BlurStage.new() -> BlurStage { BlurStage { covered: .None, covered_id: 0 } }
+
+priv fn refresh_covered(mut b: BlurStage, settings: BlurSettings, width: u64, height: u64) {
+    let id = settings.picture_id()
+    if id == 0 {
+        b.covered = .None
+        b.covered_id = 0
+        return
+    }
+    let fits = if b.covered is .Some(planes) { planes.fits(width, height) } else { false }
+    if fits && b.covered_id == id { return }
+    b.covered = if covering(settings, width, height) is .Some(rgb) { .Some(teams.media.composite.PicturePlanes.new(rgb, width, height)) } else { .None }
+    b.covered_id = id
+}
+
+/// The background without the camera: the picture with the same crop as the compositor's, or black.
+pub fn BlurStage.background_only(mut b: BlurStage, settings: BlurSettings, width: u32, height: u32) -> teams.media.webrtc.I420Buffer {
+    refresh_covered(mut b, settings, width.to_u64(), height.to_u64())
+    if b.covered is .Some(picture) {
+        teams.media.webrtc.I420Buffer { width, height, y: picture.y.plane.clone(), u: picture.u.plane.clone(), v: picture.v.plane.clone() }
+    } else {
+        teams.media.webrtc.I420Buffer.new_black(width, height)
+    }
+}
+
+pub fn BlurStage.compose(mut b: BlurStage, settings: BlurSettings, mut buffer: teams.media.webrtc.I420Buffer, matte: teams.media.matte.Matte) needs { std.tasks.Tasks } {
+    refresh_covered(mut b, settings, buffer.width.to_u64(), buffer.height.to_u64())
+    if b.covered is .Some(picture) {
+        teams.media.composite.composite(mut buffer, matte, .Some(picture))
+    } else {
+        teams.media.composite.composite(mut buffer, matte, .None)
+    }
+}
+
+/// The same on the GPU, with the mask instead of the matte.
+pub fn BlurStage.compose_on_gpu(mut b: BlurStage, settings: BlurSettings, gpu: teams.media.gpu_effects.GpuEffects, mut buffer: teams.media.webrtc.I420Buffer, mask: teams.media.mask.Mask) -> teams.media.gpu_effects.GpuAnswer needs { teams.media.segmentation.Models } {
+    refresh_covered(mut b, settings, buffer.width.to_u64(), buffer.height.to_u64())
+    if b.covered is .Some(picture) { return gpu.compose(mut buffer, mask, .Some(picture), b.covered_id) }
+    gpu.compose(mut buffer, mask, .None, 0)
+}
+
+// ---- smoothing the mask over time ----
+
+/// The cells of the mask where the picture did not change, apart from a brightness shift of the
+/// whole picture.
+priv fn still_cells(before: teams.media.motion.LumaGrid, now: teams.media.motion.LumaGrid, width: u64, height: u64) -> Vec<bool> {
+    if before.is_empty() || before.width != now.width || before.height != now.height { return Vec.filled(width * height, false) }
+    let differences: Vec<f32> = Vec.with_capacity(now.values.len())
+    for i in 0..now.values.len() { differences.push(now.values[i] - before.values[i]) }
+    let sorted = differences.clone()
+    sorted.sort_unstable_by { (a: f32, b: f32) -> std.Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let exposure = sorted[sorted.len() / 2]
+    let moved = Vec.filled(now.values.len(), false)
+    for i in 0..differences.len() {
+        if std.f32.abs(differences[i] - exposure) <= STILL_LUMA { continue }
+        let column = i % now.width
+        let row = i / now.width
+        for r in std.u64.saturating_sub(row, 1)..std.num.min(row + 2, now.height) {
+            for c in std.u64.saturating_sub(column, 1)..std.num.min(column + 2, now.width) { moved[r * now.width + c] = true }
+        }
+    }
+    let out: Vec<bool> = Vec.with_capacity(width * height)
+    for row in 0..height {
+        let from = row * now.height / height * now.width
+        for column in 0..width { out.push(!moved[from + column * now.width / width]) }
+    }
+    out
+}
+
+/// How far a value goes towards a new one within `elapsed` seconds.
+priv fn follow_fraction(elapsed: f32, time_constant: f32) -> f32 { if elapsed <= 0.0f32 { 0.0f32 } else { 1.0f32 - std.f32.exp(-elapsed / time_constant) } }
+
+/// What the filter remembers per mask cell. A lost cell fades slowly only where the picture
+/// is still and the person has been for a while, so background the model hits now and then drops at once.
+struct CellHistory { established: teams.media.mask.Mask, lost_for: Vec<f32> }
+
+priv fn history_at(mask: teams.media.mask.Mask) -> CellHistory { CellHistory { established: mask.clone(), lost_for: Vec.filled(mask.values.len(), 0.0f32) } }
+
+priv fn same_shape(a: teams.media.mask.Mask, b: teams.media.mask.Mask) -> bool { a.width == b.width && a.height == b.height }
+
+priv fn smooth_into(mut current: teams.media.mask.Mask, fresh: teams.media.mask.Mask, previous: teams.media.mask.Mask, still: Vec<bool>, elapsed: f32, mut history: CellHistory) {
+    if !same_shape(current, fresh) || current.matte != fresh.matte {
+        current = fresh.clone()
+        history = history_at(fresh)
+        return
+    }
+    let follow_step = follow_fraction(elapsed, FOLLOW_TIME_CONSTANT)
+    let loss_step = follow_fraction(elapsed, LOSS_TIME_CONSTANT)
+    let still_flip_step = follow_fraction(elapsed, STILL_FLIP_TIME_CONSTANT)
+    let established_step = follow_fraction(elapsed, ESTABLISHED_TIME_CONSTANT)
+    let comparable = same_shape(previous, fresh)
+    for i in 0..fresh.values.len() {
+        let new = fresh.values[i]
+        let established = history.established.values[i]
+        let holds = established > ESTABLISHED && history.lost_for[i] <= LOSS_HOLD_CAP && still[i]
+        history.lost_for[i] = if new >= PERSON { 0.0f32 } else { history.lost_for[i] + elapsed }
+        let change = new - current.values[i]
+        let step = if change >= 0.0f32 {
+            if still[i] && comparable && std.f32.abs(new - previous.values[i]) > FLIP { still_flip_step } else { follow_step }
+        } else if holds { loss_step } else { follow_step }
+        current.values[i] = current.values[i] + change * step
+        history.established.values[i] = established + (new - established) * established_step
+    }
+}
+
+/// Blends from one model's mask to the next one's, so the outline does not jump.
+struct ModelCrossfade { outgoing: teams.media.mask.Mask, started_at: u64, same_mode: bool }
+
+/// A mask of the same kind is blended here. Of another kind, the compositor refines each on its
+/// own path and blends the alpha.
+enum CrossfadeOutput { Blended { mask: teams.media.mask.Mask }, Separate { outgoing: teams.media.mask.Mask, weight: f32 } }
+
+priv fn start_crossfade(previous: teams.media.mask.Mask, target: teams.media.mask.Mask, started_at: u64) -> Option<ModelCrossfade> {
+    if previous.is_empty() { return .None }
+    let same_mode = previous.matte == target.matte && previous.tight == target.tight
+    let outgoing = if same_mode && !same_shape(previous, target) {
+        teams.media.mask.Mask { width: target.width, height: target.height, values: previous.resampled(target.width, target.height), matte: target.matte, tight: target.tight }
+    } else {
+        previous.clone()
+    }
+    .Some(ModelCrossfade { outgoing, started_at, same_mode })
+}
+
+/// The masks to show now, and whether the fade is over.
+priv fn step_crossfade(mut fade: ModelCrossfade, incoming: teams.media.mask.Mask, before: teams.media.motion.LumaGrid, now: teams.media.motion.LumaGrid, timestamp: u64) -> (CrossfadeOutput, bool) {
+    fade.outgoing = teams.media.motion.propagate(fade.outgoing, before, now)
+    let elapsed = seconds(std.u64.saturating_sub(timestamp, fade.started_at))
+    let weight = std.f32.clamp(elapsed / MODEL_CROSSFADE, 0.0f32, 1.0f32)
+    let finished = elapsed >= MODEL_CROSSFADE
+    if !fade.same_mode { return (.Separate { outgoing: fade.outgoing.clone(), weight }, finished) }
+    let mask = incoming.clone()
+    for i in 0..mask.values.len() { mask.values[i] = fade.outgoing.values[i] * (1.0f32 - weight) + incoming.values[i] * weight }
+    (.Blended { mask }, finished)
+}
+
+priv fn seconds(ns: u64) -> f32 { (ns.to_f64() / 1000000000.0).to_f32() }
+
+// ---- the mask worker ----
+
+/// One frame for the worker. `resume_at` changes when the effects paused: older state is stale then.
+pub struct MaskJob { pub source_frame: u64, pub resume_at: u64, pub timestamp: u64, pub frame: teams.media.webrtc.I420Buffer }
+
+pub struct MaskResult {
+    pub mask: teams.media.mask.Mask
+    pub crossfade_from: Option<(teams.media.mask.Mask, f32)> = .None
+    pub reference: teams.media.motion.LumaGrid = teams.media.motion.LumaGrid { width: 0, height: 0, values: [] }
+    pub source_frame: u64 = 0
+    /// Segment every n-th frame.
+    pub stride: u64 = 1
+    pub inference_ns: u64 = 0
+    pub model: str = ""
+    /// No model could be loaded; the worker is gone.
+    pub failed: bool = false
+}
+
+/// What one model run gave.
+pub struct Inference {
+    pub mask: teams.media.mask.Mask
+    pub model: str = "custom"
+    /// A model on the GPU takes no CPU from the frames, so it may segment every frame.
+    pub accelerated: bool = false
+}
+
+priv fn stride_for(inference_ns: u64) -> u64 { if inference_ns > VERY_SLOW_INFERENCE_NS { 3 } else if inference_ns > SLOW_INFERENCE_NS { 2 } else { 1 } }
+
+/// Turns model output into the masks to show: smoothing, following motion and the fade between models.
+pub struct MaskWorker {
+    priv smoothed: teams.media.mask.Mask
+    priv smoothed_reference: teams.media.motion.LumaGrid
+    priv previous_fresh: teams.media.mask.Mask
+    priv history: CellHistory
+    priv last_timestamp: Option<u64>
+    priv crossfade: Option<ModelCrossfade>
+    priv history_start: u64
+    priv stride: u64
+    priv inference_ns: u64
+    priv model: str
+}
+
+pub fn MaskWorker.new() -> MaskWorker {
+    MaskWorker {
+        smoothed: teams.media.mask.Mask.empty(), smoothed_reference: teams.media.motion.LumaGrid.empty(), previous_fresh: teams.media.mask.Mask.empty()
+        history: history_at(teams.media.mask.Mask.empty()), last_timestamp: .None, crossfade: .None, history_start: 0, stride: 1, inference_ns: 0, model: ""
+    }
+}
+
+priv fn forget(mut w: MaskWorker) {
+    w.smoothed = teams.media.mask.Mask.empty()
+    w.smoothed_reference = teams.media.motion.LumaGrid.empty()
+    w.previous_fresh = teams.media.mask.Mask.empty()
+    w.history = history_at(w.smoothed)
+    w.last_timestamp = .None
+    w.crossfade = .None
+}
+
+/// The answer to one job; `result` is what the model found, `.None` when the run failed.
+pub fn MaskWorker.finish(mut w: MaskWorker, job: MaskJob, result: Option<Inference>, inference_ns: u64) -> MaskResult {
+    let reference = teams.media.motion.LumaGrid.of(job.frame)
+    if result.is_none() || w.history_start != job.resume_at {
+        w.history_start = job.resume_at
+        forget(mut w)
+    }
+    let .Some(found) = result else {
+        // Publish the loss of the mask just like a new result. Keep trying,
+        // but never propagate or smooth in a person from before the error.
+        return MaskResult { mask: teams.media.mask.Mask.empty(), source_frame: job.source_frame, stride: w.stride, inference_ns: w.inference_ns, model: w.model.clone() }
+    }
+    let fresh = found.mask.clone()
+    fresh.clean_shape()
+    let elapsed = match w.last_timestamp { .Some(before) => seconds(std.u64.saturating_sub(job.timestamp, before)), .None => 0.0f32 }
+    if !w.smoothed.is_empty() && (!same_shape(w.smoothed, fresh) || w.smoothed.matte != fresh.matte) {
+        // Start the fade clock at this first incoming mask's timestamp so
+        // time spent loading the fallback runner never cuts into the fade.
+        w.crossfade = start_crossfade(w.smoothed, fresh, job.timestamp)
+    }
+    if teams.media.motion.estimate(w.smoothed_reference, reference, w.smoothed) is .Some(flow) {
+        w.smoothed = teams.media.motion.warp(w.smoothed, flow)
+        w.history.established = teams.media.motion.warp(w.history.established, flow)
+    }
+    let still = still_cells(w.smoothed_reference, reference, fresh.width, fresh.height)
+    smooth_into(mut w.smoothed, fresh, w.previous_fresh, still, elapsed, mut w.history)
+    w.last_timestamp = .Some(job.timestamp)
+    let shown = w.smoothed.clone()
+    let crossfade_from: Option<(teams.media.mask.Mask, f32)> = .None
+    if w.crossfade.clone() is .Some(running) {
+        let fade = running.clone()
+        let (output, finished) = step_crossfade(mut fade, w.smoothed, w.smoothed_reference, reference, job.timestamp)
+        match move output {
+            .Blended { mask } => shown = move mask
+            .Separate { outgoing, weight } => crossfade_from = .Some((move outgoing, weight))
+        }
+        w.crossfade = if finished { .None } else { .Some(fade) }
+    }
+    w.previous_fresh = fresh
+    w.smoothed_reference = reference.clone()
+    w.stride = if found.accelerated { 1 } else { stride_for(inference_ns) }
+    w.inference_ns = inference_ns
+    w.model = found.model.clone()
+    MaskResult { mask: shown, crossfade_from, reference, source_frame: job.source_frame, stride: w.stride, inference_ns, model: found.model.clone() }
+}
+
+/// Segments the newest frame of `inbox` until it closes. `infer` gives `.None` when a run failed.
+pub fn run_worker(inbox: std.sync.Channel<MaskJob>, results: std.sync.Channel<MaskResult>, infer: (teams.media.webrtc.I420Buffer) -> Option<Inference>) needs { std.sys.Clock } {
+    let worker = MaskWorker.new()
+    while teams.media.latest.take(inbox) is .Some(job) {
+        let started = std.sys.Clock.now()
+        let result = infer(job.frame)
+        let _ = teams.media.latest.put(results, worker.finish(job, result, std.sys.Clock.now() - started))
+    }
+}
+
+/// How long the first mask waits for the better model, so most cameras start on their final one.
+const SELECTION_WAIT_NS: u64 = 1_000_000_000
+
+/// The worker with the real models. They load with the first frame; the mask stays empty until the
+/// first result.
+pub fn run_ladder_worker(inbox: std.sync.Channel<MaskJob>, results: std.sync.Channel<MaskResult>, wanted: Vec<teams.media.segmentation.Rung>) needs { teams.media.segmentation.Models, std.sys.Clock, std.tasks.Tasks } {
+    let .Some(first) = teams.media.latest.take(inbox) else { return }
+    let ladder = teams.media.segmentation.Models.usable(wanted)
+    let segmenter = try { teams.media.segmentation.LadderSegmenter.new(ladder)? } catch {
+        teams.media.segmentation.ModelError { .. } => {
+            let _ = teams.media.latest.put(results, MaskResult { mask: teams.media.mask.Mask.empty(), failed: true })
+            return
+        }
+    }
+    let chosen = std.sync.Channel.new<(u64, u64)>(1)
+    scope {
+        let choosing = fork {
+            if teams.media.segmentation.choose(ladder) is .Some(found) { let _ = chosen.send(found) }
+            std.sync.Channel.close(chosen)
+        }
+        match chosen.recv_timeout(SELECTION_WAIT_NS) { .Ok((index, id)) => segmenter.adopt(index, id), .Err(_) => () }
+        // The frame that started the worker, unless a newer one is there by now.
+        if inbox.len() == 0 { let _ = inbox.try_send(move first) }
+        run_worker(inbox, results) { frame =>
+            match chosen.try_recv() { .Ok((index, id)) => segmenter.adopt(index, id), .Err(_) => () }
+            try { Option<Inference>.Some(Inference { mask: segmenter.infer(frame)?, model: segmenter.active().name, accelerated: segmenter.accelerated() }) } catch {
+                teams.media.segmentation.ModelError { .. } => Option<Inference>.None
+            }
+        }
+        std.tasks.Task.join_ok(move choosing)
+    }
+    // A model that came too late to be used.
+    match chosen.try_recv() { .Ok((index, id)) => segmenter.adopt(index, id), .Err(_) => () }
+    segmenter.close()
+    std.sync.Channel.release(move chosen)
+}
+
+/// One segmentation mask for every effect: a worker task segments the newest frame, the caller never waits on it.
+pub struct MaskSource {
+    priv inbox: view std.sync.Channel<MaskJob>
+    priv results: view std.sync.Channel<MaskResult>
+    pub mask: teams.media.mask.Mask
+    /// Outgoing mask and blend weight (`0..=1`) during a cross-mode model switch.
+    pub outgoing: Option<(teams.media.mask.Mask, f32)>
+    /// The luma grid of the frame the mask was made from.
+    pub reference: teams.media.motion.LumaGrid
+    priv source_frame: u64
+    priv seen: bool
+    priv frames: u64
+    priv resume_at: u64
+    priv rest: u64
+    priv stride: u64
+    /// How long the model took for the newest mask.
+    pub inference_ns: u64
+    /// The model that made the newest mask, empty until the first one.
+    pub model: str
+    pub failed: bool
+}
+
+pub fn MaskSource.new(inbox: std.sync.Channel<MaskJob>, results: std.sync.Channel<MaskResult>) -> MaskSource {
+    MaskSource {
+        inbox, results, mask: teams.media.mask.Mask.empty(), outgoing: .None, reference: teams.media.motion.LumaGrid.empty(), source_frame: 0, seen: false
+        frames: 0, resume_at: 0, rest: 0, stride: 1, inference_ns: 0, model: "", failed: false
+    }
+}
+
+/// How long the caller works on a frame once it has the mask.
+pub fn MaskSource.note_rest(mut m: MaskSource, rest_ns: u64) { m.rest = rest_ns }
+pub fn MaskSource.due(m: MaskSource) -> bool { m.frames % m.stride == 0 || m.mask.is_empty() }
+priv fn keeps_up(m: MaskSource) -> bool { m.seen && m.inference_ns + m.rest <= FRAME_BUDGET_NS }
+/// Whether any frame went to the worker yet: the models load with the first.
+pub fn MaskSource.started(m: MaskSource) -> bool { m.frames > 0 }
+/// Whether the mask was made from the frame of the last `refresh_at`.
+pub fn MaskSource.is_current(m: MaskSource) -> bool { !m.mask.is_empty() && m.age() == 0 }
+/// Frames shown since the frame the current mask was made from.
+pub fn MaskSource.age(m: MaskSource) -> u64 { std.u64.saturating_sub(m.frames, m.source_frame + 1) }
+
+/// Keep the model warm but discard the mask and any in-flight result
+/// from before the pause. The person may have moved in the meantime.
+pub fn MaskSource.pause(mut m: MaskSource) {
+    m.resume_at = m.frames
+    m.mask = teams.media.mask.Mask.empty()
+    m.outgoing = .None
+    m.reference = teams.media.motion.LumaGrid.empty()
+}
+
+/// Call once per frame with a monotonic frame `timestamp` in nanoseconds; `frame` is only copied
+/// when `due`. A newer result can also be an empty mask if inference failed.
+pub fn MaskSource.refresh_at(mut m: MaskSource, timestamp: u64, frame: teams.media.webrtc.I420Buffer) -> bool needs { std.sys.Clock } {
+    let index = m.frames
+    let due = m.due()
+    if due { let _ = teams.media.latest.put(m.inbox, MaskJob { source_frame: index, resume_at: m.resume_at, timestamp, frame: frame.clone() }) }
+    m.frames += 1
+    let newest: Option<MaskResult> = m.results.try_recv().ok()
+    if due && keeps_up(m) {
+        let started = std.sys.Clock.now()
+        loop {
+            if newest is .Some(r) && r.source_frame >= index { break }
+            let waited = std.sys.Clock.now() - started
+            if waited >= MASK_WAIT_NS { break }
+            match m.results.recv_timeout(MASK_WAIT_NS - waited) { .Ok(next) => newest = .Some(move next), .Err(_) => break }
+        }
+    }
+    let .Some(result) = move newest else { return false }
+    if result.failed {
+        m.failed = true
+        return false
+    }
+    let MaskResult { mask, crossfade_from, reference, source_frame, stride, inference_ns, model, .. } = move result
+    m.stride = stride
+    m.inference_ns = inference_ns
+    m.model = move model
+    if source_frame < m.resume_at { return false }
+    m.seen = true
+    m.mask = move mask
+    m.outgoing = move crossfade_from
+    m.reference = move reference
+    m.source_frame = source_frame
+    true
+}

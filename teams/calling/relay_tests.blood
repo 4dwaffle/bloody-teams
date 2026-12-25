@@ -1,0 +1,122 @@
+namespace teams.calling
+
+test "a grant is reused until an hour before it expires" {
+    let week: u64 = 604_800
+    assert still_fresh(week, std.time.seconds(60))
+    assert still_fresh(week, std.time.seconds(week.to_i64() - 3601))
+    assert !still_fresh(week, std.time.seconds(week.to_i64() - 3600))
+    assert still_fresh(600, std.time.seconds(200))
+    assert !still_fresh(600, std.time.seconds(300))
+    assert !still_fresh(0, std.time.seconds(0))
+}
+
+test "debug never shows secrets" {
+    let text = RelayCredentials { realm: "rtcmedia", username: "user-secret", password: "pass-secret" }.text()
+    assert text.contains("rtcmedia") && !text.contains("secret")
+}
+
+test "ice server lists udp tcp and tls" {
+    let grant = RelayGrant { credentials: RelayCredentials { realm: "", username: "u", password: "p" }, expires_in_seconds: 604800 }
+    let server = grant.ice_server(DEFAULT_RELAY_HOST)
+    assert server.urls.len() == 3
+    assert server.urls[2].starts_with("turns:")
+}
+
+test "override selection respects env and explicit host" {
+    assert override_selection(DEFAULT_RELAY_HOST, .None) == .None
+    assert override_selection("", .Some("   ")) == .None
+    assert override_selection("   ", .None) == .None
+    assert override_selection(DEFAULT_RELAY_HOST, .Some("  custom.relay.example  ")) == .Some(RelaySelection { host: "custom.relay.example", rtt_ms: .None, source: .Environment })
+    assert override_selection("  explicit.relay.example  ", .Some("custom.relay.example")) == .Some(RelaySelection { host: "explicit.relay.example", rtt_ms: .None, source: .Configured })
+}
+
+test "describe formats every source without mislabeling" {
+    let cases: Vec<(RelaySource, Option<u64>, str)> = [
+        (.AutoDetected, .Some(24), "h (24 ms, auto)"),
+        (.AutoDetected, .None, "h (auto)"),
+        (.Cached, .Some(18), "h (18 ms, cached)"),
+        (.Cached, .None, "h (cached)"),
+        (.Environment, .None, "h (env TEAMS_RELAY_HOST)"),
+        (.Configured, .None, "h (configured)"),
+        (.Fallback, .Some(99), "h (99 ms, fallback)"),
+        (.Fallback, .None, "h (fallback)"),
+    ]
+    for case in cases { assert RelaySelection { host: "h", rtt_ms: case.1, source: case.0 }.describe() == case.2 }
+}
+
+fn probed(index: u64, host: str, ms: Option<u64>) -> RelayProbeResult {
+    RelayProbeResult { index, host: host.clone(), rtt_ns: match ms { .Some(n) => .Some(n * 1_000_000), .None => .None } }
+}
+
+test "select fastest picks lowest rtt and preserves order on ties" {
+    let results: Vec<RelayProbeResult> = [probed(0, "gateway-world", .Some(25)), probed(1, "worldaz", .Some(25)), probed(2, "gateway-eu", .Some(190)), probed(3, "gateway-us", .None)]
+    assert select_fastest(results) == .Some(RelaySelection { host: "gateway-world", rtt_ms: .Some(25), source: .AutoDetected })
+    let asia_faster = select_fastest([probed(0, "gateway-world", .Some(60)), probed(1, "worldaz", .Some(22))])
+    assert asia_faster is .Some(picked) && picked.host == "worldaz"
+    assert select_fastest([probed(0, "down", .None)]) == .None
+}
+
+/// Answers for one host only, after the time it reports.
+layer RelayProbe.OneHost(host_up: str, rtt_ms: u64): RelayProbe needs { std.sys.Clock } {
+    fn rtt_ns(host: str, port: u16, limit_ms: u64) -> Option<u64> {
+        if host != host_up { return .None }
+        std.sys.Clock.sleep(std.time.millis(rtt_ms.to_i64()))
+        .Some(rtt_ms * 1_000_000)
+    }
+}
+
+test "probe candidates picks reachable host" {
+    provide { std.sys.Clock.Test, std.tasks.Tasks.Deterministic, RelayProbe.OneHost("127.0.0.1", 3) } {
+        let picked = probe_candidates(["down.example", "127.0.0.1"])
+        assert picked == RelaySelection { host: "127.0.0.1", rtt_ms: .Some(3), source: .AutoDetected }
+        assert probe_candidates([]).source == .Fallback
+        assert probe_candidates(["down.example"]) == RelaySelection { host: DEFAULT_RELAY_HOST, rtt_ms: .None, source: .Fallback }
+    }
+}
+
+test "resolve host with caches expires and falls back" {
+    provide { std.sys.Clock.Test, std.tasks.Tasks.Deterministic, RelayProbe.OneHost("127.0.0.1", 3), SessionWire.Answers(200, r#"{"tokens":[{"username":"demo","password":"demo"}],"expires":3600}"#), RelayCache.Live(.None, ["127.0.0.1"]) } {
+        let first = RelayCache.resolve_host(DEFAULT_RELAY_HOST)
+        assert first.source == .AutoDetected && first.host == "127.0.0.1"
+        let second = RelayCache.resolve_host(DEFAULT_RELAY_HOST)
+        assert second.source == .Cached && second.host == "127.0.0.1"
+        assert RelayCache.resolve_host("own.example").source == .Configured
+        // Past its time the host is probed again.
+        std.sys.Clock.Test.advance(std.time.seconds(1801))
+        assert RelayCache.resolve_host(DEFAULT_RELAY_HOST).source == .AutoDetected
+        assert RelayCache.grant()?.expires_in_seconds == 3600
+    }
+}
+
+test "a burst of events fires once after the quiet period" {
+    let debounce = Debounce {}
+    let start = moment()
+    assert !debounce.take_due(start)
+    debounce.signal(start)
+    debounce.signal(later(start, 300))
+    assert !debounce.take_due(later(start, 600))
+    assert debounce.take_due(later(start, 800))
+    assert !debounce.take_due(later(start, 900))
+    assert debounce.deadline() == .None
+}
+
+test "debounce collects unique touched device ids" {
+    let debounce = Debounce {}
+    let start = moment()
+    debounce.signal_device(start, .Some("{dev-a}"))
+    debounce.signal_device(later(start, 100), .Some("{DEV-A}"))
+    debounce.signal_device(later(start, 200), .None)
+    debounce.signal_device(later(start, 250), .Some("{dev-b}"))
+    assert debounce.take_due_devices(later(start, 800)) == .Some(["{dev-a}", "{dev-b}"])
+    assert debounce.take_due_devices(later(start, 900)) == .None
+}
+
+test "a device that leaves and returns inside the quiet period is one event" {
+    let present: Vec<str> = ["{headset}"]
+    let gone: Vec<str> = []
+    let debounce = Debounce {}
+    let start = moment()
+    for id in endpoint_delta(present, gone) { debounce.signal_device(start, .Some(id.clone())) }
+    for id in endpoint_delta(gone, present) { debounce.signal_device(later(start, 200), .Some(id.clone())) }
+    assert debounce.take_due_devices(later(after(start, DEVICE_CHANGE_QUIET), 200)) == .Some(["{headset}"])
+}

@@ -1,0 +1,204 @@
+namespace teams.app_session
+
+bundle LoadedServices = {
+    std.sys.Host, std.tasks.PoolTasks, teams.state.testing_tests.QuietEngine, teams.base.Native, teams.base.Locale.Live, teams.core.LocalTime.Local, teams.store.Native, teams.image.Native,
+    teams.state.Backends.Live, teams.core.EngineState.Live
+}
+
+const GUEST_ID: str = "00000000-0000-4000-8000-00000000fab1"
+
+fn fabrikam() -> teams.base.orgs.Org { teams.base.orgs.Org { id: GUEST_ID, name: "Fabrikam", guest: true } }
+fn contoso() -> teams.base.orgs.Org { teams.base.orgs.Org { id: "home", name: "Contoso", guest: false } }
+
+/// The demo with a home organization and a guest one. Nothing of it is written anywhere.
+fn two_orgs(backend: Option<teams.state.BackendId>) -> LoadedOrgs needs { teams.state.Ui } fails { std.sys.IoError, teams.store.Error } {
+    let mode: teams.state.Mode = std.Default.default()
+    mode.demo = true
+    let store = teams.store.Store.open_in_memory()?
+    let app = teams.state.AppState.new(store, mode, teams.ui_kit.emoticons.Catalog.parse(""))?
+    app.orgs.list = [contoso(), fabrikam()]
+    app.database = .Some("copy.sqlite3")
+    app.set_account(teams.store.account.Account.below("bloody-teams-test-without-a-folder"))
+    let session = AccountSession { account: app.account.clone(), mode: app.mode, store, root: "", orgs: app.orgs.clone(), database: .Some("copy.sqlite3") }
+    LoadedOrgs.new(session, move app, backend)
+}
+
+fn a_call() -> teams.call_model.ActiveCall { teams.call_model.ActiveCall.new(1, teams.call_model.CallModel.meeting("Standup", false), .None) }
+
+fn closed(out: Outcome) -> u64 { out.changes.count({ change => change is .Closed { .. } }) }
+
+test "a guest org opens beside the home org and leaves after a refusal" {
+    provide { LoadedServices } {
+        let o = two_orgs(.None)?
+        let out = Outcome {}
+        o.start(.Some(fabrikam()), mut out)
+        let guest = o.shown_id()
+        assert guest != o.home_id() && o.states().len() == 2
+        assert o.shown_app().org() == .Some(fabrikam()) && o.shown_app().database == .Some("copy.sqlite3")
+        assert o.shown_app().shown && !o.orgs[0].app.shown
+        assert out.changes.any({ change => change is .Opened { state } && state == guest })
+        o.with(guest, mut out) { mut app, mut cx => app.leave_guest_org(mut cx) }
+        assert o.shown_id() == o.home_id() && o.states().len() == 2
+        o.with(guest, mut out) { mut app, mut cx => app.apply(.GuestOrgRefused { tenant_id: GUEST_ID }, mut cx) }
+        assert o.states() == [o.home_id()] && closed(out) == 1
+        assert o.shown_app().org_needs_sign_in(fabrikam()) && o.shown_app().notice.is_some()
+        // An answer for the closed one is dropped.
+        let asked = out.asked.len()
+        o.with(guest, mut out) { mut _app, mut cx => cx.notify() }
+        assert out.asked.len() == asked
+        o.with(o.home_id(), mut out) { mut app, mut cx => app.switch_org(fabrikam(), .None, mut cx) }
+        assert o.states().len() == 2 && !o.orgs[0].app.org_needs_sign_in(fabrikam())
+        assert !o.states().contains(guest)
+    }
+}
+
+test "an open guest org that removed the account closes and leaves the list" {
+    provide { LoadedServices } {
+        let o = two_orgs(.None)?
+        let out = Outcome {}
+        o.start(.Some(fabrikam()), mut out)
+        let guest = o.shown_id()
+        // A call holds the org open until it ends, whatever the backend says next.
+        o.with(guest, mut out) { mut app, mut cx =>
+            app.call = .Some(a_call())
+            app.apply(.OrgGone { org_id: GUEST_ID }, mut cx)
+        }
+        // The watch of the home org may report it too: the home list drops it at once.
+        o.with(o.home_id(), mut out) { mut app, mut cx => app.apply(.OrgGone { org_id: GUEST_ID }, mut cx) }
+        assert o.states().len() == 2 && o.orgs[0].app.orgs.list == [contoso()] && o.shown_app().org() == .Some(fabrikam())
+        assert out.changes.any({ change => change is .CheckGone { tenant_id } && tenant_id == GUEST_ID })
+        o.with(guest, mut out) { mut app, mut cx =>
+            app.call = .None
+            cx.emit(.Call)
+        }
+        o.leave_gone(GUEST_ID, mut out)
+        assert o.states() == [o.home_id()] && o.shown_id() == o.home_id() && o.shown_app().orgs.list == [contoso()] && !o.shown_app().org_needs_sign_in(fabrikam())
+    }
+}
+
+test "one org holds the call and the others know it" {
+    provide { LoadedServices } {
+        let o = two_orgs(.None)?
+        let out = Outcome {}
+        o.start(.Some(fabrikam()), mut out)
+        let guest = o.shown_id()
+        o.with(guest, mut out) { mut app, mut cx =>
+            app.held_call = .Some(a_call())
+            app.apply(.GuestOrgRefused { tenant_id: GUEST_ID }, mut cx)
+        }
+        // A held call keeps the refused org too.
+        assert o.states().len() == 2
+        o.with(guest, mut out) { mut app, mut cx =>
+            app.call = .Some(a_call())
+            cx.emit(.Call)
+        }
+        assert o.call_holder() == .Some(guest) && o.call_or_shown() == guest && o.orgs[0].app.call_elsewhere && !o.orgs[1].app.call_elsewhere
+        assert out.changes[out.changes.len() - 1] is .CallIn { state } && state == guest
+        o.with(o.home_id(), mut out) { mut _app, mut cx => cx.emit(.Org { request: .HangUpElsewhere }) }
+        assert waits_for_call(o.orgs[1].app, 0) && !waits_for_call(o.orgs[1].app, HANG_UP_WAIT_MS)
+        o.with(guest, mut out) { mut app, mut cx =>
+            app.call = .None
+            app.held_call = .None
+            app.apply(.GuestOrgRefused { tenant_id: GUEST_ID }, mut cx)
+        }
+        assert o.states() == [o.home_id()] && !o.orgs[0].app.call_elsewhere
+    }
+}
+
+test "unread chats and marks reach the other orgs" {
+    provide { LoadedServices } {
+        let o = two_orgs(.None)?
+        let out = Outcome {}
+        o.start(.Some(fabrikam()), mut out)
+        let guest = o.shown_id()
+        o.with(o.home_id(), mut out) { mut app, mut cx =>
+            app.sidebar.chats = [teams.store.ChatRecord { id: "a", kind: "group", unread: true }, teams.store.ChatRecord { id: "b", kind: "group" }]
+            cx.emit(.Sidebar)
+        }
+        assert o.shown_app().org_unread_count(contoso()) == 1
+        o.with(o.home_id(), mut out) { mut app, mut cx => app.apply(.OrgSignIn { org_id: "third", needed: true }, mut cx) }
+        assert o.orgs[1].app.org_sign_in.contains("third")
+        let _ = guest
+    }
+}
+
+/// The sync of the home organization, for tests that open it later than the states.
+pub fn LoadedOrgs.set_home(mut o: LoadedOrgs, id: teams.state.BackendId) { o.orgs[0].backend = .Some(id) }
+
+layer Watched(shown: std.sync.Channel<str>): SignInWindow {
+    fn show(force: bool) -> () { let _ = shown.send("show $force") }
+    fn settled() -> () { let _ = shown.send("settled") }
+}
+
+/// What the syncs tell, on the states of the demo, so nothing is written to the folder of an account.
+fn drive(mut o: LoadedOrgs, seen: std.sync.Channel<str>) needs { teams.state.Ui, teams.state.Backends, SignInWindow } {
+    let home = teams.state.open_home(true)
+    o.orgs[0].backend = .Some(home)
+    let out = Outcome {}
+    home.send(.Connection { state: .LoginRequired })
+    o.pump(mut out)
+    assert o.shown_app().connection is .LoginRequired && seen.try_recv() is .Ok(said) && said == "show false"
+    // A refused personal account is not asked again.
+    home.send(.Connection { state: .UnsupportedAccount })
+    home.send(.Connection { state: .LoginRequired })
+    o.pump(mut out)
+    assert seen.try_recv() is .Err(_)
+    home.send(.Connection { state: .Online })
+    o.pump(mut out)
+    assert seen.try_recv() is .Ok(ended) && ended == "settled"
+    // The guests wait until the home org signed in.
+    o.start(.Some(fabrikam()), mut out)
+    assert o.orgs[1].backend is .None
+    home.send(.Opener)
+    o.pump(mut out)
+    assert o.orgs[1].backend is .Some(_) && out.changes.any({ change => change is .Run { guest } && guest.org.id == GUEST_ID })
+    // Its own refusal does not open the window.
+    if o.orgs[1].backend is .Some(running) {
+        running.send(.Connection { state: .LoginRequired })
+        o.pump(mut out)
+        assert seen.try_recv() is .Err(_) && o.shown_app().connection is .LoginRequired
+        o.stop()
+        assert running.is_stopped() && !home.is_stopped()
+    }
+}
+
+test "the syncs drive the states, the sign-in window and the guests" {
+    let made: Vec<LoadedOrgs> = provide { LoadedServices } { [two_orgs(.None)?] }
+    let seen = std.sync.Channel.unbounded<str>()
+    provide { LoadedServices, Watched(seen) } { drive(mut made[0], seen) }
+    seen.release()
+}
+
+test "a guest org whose cache a worker opens is shown once it is open and only when it is still wanted" {
+    provide { LoadedServices } {
+        let o = two_orgs(.None)?
+        o.opens_behind = true
+        let out = Outcome {}
+        o.start(.Some(fabrikam()), mut out)
+        assert o.states().len() == 1 && o.shown_id() == o.home_id()
+        let asked = out.changes.find_index({ change => change is .Open { .. } }) ?? fail std.NotFound {}
+        let .Open { plan, .. } = std.Vec.replace(mut out.changes, asked, LoadedChange.CallIn { state: o.home_id() })? else { fail std.NotFound {} }
+        assert plan.org == fabrikam()
+        // The user went back home meanwhile: the cache waits and the window stays.
+        o.show(contoso(), .None, mut out)
+        o.guest_opened(plan.org, plan.open(), .None, mut out)
+        assert o.shown_id() == o.home_id() && o.states().len() == 1 && o.ready.len() == 1
+        // Asked for again it is there at once.
+        o.show(fabrikam(), .None, mut out)
+        assert o.states().len() == 2 && o.shown_id() != o.home_id() && o.ready.is_empty()
+        // A second answer for the same org changes nothing.
+        o.guest_opened(plan.org, plan.open(), .None, mut out)
+        assert o.states().len() == 2 && o.ready.is_empty()
+    }
+}
+
+test "a cache that does not open leaves a notice in the home org" {
+    provide { LoadedServices } {
+        let o = two_orgs(.None)?
+        o.opens_behind = true
+        let out = Outcome {}
+        o.start(.Some(fabrikam()), mut out)
+        o.guest_opened(fabrikam(), .Err("disk full"), .None, mut out)
+        assert o.shown_id() == o.home_id() && o.shown_app().notice.is_some()
+    }
+}

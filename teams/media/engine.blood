@@ -1,0 +1,930 @@
+/// `MediaEngine.Live`: the engine of one call over libwebrtc and the devices of Windows.
+///
+/// The ids at the border are the handles of the native library. It never gives a handle twice, so
+/// an old id does nothing.
+///
+/// A call provides the layer and runs its workers next to the loop; `with_media` does both. What
+/// libwebrtc and the captures have to say is collected when the call asks for the next event.
+namespace teams.media.engine
+
+const DATA_POLL_LIMIT: u64 = 64
+/// How long the loop sleeps between two looks at the native side while it waits for an event.
+const EVENT_POLL_NS: u64 = 5_000_000
+/// A wait that ends sooner than this was cut short.
+const CANCELLED_NS: u64 = 100_000
+/// How long the picture worker rests when no line had a frame.
+const PICTURE_POLL_NS: u64 = 4_000_000
+/// A bit less than the second between two lines of the call report.
+const SUMMARY_PERIOD_NS: u64 = 900_000_000
+const SHARE_THUMBNAIL_WINDOWS: u64 = 12
+const SHARE_THUMBNAIL_WIDTH: u32 = 320u32
+const SHARE_THUMBNAIL_HEIGHT: u32 = 180u32
+
+/// What the layer does next to the call loop. Each worker is one task and returns after `stop`.
+@derive(Copy, Eq, Show) pub enum Worker {
+    /// The camera with its effects.
+    Cameras
+    /// The shared screen or window.
+    Shares
+    /// Received video.
+    Pictures
+    /// A generated sound in place of a microphone.
+    Sound
+    /// The microphone through our own processing.
+    Voice
+    /// Lists of cameras and share sources, and background pictures.
+    Lists
+}
+
+/// What a layer is told at the start.
+pub struct MediaOptions {
+    /// Where the pictures come from.
+    pub video: teams.media.video_send.VideoMode
+    /// The segmentation models, best last.
+    pub ladder: Vec<teams.media.segmentation.Rung> = []
+    /// What `AudioMode.File` plays.
+    pub audio_file: Option<str> = .None
+    /// Takes a recording of every stage of the microphone processing.
+    pub audio_dump: Option<str> = .None
+}
+/// The switches of the environment: `CALLING_VIDEO`, `CALLING_AUDIO_FILE`, `CALLING_AUDIO_DUMP`.
+pub fn MediaOptions.from_env(ladder: Vec<teams.media.segmentation.Rung>) -> MediaOptions needs { std.sys.Env } {
+    MediaOptions { video: teams.media.video_send.VideoMode.from_env(), ladder: ladder.clone(), audio_file: std.sys.Env.var(teams.media.audio_io.AUDIO_FILE_ENV), audio_dump: std.sys.Env.var(teams.media.wav_dump.AUDIO_DUMP_ENV) }
+}
+
+pub shareable service MediaWork {
+    fn run(worker: Worker) -> ()
+    /// Ends every capture and lets everything go; the workers return.
+    fn stop() -> ()
+    /// The newest picture of everyone since the last call, after `MediaEvent.VideoReady`.
+    fn drain_pictures() -> Vec<(teams.calling.VideoKey, teams.calling.VideoPicture)>
+    /// The user picked a camera; the call ends the pick with `finish_camera_pick`.
+    fn queue_camera_pick() -> ()
+    fn camera_pick_pending() -> bool
+    /// The camera that runs, and the one of the join preview, for the tick in the menu.
+    fn running_camera() -> Option<str>
+    fn bound_camera() -> Option<str>
+}
+
+/// Runs `body`, a whole call, with the workers of its engine next to it.
+pub fn with_media<T>(body: () -> T) -> T needs { MediaWork, std.tasks.Tasks } {
+    scope {
+        let cameras = fork { MediaWork.run(.Cameras) }
+        let shares = fork { MediaWork.run(.Shares) }
+        let pictures = fork { MediaWork.run(.Pictures) }
+        let sound = fork { MediaWork.run(.Sound) }
+        let voice = fork { MediaWork.run(.Voice) }
+        let lists = fork { MediaWork.run(.Lists) }
+        let outcome = body()
+        MediaWork.stop()
+        std.tasks.Task.join_ok(move cameras)
+        std.tasks.Task.join_ok(move shares)
+        std.tasks.Task.join_ok(move pictures)
+        std.tasks.Task.join_ok(move sound)
+        std.tasks.Task.join_ok(move voice)
+        std.tasks.Task.join_ok(move lists)
+        outcome
+    }
+}
+
+/// The native libraries behind the engine, and what it needs of the call.
+pub bundle Needs = {
+    teams.media.host.MediaHost, teams.media.webrtc.Native, teams.media.mic_chain.Native, teams.media.sound_capture.Native, teams.media.devices.Native, teams.media.device_watch.Native, teams.media.mic_warm.Native, teams.media.awake.Native,
+    teams.media.win_timer.Native, teams.media.camera_capture.Native, teams.media.screen.Native, teams.media.background.Native, teams.media.segmentation.Models, teams.calling.Timeline, std.sys.Clock, std.sys.Fs, std.tasks.Tasks
+}
+
+linear struct Voice { audio: teams.media.software_audio.SoftwareAudio, run: u64 }
+priv fn Voice.close(move v: Voice) needs { teams.media.software_audio.Native } {
+    let Voice { audio, .. } = move v
+    audio.close()
+}
+
+struct Peer { connection: teams.media.webrtc.PeerConnection, data: Option<teams.media.webrtc.DataChannel>, candidates: Vec<str> = [], gathering_complete: bool = false, closed: bool = false }
+/// A received video line, for the picture worker.
+@derive(Eq) struct PictureLine { mid: str, track: teams.media.webrtc.MediaStreamTrack }
+
+pub struct EngineState {
+    priv peers: Vec<Peer> = []
+    priv audio: Option<teams.media.audio_io.AudioSetup> = .None
+    priv audio_mode: teams.media.audio_io.AudioMode = .Platform
+    priv tone_hz: f32 = 0.0f32
+    priv software: Option<teams.media.webrtc.MediaStreamTrack> = .None
+    priv video: Option<teams.media.video_send.LocalVideo> = .None
+    priv warm: Option<teams.media.mic_warm.WarmMicrophone> = .None
+    /// Whether the call heard how the open went.
+    priv warm_told: bool = false
+    /// Endpoints that were let go while a driver may still be at it.
+    priv cooling: Vec<teams.media.mic_warm.WarmMicrophone> = []
+    priv watcher: Option<teams.media.device_watch.DeviceWatcher> = .None
+    priv awake: Option<teams.media.awake.StayAwake> = .None
+    /// The capture summary the report gets next, and when it was made.
+    priv summary: Option<str> = .None
+    priv summary_at: u64 = 0
+}
+
+enum ListJob { Cameras, Sources { thumbnails: bool }, Picture { path: str, load: teams.media.blur.PictureLoad } }
+
+// ---- what the native side has to say ----
+
+priv fn collect_peer(mut s: EngineState, at: u64, pictures: std.sync.Channel<PictureLine>, events: std.sync.Channel<teams.calling.MediaEvent>) needs { teams.media.webrtc.Native } {
+    let connection = s.peers[at].connection
+    let peer = connection.handle
+    loop {
+        let next = (try connection.next_event(0i32)).ok() ?? .None
+        let .Some(event) = next else { break }
+        match event {
+            .IceCandidate { candidate } => { if candidate.sdp_mline_index == 0i32 { s.peers[at].candidates.push(candidate.candidate.clone()) } }
+            .IceGatheringChange { state } => { if state != .New { s.peers[at].gathering_complete = state == .Complete } }
+            .IceConnectionChange { state } => { let _ = events.send(.Ice { peer, state: ice_of(state) }) }
+            .ConnectionChange { state } => { let _ = events.send(.Connection { peer, state: connection_of(state) }) }
+            .Track { transceiver } => {
+                if transceiver.receiver().track() is .Some(track) {
+                    if track.kind() == .Audio {
+                        // A re-offer can replace the receiver while this meeting is held.
+                        // Wait for the media loop to apply this call's playout policy.
+                        track.set_enabled(false)
+                        let _ = events.send(.AudioTrack { peer, track: track.handle })
+                    } else {
+                        let mid = transceiver.mid() ?? ""
+                        let _ = pictures.send(PictureLine { mid: mid.clone(), track })
+                        let _ = events.send(.VideoTrack { peer, mid, track: track.handle })
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    if s.peers[at].data is .Some(channel) {
+        for _ in 0..DATA_POLL_LIMIT {
+            let message = (try channel.next_event(0i32)).ok() ?? .None
+            let .Some(news) = message else { break }
+            if news is .Message { data, .. } { let _ = events.send(.Data { peer, bytes: data.clone() }) }
+        }
+    }
+}
+
+/// Moves everything new to `events`.
+priv fn collect(mut s: EngineState, pictures: std.sync.Channel<PictureLine>, updates: std.sync.Channel<teams.media.video_frame.VideoUpdate>, events: std.sync.Channel<teams.calling.MediaEvent>) needs { teams.media.webrtc.Native, teams.media.mic_warm.Native, teams.media.device_watch.Native, teams.calling.Timeline } {
+    for at in 0..s.peers.len() { if !s.peers[at].closed { collect_peer(mut s, at, pictures, events) } }
+    while updates.try_recv() is .Ok(update) {
+        match update {
+            .VideoReady => { let _ = events.send(.VideoReady) }
+            .VideoStopped { key } => { let _ = events.send(.VideoStopped { key: key_of(key) }) }
+            .Cameras { cameras } => { let _ = events.send(.Cameras { cameras: cameras_of(cameras) }) }
+            .CaptureStopped { source, reason } => { let _ = events.send(.CaptureStopped { source: if source == .Camera { .Camera } else { .Share }, reason: reason.clone() }) }
+            .Report { event, detail } => teams.calling.Timeline.record(event, detail)
+        }
+    }
+    if s.warm is .Some(warm) && !s.warm_told {
+        match warm.opened(0u32) {
+            .Waiting => ()
+            .Open { took_ns } => {
+                s.warm_told = true
+                let _ = events.send(.MicrophoneOpened { result: .Ok(took_ns / 1000000) })
+            }
+            .Failed { error } => {
+                s.warm_told = true
+                let _ = events.send(.MicrophoneOpened { result: .Err(sound_error(error)) })
+            }
+        }
+    }
+    if s.watcher is .Some(watcher) { while watcher.next(0u32) is .Some(change) { let _ = events.send(.DevicesChanged { device_id: change.device_id.clone() }) } }
+}
+
+// ---- peers and lines ----
+
+priv fn peer_at(s: EngineState, peer: u64) -> Option<u64> { s.peers.find_index { p => p.connection.handle == peer } }
+priv fn no_such_peer() -> teams.media.webrtc.RtcError { teams.media.webrtc.RtcError { error_type: .InvalidState, message: "the peer is closed" } }
+
+priv fn open_peer(mut s: EngineState, ice: teams.calling.IceServer, data_channel: Option<str>) -> u64 needs { teams.media.host.MediaHost, teams.media.webrtc.Native } fails { teams.media.webrtc.RtcError } {
+    let servers: Vec<teams.media.webrtc.IceServer> = if ice.urls.is_empty() { [] } else { [teams.media.webrtc.IceServer { urls: ice.urls.clone(), username: ice.username.clone(), password: ice.password.clone() }] }
+    let connection = teams.media.host.MediaHost.factory()?.create_peer_connection(teams.media.webrtc.RtcConfiguration { ice_servers: servers })?
+    let data: Option<teams.media.webrtc.DataChannel> = .None
+    if data_channel is .Some(label) {
+        let opened = try connection.create_data_channel(label, teams.media.webrtc.DataChannelInit {})
+        match opened {
+            .Ok(channel) => data = .Some(channel)
+            .Err(e) => {
+                connection.close()
+                connection.release()
+                fail e
+            }
+        }
+    }
+    s.peers.push(Peer { connection, data })
+    connection.handle
+}
+priv fn close_peer(mut s: EngineState, at: u64) needs { teams.media.webrtc.Native } {
+    if s.peers[at].closed { return }
+    s.peers[at].closed = true
+    s.peers[at].data = .None
+    // The picture worker finds its tracks gone.
+    s.peers[at].connection.close()
+    s.peers[at].connection.release()
+}
+
+priv fn add_line(s: EngineState, peer: u64, init: teams.calling.LineInit) -> u64 needs { teams.media.host.MediaHost, teams.media.webrtc.Native } fails { teams.media.webrtc.RtcError } {
+    let connection = teams.media.webrtc.PeerConnection { handle: peer }
+    if init.kind == .Video { return teams.media.video_lines.add_line(connection, teams.media.host.MediaHost.factory()?, native_direction(init.direction), init.stream, init.simulcast)?.handle }
+    let wanted = teams.media.webrtc.RtpTransceiverInit { direction: native_direction(init.direction), stream_ids: if init.stream is .Some(stream) { [stream.clone()] } else { [] } }
+    if init.track is .Some(track) { return connection.add_transceiver(teams.media.webrtc.MediaStreamTrack { handle: track }, wanted)?.handle }
+    connection.add_transceiver_for_media(native_kind(init.kind), wanted)?.handle
+}
+
+/// The first sender with an audio track: a call has one microphone line.
+priv fn swap_audio_track(peer: u64, track: u64) needs { teams.media.webrtc.Native } fails { teams.media.webrtc.RtcError } {
+    for sender in (teams.media.webrtc.PeerConnection { handle: peer }).senders() {
+        if sender.track() is .Some(sent) && sent.kind() == .Audio {
+            sender.set_track(.Some(teams.media.webrtc.MediaStreamTrack { handle: track }))?
+            return
+        }
+    }
+    fail teams.media.webrtc.RtcError { error_type: .InvalidState, message: "no audio sender" }
+}
+
+priv fn line_state(t: teams.media.webrtc.RtpTransceiver) -> teams.calling.LineState needs { teams.media.webrtc.Native } {
+    let current: Option<teams.calling.LineDirection> = .None
+    if t.current_direction() is .Some(d) { current = .Some(direction_of(d)) }
+    let mid = t.mid()
+    teams.calling.LineState { line: t.handle, mid: if mid == .Some("") { .None } else { mid }, kind: if t.media_type() == .Audio { .Audio } else { .Video }, direction: direction_of(t.direction()), current_direction: current }
+}
+
+// ---- sound ----
+
+/// The WAV file for `AudioMode.File`.
+priv fn clip_of(mode: teams.media.audio_io.AudioMode, path: Option<str>) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if mode != .File { return .None }
+    (try std.sys.Fs.read(path?)).ok()
+}
+
+priv fn start_audio(mut s: EngineState, request: teams.calling.AudioRequest, audio_file: Option<str>) -> teams.calling.AudioStarted needs { teams.media.audio_io.Native, std.sys.Fs, teams.media.device_watch.Native } fails { teams.media.webrtc.RtcError } {
+    let mode = audio_mode(request.mode)
+    s.audio_mode = mode
+    s.tone_hz = request.tone_hz
+    let setup = teams.media.audio_io.AudioSetup.start(teams.media.host.MediaHost.factory()?, mode, request.tone_hz, native_choice(request.input), native_choice(request.output), mic_settings(request.mic), clip_of(mode, audio_file))?
+    s.audio = .Some(setup.clone())
+    if mode == .Platform && s.watcher.is_none() { s.watcher = .Some(teams.media.device_watch.DeviceWatcher.start()) }
+    teams.calling.AudioStarted { track: setup.track.handle, listen_only: setup.listen_only, microphone_pending: setup.microphone_pending, uses_devices: setup.uses_devices(), uses_platform_playout: setup.uses_platform_playout(), adm_state: setup.adm_state.clone() }
+}
+priv fn stop_audio(mut s: EngineState) needs { teams.media.webrtc.Native, teams.media.host.MediaHost, teams.media.device_watch.Native, teams.media.noise_stage.Native, teams.calling.Timeline } {
+    let .Some(found) = s.audio else { return }
+    let setup = found.clone()
+    s.audio = .None
+    setup.stop()
+    if s.watcher is .Some(watcher) { watcher.stop() }
+    s.watcher = .None
+    if teams.media.noise_stage.overloaded() { teams.calling.Timeline.record("noise suppression", "DeepFilterNet too slow, WebRTC only") }
+}
+
+priv fn cool(mut s: EngineState) needs { teams.media.mic_warm.Native } {
+    if s.warm is .Some(warm) {
+        warm.cool()
+        s.cooling.push(warm)
+    }
+    s.warm = .None
+}
+/// Whether a driver is still busy with an endpoint nobody wants.
+priv fn still_cooling(mut s: EngineState) -> bool needs { teams.media.mic_warm.Native } {
+    let kept: Vec<teams.media.mic_warm.WarmMicrophone> = []
+    for warm in s.cooling { if warm.running() { kept.push(warm) } else { warm.close() } }
+    s.cooling = kept
+    if !s.cooling.is_empty() { return true }
+    // One that failed can still be on its way out of the driver.
+    if s.warm is .Some(warm) && s.warm_told && warm.opened(0u32) is .Failed { .. } { warm.running() } else { false }
+}
+
+// ---- camera and share ----
+
+/// The local video, made with the first use.
+priv fn video_of(mut s: EngineState, mode: teams.media.video_send.VideoMode) -> teams.media.video_send.LocalVideo needs { teams.media.host.MediaHost, teams.media.webrtc.Native } fails { teams.media.webrtc.RtcError } {
+    if s.video.clone() is .Some(video) { return video.clone() }
+    let made = teams.media.video_send.LocalVideo.new(teams.media.host.MediaHost.factory()?, mode)?
+    s.video = .Some(made.clone())
+    made
+}
+
+/// The summary of the camera covers the time since the last one, and every look at the state asks
+/// for it. So it is made once a second at most and kept until then.
+priv fn summary_of(mut s: EngineState, v: teams.media.video_send.LocalVideo, shared: teams.media.video_send.VideoShared) -> Option<str> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if s.summary_at == 0 || now - s.summary_at >= SUMMARY_PERIOD_NS {
+        s.summary_at = now
+        s.summary = v.camera_capture_summary(shared)
+    }
+    if v.camera_on() { s.summary.clone() } else { .None }
+}
+
+priv fn local_state(mut s: EngineState, v: teams.media.video_send.LocalVideo, shared: teams.media.video_send.VideoShared) -> teams.calling.LocalVideoState needs { teams.media.webrtc.Native, std.sys.Clock } {
+    let line = v.share_line()
+    let average: Option<f32> = .None
+    if v.blur_average_ms(shared) is .Some(ms) { average = .Some(ms.to_f32()) }
+    teams.calling.LocalVideoState {
+        available: v.is_available(), has_lines: v.has_lines(), camera_mid: v.camera_mid(), share_mid: v.share_mid(), has_share_line: line.is_some(), share_line: if line is .Some(l) { .Some(l.handle) } else { .None }
+        camera_on: v.camera_on(), camera_previewing: v.camera_previewing(), camera_size: v.camera_size(shared), camera_bitrate_cap: v.camera_bitrate_cap(), sharing: v.sharing(), share_sending: v.share_sending(), share_live: v.share_live()
+        blur_average_ms: average, blur_model: v.blur_model(shared), effects_label: v.effects_label(shared), capture_summary: summary_of(mut s, v, shared)
+    }
+}
+
+/// Everything a call can ask of the camera and the share that can fail.
+enum VideoAsk {
+    Bind { lines: teams.calling.VideoLines }
+    AddShareLine { line: u64, camera: Option<u64> }
+    ReplaceShare { line: u64 }
+    Preview { choice: teams.calling.DeviceChoice }
+    Start { choice: teams.calling.DeviceChoice }
+    Refresh { choice: teams.calling.DeviceChoice }
+    Share { source: teams.calling.ShareSource }
+    SettleShare
+    CapBitrate { cap: Option<u64> }
+}
+priv fn line_of(id: u64) -> teams.media.webrtc.RtpTransceiver { teams.media.webrtc.RtpTransceiver { handle: id } }
+priv fn lines_of(lines: teams.calling.VideoLines) -> teams.media.video_lines.VideoLines { teams.media.video_lines.VideoLines { camera: line_of(lines.camera), share: if lines.share is .Some(id) { .Some(line_of(id)) } else { .None } } }
+
+priv fn ask_video(mut v: teams.media.video_send.LocalVideo, shared: teams.media.video_send.VideoShared, ask: VideoAsk) needs { teams.media.webrtc.Native } fails { teams.media.webrtc.RtcError } {
+    match ask {
+        .Bind { lines } => v.set_lines(lines_of(lines), shared)?
+        .AddShareLine { line, camera } => v.add_share_line(line_of(line), if camera is .Some(id) { .Some(line_of(id)) } else { .None })?
+        .ReplaceShare { line } => v.replace_unbound_share(line_of(line), shared)?
+        .Preview { choice } => v.preview_camera(native_choice(choice), shared)?
+        .Start { choice } => v.start_camera(native_choice(choice), shared)?
+        .Refresh { choice } => v.refresh_camera_capture(native_choice(choice), shared)?
+        .Share { source } => v.start_share(native_share(source), shared)?
+        .SettleShare => v.apply_pending_share_parameters(shared)?
+        .CapBitrate { cap } => v.cap_camera_bitrate(cap, shared)?
+    }
+}
+/// The state keeps what changed, also when the last step failed.
+priv fn try_video(mut s: EngineState, mode: teams.media.video_send.VideoMode, shared: teams.media.video_send.VideoShared, ask: VideoAsk) needs { teams.media.host.MediaHost, teams.media.webrtc.Native } fails { teams.media.webrtc.RtcError } {
+    let v = video_of(mut s, mode)?
+    let done = try ask_video(mut v, shared, ask)
+    s.video = .Some(v)
+    if done is .Err(e) { fail e.clone() }
+}
+
+/// The same for what cannot fail. Without the library there is no video to change.
+enum VideoTell { ClearLines, ForgetStoppedShare, ShareRolledBack, StopCamera, CameraFailed { reason: str }, StopShare, BindPreview { key: str }, ReleasePreview, Quality { quality: teams.calling.VideoQuality }, Motion { motion: bool } }
+priv fn tell_video(mut s: EngineState, mode: teams.media.video_send.VideoMode, shared: teams.media.video_send.VideoShared, order: VideoTell) needs { teams.media.host.MediaHost, teams.media.webrtc.Native } {
+    let made = try video_of(mut s, mode)
+    let .Ok(found) = made else { return }
+    let v = found.clone()
+    match order {
+        .ClearLines => v.clear_lines()
+        .ForgetStoppedShare => v.forget_stopped_share_line()
+        .ShareRolledBack => v.share_offer_rolled_back()
+        .StopCamera => v.stop_camera(shared)
+        .CameraFailed { reason } => v.camera_failed(reason, shared)
+        .StopShare => v.stop_share(shared)
+        .BindPreview { key } => { if teams.media.camera.CameraBinding.for_capture(key) is .Some(binding) { v.bind_preview_camera(binding) } }
+        .ReleasePreview => v.release_preview_camera()
+        .Quality { quality } => v.set_video_quality(quality_of(quality))
+        .Motion { motion } => v.set_motion(motion, shared)
+    }
+    s.video = .Some(v)
+}
+
+priv fn limit_video(mut s: EngineState, mode: teams.media.video_send.VideoMode, shared: teams.media.video_send.VideoShared, source: teams.calling.SendSource, limits: Vec<teams.calling.SendLimit>) -> Option<str> needs { teams.media.host.MediaHost, teams.media.webrtc.Native } fails { teams.media.webrtc.RtcError } {
+    let v = video_of(mut s, mode)?
+    let applied = try v.apply_send_limit(native_source(source), native_limits(limits), shared)
+    s.video = .Some(v)
+    match applied {
+        .Ok(.Some(plans)) => .Some(teams.media.send_control.plans_text(plans))
+        .Ok(.None) => .None
+        .Err(e) => fail e.clone()
+    }
+}
+priv fn refresh_limits(mut s: EngineState, shared: teams.media.video_send.VideoShared) -> Vec<str> needs { teams.media.webrtc.Native } {
+    let .Some(found) = s.video.clone() else { return [] }
+    let v = found.clone()
+    let out: Vec<str> = []
+    for (source, applied) in v.refresh_send_limits(shared) {
+        match applied {
+            .Ok(.Some(plans)) => out.push("${source.name()} ${teams.media.send_control.plans_text(plans)}")
+            .Ok(.None) => ()
+            .Err(e) => out.push("${source.name()} failed: ${e.message}")
+        }
+    }
+    s.video = .Some(v)
+    out
+}
+
+/// The lists are asked for only when they can matter, and for `limit_ms` at most; without a list
+/// in time the camera is opened again.
+priv fn keeps_camera(video: Option<teams.media.video_send.LocalVideo>, shared: teams.media.video_send.VideoShared, choice: teams.media.devices.DeviceChoice, limit_ms: u64) -> bool needs { teams.media.camera_capture.Native, std.sys.Clock } {
+    let .Some(v) = video else { return false }
+    let inventory = teams.media.camera.CameraInventory.from_cameras([])
+    if v.camera_list_needed_for(choice, shared) {
+        let .Some(listed) = teams.media.camera_capture.list_within(limit_ms) else { return false }
+        inventory = listed.clone()
+    }
+    v.keeps_camera_for(choice, inventory, shared)
+}
+
+// ---- lists ----
+
+priv fn camera_devices(mode: teams.media.video_send.VideoMode) -> Vec<teams.calling.CameraDevice> needs { teams.media.camera_capture.Native } {
+    match mode {
+        .Pattern => [teams.calling.CameraDevice { key: "pattern", name: "Test pattern", dshow_alias: .None }]
+        .Off => []
+        .Platform => cameras_of(teams.media.camera_capture.list_camera_inventory().cameras)
+    }
+}
+priv fn share_sources(mode: teams.media.video_send.VideoMode) -> Vec<teams.media.screen.ShareSource> needs { teams.media.screen.Native, teams.media.webrtc.Native } {
+    match mode {
+        .Pattern => [teams.media.screen.ShareSource { id: 1, kind: .Screen, title: "Test screen" }, teams.media.screen.ShareSource { id: 2, kind: .Window, title: "Test window" }]
+        .Off => []
+        .Platform => teams.media.screen.list_share_sources()
+    }
+}
+/// Every screen, and the first windows.
+priv fn wants_thumbnail(sources: Vec<teams.media.screen.ShareSource>) -> Vec<teams.media.screen.ShareSource> {
+    let out = [s.clone() for s in sources if s.kind == .Screen]
+    let windows: u64 = 0
+    for s in sources {
+        if s.kind != .Window || windows == SHARE_THUMBNAIL_WINDOWS { continue }
+        windows += 1
+        out.push(s.clone())
+    }
+    out
+}
+
+priv fn run_lists(jobs: std.sync.Channel<ListJob>, mode: teams.media.video_send.VideoMode, settings: teams.media.blur.BlurSettings, events: std.sync.Channel<teams.calling.MediaEvent>) needs { teams.media.camera_capture.Native, teams.media.screen.Native, teams.media.webrtc.Native, teams.media.background.Native, std.sys.Fs } {
+    while (try jobs.recv()) is .Ok(job) {
+        if jobs.is_closed() { return }
+        match job {
+            .Cameras => {
+                let _ = events.send(.Cameras { cameras: camera_devices(mode) })
+            }
+            .Sources { thumbnails } => {
+                let sources = share_sources(mode)
+                let _ = events.send(.ShareSources { sources: [share_of(s) for s in sources] })
+                if !thumbnails { continue }
+                for wanted in wants_thumbnail(sources) {
+                    if jobs.is_closed() { return }
+                    let picture = if mode == .Pattern { Option<teams.media.video_frame.VideoPicture>.Some(teams.media.video_frame.VideoPicture.solid(SHARE_THUMBNAIL_WIDTH, SHARE_THUMBNAIL_HEIGHT, 120u8, 80u8, 40u8)) } else { teams.media.screen.share_thumbnail(wanted, SHARE_THUMBNAIL_WIDTH, SHARE_THUMBNAIL_HEIGHT) }
+                    if picture is .Some(p) { let _ = events.send(.ShareThumbnail { source: share_of(wanted), picture: picture_of(p) }) }
+                }
+            }
+            .Picture { path, load } => {
+                let loaded = try teams.media.background.BackgroundPicture.load(path)
+                match loaded {
+                    .Ok(picture) => {
+                        if settings.settle_picture_load(load, .Some(picture.clone())) { let _ = events.send(.BackgroundReady { result: .Ok(()) }) }
+                    }
+                    // An older choice that failed is nobody's concern any more.
+                    .Err(e) => { if settings.finish_picture_load(load, .None) { let _ = events.send(.BackgroundReady { result: .Err(.Webrtc { message: e.message.clone() }) }) } }
+                }
+            }
+        }
+    }
+}
+
+// ---- received pictures ----
+
+struct OpenLine { line: PictureLine, stream: teams.media.webrtc.NativeVideoStream, gates: Vec<(teams.media.video_frame.VideoKey, teams.media.video_frame.FrameGate)> = [] }
+
+/// One look at every line. True when one of them had a frame.
+priv fn take_pictures(mut lines: Vec<OpenLine>, hub: teams.media.video_frame.VideoHub, updates: std.sync.Channel<teams.media.video_frame.VideoUpdate>, counters: std.sync.Shared<std.sync.Mutex<teams.media.video_receive.VideoCounters>>) -> bool needs { teams.media.webrtc.Native, std.sys.Clock } {
+    let busy = false
+    let at: u64 = 0
+    while at < lines.len() {
+        let mid = lines[at].line.mid.clone()
+        let next = try lines[at].stream.next(0i32)
+        match next {
+            .Ok(.Some(frame)) => {
+                busy = true
+                teams.media.video_receive.show_frame(frame, mid, mut lines[at].gates, hub, updates, counters)
+                frame.release()
+                at += 1
+            }
+            .Ok(.None) => at += 1
+            // The track is gone, with its peer.
+            .Err(_) => {
+                lines[at].stream.close()
+                let _ = lines.try_remove(at)
+            }
+        }
+    }
+    busy
+}
+
+/// Closes everything the call opened.
+priv fn let_go(mut s: EngineState, shared: teams.media.video_send.VideoShared) needs { Needs } {
+    if s.video.clone() is .Some(found) {
+        let v = found.clone()
+        v.close(shared)
+    }
+    s.video = .None
+    for at in 0..s.peers.len() { close_peer(mut s, at) }
+    stop_audio(mut s)
+    cool(mut s)
+    for warm in s.cooling { warm.close() }
+    s.cooling = []
+    if s.watcher is .Some(watcher) { watcher.stop() }
+    s.watcher = .None
+    if s.awake is .Some(held) { held.release() }
+    s.awake = .None
+}
+
+// ---- the layer ----
+
+priv fn send_voice(voices: std.sync.Channel<Voice>, move voice: Voice) needs { teams.media.software_audio.Native } {
+    // Only a layer that stopped takes no more.
+    match move voices.send(move voice) {
+        .Ok(_) => ()
+        .Err(std.sync.SendError.Closed { item }) => item.close()
+        .Err(std.sync.SendError.Full { item }) => item.close()
+    }
+}
+
+priv fn put_error<T>(result: Result<T, teams.media.webrtc.RtcError>) fails { teams.calling.Error } { if result is .Err(e) { fail webrtc_error(e) } }
+
+// What a layer still has in its queues when it ends. None of it owns anything.
+priv fn end_cameras(move queue: std.sync.Channel<teams.media.video_send.CameraOrder>) { let _ = std.sync.Channel.into_vec(move queue) }
+priv fn end_shares(move queue: std.sync.Channel<teams.media.video_send.ShareOrder>) { let _ = std.sync.Channel.into_vec(move queue) }
+priv fn end_updates(move queue: std.sync.Channel<teams.media.video_frame.VideoUpdate>) { let _ = std.sync.Channel.into_vec(move queue) }
+priv fn end_events(move queue: std.sync.Channel<teams.calling.MediaEvent>) { let _ = std.sync.Channel.into_vec(move queue) }
+priv fn end_sounds(move queue: std.sync.Channel<(u64, teams.media.audio_io.Feeder)>) { let _ = std.sync.Channel.into_vec(move queue) }
+priv fn end_lines(move queue: std.sync.Channel<PictureLine>) { let _ = std.sync.Channel.into_vec(move queue) }
+priv fn end_jobs(move queue: std.sync.Channel<ListJob>) { let _ = std.sync.Channel.into_vec(move queue) }
+priv fn end_voices(move queue: std.sync.Channel<Voice>) needs { teams.media.software_audio.Native } { std.sync.Channel.into_vec(move queue).drain_with { move v => v.close() } }
+
+pub layer MediaEngine.Live(options: MediaOptions): teams.calling.MediaEngine, MediaWork needs { Needs } {
+    let state: std.sync.Mutex<EngineState> = std.sync.Mutex.new(EngineState {})
+    let hub: std.sync.Shared<std.sync.Mutex<teams.media.video_frame.HubState>> = teams.media.video_frame.hub_state()
+    let settings: std.sync.Shared<std.sync.Mutex<teams.media.blur.SettingsState>> = teams.media.blur.settings_state()
+    let capture_stats: std.sync.Shared<std.sync.Mutex<teams.media.camera.CameraCaptureStats>> = teams.media.camera.CameraCaptureStats.shared()
+    let camera_runs: std.sync.Shared<std.sync.Mutex<u64>> = teams.media.capture.runs()
+    let share_runs: std.sync.Shared<std.sync.Mutex<u64>> = teams.media.capture.runs()
+    let share_fps: std.sync.Shared<std.sync.Mutex<u32>> = std.sync.Shared.new_mutex<u32>(teams.media.video_send.SCREEN_SHARE_FPS)
+    let sound_runs: std.sync.Shared<std.sync.Mutex<u64>> = teams.media.capture.runs()
+    let voice: std.sync.Shared<std.sync.Mutex<teams.media.software_audio.SoftwareControl>> = teams.media.software_audio.SoftwareControl.shared()
+    let counters: std.sync.Shared<std.sync.Mutex<teams.media.video_receive.VideoCounters>> = teams.media.video_receive.VideoCounters.shared()
+    let cameras: std.sync.Channel<teams.media.video_send.CameraOrder> = std.sync.Channel.unbounded<teams.media.video_send.CameraOrder>()
+    defer end_cameras(move cameras)
+    let shares: std.sync.Channel<teams.media.video_send.ShareOrder> = std.sync.Channel.unbounded<teams.media.video_send.ShareOrder>()
+    defer end_shares(move shares)
+    let updates: std.sync.Channel<teams.media.video_frame.VideoUpdate> = std.sync.Channel.unbounded<teams.media.video_frame.VideoUpdate>()
+    defer end_updates(move updates)
+    let events: std.sync.Channel<teams.calling.MediaEvent> = std.sync.Channel.unbounded<teams.calling.MediaEvent>()
+    defer end_events(move events)
+    let sounds: std.sync.Channel<(u64, teams.media.audio_io.Feeder)> = std.sync.Channel.unbounded<(u64, teams.media.audio_io.Feeder)>()
+    defer end_sounds(move sounds)
+    let voices: std.sync.Channel<Voice> = std.sync.Channel.unbounded<Voice>()
+    defer end_voices(move voices)
+    let lines_in: std.sync.Channel<PictureLine> = std.sync.Channel.unbounded<PictureLine>()
+    defer end_lines(move lines_in)
+    let jobs: std.sync.Channel<ListJob> = std.sync.Channel.unbounded<ListJob>()
+    defer end_jobs(move jobs)
+
+    fn open_peer(ice: teams.calling.IceServer, data_channel: Option<str>) -> u64 fails { teams.calling.Error } {
+        let opened = state.with { mut s => try open_peer(mut s, ice, data_channel) }
+        match opened { .Ok(peer) => peer, .Err(e) => fail webrtc_error(e) }
+    }
+    fn close_peer(peer: u64) -> () { state.with { mut s => if peer_at(s, peer) is .Some(at) { close_peer(mut s, at) } } }
+    fn peer_state(peer: u64) -> teams.calling.PeerState {
+        state.with { mut s =>
+            collect(mut s, lines_in, updates, events)
+            let closed = teams.calling.PeerState { connection: .Closed, stable: true, local_sdp: .None, remote_sdp: .None, candidates: [], gathering_complete: true }
+            let .Some(at) = peer_at(s, peer) else { return closed }
+            if s.peers[at].closed { return closed }
+            let c = s.peers[at].connection
+            let local = c.current_local_description()
+            let remote = c.current_remote_description()
+            teams.calling.PeerState {
+                connection: connection_of(c.connection_state()), stable: c.signaling_state() == .Stable, local_sdp: if local is .Some(d) { .Some(d.sdp.clone()) } else { .None }, remote_sdp: if remote is .Some(d) { .Some(d.sdp.clone()) } else { .None }
+                candidates: s.peers[at].candidates.clone(), gathering_complete: s.peers[at].gathering_complete
+            }
+        }
+    }
+    fn create_offer(peer: u64) -> str fails { teams.calling.Error } {
+        let made = try (teams.media.webrtc.PeerConnection { handle: peer }).create_offer(teams.media.webrtc.OfferOptions { offer_to_receive_audio: true, offer_to_receive_video: true })
+        match made { .Ok(d) => d.sdp.clone(), .Err(e) => fail webrtc_error(e) }
+    }
+    fn create_answer(peer: u64) -> str fails { teams.calling.Error } {
+        let made = try (teams.media.webrtc.PeerConnection { handle: peer }).create_answer(teams.media.webrtc.AnswerOptions {})
+        match made { .Ok(d) => d.sdp.clone(), .Err(e) => fail webrtc_error(e) }
+    }
+    fn set_local_description(peer: u64, kind: teams.calling.SdpType, sdp: str) -> () fails { teams.calling.Error } {
+        put_error(try (teams.media.webrtc.PeerConnection { handle: peer }).set_local_description(teams.media.webrtc.SessionDescription { sdp_type: sdp_type(kind), sdp: sdp.clone() }))?
+    }
+    fn set_remote_description(peer: u64, kind: teams.calling.SdpType, sdp: str) -> () fails { teams.calling.Error } {
+        put_error(try (teams.media.webrtc.PeerConnection { handle: peer }).set_remote_description(teams.media.webrtc.SessionDescription { sdp_type: sdp_type(kind), sdp: sdp.clone() }))?
+    }
+    fn restart_ice(peer: u64) -> () {
+        state.with { mut s =>
+            // Candidates that are still on their way belong to the old gathering.
+            collect(mut s, lines_in, updates, events)
+            if peer_at(s, peer) is .Some(at) {
+                s.peers[at].candidates = []
+                s.peers[at].gathering_complete = false
+                if !s.peers[at].closed { s.peers[at].connection.restart_ice() }
+            }
+        }
+    }
+    fn stats(peer: u64) -> Vec<teams.calling.RtcStats> fails { teams.calling.Error } {
+        let read = try (teams.media.webrtc.PeerConnection { handle: peer }).get_stats_json()
+        match read { .Ok(json) => teams.media.rtc_stats.read_stats(json) ?? [], .Err(e) => fail webrtc_error(e) }
+    }
+    fn audio_sources(peer: u64) -> Vec<teams.calling.RtpSource> {
+        let out: Vec<teams.calling.RtpSource> = []
+        for receiver in (teams.media.webrtc.PeerConnection { handle: peer }).receivers() {
+            if receiver.track() is .Some(track) && track.kind() == .Audio { for r in receiver.sources() { out.push(teams.calling.RtpSource { source_id: r.source_id, contributing: r.contributing, audio_level: r.audio_level, timestamp_ms: r.timestamp_ms }) } }
+        }
+        out
+    }
+
+    fn add_line(peer: u64, init: teams.calling.LineInit) -> u64 fails { teams.calling.Error } {
+        let added = state.with { mut s => try add_line(s, peer, init) }
+        match added { .Ok(line) => line, .Err(e) => fail webrtc_error(e) }
+    }
+    fn add_track(peer: u64, track: u64, stream: str) -> () fails { teams.calling.Error } {
+        let added = try (teams.media.webrtc.PeerConnection { handle: peer }).add_track(teams.media.webrtc.MediaStreamTrack { handle: track }, [stream.clone()])
+        if added is .Err(e) { fail webrtc_error(e) }
+    }
+    fn lines(peer: u64) -> Vec<teams.calling.LineState> { [line_state(t) for t in (teams.media.webrtc.PeerConnection { handle: peer }).transceivers()] }
+    fn set_line_direction(line: u64, direction: teams.calling.LineDirection) -> () fails { teams.calling.Error } { put_error(try line_of(line).set_direction(native_direction(direction)))? }
+    fn stop_line(line: u64) -> () { line_of(line).stop() ?? () }
+    // On Windows a share keeps the encoder libwebrtc chooses.
+    fn set_line_track(line: u64, track: Option<u64>, share: bool) -> () fails { teams.calling.Error } {
+        put_error(try line_of(line).sender().set_track(if track is .Some(id) { .Some(teams.media.webrtc.MediaStreamTrack { handle: id }) } else { .None }))?
+    }
+    fn set_line_active(line: u64, active: bool) -> () fails { teams.calling.Error } { put_error(try teams.media.video_send.set_sender_active(line_of(line).sender(), active))? }
+    fn swap_audio_track(peer: u64, track: u64) -> () fails { teams.calling.Error } { put_error(try swap_audio_track(peer, track))? }
+    fn set_track_enabled(track: u64, enabled: bool) -> () { (teams.media.webrtc.MediaStreamTrack { handle: track }).set_enabled(enabled) }
+
+    fn start_audio(request: teams.calling.AudioRequest) -> teams.calling.AudioStarted {
+        let started = state.with { mut s => try start_audio(mut s, request, options.audio_file) }
+        match started {
+            .Ok(audio) => {
+                let feeder: Option<teams.media.audio_io.Feeder> = state.with { mut s => if s.audio is .Some(a) { a.feeder.clone() } else { .None } }
+                if feeder is .Some(f) { let _ = sounds.send((teams.media.capture.begin(sound_runs), f.clone())) }
+                audio.clone()
+            }
+            // The library is missing or gave no track. The call goes on without sound and says so.
+            .Err(e) => teams.calling.AudioStarted { track: 0, listen_only: true, microphone_pending: false, uses_devices: false, uses_platform_playout: false, adm_state: "failed: ${e.message}" }
+        }
+    }
+    fn stop_audio() -> () {
+        teams.media.capture.stop(sound_runs)
+        state.with { mut s => stop_audio(mut s) }
+    }
+    fn disable_audio_devices() -> () {
+        state.with { mut s =>
+            let .Some(audio) = s.audio else { return }
+            if audio.uses_devices() { audio.disable_devices() }
+        }
+    }
+    fn set_audio_sending(enabled: bool) -> () { state.with { mut s => if s.audio is .Some(audio) { audio.set_track_enabled(enabled) } } }
+    fn set_mic_settings(settings: teams.calling.MicSettings) -> () { state.with { mut s => if s.audio is .Some(audio) { audio.set_mic_settings(mic_settings(settings)) } } }
+    fn open_playout() -> () { state.with { mut s => if s.audio is .Some(audio) { audio.open_playout() } } }
+    fn warm_microphone(input: teams.calling.DeviceChoice) -> () {
+        state.with { mut s =>
+            cool(mut s)
+            s.warm = .Some(teams.media.mic_warm.WarmMicrophone.start(native_choice(input)))
+            s.warm_told = false
+        }
+    }
+    fn cool_microphone() -> () { state.with { mut s => cool(mut s) } }
+    fn warm_microphone_hangs() -> bool { state.with { mut s => still_cooling(mut s) } }
+    fn microphone() -> teams.calling.MicrophoneState {
+        state.with { mut s => if s.audio is .Some(audio) {
+            let (enabled, initialized, shared) = audio.microphone()
+            teams.calling.MicrophoneState { enabled, initialized, shared }
+        } else { teams.calling.MicrophoneState {} } }
+    }
+    fn start_microphone(input: teams.calling.DeviceChoice) -> bool { state.with { mut s => if s.audio is .Some(audio) { audio.start_microphone(native_choice(input)) } else { false } } }
+    fn stop_microphone() -> () { state.with { mut s => if s.audio is .Some(audio) { audio.stop_microphone() } } }
+    fn devices() -> teams.calling.DeviceLists {
+        // A call without devices of its own does not wake the audio device module for a list.
+        let platform = state.with { mut s => if s.audio is .Some(audio) { audio.uses_platform_playout() } else { false } }
+        if !platform { return teams.calling.DeviceLists {} }
+        let factory = try teams.media.host.MediaHost.factory()
+        match factory {
+            .Ok(f) => {
+                let lists = teams.media.devices.list_devices(f)
+                teams.calling.DeviceLists { inputs: device_list(lists.inputs), outputs: device_list(lists.outputs) }
+            }
+            .Err(_) => teams.calling.DeviceLists {}
+        }
+    }
+    fn system_default(flow: teams.calling.Flow) -> Option<str> { teams.media.devices.system_default_id(native_flow(flow)) }
+    fn select_device(flow: teams.calling.Flow, index: u16) -> bool {
+        let factory = try teams.media.host.MediaHost.factory()
+        match factory {
+            // Before the first unmute the device is only chosen. Nothing opens.
+            .Ok(f) => if flow == .Capture { if f.adm_recording_enabled() { teams.media.devices.select_input_index(f, index.to_i32()) } else { f.set_recording_device(index.to_i32()) } } else { teams.media.devices.select_output_index(f, index.to_i32()) }
+            .Err(_) => false
+        }
+    }
+    fn start_software_audio(request: teams.calling.SoftwareAudioRequest) -> teams.calling.SoftwareAudioStarted fails { teams.calling.Error } {
+        let factory = try teams.media.host.MediaHost.factory()
+        if factory is .Err(e) { fail webrtc_error(e) }
+        let f = factory.ok() ?? teams.media.webrtc.PeerConnectionFactory { handle: 0 }
+        let (mode, tone_hz) = state.with { mut s => (s.audio_mode, s.tone_hz) }
+        let mic = mic_settings(request.mic)
+        let plan = teams.media.software_audio.SoftwareAudioPlan { processing: mic.apm_config(), ml_noise: mic.ml_noise_suppression(), computer_sound: request.computer_sound, music_mode: mic.music_mode }
+        // A saved microphone that is not present is the system default, as in Teams.
+        let input = if mode == .Platform { teams.media.devices.input_for_capture(f, native_choice(request.input)) } else { teams.media.devices.DeviceChoice.SystemDefault }
+        let run = teams.media.software_audio.begin_clock(voice, request.microphone_muted)
+        let started = try teams.media.software_audio.SoftwareAudio.start(f, mode, tone_hz, input, plan, if request.remote_track is .Some(id) { .Some(teams.media.webrtc.MediaStreamTrack { handle: id }) } else { .None })
+        match move started {
+            .Ok(audio) => {
+                let told = teams.calling.SoftwareAudioStarted { track: audio.track.handle, loopback: loopback_name(audio.loopback), warning: audio.warning.clone(), microphone_source: audio.microphone_source.clone(), microphone_notice: audio.microphone_notice.clone() }
+                state.with { mut s => s.software = .Some(teams.media.webrtc.MediaStreamTrack { handle: told.track }) }
+                send_voice(voices, Voice { audio: move audio, run })
+                told
+            }
+            .Err(e) => fail sound_error(e)
+        }
+    }
+    fn stop_software_audio() -> () {
+        teams.media.software_audio.stop_clock(voice)
+        state.with { mut s =>
+            // Until another track replaces it, WebRTC may still send its own recording through this one.
+            if s.software is .Some(track) { track.set_enabled(false) }
+            s.software = .None
+        }
+    }
+    fn set_software_microphone_muted(muted: bool) -> () { teams.media.software_audio.set_muted(voice, muted) }
+
+    fn local_video() -> teams.calling.LocalVideoState {
+        state.with { mut s =>
+            let found = try video_of(mut s, options.video)
+            match found { .Ok(v) => local_state(mut s, v, teams.media.video_send.VideoShared.over(hub, settings, capture_stats, camera_runs, share_runs, share_fps, cameras, shares, updates)), .Err(_) => teams.calling.LocalVideoState {} }
+        }
+    }
+    fn local_track(source: teams.calling.SendSource) -> u64 {
+        state.with { mut s =>
+            let found = try video_of(mut s, options.video)
+            match found { .Ok(v) => if source == .Camera { v.camera_track().handle } else { v.share_track().handle }, .Err(_) => 0 }
+        }
+    }
+    fn bind_lines(peer: u64, lines: teams.calling.VideoLines) -> () fails { teams.calling.Error } {
+        put_error(state.with { mut s => try try_video(mut s, options.video, teams.media.video_send.VideoShared.over(hub, settings, capture_stats, camera_runs, share_runs, share_fps, cameras, shares, updates), .Bind { lines }) })?
+    }
+    fn clear_lines() -> () {
+        state.with { mut s => tell_video(mut s, options.video, teams.media.video_send.VideoShared.over(hub, settings, capture_stats, camera_runs, share_runs, share_fps, cameras, shares, updates), .ClearLines) }
+    }
+    fn add_share_line(line: u64, camera: Option<u64>) -> () fails { teams.calling.Error } {
+        put_error(state.with { mut s => try try_video(mut s, options.video, teams.media.video_send.VideoShared.over(hub, settings, capture_stats, camera_runs, share_runs, share_fps, cameras, shares, updates), .AddShareLine { line, camera }) })?
+    }
+    fn replace_unbound_share(line: u64) -> () fails { teams.calling.Error } {
+        put_error(state.with { mut s => try try_video(mut s, options.video, teams.media.video_send.VideoShared.over(hub, settings, capture_stats, camera_runs, share_runs, share_fps, cameras, shares, updates), .ReplaceShare { line }) })?
+    }
+    fn forget_stopped_share_line() -> () {
+        state.with { mut s => tell_video(mut s, options.video, teams.media.video_send.VideoShared.over(hub, settings, capture_stats, camera_runs, share_runs, share_fps, cameras, shares, updates), .ForgetStoppedShare) }
+    }
+    fn share_offer_rolled_back() -> () {
+        state.with { mut s => tell_video(mut s, options.video, teams.media.video_send.VideoShared.over(hub, settings, capture_stats, camera_runs, share_runs, share_fps, cameras, shares, updates), .ShareRolledBack) }
+    }
+    fn preview_camera(choice: teams.calling.DeviceChoice) -> () fails { teams.calling.Error } {
+        put_error(state.with { mut s => try try_video(mut s, options.video, teams.media.video_send.VideoShared.over(hub, settings, capture_stats, camera_runs, share_runs, share_fps, cameras, shares, updates), .Preview { choice: choice.clone() }) })?
+    }
+    fn start_camera(choice: teams.calling.DeviceChoice) -> () fails { teams.calling.Error } {
+        put_error(state.with { mut s => try try_video(mut s, options.video, teams.media.video_send.VideoShared.over(hub, settings, capture_stats, camera_runs, share_runs, share_fps, cameras, shares, updates), .Start { choice: choice.clone() }) })?
+    }
+    fn stop_camera() -> () {
+        state.with { mut s => tell_video(mut s, options.video, teams.media.video_send.VideoShared.over(hub, settings, capture_stats, camera_runs, share_runs, share_fps, cameras, shares, updates), .StopCamera) }
+    }
+    fn camera_failed(reason: str) -> () {
+        state.with { mut s => tell_video(mut s, options.video, teams.media.video_send.VideoShared.over(hub, settings, capture_stats, camera_runs, share_runs, share_fps, cameras, shares, updates), .CameraFailed { reason: reason.clone() }) }
+    }
+    fn keeps_camera(choice: teams.calling.DeviceChoice, limit_ms: u64) -> bool {
+        keeps_camera(state.with { mut s => s.video.clone() }, teams.media.video_send.VideoShared.over(hub, settings, capture_stats, camera_runs, share_runs, share_fps, cameras, shares, updates), native_choice(choice), limit_ms)
+    }
+    fn refresh_camera(choice: teams.calling.DeviceChoice) -> () fails { teams.calling.Error } {
+        put_error(state.with { mut s => try try_video(mut s, options.video, teams.media.video_send.VideoShared.over(hub, settings, capture_stats, camera_runs, share_runs, share_fps, cameras, shares, updates), .Refresh { choice: choice.clone() }) })?
+    }
+    fn bind_preview_camera(key: str) -> () {
+        state.with { mut s => tell_video(mut s, options.video, teams.media.video_send.VideoShared.over(hub, settings, capture_stats, camera_runs, share_runs, share_fps, cameras, shares, updates), .BindPreview { key: key.clone() }) }
+    }
+    fn release_preview_camera() -> () {
+        state.with { mut s => tell_video(mut s, options.video, teams.media.video_send.VideoShared.over(hub, settings, capture_stats, camera_runs, share_runs, share_fps, cameras, shares, updates), .ReleasePreview) }
+    }
+    fn finish_camera_pick() -> () { teams.media.video_frame.VideoHub.over(hub).finish_camera_pick() }
+    fn start_share(source: teams.calling.ShareSource) -> () fails { teams.calling.Error } {
+        put_error(state.with { mut s => try try_video(mut s, options.video, teams.media.video_send.VideoShared.over(hub, settings, capture_stats, camera_runs, share_runs, share_fps, cameras, shares, updates), .Share { source: source.clone() }) })?
+    }
+    // Windows has a list of its own and no picker of the system.
+    fn open_portal(kind: teams.calling.ShareKind) -> u64 fails { teams.calling.Error } { fail .Webrtc("the system has no picker for a share") }
+    fn accept_portal(generation: u64) -> bool { false }
+    fn stop_share() -> () {
+        state.with { mut s => tell_video(mut s, options.video, teams.media.video_send.VideoShared.over(hub, settings, capture_stats, camera_runs, share_runs, share_fps, cameras, shares, updates), .StopShare) }
+    }
+    fn settle_share_parameters() -> () fails { teams.calling.Error } {
+        put_error(state.with { mut s => try try_video(mut s, options.video, teams.media.video_send.VideoShared.over(hub, settings, capture_stats, camera_runs, share_runs, share_fps, cameras, shares, updates), .SettleShare) })?
+    }
+    fn apply_send_limit(source: teams.calling.SendSource, limits: Vec<teams.calling.SendLimit>) -> Option<str> fails { teams.calling.Error } {
+        let applied = state.with { mut s => try limit_video(mut s, options.video, teams.media.video_send.VideoShared.over(hub, settings, capture_stats, camera_runs, share_runs, share_fps, cameras, shares, updates), source, limits) }
+        match applied { .Ok(line) => line.clone(), .Err(e) => fail webrtc_error(e) }
+    }
+    fn refresh_send_limits() -> Vec<str> {
+        state.with { mut s => refresh_limits(mut s, teams.media.video_send.VideoShared.over(hub, settings, capture_stats, camera_runs, share_runs, share_fps, cameras, shares, updates)) }
+    }
+    fn cap_camera_bitrate(cap: Option<u64>) -> () fails { teams.calling.Error } {
+        put_error(state.with { mut s => try try_video(mut s, options.video, teams.media.video_send.VideoShared.over(hub, settings, capture_stats, camera_runs, share_runs, share_fps, cameras, shares, updates), .CapBitrate { cap }) })?
+    }
+    fn set_video_quality(quality: teams.calling.VideoQuality) -> () {
+        state.with { mut s => tell_video(mut s, options.video, teams.media.video_send.VideoShared.over(hub, settings, capture_stats, camera_runs, share_runs, share_fps, cameras, shares, updates), .Quality { quality }) }
+    }
+    fn set_share_motion(motion: bool) -> () {
+        state.with { mut s => tell_video(mut s, options.video, teams.media.video_send.VideoShared.over(hub, settings, capture_stats, camera_runs, share_runs, share_fps, cameras, shares, updates), .Motion { motion }) }
+    }
+    fn set_share_standout(standout: bool) -> () { teams.media.blur.BlurSettings.over(settings).set_standout(standout) }
+    fn set_background(choice: teams.calling.BackgroundChoice) -> () {
+        let blur = teams.media.blur.BlurSettings.over(settings)
+        match choice {
+            .None => blur.set_background(false, .None)
+            .Pending => blur.wait_for_background()
+            .Blur => blur.set_background(true, .None)
+            .Image { path } => {
+                let load = blur.begin_picture_load()
+                let _ = jobs.send(.Picture { path: path.clone(), load })
+            }
+        }
+    }
+    fn set_camera_effects(effects: teams.calling.CameraEffects) -> () { teams.media.blur.BlurSettings.over(settings).set_effects(native_effects(effects)) }
+    fn take_effects_failure() -> bool { teams.media.blur.BlurSettings.over(settings).take_unavailable() }
+    fn share_picker() -> teams.calling.SharePicker { .List }
+    fn refresh_cameras() -> () { let _ = jobs.send(.Cameras) }
+    fn refresh_share_sources(thumbnails: bool) -> () { let _ = jobs.send(.Sources { thumbnails }) }
+
+    fn route_video(mid: str, key: Option<teams.calling.VideoKey>) -> () { teams.media.video_frame.VideoHub.over(hub).route(mid, if key is .Some(k) { .Some(native_key(k)) } else { .None }) }
+    fn forget_picture(key: teams.calling.VideoKey) -> () { teams.media.video_frame.VideoHub.over(hub).forget(native_key(key)) }
+    fn video_counters() -> (u64, u64) { counters.with_mutex() { mut c => (c.received, c.published) } }
+
+    fn keep_awake(on: bool) -> bool {
+        state.with { mut s =>
+            if s.awake is .Some(held) { held.release() }
+            s.awake = .None
+            if !on { return true }
+            let held = teams.media.awake.StayAwake.new()
+            if !held.holding() { return false }
+            s.awake = .Some(held)
+            true
+        }
+    }
+    // The threads are not measured on any platform yet.
+    fn host_load() -> Option<str> { .None }
+
+    fn next_event(wait_ms: u64) -> Option<teams.calling.MediaEvent> {
+        let until = std.sys.Clock.now() + wait_ms * 1000000
+        loop {
+            state.with { mut s => collect(mut s, lines_in, updates, events) }
+            if events.try_recv() is .Ok(event) { return .Some(event.clone()) }
+            let now = std.sys.Clock.now()
+            if now >= until { return .None }
+            // A list or a picture wakes it at once, the native side is looked at again.
+            if events.recv_timeout(std.num.min(until - now, EVENT_POLL_NS)) is .Ok(event) { return .Some(event.clone()) }
+            // A cancelled task no longer waits.
+            if std.sys.Clock.now() - now < CANCELLED_NS { return .None }
+        }
+    }
+
+    fn drain_pictures() -> Vec<(teams.calling.VideoKey, teams.calling.VideoPicture)> { [(key_of(key), picture_of(picture)) for (key, picture) in teams.media.video_frame.VideoHub.over(hub).drain()] }
+    fn queue_camera_pick() -> () { teams.media.video_frame.VideoHub.over(hub).queue_camera_pick() }
+    fn camera_pick_pending() -> bool { teams.media.video_frame.VideoHub.over(hub).camera_pick_pending() }
+    fn running_camera() -> Option<str> { teams.media.video_frame.VideoHub.over(hub).camera_key() }
+    fn bound_camera() -> Option<str> { teams.media.video_frame.VideoHub.over(hub).camera_binding() }
+
+    fn run(worker: Worker) -> () {
+        let shared = teams.media.video_send.VideoShared.over(hub, settings, capture_stats, camera_runs, share_runs, share_fps, cameras, shares, updates)
+        match worker {
+            .Cameras => teams.media.video_send.run_camera_desk(shared, options.ladder)
+            .Shares => teams.media.video_send.run_share_desk(shared)
+            .Sound => while (try sounds.recv()) is .Ok((run, given)) {
+                let feeder = given.clone()
+                feeder.run(sound_runs, run)
+            }
+            .Voice => while (try voices.recv()) is .Ok(given) {
+                let Voice { audio, run } = move given
+                audio.run(voice, run, options.audio_dump) }
+            .Lists => run_lists(jobs, options.video, shared.settings, events)
+            .Pictures => {
+                let lines: Vec<OpenLine> = []
+                loop {
+                    let stopped = lines_in.is_closed()
+                    while lines_in.try_recv() is .Ok(line) {
+                        let opened = try teams.media.webrtc.NativeVideoStream.new(line.track, 2u32)
+                        if opened is .Ok(stream) { lines.push(OpenLine { line: line.clone(), stream }) }
+                    }
+                    if stopped { break }
+                    if !take_pictures(mut lines, shared.hub, updates, counters) { teams.media.capture.pause(if lines.is_empty() { PICTURE_POLL_NS * 10 } else { PICTURE_POLL_NS }) }
+                }
+                for l in lines { l.stream.close() }
+            }
+        }
+    }
+
+    fn stop() -> () {
+        let shared = teams.media.video_send.VideoShared.over(hub, settings, capture_stats, camera_runs, share_runs, share_fps, cameras, shares, updates)
+        shared.stop()
+        teams.media.capture.stop(sound_runs)
+        teams.media.software_audio.stop_clock(voice)
+        std.sync.Channel.close(sounds)
+        std.sync.Channel.close(voices)
+        std.sync.Channel.close(jobs)
+        std.sync.Channel.close(lines_in)
+        state.with { mut s => let_go(mut s, teams.media.video_send.VideoShared.over(hub, settings, capture_stats, camera_runs, share_runs, share_fps, cameras, shares, updates)) }
+    }
+}

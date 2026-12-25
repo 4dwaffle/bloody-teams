@@ -1,0 +1,227 @@
+/// The first read of an account over real sessions: what is shown before it is complete, and that the end is the same whatever happened on
+/// the way. `fixtures/first_sync.txt` was written by the read that stored every page only with its names, before this one came.
+namespace teams.core
+
+const CROWD: teams.core.scripted.Crowd = teams.core.scripted.Crowd { chats: 90, teams: 5, channels: 14, delay_ms: 2 }
+
+/// What stands on a line, for a comparison that says where two databases differ.
+fn at_text(at: Option<std.time.Timestamp>) -> str { if at is .Some(time) { "${millis_of(time)}" } else { "-" } }
+
+/// Everything a read of the sidebar stores, but for the times of the reads.
+fn stored_text(engine: SyncEngine) -> str needs { teams.store.Native } fails { Error, teams.store.Error } {
+    let lines: Vec<str> = []
+    let sidebar = engine.sidebar()?
+    for chat in sidebar.chats {
+        let members = chat.members.map { member => "${member.user_id.clone() ?? "?"}=${member.display_name}" }
+        lines.push("chat ${chat.id} | ${chat.kind} | ${chat.title} | ${chat.member_summary} | ${at_text(chat.last_message_at)} ${at_text(chat.preview_at)} ${at_text(chat.last_read_at)} | unread ${chat.unread} muted ${chat.muted} deleted ${chat.last_message_deleted} | ${chat.last_message_preview.clone() ?? "-"} | ${chat.last_message_sender_id.clone() ?? "-"} ${chat.last_message_sender_name.clone() ?? "-"} | ${std.text.join(members, ", ")}")
+    }
+    for team in sidebar.teams {
+        lines.push("team ${team.team.id} ${team.team.name} hidden ${team.hidden}")
+        for channel in team.channels { lines.push("channel ${channel.id} ${channel.name} unread ${channel.unread} ${at_text(channel.last_message_at)} hidden ${team.hidden_channel_ids.contains(channel.id)}") }
+    }
+    for folder in engine.chat_folders()? { lines.push("section ${folder.id} ${std.text.join(folder.conversation_ids, ", ")}") }
+    // The table is a set: nothing reads it in an order.
+    let outside = engine.store.external_people()?.map { person => "outside ${person.0} ${person.1.clone() ?? "-"}" }
+    outside.sort()
+    lines.append_cloned(outside)
+    for key in [META_USER_ID, "me_display_name", "chats_next_link", "chats_exhausted", teams.core.native.META_ROSTERS, teams.core.native.META_PROFILES, "activity_feed", META_LOCALLY_HIDDEN] { lines.push("$key ${engine.store.meta(key)? ?? "-"}") }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+/// A pinned chat of the first page and one of the last, and one that is hidden.
+fn crowd_start() -> teams.core.scripted.Cloud { teams.core.scripted.crowd_cloud(CROWD, [1, 71, 13]) }
+
+@derive(Copy, Eq) enum CrowdScene { Whole, Steps, Broken, Stopped, Twice, Guest, Slowed }
+
+fn play_crowd(scene: CrowdScene, start: teams.core.scripted.Cloud) needs { CloudIo, std.r#test.Asserts } fails { Error, teams.store.Error, std.NotFound, teams.session.Error, std.sys.IoError } {
+    provide { teams.core.scripted.CloudState.Scripted(start.clone()) } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { teams.session.CdpTransport(teams.net.loopback.base(listener)?) } { provide { teams.core.scripted.CloudWeb } { provide { teams.core.scripted.CrowdWeb(CROWD) } {
+            scope {
+                let server = fork { teams.core.scripted.run_cloud(listener) }
+                defer std.tasks.Task.cancel(move server)
+                let session = teams.session.Session.connect_with(teams.session.SessionConfig { native_http: true, ..teams.core.scripted.cloud_config() })?
+                provide { teams.chatsvc.SessionCache.Memory, EngineState.Live, Remote.Live, FolderSource.Live } { crowd_scene(scene, session)? }
+                session.close()
+            }
+        } } }
+    }
+}
+
+fn crowd_engine(session: teams.session.Session) -> SyncEngine needs { EngineState, teams.session.State, teams.store.Native } fails { teams.store.Error } {
+    SyncEngine.new(Connection.to(teams.graph.Graph.new(session)), teams.store.Store.open_in_memory()?, SyncConfig { chat_page_size: 20 }).with_folder_source()
+}
+
+/// Compares line by line, so a difference names its row.
+fn assert_complete(engine: SyncEngine) needs { teams.store.Native, std.sys.Fs, std.r#test.Asserts } fails { Error, teams.store.Error, std.sys.IoError } {
+    let expected = std.text.from_utf8_lossy(std.sys.Fs.read("teams/core/fixtures/first_sync.txt")?).split("\n")
+    let found = stored_text(engine)?.split("\n")
+    for i in 0..std.num.min(expected.len(), found.len()) { assert found[i] == expected[i] }
+    assert found.len() == expected.len()
+}
+
+/// Holds back every request with this in its address, or none.
+fn hold_back(part: str) needs { teams.core.scripted.CloudState } { teams.core.scripted.CloudState.with { mut c => c.stall_on = part.clone() } }
+
+/// Waits until the list in the store is as `ready` wants it, at most ten seconds.
+fn wait_for_list(engine: SyncEngine, ready: |teams.store.Sidebar| -> bool) -> bool needs { teams.store.Native, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < deadline {
+        if (try engine.sidebar()) is .Ok(sidebar) && ready(sidebar) { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+fn title_in(sidebar: teams.store.Sidebar, index: u64) -> str {
+    let id = teams.core.scripted.crowd_chat(index)
+    if sidebar.chats.find({ chat => chat.id == id }) is .Some(chat) { chat.title.clone() } else { "no row" }
+}
+
+/// The first read, begun and run to its end.
+fn read_first(engine: SyncEngine) -> (Result<SidebarSummary, Error>, Result<(), Error>) needs { EngineIo } {
+    let .Some(first) = engine.begin_first_sync() else { return (.Err(Error.Unsupported { what: "a second first read" }), .Ok(())) }
+    engine.first_sync(first)
+}
+
+/// While the members of the groups do not come, the list is there all the same.
+fn look_meanwhile(engine: SyncEngine, first: FirstSync, events: EventReceiver) needs { teams.core.scripted.CloudState, EngineIo, std.r#test.Asserts } fails { Error } {
+    assert engine.first_rows(first) && engine.is_first_sync()
+    // What decides about places is there with the first rows.
+    assert events.drain().contains(CoreEvent.SidebarChanged)
+    assert engine.chat_folders()?[0].conversation_ids.len() == 3
+    let earliest = engine.sidebar()?
+    assert title_in(earliest, 0) == "Person 0" && title_in(earliest, 5) == "Topic 5" && title_in(earliest, 13) == "no row"
+    assert earliest.chats.any({ chat => chat.title == "Topic 6" && chat.muted })
+    assert earliest.chats.any({ chat => is_notes_chat(chat.id) })
+    // Then the other pages and the teams with their marks, and the names that need no members.
+    assert wait_for_list(engine, { now => now.chats.len() == 87 && now.teams.len() == 5 && title_in(now, 1) == "Person 1" && title_in(now, 2) == "Robot 2" })
+    let listed = engine.sidebar()?
+    assert listed.teams[0].channels[0].unread && listed.teams[0].hidden_channel_ids.is_empty()
+    // Nobody knows yet who is in this group, and no row says something wrong about it.
+    assert title_in(listed, 3) == ""
+    assert !listed.chats.any({ chat => chat.title.contains("only you") || chat.title.contains(teams.store.UNKNOWN_USER_NAME) })
+    // What the user does meanwhile stays.
+    engine.mark_read(teams.core.scripted.crowd_chat(0))?
+}
+
+fn check_steps(engine: SyncEngine) needs { teams.core.scripted.CloudState, EngineIo, std.r#test.Asserts } fails { Error, std.NotFound } {
+    hold_back("/v1/threads/")
+    let events = engine.subscribe()
+    let first = engine.begin_first_sync().get()?
+    let answer: (Result<SidebarSummary, Error>, Result<(), Error>) = (.Ok(SidebarSummary {}), .Ok(()))
+    let looked: Result<(), Error> = .Ok(())
+    scope {
+        let reading = fork { engine.first_sync(first) }
+        looked = try look_meanwhile(engine, first, events)
+        hold_back("")
+        answer = std.tasks.Task.join_ok(move reading)
+    }
+    looked?
+    assert answer.0?.chats == 90 && answer.1.is_ok() && !engine.is_first_sync()
+    let done = engine.sidebar()?
+    assert title_in(done, 3) == "Person 3, Person 21, Person 9, Person 3"
+    assert !done.chats.find({ chat => chat.id == teams.core.scripted.crowd_chat(0) }).get()?.unread
+}
+
+/// The service refuses every request with this in its address.
+fn refuse(part: str, status: u32) needs { teams.core.scripted.CloudState } {
+    teams.core.scripted.CloudState.with { mut c =>
+        let rules = [teams.core.scripted.CloudRule { method: "GET", url: part.clone(), status, body: json(r#"{"error":{"message":"Refused"}}"#) }].to_vec()
+        rules.append_cloned(c.rules)
+        c.rules = rules
+    }
+}
+
+fn crowd_scene(scene: CrowdScene, session: teams.session.Session) needs { teams.core.scripted.CloudState, EngineIo, LiveIo, std.r#test.Asserts } fails { Error, teams.store.Error, std.NotFound, std.sys.IoError } {
+    let engine = crowd_engine(session)?
+    match scene {
+        .Whole => {
+            let answer = read_first(engine)
+            assert answer.0?.chat_pages == 6 && answer.1.is_ok()
+            assert_complete(engine)?
+            let cloud = teams.core.scripted.cloud()
+            assert cloud.most_at_once("teams.cloud.microsoft") <= REQUESTS_AT_ONCE
+            // The old way asked once for each page as well.
+            assert cloud.requests.filter({ request => request.contains("fetchShortProfile") && !request.contains("includeBots") }).len() <= 6
+            assert cloud.unknown == []
+            // The next read has nothing to change.
+            assert engine.begin_first_sync().is_none()
+            let _ = engine.refresh_sidebar_full()?
+            assert_complete(engine)?
+        }
+        .Steps => check_steps(engine)?,
+        .Broken => {
+            refuse("syncState=40&pageSize=20", 503)
+            assert read_first(engine).0.is_err()
+            // The pages before the broken one are complete, and the next read is a first one again.
+            let there = engine.sidebar()?
+            assert there.teams.len() == 5 && title_in(there, 33) == "Person 33, Person 51, Person 39, Person 16" && title_in(there, 44) == "no row"
+            teams.core.scripted.CloudState.with { mut c => let _ = c.rules.try_remove(0) }
+            let again = read_first(engine)
+            assert again.0.is_ok() && again.1.is_ok()
+            assert_complete(engine)?
+        }
+        .Stopped => {
+            hold_back("/v1/threads/")
+            let first = engine.begin_first_sync().get()?
+            let rows = false
+            scope {
+                let reading = fork { engine.first_sync(first) }
+                rows = engine.first_rows(first)
+                std.tasks.Task.cancel(move reading)
+            }
+            hold_back("")
+            assert rows
+            // The program starts again on what was stored.
+            let next = SyncEngine.new(engine.connection, engine.store, engine.config).with_folder_source()
+            assert !next.sidebar()?.chats.any({ chat => chat.title.contains("only you") })
+            assert read_first(next).0.is_ok()
+            assert_complete(next)?
+            next.close()
+        }
+        .Twice => {
+            let first = engine.begin_first_sync().get()?
+            let one: (Result<SidebarSummary, Error>, Result<(), Error>) = (.Ok(SidebarSummary {}), .Ok(()))
+            let two: Result<SidebarSummary, Error> = .Ok(SidebarSummary {})
+            scope {
+                let reading = fork { engine.first_sync(first) }
+                two = try engine.refresh_sidebar()
+                one = std.tasks.Task.join_ok(move reading)
+            }
+            assert one.0.is_ok() && one.1.is_ok() && two.is_ok()
+            assert_complete(engine)?
+        }
+        .Guest => {
+            refuse("/me/joinedTeams", 403)
+            let answer = read_first(engine)
+            assert answer.0?.teams == 5 && answer.1.is_ok()
+            assert_complete(engine)?
+        }
+        .Slowed => {
+            teams.core.scripted.CloudState.with { mut c => c.next_answers.push(("/v1/threads/", 429, json(r#"{"retryAfter":"1"}"#))) }
+            let started = std.sys.Clock.now()
+            assert read_first(engine).0.is_ok()
+            assert std.sys.Clock.now() - started >= 1_000_000_000
+            assert_complete(engine)?
+        }
+    }
+    engine.close()
+    engine.connection.close()
+    engine.store.close()
+}
+
+test "a first read stores what it always did, with no more requests" { provide { CloudMachine } { play_crowd(.Whole, crowd_start())? } }
+
+test "a first read shows rows, sections and teams before the members are known" { provide { CloudMachine } { play_crowd(.Steps, crowd_start())? } }
+
+test "a first read that breaks off keeps whole pages and the next one completes them" { provide { CloudMachine } { play_crowd(.Broken, crowd_start())? } }
+
+test "a first read that is stopped goes on after the next start" { provide { CloudMachine } { play_crowd(.Stopped, crowd_start())? } }
+
+test "a second read that starts during the first one changes nothing" { provide { CloudMachine } { play_crowd(.Twice, crowd_start())? } }
+
+test "a guest whose teams graph refuses gets the same list" { provide { CloudMachine } { play_crowd(.Guest, crowd_start())? } }
+
+test "a first read waits as long as the service asks" { provide { CloudMachine } { play_crowd(.Slowed, crowd_start())? } }

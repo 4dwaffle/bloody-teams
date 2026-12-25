@@ -1,0 +1,602 @@
+/// The notification center: it takes what happened, decides with the rules of `teams.state`, and keeps the cards on screen.
+///
+/// The app calls a method for each event of `AppState` and does what the `Action`s say. The cards are windows of their
+/// own (`windows.blood`); their controls speak `Msg`. Everything here is on Windows, where the app draws its cards itself.
+namespace teams.notify
+
+pub const TICK_MS: i64 = 33i64
+/// Longest sleep with nothing on screen. A sleep across a suspend can run on after resume, so this bounds how late
+/// something can come then.
+pub const IDLE_TICK_MS: i64 = 15000i64
+priv const AGENT_BODY_LINES: u64 = 2
+
+@derive(Copy, Eq, Hash, Show) pub enum CardKey { Toast { id: u64 }, Ring { id: u64 }, Meeting { id: u64 }, HideAll }
+
+/// Sounds that go on until they are stopped, or that a new one replaces.
+@derive(Copy, Eq, Show) pub enum SoundSlot { Ring, Ringback, Reconnecting, Preview }
+
+@derive(Eq)
+pub enum Action {
+    /// Shows the main window and opens the conversation, at the message unless that is "".
+    Open { conversation_id: str, message_id: str }
+    SwitchOrg { org: teams.base.orgs.Org, conversation_id: str }
+    MarkRead { source: Option<teams.state.StateId>, conversation_id: str }
+    /// Answer with `NotificationCenter.finish_reply`.
+    SendReply { toast: u64, source: Option<teams.state.StateId>, conversation_id: str, message_id: str, channel: bool, text: str }
+    /// Shows the main window first.
+    AcceptRing { id: u64, video: bool }
+    DeclineRing { id: u64 }
+    /// Shows the main window first.
+    JoinMeeting { id: u64 }
+    SnoozeMeeting { id: u64 }
+    DismissMeeting { id: u64 }
+    RetryRun { run_id: u64 }
+    OpenSession { session_id: str }
+    ProposalSeen { id: str }
+    RequestAvatars { source: Option<teams.state.StateId>, user_ids: Vec<str> }
+    PrefetchPictures { source: Option<teams.state.StateId>, pictures: Vec<teams.core.ImageRef> }
+    /// A message for the chat bubbles of the running call.
+    CallMessage { source: teams.state.StateId, conversation_id: str, message_id: str, sender: teams.state.Actor, text: str }
+    /// Flashes the button of the main window in the taskbar.
+    Flash
+    Play { file: str }
+    Start { slot: SoundSlot, file: str, looped: bool }
+    /// Rings, on the second device too.
+    Ring { file: str }
+    Stop { slot: SoundSlot }
+    Prefetch { files: Vec<str> }
+    /// `calm` also ends a flashing taskbar button.
+    Badge { badge: Option<teams.desktop.Badge>, calm: bool }
+    /// The tray icon shows whether someone mentioned the user.
+    SyncTray
+    /// The user changed the sounds here: send them to the account too.
+    SaveSounds { previous: teams.chatsvc.SoundSettings, updated: teams.chatsvc.SoundSettings }
+}
+
+/// A loaded org whose new chat messages become toasts.
+struct Source {
+    id: teams.state.StateId
+    tracker: teams.state.IncomingTracker
+    my_user_id: Option<str> = .None
+    org: Option<teams.base.orgs.Org> = .None
+    /// Whether a reply can be sent there: `.None` for the demo, which only looks as if.
+    can_send: Option<bool> = .Some(false)
+    conversations: Set<str>
+    unread: Set<str>
+    read_until: Map<str, std.time.Timestamp>
+}
+
+/// A run of an agent that ended.
+@derive(Eq, Show)
+pub struct FinishedRun {
+    pub id: u64
+    /// "" when the agent cannot open a session, so the toast offers no "Open session".
+    pub session_id: str = ""
+    pub conversation_id: str
+    pub message_id: str
+    pub action: str
+    pub agent: str
+    pub sender: str
+    pub elapsed: str
+    pub failed: bool = false
+    /// The step it stopped at.
+    pub step: str = ""
+    pub final_text: str = ""
+}
+
+/// A message or change an agent proposes.
+@derive(Eq, Show)
+pub struct Proposal {
+    pub id: str
+    pub conversation_id: str
+    /// The message to go to, or "".
+    pub message_id: str = ""
+    /// The chat, or the agent when the chat has no name.
+    pub header: str
+    pub title: str
+    pub body: str
+    pub seen: bool = false
+    pub created_at: std.time.Timestamp
+    pub desktop: teams.chatsvc.DesktopNotifications = teams.chatsvc.DesktopNotifications.MatchAllChats
+}
+
+/// What `on` and `describe` need.
+pub bundle CenterUi = { teams.base.Locale, teams.ui_kit.clipboard.Clipboard, std.sys.Clock, std.Log }
+
+pub struct NotificationCenter {
+    pub settings: teams.state.NotificationSettings
+    pub demo: bool = false
+    /// Windows shows animations.
+    pub animations: bool = true
+    /// The cards can have round corners.
+    pub transparent: bool = true
+    stack: teams.state.ToastStack = teams.state.ToastStack {}
+    /// The org the window shows.
+    shown: teams.state.StateId
+    sources: Vec<Source> = []
+    throttle: teams.state.SoundThrottle
+    urgent: teams.state.UrgentRepeats = teams.state.UrgentRepeats {}
+    rings: Vec<teams.call_model.RingEntry> = []
+    meetings: Vec<teams.state.MeetingToast> = []
+    call_active: bool = false
+    sounding: Vec<SoundSlot> = []
+    hover_hold: bool = false
+    unread_mentions: Vec<str> = []
+    badge: Option<teams.desktop.Badge> = .None
+    mention_dot: bool = false
+    known_proposals: Vec<str> = []
+    priv started_at: std.time.Timestamp
+    /// When the cards were last brought up to date: they fade by it.
+    now: std.time.Instant
+    /// The reply being written in each toast.
+    replies: Vec<(u64, teams.ui_kit.widgets.Edit)> = []
+    /// How many lines the text of a toast takes, as its card measured it.
+    lines: Vec<(u64, u64)> = []
+    /// What the cards write. `describe` makes it, because a card draws without the language service.
+    texts: Vec<(u64, teams.state.ToastText)> = []
+    ring_texts: Vec<(u64, str)> = []
+    meeting_texts: Vec<(u64, str)> = []
+    /// The number of the timer that counts.
+    timer: u64 = 0u64
+    /// That timer is a fast one.
+    fast: bool = false
+    priv report: TickReport
+}
+
+/// `shown` is the org the window shows. Fails when the system gives no random numbers.
+pub fn NotificationCenter.new(settings: teams.state.NotificationSettings, shown: teams.state.StateId, now: std.time.Instant, started_at: std.time.Timestamp) -> NotificationCenter needs { std.sys.Random } fails { std.sys.IoError } {
+    NotificationCenter { settings: settings.clone(), shown, throttle: teams.state.SoundThrottle.new()?, started_at, now, report: TickReport.new(now) }
+}
+
+/// Makes the texts of the cards anew.
+pub fn NotificationCenter.describe(mut c: NotificationCenter) needs { teams.base.Locale, std.sys.Clock } {
+    c.texts = []
+    for toast in c.stack.visible() { c.texts.push((toast.id, teams.state.describe_toast(toast, teams.state.shows_preview(c.settings)))) }
+    c.ring_texts = []
+    for entry in c.rings { c.ring_texts.push((entry.ring.ring_id, entry.subtitle())) }
+    c.meeting_texts = []
+    if c.meetings.is_empty() { return }
+    let utc = std.time.Timestamp { ns: std.time.wall_ns() }
+    let offset = std.sys.Clock.zone_offset(utc) ?? 0i64
+    for meeting in c.meetings { c.meeting_texts.push((meeting.id, meeting_subtitle(meeting, utc, offset))) }
+}
+
+fn NotificationCenter.meeting_text(c: NotificationCenter, id: u64) -> str { if c.meeting_texts.find_index({ known => known.0 == id }) is .Some(at) { c.meeting_texts[at].1.clone() } else { "" } }
+
+fn NotificationCenter.ring_subtitle(c: NotificationCenter, id: u64) -> str { if c.ring_texts.find_index({ known => known.0 == id }) is .Some(at) { c.ring_texts[at].1.clone() } else { "" } }
+
+pub fn NotificationCenter.mentions_unread(c: NotificationCenter) -> bool { !c.unread_mentions.is_empty() }
+
+pub fn NotificationCenter.toast(c: NotificationCenter, id: u64) -> Option<teams.state.ToastModel> { c.stack.get(id) }
+
+pub fn NotificationCenter.queued_count(c: NotificationCenter) -> u64 { c.stack.queued_count() }
+
+pub fn NotificationCenter.stack_opacity(c: NotificationCenter) -> f32 {
+    let most: f32 = 0.0
+    for toast in c.stack.visible() { most = std.f32.max(most, toast.opacity(c.now)) }
+    most
+}
+
+priv fn NotificationCenter.fade(c: NotificationCenter, duration: std.time.Duration) -> std.time.Duration { if c.animations { duration } else { std.time.seconds(0i64) } }
+
+priv fn NotificationCenter.source_at(c: NotificationCenter, id: teams.state.StateId) -> Option<u64> { c.sources.find_index({ source => source.id == id }) }
+
+/// The new messages of this org become toasts. Fails when the system gives no random numbers.
+pub fn NotificationCenter.watch_org(mut c: NotificationCenter, id: teams.state.StateId, app: teams.state.AppState, utc: std.time.Timestamp) needs { std.sys.Random } fails { std.sys.IoError } {
+    if c.source_at(id) is .None { c.sources.push(Source { id, tracker: teams.state.IncomingTracker.new(utc)?, conversations: Set.new(), unread: Set.new(), read_until: Map.new() }) }
+    c.read_org(id, app)
+}
+
+pub fn NotificationCenter.forget_org(mut c: NotificationCenter, id: teams.state.StateId) { c.sources.retain({ source => source.id != id }) }
+
+/// The chat list or the session of an org changed.
+priv fn NotificationCenter.read_org(mut c: NotificationCenter, id: teams.state.StateId, app: teams.state.AppState) {
+    let .Some(at) = c.source_at(id) else { return }
+    let conversations: Set<str> = Set.new()
+    let unread: Set<str> = Set.new()
+    let read_until: Map<str, std.time.Timestamp> = Map.new()
+    for chat in app.sidebar.chats {
+        conversations.insert(chat.id.clone())
+        if !chat.unread && chat.last_read_at is .Some(read) { read_until.insert(chat.id.clone(), read) }
+    }
+    for team in app.sidebar.teams { for channel in team.channels { conversations.insert(channel.id.clone()) } }
+    for conversation_id in unread_conversation_ids(app.sidebar) { unread.insert(conversation_id.clone()) }
+    c.sources[at].my_user_id = if app.directory.me is .Some(me) { .Some(me.user_id.clone()) } else { .None }
+    c.sources[at].org = if app.orgs.current() is .Some(org) { .Some(org.clone()) } else { .None }
+    c.sources[at].can_send = if app.mode.demo { .None } else { .Some(app.engine is .Some(_) && !app.mode.read_only) }
+    c.sources[at].conversations = move conversations
+    c.sources[at].unread = move unread
+    c.sources[at].read_until = move read_until
+}
+
+/// The loaded org whose chat list holds the conversation, else the shown org.
+priv fn NotificationCenter.org_of(c: NotificationCenter, conversation_id: str) -> teams.state.StateId {
+    if c.sources.find_index({ source => source.conversations.contains(conversation_id) }) is .Some(at) { c.sources[at].id } else { c.shown }
+}
+
+/// The window shows this org now: selection, badge and tray follow it.
+pub fn NotificationCenter.show(mut c: NotificationCenter, id: teams.state.StateId, app: teams.state.AppState, facts: Facts, unread: u64, mut out: Vec<Action>) {
+    c.shown = id
+    c.on_selection(facts)
+    c.refresh_badge(id, app, unread, mut out)
+    out.push(.SyncTray)
+}
+
+/// The window shows another conversation: its toasts have done their work.
+pub fn NotificationCenter.on_selection(mut c: NotificationCenter, facts: Facts) {
+    let .Some(conversation_id) = facts.shown_conversation else { return }
+    c.unread_mentions.retain({ known => known != conversation_id })
+    let _ = c.stack.remove_conversation(conversation_id)
+    c.urgent.stop_conversation(conversation_id)
+}
+
+/// New or changed messages in a conversation of a loaded org.
+pub fn NotificationCenter.on_messages(mut c: NotificationCenter, id: teams.state.StateId, app: teams.state.AppState, conversation_id: str, facts: Facts, mut out: Vec<Action>) needs {
+    teams.base.Locale, teams.store.Native, teams.core.LocalTime, teams.state.Engines
+} {
+    c.read_org(id, app)
+    let .Some(at) = c.source_at(id) else { return }
+    let elsewhere: Vec<str> = []
+    for source in c.sources { if source.id != id && source.my_user_id is .Some(me) { elsewhere.push(me.clone()) } }
+    c.sources[at].tracker.set_own_elsewhere(elsewhere)
+    let messages = teams.state.MessageSource { store: app.store, sidebar: app.sidebar, my_user_id: c.sources[at].my_user_id.clone() }
+    for incoming in c.sources[at].tracker.collect(messages, app.late_arrivals, conversation_id) {
+        let heard = incoming.clone()
+        heard.chat.desktop = app.chat_desktop_notifications(incoming.conversation_id)
+        c.handle_incoming(id, heard, facts, mut out)
+    }
+}
+
+/// Decides about one new message.
+pub fn NotificationCenter.handle_incoming(mut c: NotificationCenter, id: teams.state.StateId, incoming: teams.state.Incoming, facts: Facts, mut out: Vec<Action>) needs { teams.base.Locale } {
+    let text = if incoming.preview.text() is .Some(words) { words.replace("\n", " ") } else { teams.base.ui_locale.tr("notify.sent_picture") }
+    out.push(.CallMessage {
+        source: id, conversation_id: incoming.conversation_id.clone(), message_id: incoming.message_id.clone(),
+        sender: teams.state.Actor { user_id: incoming.sender_id.clone(), name: incoming.sender_name.clone() }, text: "$text",
+    })
+    let environment = facts.environment(incoming.conversation_id, c.call_active)
+    if !environment.chat_in_foreground && incoming.mentions_me && !c.unread_mentions.contains(incoming.conversation_id) { c.unread_mentions.push(incoming.conversation_id.clone()) }
+    let decision = teams.state.decide(c.settings, incoming, environment)
+    c.present(id, incoming, decision, facts, mut out)
+    if !environment.chat_in_foreground { c.urgent.track(incoming, facts.utc) }
+    c.flash_for(decision.toast, facts, mut out)
+}
+
+priv fn NotificationCenter.flash_for(c: NotificationCenter, toast: bool, facts: Facts, mut out: Vec<Action>) { if teams.state.should_flash(c.settings.flash, toast, facts.window_active) { out.push(.Flash) } }
+
+priv fn NotificationCenter.present(mut c: NotificationCenter, id: teams.state.StateId, incoming: teams.state.Incoming, decision: teams.state.Decision, facts: Facts, mut out: Vec<Action>) {
+    if !decision.toast { return }
+    c.now = facts.now
+    let outcome = c.stack.push(incoming, facts.now)
+    if c.stack.position(outcome.id) is .Some(at) {
+        c.stack.toasts[at].time = facts.time.clone()
+        c.stack.toasts[at].source = .Some(id)
+        c.stack.toasts[at].org = if id != c.shown && c.source_at(id) is .Some(known) { c.sources[known].org.clone() } else { .None }
+    }
+    let throttle_allows = c.throttle.allow(incoming.conversation_id, facts.now)
+    let audible = outcome.plays_sound(throttle_allows) || (decision.urgent_sound && throttle_allows)
+    if decision.sound && audible && !c.demo { out.push(.Play { file: if decision.urgent_sound { c.settings.sounds.urgent_sound_type.file_name() } else { c.settings.sounds.notification_sound_type.file_name() } }) }
+    if incoming.sender_id is .Some(user_id) { out.push(.RequestAvatars { source: .Some(id), user_ids: [user_id.clone()] }) }
+    if teams.state.shows_preview(c.settings) {
+        let pictures = incoming.preview.arrival_pictures()
+        if !pictures.is_empty() { out.push(.PrefetchPictures { source: .Some(id), pictures }) }
+    }
+}
+
+priv fn NotificationCenter.own_feature_decision(c: NotificationCenter, facts: Facts) -> teams.state.Decision { teams.state.decide_proposal(c.settings, .MatchAllChats, facts.environment("", c.call_active)) }
+
+priv fn NotificationCenter.stamp(mut c: NotificationCenter, id: u64, facts: Facts) {
+    c.now = facts.now
+    if c.stack.position(id) is .Some(at) { c.stack.toasts[at].time = facts.time.clone() }
+}
+
+priv fn NotificationCenter.play_notification(c: NotificationCenter, mut out: Vec<Action>) { out.push(.Play { file: c.settings.sounds.notification_sound_type.file_name() }) }
+
+/// A message of an org that is not open.
+pub fn NotificationCenter.present_org_message(mut c: NotificationCenter, message: teams.state.OrgMessage, facts: Facts, mut out: Vec<Action>) {
+    let decision = c.own_feature_decision(facts)
+    if !decision.toast { return }
+    let id = c.stack.push_org_message(message, facts.now)
+    c.stamp(id, facts)
+    if decision.sound && c.throttle.allow(message.conversation_id, facts.now) { c.play_notification(mut out) }
+}
+
+/// Someone the user follows changed their status. `conversation_id` is the chat with them, or "".
+pub fn NotificationCenter.present_status_change(mut c: NotificationCenter, person: teams.state.Actor, text: str, conversation_id: str, facts: Facts, mut out: Vec<Action>) {
+    if !c.own_feature_decision(facts).toast { return }
+    let id = c.stack.push_status_change(person, text, conversation_id, facts.now)
+    c.stamp(id, facts)
+    if person.user_id is .Some(user_id) { out.push(.RequestAvatars { source: .Some(c.shown), user_ids: [user_id.clone()] }) }
+}
+
+pub fn NotificationCenter.present_agent_run(mut c: NotificationCenter, run: FinishedRun, facts: Facts, mut out: Vec<Action>) needs { teams.base.Locale } {
+    let decision = c.own_feature_decision(facts)
+    if !decision.toast { return }
+    let body = if run.failed { run.step.clone() } else { first_lines(run.final_text, AGENT_BODY_LINES) }
+    let toast = teams.state.AgentToast {
+        kind: .Run { run_id: run.id, session_id: run.session_id.clone(), failed: run.failed }, header: "${run.action} - ${run.agent} - ${run.elapsed}",
+        title: teams.base.ui_locale.tr_with(if run.failed { "notify.agent_failed" } else { "notify.agent_finished" }, [("agent", run.agent.clone()), ("action", run.action.clone()), ("sender", run.sender.clone())]),
+        body: if body.is_empty() { teams.base.ui_locale.tr("notify.agent_done") } else { body },
+    }
+    let id = c.stack.push_agent(toast, run.conversation_id, run.message_id, facts.now)
+    c.stamp(id, facts)
+    if decision.sound && !c.demo { c.play_notification(mut out) }
+}
+
+/// What agents propose now, the old ones too.
+pub fn NotificationCenter.on_proposals(mut c: NotificationCenter, pending: Vec<Proposal>, facts: Facts, mut out: Vec<Action>) {
+    for toast in c.stack.toasts.clone() {
+        if toast.agent is .Some(agent) {
+            if agent.proposal_id() is .Some(proposal_id) { if !pending.any({ proposal => proposal.id == proposal_id && !proposal.seen }) { c.drop_toast(toast.id) } }
+        }
+    }
+    let known = std.mem.replace(mut c.known_proposals, pending.map({ proposal => proposal.id.clone() }))
+    for proposal in pending {
+        if known.contains(proposal.id) || proposal.seen || proposal.created_at < c.started_at { continue }
+        let decision = teams.state.decide_proposal(c.settings, proposal.desktop, facts.environment(proposal.conversation_id, c.call_active))
+        if !decision.toast { continue }
+        let toast = teams.state.AgentToast { kind: .Proposal { proposal_id: proposal.id.clone() }, header: proposal.header.clone(), title: proposal.title.clone(), body: proposal.body.clone() }
+        let id = c.stack.push_agent(toast, proposal.conversation_id, proposal.message_id, facts.now)
+        c.stamp(id, facts)
+        if decision.sound && !c.demo { c.play_notification(mut out) }
+        c.flash_for(true, facts, mut out)
+    }
+}
+
+/// The calls that ring now.
+pub fn NotificationCenter.on_rings_changed(mut c: NotificationCenter, rings: Vec<teams.call_model.RingEntry>, facts: Facts, mut out: Vec<Action>) {
+    c.rings = rings.filter({ entry => entry.state.is_ringing() })
+    let ringing = !c.rings.is_empty()
+    if ringing && !facts.window_active { out.push(.Flash) }
+    if !ringing || c.demo {
+        c.silence(.Ring, mut out)
+        return
+    }
+    if c.sounding.contains(.Ring) { return }
+    if teams.state.ringtone_for(c.settings, c.call_active, facts.environment("", c.call_active).busy()) is .Some(ringtone) {
+        c.sounding.push(.Ring)
+        out.push(.Ring { file: ringtone.file_name() })
+    }
+}
+
+/// The meeting reminders that show now.
+pub fn NotificationCenter.on_meeting_reminder(mut c: NotificationCenter, meetings: Vec<teams.state.MeetingToast>, facts: Facts, mut out: Vec<Action>) {
+    c.meetings = meetings.clone()
+    if !c.meetings.is_empty() && !facts.window_active { out.push(.Flash) }
+}
+
+/// Reminders stay away while the user must not be disturbed.
+pub fn reminders_quiet(facts: Facts) -> bool { facts.system_quiet || facts.presence == .DoNotDisturb }
+
+pub fn NotificationCenter.on_meeting_chime(c: NotificationCenter, facts: Facts, mut out: Vec<Action>) {
+    if teams.state.meeting_start_sound(c.settings, facts.environment("", c.call_active).busy()) && !reminders_quiet(facts) && !c.demo { out.push(.Play { file: teams.chatsvc.CallTone.MeetingReminder.file_name() }) }
+}
+
+pub fn NotificationCenter.on_call_tone(c: NotificationCenter, tone: teams.chatsvc.CallTone, mut out: Vec<Action>) { if !c.demo { out.push(.Play { file: tone.file_name() }) } }
+
+priv fn NotificationCenter.silence(mut c: NotificationCenter, slot: SoundSlot, mut out: Vec<Action>) {
+    if !c.sounding.contains(slot) { return }
+    c.sounding.retain({ known => known != slot })
+    out.push(.Stop { slot })
+}
+
+priv fn NotificationCenter.loop_sound(mut c: NotificationCenter, slot: SoundSlot, on: bool, tone: teams.chatsvc.CallTone, mut out: Vec<Action>) {
+    if !on { c.silence(slot, mut out) }
+    else if !c.sounding.contains(slot) {
+        c.sounding.push(slot)
+        out.push(.Start { slot, file: tone.file_name(), looped: true })
+    }
+}
+
+/// The running call changed: its waiting tones follow.
+pub fn NotificationCenter.on_call(mut c: NotificationCenter, model: Option<teams.call_model.CallModel>, mut out: Vec<Action>) {
+    c.call_active = in_call(false, model)
+    let reconnecting = if model is .Some(call) { call.is_reconnecting() && !call.lobby } else { false }
+    c.loop_sound(.Ringback, should_ringback(model) && !c.demo, .OutgoingRinging, mut out)
+    c.loop_sound(.Reconnecting, reconnecting && !c.demo, .Reconnecting, mut out)
+}
+
+/// `count` is what the taskbar shows for the org in the window: `teams.state.taskbar_badge_count` and the proposals nobody saw.
+pub fn NotificationCenter.refresh_badge(mut c: NotificationCenter, id: teams.state.StateId, app: teams.state.AppState, count: u64, mut out: Vec<Action>) {
+    c.read_org(id, app)
+    let kept: Vec<str> = []
+    for conversation_id in c.unread_mentions { if c.sources.any({ source => source.unread.contains(conversation_id) }) { kept.push(conversation_id.clone()) } }
+    c.unread_mentions = kept
+    let badge = teams.desktop.badge_for(count)
+    let dot = !c.unread_mentions.is_empty()
+    if badge == c.badge && dot == c.mention_dot { return }
+    if badge != c.badge { out.push(.Badge { badge: badge.clone(), calm: badge is .None && c.badge is .Some(_) }) }
+    c.badge = badge
+    c.mention_dot = dot
+    out.push(.SyncTray)
+}
+
+/// The files the current settings can play, so that they start without a wait.
+pub fn NotificationCenter.sound_files(c: NotificationCenter) -> Vec<str> {
+    let sounds = c.settings.sounds
+    let files = [sounds.notification_sound_type.file_name(), sounds.urgent_sound_type.file_name(), sounds.ringtones.regular.file_name(), teams.chatsvc.Ringtone.Beep.file_name()].to_vec()
+    for tone in teams.chatsvc.CallTone.ALL { files.push(tone.file_name()) }
+    files
+}
+
+/// The user changed a setting of the notifications.
+pub fn NotificationCenter.update_settings(mut c: NotificationCenter, settings: teams.state.NotificationSettings, store: teams.store.Store, mut out: Vec<Action>) needs { teams.store.Native } {
+    let previous = std.mem.replace(mut c.settings, settings.clone())
+    teams.state.save_notification_settings(store, c.settings)
+    out.push(.SyncTray)
+    if c.settings.sounds != previous.sounds {
+        out.push(.SaveSounds { previous: previous.sounds, updated: c.settings.sounds })
+        if !c.demo { out.push(.Prefetch { files: c.sound_files() }) }
+    }
+}
+
+/// The account sent other settings.
+pub fn NotificationCenter.on_account_notifications(mut c: NotificationCenter, account: teams.chatsvc.NotificationAccountSettings) { c.settings.account = account }
+
+pub fn NotificationCenter.on_account_sounds(mut c: NotificationCenter, sounds: teams.chatsvc.SoundSettings, store: teams.store.Store, mut out: Vec<Action>) needs { teams.store.Native } {
+    if sounds == c.settings.sounds { return }
+    c.settings.sounds = sounds
+    teams.state.save_notification_settings(store, c.settings)
+    if !c.demo { out.push(.Prefetch { files: c.sound_files() }) }
+}
+
+pub fn NotificationCenter.preview_sound(c: NotificationCenter, file: str, mut out: Vec<Action>) { out.push(.Start { slot: .Preview, file: file.clone(), looped: false }) }
+
+pub fn NotificationCenter.send_test_notification(mut c: NotificationCenter, facts: Facts, mut out: Vec<Action>) needs { teams.base.Locale, std.sys.Random } fails { std.sys.IoError } {
+    let incoming = teams.state.Incoming {
+        conversation_id: "test-notification", message_id: "test", kind: .Direct, chat_title: "Mara Lindqvist", sender_id: .None, sender_name: "Mara Lindqvist",
+        preview: .Text { text: teams.base.ui_locale.tr("notify.test_message") }, created_at: facts.utc,
+    }
+    c.throttle = teams.state.SoundThrottle.new()?
+    c.present(c.shown, incoming, teams.state.Decision { toast: true, sound: c.settings.sounds.notification_sound, urgent_sound: false }, facts, mut out)
+}
+
+fn NotificationCenter.drop_toast(mut c: NotificationCenter, id: u64) { c.stack.dismiss(id, c.now, c.fade(teams.state.FAST_FADE)) }
+
+priv fn NotificationCenter.is_dismissed(c: NotificationCenter, id: u64) -> bool { if c.stack.get(id) is .Some(toast) { toast.dismissed } else { true } }
+
+pub fn NotificationCenter.hide_all(mut c: NotificationCenter) { for id in c.stack.ids() { c.drop_toast(id) } }
+
+/// While the pointer is on one toast, all of them stay.
+priv fn NotificationCenter.sync_hover_hold(mut c: NotificationCenter) {
+    let hovered = c.stack.any_hovered()
+    if !hovered && !c.hover_hold { return }
+    if hovered { c.stack.restore(c.now, c.fade(teams.state.FAST_FADE)) }
+    for i in 0..c.stack.toasts.len() {
+        if c.stack.toasts[i].queued { continue }
+        if hovered { c.stack.toasts[i].timer.pause(c.now) } else if !c.stack.toasts[i].holds_open() { c.stack.toasts[i].timer.resume(c.now) }
+    }
+    c.hover_hold = hovered
+}
+
+pub fn NotificationCenter.set_hover(mut c: NotificationCenter, id: u64, hovered: bool) {
+    let .Some(at) = c.stack.position(id) else { return }
+    if c.stack.toasts[at].hovered == hovered { return }
+    c.stack.toasts[at].hovered = hovered
+    c.sync_hover_hold()
+}
+
+priv fn NotificationCenter.mark_conversation_read(mut c: NotificationCenter, source: Option<teams.state.StateId>, conversation_id: str, mut out: Vec<Action>) {
+    c.unread_mentions.retain({ known => known != conversation_id })
+    out.push(.MarkRead { source, conversation_id: conversation_id.clone() })
+}
+
+pub fn NotificationCenter.mark_read(mut c: NotificationCenter, id: u64, mut out: Vec<Action>) {
+    if c.is_dismissed(id) { return }
+    let .Some(toast) = c.stack.get(id) else { return }
+    c.mark_conversation_read(toast.source, toast.conversation_id, mut out)
+    c.drop_toast(id)
+}
+
+/// A click on the card.
+pub fn NotificationCenter.activate(mut c: NotificationCenter, id: u64, mut out: Vec<Action>) {
+    if c.is_dismissed(id) { return }
+    let .Some(toast) = c.stack.get(id) else { return }
+    c.drop_toast(id)
+    if toast.org is .Some(org) {
+        out.push(.SwitchOrg { org: org.clone(), conversation_id: toast.conversation_id.clone() })
+        return
+    }
+    if toast.agent is .Some(agent) { if agent.proposal_id() is .Some(proposal_id) { out.push(.ProposalSeen { id: proposal_id.clone() }) } }
+    out.push(.Open { conversation_id: toast.conversation_id.clone(), message_id: toast.message_id.clone() })
+}
+
+/// "Retry" or "Open session" of a finished run.
+pub fn NotificationCenter.agent_follow_up(mut c: NotificationCenter, id: u64, mut out: Vec<Action>) {
+    let .Some(toast) = c.stack.get(id) else { return }
+    let .Some(agent) = toast.agent else { return }
+    c.drop_toast(id)
+    if agent.kind is .Run { run_id, session_id, failed } { out.push(if failed { Action.RetryRun { run_id } } else { Action.OpenSession { session_id: session_id.clone() } }) }
+}
+
+pub fn NotificationCenter.open_reply(mut c: NotificationCenter, id: u64) {
+    let .Some(at) = c.stack.position(id) else { return }
+    c.stack.toasts[at].reply = .Open
+    c.stack.toasts[at].timer.pause(c.now)
+    c.replies.retain({ known => known.0 != id })
+    c.replies.push((id, teams.ui_kit.widgets.Edit.of(c.stack.toasts[at].reply_text)))
+}
+
+pub fn NotificationCenter.close_reply(mut c: NotificationCenter, id: u64) {
+    c.replies.retain({ known => known.0 != id })
+    let .Some(at) = c.stack.position(id) else { return }
+    c.stack.toasts[at].reply = .Closed
+    c.stack.toasts[at].reply_text = ""
+    c.stack.toasts[at].hovered = false
+}
+
+/// Sends the reply. The demo only looks as if it did.
+pub fn NotificationCenter.submit_reply(mut c: NotificationCenter, id: u64, text: str, mut out: Vec<Action>) -> Option<bool> {
+    let .Some(at) = c.stack.position(id) else { return .None }
+    c.stack.toasts[at].reply_text = text.clone()
+    let toast = c.stack.toasts[at].clone()
+    let known = c.source_at(toast.source ?? c.shown)
+    let can_send: Option<bool> = if known is .Some(source) { c.sources[source].can_send } else { .Some(false) }
+    if can_send is .Some(possible) {
+        if !possible { return .Some(false) }
+        out.push(.SendReply { toast: id, source: toast.source, conversation_id: toast.conversation_id.clone(), message_id: toast.message_id.clone(), channel: toast.kind is .Channel { .. }, text: text.clone() })
+        return .None
+    }
+    .Some(true)
+}
+
+/// The reply was sent, or not. After a sent one call `settle_reply` in `SENT_DURATION`.
+pub fn NotificationCenter.finish_reply(mut c: NotificationCenter, id: u64, sent: bool) {
+    let .Some(at) = c.stack.position(id) else { return }
+    c.stack.toasts[at].reply = if sent { .Sent } else { .Failed }
+}
+
+pub fn NotificationCenter.settle_reply(mut c: NotificationCenter, id: u64, mut out: Vec<Action>) {
+    let .Some(toast) = c.stack.get(id) else { return }
+    c.mark_conversation_read(toast.source, toast.conversation_id, mut out)
+    c.drop_toast(id)
+}
+
+/// Fades and removes what has been there long enough, lets waiting toasts in, and repeats urgent messages.
+pub fn NotificationCenter.tick(mut c: NotificationCenter, facts: Facts, mut out: Vec<Action>) needs { teams.base.Locale } {
+    c.now = facts.now
+    for id in c.stack.expired(facts.now) { c.stack.fade_out(id, facts.now, c.fade(teams.state.SLOW_FADE)) }
+    for id in c.stack.gone(facts.now) {
+        let _ = c.stack.remove(id)
+        c.replies.retain({ known => known.0 != id })
+        c.lines.retain({ known => known.0 != id })
+    }
+    c.stack.promote(facts.now, c.fade(teams.state.FADE_IN))
+    c.sync_hover_hold()
+    if !c.urgent.is_empty() { c.repeat_urgent(facts, mut out) }
+}
+
+priv fn read_time(sources: Vec<Source>, conversation_id: str) -> Option<std.time.Timestamp> {
+    for source in sources { if source.read_until.lookup(conversation_id) is .Some(read) { return .Some(read) } }
+    .None
+}
+
+priv fn NotificationCenter.repeat_urgent(mut c: NotificationCenter, facts: Facts, mut out: Vec<Action>) {
+    let urgent = std.mem.replace(mut c.urgent, teams.state.UrgentRepeats {})
+    urgent.stop_read({ conversation_id => read_time(c.sources, conversation_id) })
+    let due = urgent.due(facts.utc)
+    c.urgent = move urgent
+    for incoming in due {
+        let environment = facts.environment(incoming.conversation_id, c.call_active)
+        if environment.chat_in_foreground {
+            c.urgent.stop_conversation(incoming.conversation_id)
+            continue
+        }
+        let decision = teams.state.decide(c.settings, incoming, environment)
+        // Only a repeat that shows replaces the chat's toasts; a held-back one leaves them.
+        if decision.toast { let _ = c.stack.remove_conversation(incoming.conversation_id) }
+        c.present(c.org_of(incoming.conversation_id), incoming, decision, facts, mut out)
+        c.flash_for(decision.toast, facts, mut out)
+    }
+}
+
+/// Anything on screen, ringing or repeating needs the fast tick.
+pub fn NotificationCenter.busy(c: NotificationCenter) -> bool { !c.stack.is_empty() || !c.rings.is_empty() || !c.meetings.is_empty() || !c.urgent.is_empty() }
+
+/// The five toasts of the demo.
+pub fn NotificationCenter.show_demo_toasts(mut c: NotificationCenter, channels: bool, facts: Facts, mut out: Vec<Action>) needs { teams.core.LocalTime } {
+    for incoming in demo_incoming(facts.utc) {
+        if !channels && incoming.kind is .Channel { .. } { continue }
+        c.present(c.shown, incoming, teams.state.Decision { toast: true, sound: false, urgent_sound: false }, facts, mut out)
+    }
+}

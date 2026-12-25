@@ -1,0 +1,727 @@
+/// The chat list and the teams with their channels.
+namespace teams.core
+
+priv const META_CHATS_FULL_AT: str = "chats_full_refreshed_at"
+priv const META_TEAMS_AT: str = "teams_refreshed_at"
+priv const META_NEW_CHANNEL_AT: str = "teams_new_channel_refreshed_at"
+priv const NEW_CHANNEL_REFRESH_GAP: std.time.Duration = std.time.seconds(60)
+priv const META_CHATS_NEXT_LINK: str = "chats_next_link"
+priv const META_CHATS_EXHAUSTED: str = "chats_exhausted"
+/// How many missing folder chats are asked for at once.
+priv const FOLDER_CHATS_IN_FLIGHT: u64 = 3
+
+struct ChatRefresh { fetched: u64 = 0, pages: u64 = 0, full: bool = false }
+
+struct TeamsRefresh { refreshed: bool = false, teams: u64 = 0, channels: u64 = 0, failed: u64 = 0, layout: Result<(), Error> = .Ok(()) }
+
+pub fn SyncEngine.refresh_sidebar(e: SyncEngine) -> SidebarSummary needs { EngineIo } fails { Error } { e.refresh_sidebar_with(false)? }
+
+pub fn SyncEngine.refresh_sidebar_full(e: SyncEngine) -> SidebarSummary needs { EngineIo } fails { Error } { e.refresh_sidebar_with(true)? }
+
+priv fn SyncEngine.refresh_sidebar_with(e: SyncEngine, force: bool) -> SidebarSummary needs { EngineIo } fails { Error } {
+    let read = e.begin_read(e.is_never_read(), false)
+    let answer = e.read_sidebar(read, force, false)
+    answer.0?
+}
+
+/// Whether no read of the chat list was ever complete. Rows without names may be stored then: an end in the middle leaves this as it is, so
+/// the next read goes through every page again.
+fn SyncEngine.is_never_read(e: SyncEngine) -> bool needs { teams.store.Native } { (try e.store.meta_time(META_CHATS_FULL_AT)) is .Ok(.None) }
+
+/// The first read of an account: chats, teams and sections at once, each shown as soon as it is stored. Answers for the list and for the
+/// sections; what `refresh_folders` does is done then. A failed list answers for both.
+pub fn SyncEngine.first_sync(e: SyncEngine, first: FirstSync) -> (Result<SidebarSummary, Error>, Result<(), Error>) needs { EngineIo } { e.read_sidebar(first.read, false, e.folders) }
+
+/// Runs the read that `begin_read` began, and ends it.
+priv fn SyncEngine.read_sidebar(e: SyncEngine, read: u64, force: bool, with_sections: bool) -> (Result<SidebarSummary, Error>, Result<(), Error>) needs { EngineIo } {
+    // Before anything can fail: the save below must never write a cache that was not loaded.
+    e.load_people_caches()
+    let teams = TeamsRefresh {}
+    let sections: Result<(), Error> = .Ok(())
+    let listed: Result<ChatRefresh, Error> = .Ok(ChatRefresh {})
+    // A task may run where it is forked, before the next begins. So each waits only for steps of the ones before it.
+    scope {
+        let chats = fork {
+            let answer = try e.refresh_chats(force, read)
+            // What waits for a step that a failed list never makes goes on.
+            if answer is .Err(_) { e.end_read(read) }
+            answer
+        }
+        let folders = fork { if with_sections { try e.read_first_sections(read) } else { Result<(), Error>.Ok(()) } }
+        let other = fork { e.refresh_teams_in(force, .Some(read), with_sections) }
+        e.show_first_rows(read)
+        listed = std.tasks.Task.join_ok(move chats)
+        sections = std.tasks.Task.join_ok(move folders)
+        teams = std.tasks.Task.join_ok(move other)
+    }
+    e.end_read(read)
+    // Also on error: a sync that fails halfway keeps the members and profiles it learned.
+    e.save_people_caches()
+    let layout = if with_sections { teams.layout } else { Result<(), Error>.Ok(()) }
+    match listed {
+        .Err(error) => {
+            // A first read may have stored rows that nobody showed yet.
+            if e.is_never_read() { e.emit(.SidebarChanged) }
+            (.Err(error.clone()), .Err(error))
+        }
+        .Ok(chats) => {
+            e.emit(.SidebarChanged)
+            e.end_steps("the first read is complete: ${chats.fetched} chats in ${chats.pages} pages")
+            let summary = SidebarSummary {
+                chats: chats.fetched,
+                chat_pages: chats.pages,
+                full_chat_refresh: chats.full,
+                teams_refreshed: teams.refreshed,
+                teams: teams.teams,
+                channels: teams.channels,
+                failed_teams: teams.failed,
+            }
+            (.Ok(summary), both_folder_answers(sections, layout))
+        }
+    }
+}
+
+/// Reads what the service says about every conversation, then what the channels need: the mentions and the "mark all as read" time.
+/// `.None` for the own notes when they are not listed.
+priv fn SyncEngine.read_marks(e: SyncEngine, read: u64, my_user_id: str) -> Option<str> needs { EngineIo } fails { Error } {
+    let (known, others) = all { try e.read_states(read, my_user_id), e.read_channel_marks() }
+    // Also on error, so nobody waits for them.
+    e.step_done(read, .States)
+    let states = known?
+    let (mentions, horizon_ms) = others
+    EngineState.with(e.id) { mut s => s.read_marks.insert(read, ChannelMarks { states: states.0.clone(), mentions: mentions.clone(), horizon_ms }) }
+    e.step_done(read, .Marks)
+    states.1.clone()
+}
+
+/// What each conversation says, and the id of the own notes when a first read has stored them already: they are not on a page, and their
+/// row must not come between the others later.
+priv fn SyncEngine.read_states(e: SyncEngine, read: u64, my_user_id: str) -> (Option<Vec<teams.chatsvc.ConversationState>>, Option<str>) needs { EngineIo } fails { Error } {
+    e.take_slot(false)
+    defer e.free_slot()
+    let states = e.refresh_chat_states()
+    e.drop_chats_hidden_by_chatsvc(states.clone() ?? [])?
+    let is_first = if e.look_at_read(read) is .Some(now) { now.first } else { false }
+    let notes = if is_first { e.refresh_notes_chat(states, my_user_id) } else { Option<str>.None }
+    e.step_done(read, .States)
+    (states, notes)
+}
+
+priv fn SyncEngine.read_channel_marks(e: SyncEngine) -> (Result<Vec<teams.chatsvc.MentionActivity>, Error>, i64) needs { EngineIo } {
+    e.take_slot(false)
+    let mentions = try e.refresh_activity_feed()
+    let horizon_ms = e.refresh_app_channel_horizon()
+    e.free_slot()
+    (mentions, horizon_ms)
+}
+
+/// Unread marks and mentions of the stored channels.
+priv fn SyncEngine.apply_channel_marks(e: SyncEngine, marks: ChannelMarks, my_user_id: str) needs { EngineIo } {
+    let .Some(known) = marks.states else { return () }
+    // A mark-all response can arrive while the sidebar's requests are in flight.
+    let horizon = std.num.max(marks.horizon_ms, e.channel_horizon())
+    e.apply_channel_read_states(known, my_user_id, horizon)
+    e.apply_channel_mentions(known, marks.mentions, my_user_id, horizon)
+}
+
+priv fn SyncEngine.marks_of(e: SyncEngine, read: u64) -> ChannelMarks needs { EngineState } {
+    let found = ChannelMarks {}
+    EngineState.look(e.id) { s => found = s.read_marks.get_cloned(read) ?? ChannelMarks {} }
+    found
+}
+
+priv fn SyncEngine.refresh_chats(e: SyncEngine, force: bool, read: u64) -> ChatRefresh needs { EngineIo } fails { Error } {
+    let my_user_id = e.my_user_id()?
+    e.ensure_display_name()?
+    e.step_done(read, .Me)
+    let is_first = if e.look_at_read(read) is .Some(now) { now.first } else { false }
+    let full = force || is_first || e.chat_refresh_is_full()?
+    let pages: std.sync.Channel<ListedWork> = std.sync.Channel.unbounded()
+    let listed: Result<ChatListed, Error> = .Ok(ChatListed {})
+    let finished: Result<FinishedChats, Error> = .Ok(FinishedChats {})
+    let notes: Result<Option<str>, Error> = .Ok(.None)
+    scope {
+        let marks = fork { try e.read_marks(read, my_user_id) }
+        let list = fork {
+            let answer = try e.list_pages(pages, read, my_user_id, full)
+            std.sync.Channel.close(pages)
+            answer
+        }
+        finished = try e.finish_pages(pages, read, my_user_id)
+        listed = std.tasks.Task.join_ok(move list)
+        notes = std.tasks.Task.join_ok(move marks)
+    }
+    std.sync.Channel.release(move pages)
+    if listed is .Err(_) || finished is .Err(_) || std.tasks.scope_cancelled() { e.read_again_if_unfinished() }
+    let refresh = listed?
+    let shown = finished?
+    let kept_ids = shown.kept.clone()
+    let notes_id = notes?
+    e.refresh_saved_profiles()
+    let _ = stored(try e.store.remove_chats(shown.hidden))?
+    let marks = e.marks_of(read)
+    if !is_first { notes_id = e.refresh_notes_chat(marks.states, my_user_id) }
+    if notes_id is .Some(id) { kept_ids.push(id.clone()) }
+    e.apply_channel_marks(marks, my_user_id)
+    if marks.states is .Some(known) {
+        if (try e.store.apply_muted_states(known.map({ state => (state.id.clone(), state.muted) }))) is .Err(error) { e.report("cannot refresh muted chats: ${error.to_string()}") }
+    }
+    if full {
+        let complete = refresh.next_link.is_none()
+        if complete {
+            kept_ids.append_cloned(e.folder_chat_ids()?)
+            let _ = stored(try e.store.remove_chats_except(kept_ids))?
+        }
+        stored(try e.store.set_meta_time(META_CHATS_FULL_AT, std.sys.Clock.wall()))?
+        e.remember_chat_continuation(refresh.next_link)?
+    }
+    ChatRefresh { fetched: refresh.fetched, pages: refresh.pages, full }
+}
+
+/// A read that ended early can leave rows without names beside one that was complete: the next read goes through every page then.
+priv fn SyncEngine.read_again_if_unfinished(e: SyncEngine) needs { EngineIo } {
+    let left = false
+    EngineState.look(e.id) { s => left = !s.unfinished_chats.is_empty() }
+    if left && !e.is_never_read() { let _ = try e.store.set_meta_time(META_CHATS_FULL_AT, std.time.Timestamp { ns: 0 }) }
+}
+
+fn SyncEngine.channel_horizon(e: SyncEngine) -> i64 needs { EngineState } {
+    let known: i64 = 0
+    EngineState.with(e.id) { mut s => known = s.app_channel_horizon_ms }
+    known
+}
+
+/// Raises the "mark all as read" time of the channels; answers the later of both.
+fn SyncEngine.raise_channel_horizon(e: SyncEngine, horizon_ms: i64) -> i64 needs { EngineState } {
+    let known: i64 = 0
+    EngineState.with(e.id) { mut s =>
+        if horizon_ms > s.app_channel_horizon_ms { s.app_channel_horizon_ms = horizon_ms }
+        known = s.app_channel_horizon_ms
+    }
+    known
+}
+
+fn SyncEngine.refresh_chat_states(e: SyncEngine) -> Option<Vec<teams.chatsvc.ConversationState>> needs { EngineIo } {
+    match (try Remote.chat_states(e.connection)) {
+        .Ok(states) => {
+            EngineState.with(e.id) { mut s =>
+                s.chat_states.clear()
+                for state in states { s.chat_states.insert(state.id.clone(), state.clone()) }
+            }
+            .Some(states)
+        }
+        .Err(error) => {
+            e.report("cannot refresh muted chats: $error")
+            .None
+        }
+    }
+}
+
+priv fn SyncEngine.drop_chats_hidden_by_chatsvc(e: SyncEngine, states: Vec<teams.chatsvc.ConversationState>) needs { EngineIo } fails { Error } {
+    let hidden_by_time: Vec<str> = []
+    let timed = states.filter { state => state.hidden_at_ms.is_some() }
+    let cached = try e.store.chat_last_message_times(timed.map({ state => state.id.clone() }))
+    for state in timed {
+        let last: Option<Option<std.time.Timestamp>> = .None
+        // Preserve the best-effort per-chat lookup on a bulk read failure.
+        // Explicit server hide flags must still be applied.
+        match cached {
+            .Ok(times) => last = times.get_cloned_str(state.id),
+            .Err(_) => {
+                if e.known_chat(state.id) is .Some(chat) { last = .Some(chat.last_message_at) }
+            }
+        }
+        if last is .Some(time) && history_cleared(time, state.hidden_at_ms) { hidden_by_time.push(state.id.clone()) }
+    }
+    let now = std.sys.Clock.wall()
+    let before = e.locally_hidden()
+    let locally = before.clone()
+    let hidden: Vec<str> = []
+    for state in states {
+        if state.hidden == .Some(true) && locally.reported_hidden(state.id, now) { hidden.push(state.id.clone()) }
+    }
+    for chat_id in hidden_by_time {
+        if !locally.unhide_override_active(chat_id, now) { hidden.push(chat_id.clone()) }
+    }
+    e.keep_locally_hidden(before, locally)?
+    let _ = stored(try e.store.remove_chats(hidden))?
+}
+
+priv fn SyncEngine.refresh_app_channel_horizon(e: SyncEngine) -> i64 needs { EngineIo } {
+    match (try Remote.app_consumption_horizon(e.connection)) {
+        .Ok(horizon) => e.raise_channel_horizon(horizon.channel_ms),
+        .Err(error) => {
+            e.report("cannot read the mark all as read horizon: $error")
+            e.channel_horizon()
+        }
+    }
+}
+
+fn SyncEngine.refresh_marked_channel_mentions(e: SyncEngine) needs { EngineIo } {
+    let .Ok(my_user_id) = (try e.my_user_id()) else { return () }
+    let (states, mentions) = all { e.refresh_chat_states(), try e.refresh_activity_feed() }
+    if states is .Some(known) { e.apply_channel_mentions(known, mentions, my_user_id, e.channel_horizon()) }
+    e.emit(.SidebarChanged)
+}
+
+priv fn SyncEngine.apply_channel_mentions(e: SyncEngine, states: Vec<teams.chatsvc.ConversationState>, mentions: Result<Vec<teams.chatsvc.MentionActivity>, Error>, my_user_id: str, app_horizon_ms: i64) needs { EngineIo } {
+    match mentions {
+        .Ok(found) => {
+            let counts = channel_mentions(found, states, my_user_id, app_horizon_ms)
+            if (try e.store.replace_channel_mentions(counts)) is .Err(error) { e.report("cannot store channel mentions: ${error.to_string()}") }
+        }
+        .Err(.Unsupported { .. }) => {}
+        .Err(error) => e.report("cannot refresh the activity feed: $error"),
+    }
+}
+
+priv fn SyncEngine.apply_channel_read_states(e: SyncEngine, states: Vec<teams.chatsvc.ConversationState>, my_user_id: str, app_horizon_ms: i64) needs { EngineIo } {
+    let read_states: Vec<teams.store.ChannelReadState> = []
+    for state in states {
+        let read_until_ms = state.read.read_until_ms(app_horizon_ms)
+        read_states.push(teams.store.ChannelReadState {
+            channel_id: state.id.clone(),
+            unread: state.read.is_unread_after(my_user_id, app_horizon_ms),
+            last_message_at: state.read.last_message_at(),
+            read_until: if read_until_ms > 0 { .Some(time_from_millis(read_until_ms)) } else { .None },
+        })
+    }
+    if (try e.store.apply_channel_read_states(read_states)) is .Err(error) { e.report("cannot refresh unread channels: ${error.to_string()}") }
+}
+
+fn SyncEngine.paging(e: SyncEngine) -> ChatPaging needs { EngineState } {
+    let paging = ChatPaging {}
+    EngineState.with(e.id) { mut s => paging = s.chat_paging.clone() }
+    paging
+}
+
+priv fn SyncEngine.folder_paging(e: SyncEngine) -> ChatPaging needs { EngineState } {
+    let paging = ChatPaging {}
+    EngineState.with(e.id) { mut s => paging = s.folder_chat_paging.clone() }
+    paging
+}
+
+priv fn SyncEngine.chat_refresh_is_full(e: SyncEngine) -> bool needs { EngineIo } fails { Error } {
+    let last_full = stored(try e.store.meta_time(META_CHATS_FULL_AT))?
+    stored(try e.store.chat_count())? == 0 || !e.paging().is_known() || is_due(last_full, e.config.full_chat_refresh_interval)
+}
+
+priv fn SyncEngine.remember_chat_continuation(e: SyncEngine, continuation: Option<str>) needs { EngineIo } fails { Error } {
+    let paging = ChatPaging {}
+    EngineState.with(e.id) { mut s =>
+        s.folder_chat_paging.adopt_continuation(continuation)
+        s.chat_paging.adopt_continuation(continuation)
+        paging = s.chat_paging.clone()
+    }
+    store_chat_paging(e.store, paging)?
+}
+
+/// The chats of the user's own folders, each once.
+priv fn SyncEngine.folder_chat_ids(e: SyncEngine) -> Vec<str> needs { teams.store.Native } fails { Error } {
+    let candidates: std.BTreeSet<str> = std.BTreeSet.new()
+    for folder in stored(try e.store.folders())? {
+        if folder.kind != "Favorites" && folder.kind != "UserCreated" { continue }
+        for id in folder.conversation_ids {
+            if is_folder_chat(id) { let _ = candidates.insert(id.clone()) }
+        }
+    }
+    candidates.to_vec_cloned()
+}
+
+/// The ids of `ids` that have no stored chat.
+priv fn SyncEngine.without_chat(e: SyncEngine, ids: Vec<str>) -> Vec<str> needs { teams.store.Native } fails { Error } {
+    let existing = stored(try e.store.existing_chat_ids(ids))?
+    ids.filter { id => !existing.contains(id) }
+}
+
+/// The chats of the user's own folders that have no row, but for those that cannot be had.
+fn SyncEngine.missing_folder_chats(e: SyncEngine) -> Vec<str> needs { EngineState, teams.store.Native } fails { Error } {
+    let misses: std.BTreeSet<str> = std.BTreeSet.new()
+    EngineState.look(e.id) { s => misses = s.folder_chat_misses.clone() }
+    e.without_chat(e.folder_chat_ids()?)?.filter { id => !misses.contains(id) }
+}
+
+/// Folder membership is independent of the recent-chat paging cursor.
+/// Returns false while an older history page still has to be searched for a missing chat.
+pub fn SyncEngine.fill_folder_chats(e: SyncEngine) -> bool needs { EngineIo } fails { Error } {
+    let missing = e.missing_folder_chats()?
+    if missing.is_empty() { return true }
+    let me = e.my_user_id()?
+    let items: Vec<teams.graph.Chat> = []
+    let unresolved: Vec<str> = []
+    let permanent_misses: Vec<str> = []
+    let first_error: Option<Error> = .None
+    let answers = e.fetch_chats(missing)
+    for i in 0..missing.len() {
+        let id = missing[i].clone()
+        match answers[i] {
+            .Ok(chat) => {
+                if chat.id == id { items.push(chat.clone()) } else { permanent_misses.push(id) }
+            }
+            .Err(error) => {
+                let status = error.status() ?? 0
+                if status == 404 {
+                    unresolved.push(id)
+                } else if status == 400 || error is .Graph { error: .NotAMember } | .UnknownConversation { .. } | .Unsupported { .. } {
+                    // A confirmed roster denial stays missed. A plain 403 can clear once
+                    // authorization recovers, so it is retried with the other transient errors.
+                    permanent_misses.push(id)
+                } else if first_error.is_none() {
+                    first_error = .Some(error.clone())
+                }
+            }
+        }
+    }
+    // Live messages or normal pagination may have filled a row during the fetch.
+    if !items.is_empty() {
+        let fetched_ids = items.map { chat => chat.id.clone() }
+        let wanted = e.without_chat(fetched_ids)?
+        let page = ChatsPage { items: items.filter({ chat => wanted.contains(chat.id) }) }
+        if !page.items.is_empty() {
+            e.resolve_bot_partners(page.items, me)
+            e.store_external_people()?
+            e.store_older_page(me, page)?
+            e.emit(.SidebarChanged)
+        }
+        // A chat hidden in Teams is dropped on store; asking again gives the same answer.
+        permanent_misses.append_cloned(e.without_chat(fetched_ids)?)
+    }
+    // A 404 may sit on a later history page. Read one page per pass, and remember
+    // the id only once that walk is finished. A page already in flight has not
+    // been checked, so those ids stay eligible.
+    let searched = true
+    if !unresolved.is_empty() {
+        let still_missing = e.without_chat(unresolved)?
+        if !still_missing.is_empty() && !e.is_loading_older_chats() {
+            match (try e.load_folder_history_page()) {
+                .Ok(_) => still_missing = e.without_chat(still_missing)?,
+                .Err(error) => {
+                    if first_error.is_none() { first_error = .Some(error) }
+                }
+            }
+        }
+        if e.history_search_finished() {
+            permanent_misses.append_cloned(e.without_chat(still_missing)?)
+        } else {
+            searched = still_missing.is_empty() || !e.history_search_can_continue()
+        }
+    }
+    if !permanent_misses.is_empty() {
+        EngineState.with(e.id) { mut s =>
+            for id in permanent_misses { let _ = s.folder_chat_misses.insert(id.clone()) }
+        }
+    }
+    if first_error is .Some(error) { fail error.clone() }
+    searched
+}
+
+/// One answer for each id, a few asked at the same time.
+priv fn SyncEngine.fetch_chats(e: SyncEngine, ids: Vec<str>) -> Vec<Result<teams.graph.Chat, Error>> needs { EngineIo } {
+    let answers: Vec<Result<teams.graph.Chat, Error>> = []
+    let at: u64 = 0
+    while at < ids.len() {
+        let end = std.num.min(at + FOLDER_CHATS_IN_FLIGHT, ids.len())
+        let chunk = [ids[i].clone() for i in at..end]
+        answers.append_move(std.tasks.par_map(chunk, { id => try Remote.chat(e.connection, id) }))
+        at = end
+    }
+    answers
+}
+
+pub fn SyncEngine.has_older_chats(e: SyncEngine) -> bool needs { EngineState } { e.paging().has_more() }
+
+pub fn SyncEngine.is_loading_older_chats(e: SyncEngine) -> bool needs { EngineState } { e.paging().is_loading() }
+
+/// One of the history readers has walked every page.
+priv fn SyncEngine.history_search_finished(e: SyncEngine) -> bool needs { EngineState } {
+    let scroll = e.paging()
+    let folders = e.folder_paging()
+    scroll.is_exhausted() && !scroll.is_loading() || folders.is_exhausted() && !folders.is_loading()
+}
+
+priv fn SyncEngine.history_search_can_continue(e: SyncEngine) -> bool needs { EngineState } {
+    let folders = e.folder_paging()
+    e.paging().is_loading() || folders.is_loading() || folders.has_more()
+}
+
+priv fn SyncEngine.load_folder_history_page(e: SyncEngine) needs { EngineIo } fails { Error } {
+    let start: Option<PageStart> = .None
+    EngineState.with(e.id) { mut s => start = s.folder_chat_paging.begin() }
+    let .Some(page_start) = start else { return () }
+    let result = try e.read_folder_history_page(page_start)
+    let epoch = page_start.epoch
+    if result is .Err(error) {
+        // An expired link never works again; the next full refresh brings a new one.
+        let stale = is_stale_link(error)
+        EngineState.with(e.id) { mut s => if stale { s.folder_chat_paging.fail(epoch) } else { s.folder_chat_paging.keep_for_retry() } }
+    }
+    result?
+}
+
+priv fn SyncEngine.read_folder_history_page(e: SyncEngine, start: PageStart) needs { EngineIo } fails { Error } {
+    let fetched = try e.fetch_older_chats(start.link)
+    let current = e.folder_paging().is_current(start.epoch)
+    if !current {
+        EngineState.with(e.id) { mut s => s.folder_chat_paging.finish(start.epoch, .None) }
+        return ()
+    }
+    let (user_id, page) = fetched?
+    e.store_older_page(user_id, page)?
+    EngineState.with(e.id) { mut s => s.folder_chat_paging.finish(start.epoch, page.next_link) }
+    e.emit(.SidebarChanged)
+}
+
+pub fn SyncEngine.load_older_chats(e: SyncEngine) -> u64 needs { EngineIo } fails { Error } {
+    let start: Option<PageStart> = .None
+    EngineState.with(e.id) { mut s => start = s.chat_paging.begin() }
+    let .Some(page_start) = start else { return 0 }
+    e.emit(.SidebarChanged)
+    let fetched = try e.fetch_older_chats(page_start.link)
+    if fetched is .Err(error) && std.tasks.scope_cancelled() {
+        // Nobody waits any more: the next load asks for the same page.
+        EngineState.with(e.id) { mut s => s.chat_paging.cancel() }
+        e.emit(.SidebarChanged)
+        fail error.clone()
+    }
+    let loaded = try e.apply_older_chats(fetched, page_start.epoch)
+    e.emit(.SidebarChanged)
+    loaded?
+}
+
+/// My user id and the page behind `link`.
+priv fn SyncEngine.fetch_older_chats(e: SyncEngine, link: str) -> (str, ChatsPage) needs { EngineIo } fails { Error } {
+    let my_user_id = e.my_user_id()?
+    let unknown = false
+    EngineState.with(e.id) { mut s => unknown = s.chat_states.is_empty() }
+    if unknown { let _ = e.refresh_chat_states() }
+    let page = Remote.chats_at(e.connection, link)?
+    e.resolve_bot_partners(page.items, my_user_id)
+    e.store_external_people()?
+    (my_user_id, page)
+}
+
+priv fn SyncEngine.apply_older_chats(e: SyncEngine, fetched: Result<(str, ChatsPage), Error>, epoch: u64) -> u64 needs { EngineIo } fails { Error } {
+    let result: Result<ChatsPage, Error> = match fetched {
+        .Err(error) => .Err(error.clone()),
+        .Ok(answer) => {
+            if !e.paging().is_current(epoch) {
+                EngineState.with(e.id) { mut s => s.chat_paging.finish(epoch, .None) }
+                return 0
+            }
+            match (try e.store_older_page(answer.0, answer.1)) {
+                .Ok(_) => .Ok(answer.1.clone()),
+                .Err(error) => .Err(error),
+            }
+        }
+    }
+    EngineState.with(e.id) { mut s => if result is .Ok(page) { s.chat_paging.finish(epoch, page.next_link) } else { s.chat_paging.fail(epoch) } }
+    let saved = try store_chat_paging(e.store, e.paging())
+    let page = result?
+    saved?
+    page.items.len()
+}
+
+/// A line never set behind a kept or unreadable listed message (a call, an event, a card the
+/// listing has no text for) comes from the cached messages when they reach the listed one; else
+/// `fill_unknown_lines` asks for it.
+fn SyncEngine.fill_kept_previews(e: SyncEngine, records: Vec<teams.store.ChatRecord>) needs { EngineIo } fails { Error } {
+    for record in records {
+        if !record.keeps_stored_preview && (record.preview_at.is_some() || record.without_last_message) { continue }
+        if stored(try e.store.chat(record.id))? is .Some(chat) && chat.last_message_preview.is_none() { let _ = e.fill_line_from_cache(record.id)? }
+    }
+}
+
+fn SyncEngine.store_external_people(e: SyncEngine) needs { EngineIo } fails { Error } {
+    let home_tenant: Option<str> = if (try e.my_tenant_id()) is .Ok(tenant) { .Some(tenant) } else { .None }
+    stored(try e.store.upsert_external_people(e.external_people(home_tenant)))?
+}
+
+fn SyncEngine.store_older_page(e: SyncEngine, my_user_id: str, page: ChatsPage) needs { EngineIo } fails { Error } {
+    let split = e.split_page(page, my_user_id)?
+    stored(try e.store.upsert_chats(split.records))?
+    e.fill_kept_previews(split.records)?
+    let _ = stored(try e.store.remove_chats(split.hidden))?
+    let muted: Vec<(str, bool)> = []
+    EngineState.with(e.id) { mut s =>
+        for record in split.records {
+            if s.chat_states.get_cloned(record.id) is .Some(state) { muted.push((state.id.clone(), state.muted)) }
+        }
+    }
+    stored(try e.store.apply_muted_states(muted))?
+}
+
+/// The chats of a page that the list shows, and the ids of those it leaves out.
+struct SplitPage { records: Vec<teams.store.ChatRecord>, hidden: Vec<str> }
+
+fn SyncEngine.split_page(e: SyncEngine, page: ChatsPage, my_user_id: str) -> SplitPage needs { EngineIo } fails { Error } {
+    let now = std.sys.Clock.wall()
+    let states: std.BTreeMap<str, teams.chatsvc.ConversationState> = std.BTreeMap.new()
+    EngineState.with(e.id) { mut s => states = s.chat_states.clone() }
+    let partners = e.known_partners()
+    let split = SplitPage { records: [], hidden: [] }
+    let before = e.locally_hidden()
+    let locally = before.clone()
+    for chat in page.items {
+        if resolve_hidden(chat, states.get_cloned(chat.id), mut locally, now) { split.hidden.push(chat.id.clone()) } else { split.records.push(partners.chat_record(chat, my_user_id)) }
+    }
+    e.keep_locally_hidden(before, locally)?
+    e.name_departed(page.items, mut split.records, my_user_id)
+    e.keep_confirmed_reads(mut split.records)
+    split
+}
+
+fn SyncEngine.keep_confirmed_reads(e: SyncEngine, mut records: Vec<teams.store.ChatRecord>) needs { EngineState, std.sys.Clock } {
+    let now_ms = std.sys.Clock.now() / 1_000_000
+    let kept = records.clone()
+    EngineState.with(e.id) { mut s => s.confirmed_reads.apply(mut kept, now_ms) }
+    records = kept
+}
+
+fn SyncEngine.any_chat_changed(e: SyncEngine, records: Vec<teams.store.ChatRecord>) -> bool needs { teams.store.Native } fails { Error } {
+    let cached = stored(try e.store.chat_last_message_times(records.map({ record => record.id.clone() })))?
+    for record in records {
+        let .Some(cached_time) = cached.get_cloned_str(record.id) else { return true }
+        if record.last_message_at is .Some(listed) {
+            if cached_time is .Some(known) && listed.ns <= known.ns { continue }
+            return true
+        }
+    }
+    false
+}
+
+fn SyncEngine.refresh_teams(e: SyncEngine, force: bool) -> TeamsRefresh needs { EngineIo } { e.refresh_teams_in(force, .None, false) }
+
+/// `read` is the read of the sidebar it belongs to: the teams come with their marks then, and with their layout when `with_layout`.
+priv fn SyncEngine.refresh_teams_in(e: SyncEngine, force: bool, read: Option<u64>, with_layout: bool) -> TeamsRefresh needs { EngineIo } {
+    let refresh = TeamsRefresh {}
+    let layout: Result<Option<ReadLayout>, Error> = .Ok(.None)
+    let listings: Result<Option<TeamListings>, Error> = .Ok(.None)
+    if e.teams_are_due(force) {
+        if with_layout && read is .Some(id) {
+            let (listed, layout_read) = all { try e.list_teams(), try e.read_first_layout(id) }
+            listings = if listed is .Ok(found) { .Ok(.Some(found.clone())) } else if listed is .Err(error) { .Err(error.clone()) } else { .Ok(.None) }
+            layout = layout_read
+        } else {
+            let listed = try e.list_teams()
+            listings = if listed is .Ok(found) { .Ok(.Some(found.clone())) } else if listed is .Err(error) { .Err(error.clone()) } else { .Ok(.None) }
+        }
+    } else if with_layout && read is .Some(id) {
+        layout = try e.read_first_layout(id)
+    }
+    // A list that was stopped can lack teams and channels.
+    if std.tasks.scope_cancelled() { return refresh }
+    let marks = ChannelMarks {}
+    if read is .Some(id) {
+        // An unread mark goes to a stored channel, so the channels come first and the marks right after them.
+        if e.wait_step(id, .Marks) { marks = e.marks_of(id) }
+        e.hold_rows(id)
+    }
+    e.keep_teams(listings, mut refresh)
+    if layout is .Ok(.Some(found)) { refresh.layout = try e.keep_first_layout(found) } else if layout is .Err(error) { refresh.layout = .Err(error.clone()) }
+    if refresh.refreshed && marks.states.is_some() && (try e.my_user_id()) is .Ok(me) { e.apply_channel_marks(marks, me) }
+    if read is .Some(id) {
+        e.release_rows(id)
+        if refresh.refreshed { e.emit_rows(id) }
+    }
+    refresh
+}
+
+priv fn SyncEngine.teams_are_due(e: SyncEngine, force: bool) -> bool needs { EngineIo } {
+    match (try e.store.meta_time(META_TEAMS_AT)) {
+        .Ok(last) => {
+            force || is_due(last, e.config.teams_refresh_interval)
+        }
+        .Err(error) => {
+            e.report("cannot read the team refresh time: ${error.to_string()}")
+            false
+        }
+    }
+}
+
+/// Stores the teams that were listed, `None` for none this time.
+priv fn SyncEngine.keep_teams(e: SyncEngine, listed: Result<Option<TeamListings>, Error>, mut refresh: TeamsRefresh) needs { EngineIo } {
+    if listed is .Ok(.None) { return () }
+    let kept: Result<(), Error> = match listed {
+        .Ok(.Some(listings)) => try e.store_teams(listings, mut refresh),
+        .Ok(.None) => .Ok(()),
+        .Err(error) => .Err(error.clone()),
+    }
+    if kept is .Err(error) {
+        e.report("cannot refresh teams: $error")
+        return ()
+    }
+    refresh.refreshed = true
+    e.step("the teams are stored: ${refresh.teams} with ${refresh.channels} channels")
+    if refresh.failed == 0 && (try e.store.set_meta_time(META_TEAMS_AT, std.sys.Clock.wall())) is .Err(error) { e.report("cannot store the team refresh time: ${error.to_string()}") }
+}
+
+/// A message from a channel the store does not know yet: the channel is new, so list the teams again.
+fn SyncEngine.refresh_teams_for_new_channel(e: SyncEngine) needs { EngineIo } {
+    if (try e.store.meta_time(META_NEW_CHANNEL_AT)) is .Ok(last) && !is_due(last, NEW_CHANNEL_REFRESH_GAP) { return () }
+    if (try e.store.set_meta_time(META_NEW_CHANNEL_AT, std.sys.Clock.wall())) is .Err(_) { return () }
+    if e.refresh_teams(true).refreshed { e.emit(.SidebarChanged) }
+}
+
+/// The teams and, for each, its channels or why they could not be listed.
+struct TeamListings { teams: Vec<teams.graph.Team>, channels: Vec<Result<Vec<teams.graph.Channel>, Error>> }
+
+/// Graph refuses `/me/joinedTeams` for a guest of an org that does not let guests read its groups
+/// (`GetUserGroupsRequest` … Forbidden), while Teams itself still lists the teams.
+priv fn SyncEngine.list_teams(e: SyncEngine) -> TeamListings needs { EngineIo } fails { Error } {
+    match (try Remote.joined_teams(e.connection)) {
+        .Ok(teams) => TeamListings { teams, channels: Remote.channels_for_teams(e.connection, teams.map({ team => team.id.clone() }))? },
+        .Err(error) => {
+            if error.status() != .Some(403) || !e.folders { fail error }
+            let listings = TeamListings { teams: [], channels: [] }
+            for team in FolderSource.team_listing(e.connection)? {
+                listings.teams.push(teams.graph.Team { id: team.id.clone(), display_name: team.name.clone() })
+                let channels: Vec<teams.graph.Channel> = []
+                for channel in team.channels { channels.push(teams.graph.Channel { id: channel.id.clone(), display_name: channel.name.clone(), membership_type: .Some(channel.membership_type.clone()) }) }
+                listings.channels.push(.Ok(channels))
+            }
+            listings
+        }
+    }
+}
+
+priv fn SyncEngine.store_teams(e: SyncEngine, listings: TeamListings, mut refresh: TeamsRefresh) needs { EngineIo } fails { Error } {
+    stored(try e.store.upsert_teams(listings.teams.map({ team => team_record(team) })))?
+    let team_ids = listings.teams.map { team => team.id.clone() }
+    let _ = stored(try e.store.remove_teams_except(team_ids))?
+    refresh.teams = team_ids.len()
+    let deleted = e.deleted_channel_ids()
+    for i in 0..std.num.min(team_ids.len(), listings.channels.len()) {
+        match listings.channels[i] {
+            .Ok(channels) => {
+                let records: Vec<teams.store.ChannelRecord> = []
+                let kept: Vec<str> = []
+                for channel in channels {
+                    if deleted.contains(channel.id) { continue }
+                    records.push(channel_record(team_ids[i], channel))
+                    kept.push(channel.id.clone())
+                }
+                stored(try e.store.upsert_channels(records))?
+                let _ = stored(try e.store.remove_channels_except(team_ids[i], kept))?
+                let _ = stored(try e.store.remove_chats(kept))?
+                refresh.channels += records.len()
+            }
+            .Err(error) => {
+                refresh.failed += 1
+                e.report("cannot list channels of a team: $error")
+            }
+        }
+    }
+}
+
+fn is_due(last: Option<std.time.Timestamp>, interval: std.time.Duration) -> bool needs { std.sys.Clock } {
+    if last is .Some(time) { std.sys.Clock.wall().ns - time.ns >= interval.ns } else { true }
+}
+
+fn stored_chat_paging(store: teams.store.Store) -> ChatPaging needs { teams.store.Native } {
+    ChatPaging.restored(filled(store.meta(META_CHATS_NEXT_LINK) ?? .None), (store.meta(META_CHATS_EXHAUSTED) ?? .None) == .Some("true"))
+}
+
+fn store_chat_paging(store: teams.store.Store, paging: ChatPaging) needs { teams.store.Native } fails { Error } {
+    stored(try store.set_meta(META_CHATS_NEXT_LINK, paging.next_link() ?? ""))?
+    stored(try store.set_meta(META_CHATS_EXHAUSTED, if paging.is_exhausted() { "true" } else { "false" }))?
+}

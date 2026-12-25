@@ -1,0 +1,231 @@
+/// These start small batch files in a temporary folder, never a real agent CLI.
+namespace teams.agents
+
+/// Writes `body` as a batch file and gives its path.
+priv fn fake_cli(directory: str, name: str, body: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = join_path(directory, "$name.cmd")
+    std.sys.write_text(path, "@echo off\r\n${body.replace("\n", "\r\n")}\r\n")?
+    path
+}
+
+priv fn plan(program: str, args: Vec<str>, stdin: Option<str>) -> RunPlan {
+    RunPlan { run: Invocation { program: program.clone(), args: args.clone(), stdin: stdin.clone() } }
+}
+
+/// Runs `plan` to its end and gives the outcome with every update.
+priv fn run_all(plan: RunPlan, format: OutputFormat) -> (RunOutcome, Vec<RunUpdate>) needs { ChildSys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let channel = std.sync.Channel.new<RunUpdate>(0)
+    let sink = channel.sink()
+    let stop = std.tasks.CancelSource.new()
+    let outcome = run(plan, format, sink, stop)
+    std.tasks.CancelSource.close(move stop)
+    std.sync.Sink.release(move sink)
+    (outcome, std.sync.Channel.into_vec(move channel))
+}
+
+test "completes with claude final text" {
+    provide { std.sys.Host, ChildSys } {
+        let directory = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move directory)
+        std.sys.write_text(join_path(directory.path(), "out.jsonl"), std.sys.Fs.read_text("teams/agents/tests/fixtures/claude-stream.jsonl")?)?
+        let cli = fake_cli(directory.path(), "claude", "type \"%~dp0out.jsonl\"")?
+        let (outcome, updates) = run_all(plan(cli, [], .Some("prompt")), .ClaudeStreamJson)
+        assert outcome == RunOutcome {
+            status: .Completed("The first word in `/etc/hostname` is `HOST01`.")
+            exit_code: .Some(0)
+        }
+        assert updates[0] is .Started(_)
+        assert updates.contains(.Event(.Step("Reading hostname")))
+    }
+}
+
+test "a run passes its credential only to the child environment" {
+    provide { std.sys.Host, ChildSys } {
+        let directory = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move directory)
+        let token = "private-run-credential"
+        let cli = fake_cli(directory.path(), "check", """
+            set /p expected=
+            if not "%BLOODY_TEAMS_MCP_TOKEN%"=="%expected%" exit /b 9
+            echo {"type":"result","subtype":"success","result":"credential accepted"}
+            """)?
+        let plan = plan(cli, [], .Some("$token\r\n"))
+        plan.run.env.push(EnvVar { name: "BLOODY_TEAMS_MCP_TOKEN", value: token.clone() })
+        assert !plan.run.args.any({ arg => arg.contains(token) })
+        let parent = std.sys.Env.var("BLOODY_TEAMS_MCP_TOKEN")
+        let (outcome, _) = run_all(plan, .ClaudeStreamJson)
+        assert outcome.status == .Completed("credential accepted")
+        assert std.sys.Env.var("BLOODY_TEAMS_MCP_TOKEN") == parent
+    }
+}
+
+test "failing command reports stderr" {
+    provide { std.sys.Host, ChildSys } {
+        let directory = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move directory)
+        let cli = fake_cli(directory.path(), "fail", "echo boom>&2\nexit /b 3")?
+        let (outcome, updates) = run_all(plan(cli, [], .None), .ClaudeStreamJson)
+        assert outcome == RunOutcome { status: .Failed { message: "boom", stderr_tail: ["boom"] }, exit_code: .Some(3) }
+        assert updates.contains(.Stderr("boom"))
+    }
+}
+
+test "missing program fails readably" {
+    provide { std.sys.Host, ChildSys } {
+        let (outcome, _) = run_all(plan("definitely-not-a-real-program", [], .None), .Text)
+        assert outcome.status is .Failed { message, .. } && message.contains("cannot start definitely-not-a-real-program")
+        assert outcome.exit_code == .None
+    }
+}
+
+test "stop kills the process" {
+    provide { std.sys.Host, ChildSys, std.tasks.PoolTasks } {
+        let directory = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move directory)
+        let cli = fake_cli(directory.path(), "sleep", "ping -n 30 127.0.0.1 >nul")?
+        let stop = std.tasks.CancelSource.new()
+        let started = std.sys.Clock.now()
+        let outcome = stop_after_200_ms(plan(cli, [], .None), stop)
+        std.tasks.CancelSource.close(move stop)
+        assert outcome == RunOutcome { status: .Stopped, exit_code: .None }
+        assert std.sys.Clock.now() - started < 5_000_000_000
+    }
+}
+
+priv fn run_quietly(plan: RunPlan, stop: std.tasks.CancelSource) -> RunOutcome needs { ChildSys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let channel = std.sync.Channel.new<RunUpdate>(0)
+    let sink = channel.sink()
+    let outcome = run(plan, .Text, sink, stop)
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move channel)
+    outcome
+}
+
+priv fn cancel_after_200_ms(stop: std.tasks.CancelSource) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(200))
+    stop.cancel()
+}
+
+priv fn stop_after_200_ms(plan: RunPlan, stop: std.tasks.CancelSource) -> RunOutcome needs { ChildSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    scope {
+        let canceller = fork { cancel_after_200_ms(stop) }
+        let outcome = run_quietly(plan, stop)
+        std.tasks.Task.join_ok(move canceller)
+        outcome
+    }
+}
+
+test "probe returns the first output line" {
+    provide { std.sys.Host, ChildSys } {
+        let directory = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move directory)
+        let cli = fake_cli(directory.path(), "claude", "echo 2.1.290 (Claude Code)\necho more")?
+        assert probe(Invocation { program: cli }) == .Ok("2.1.290 (Claude Code)")
+    }
+}
+
+test "probe reports stderr of a failing command" {
+    provide { std.sys.Host, ChildSys } {
+        let directory = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move directory)
+        let cli = fake_cli(directory.path(), "claude", "echo not logged in>&2\nexit /b 2")?
+        assert probe(Invocation { program: cli }) == .Err("not logged in")
+        let missing = probe(Invocation { program: "definitely-not-a-program" })
+        assert missing is .Err(message) && message.starts_with("cannot start")
+    }
+}
+
+test "cleanup files are removed when the run ends" {
+    provide { std.sys.Host, ChildSys } {
+        let directory = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move directory)
+        let config = join_path(directory.path(), "mcp.json")
+        std.sys.write_text(config, "{}")?
+        let finished = plan(fake_cli(directory.path(), "done", "exit /b 0")?, [], .None)
+        finished.cleanup = [config.clone()]
+        let _ = run_all(finished, .ClaudeStreamJson)
+        assert !std.sys.Fs.exists(config)?
+
+        std.sys.write_text(config, "{}")?
+        let stopped = plan(fake_cli(directory.path(), "sleep", "ping -n 30 127.0.0.1 >nul")?, [], .None)
+        stopped.cleanup = [config.clone()]
+        let stop = std.tasks.CancelSource.new()
+        stop.cancel()
+        assert run_quietly(stopped, stop).status == .Stopped
+        std.tasks.CancelSource.close(move stop)
+        assert !std.sys.Fs.exists(config)?
+    }
+}
+
+test "a hanging stop command is killed after the limit" {
+    provide { std.sys.Host, ChildSys } {
+        let started = std.sys.Clock.now()
+        run_stop_invocation_within(Invocation { program: "ping", args: ["-n", "30", "127.0.0.1"] }, std.time.millis(200))
+        assert std.sys.Clock.now() - started < 5_000_000_000
+    }
+}
+
+test "arguments reach a batch file and a program as they were given" {
+    provide { std.sys.Host, ChildSys } {
+        let directory = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move directory)
+        let cli = fake_cli(directory.path(), "my args", "echo [%~1][%~2][%~3]")?
+        let args: Vec<str> = ["a b", "%PATH%", "x&echo injected"]
+        // `%~1` drops the quotes, so what is between the brackets is the argument itself.
+        assert probe(Invocation { program: cli, args }) is .Ok(line) && line.starts_with("[a b][%PATH%][x")
+    }
+}
+
+test "large input and output do not block each other" {
+    provide { std.sys.Host, ChildSys } {
+        let text = std.text.repeat("0123456789abcdef\r\n", 20_000)
+        let (outcome, updates) = run_all(plan("findstr", ["."], .Some(text.clone())), .Text)
+        assert outcome.exit_code == .Some(0)
+        assert outcome.status is .Completed(final_text) && final_text.len() == text.len() - 20_000 - 1
+        assert updates.len() == 20_002
+    }
+}
+
+test "program arguments are quoted like the c runtime reads them" {
+    let args: Vec<str> = ["plain", "", "a b", r#"say "hi""#, r"C:\a b\", r#"x\"y"#]
+    assert program_command_line(r"C:\p.exe", args)? == r#""C:\p.exe" plain "" "a b" "say \"hi\"" "C:\a b\\" x\\\"y"#
+}
+
+test "batch arguments cannot run a second command" {
+    let args: Vec<str> = ["plain", "", "a&b", r#"q"x"#, "%PATH%", r"end\"]
+    assert batch_command_line(r"C:\s.cmd", args)?
+        == r#"cmd.exe /e:ON /v:OFF /d /c ""C:\s.cmd" plain "" "a&b" "q""x" "%%cd:~,%PATH%%cd:~,%" "end\\"""#
+    let broken: Vec<str> = ["a\nb"]
+    let result = try batch_command_line(r"C:\s.cmd", broken)
+    assert result.is_err()
+}
+
+test "a prompt of several lines for a batch file is refused in clear words and never cut" {
+    provide { std.sys.Host, ChildSys } {
+        let directory = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move directory)
+        let cli = fake_cli(directory.path(), "codex", "echo %* > \"%~dp0got.txt\"")?
+        let (outcome, updates) = run_all(plan(cli, ["exec", "first line
+second line"], .None), .Text)
+        assert outcome.status is .Failed { message, .. } && message.starts_with("cannot start ") && message.ends_with("Windows cannot pass a text with several lines to a .cmd or .bat file, so nothing was sent")
+        assert updates.is_empty()
+        assert !is_file(join_path(directory.path(), "got.txt"))
+    }
+}
+
+test "a detached program runs on its own" {
+    provide { std.sys.Host, ChildSys } {
+        let directory = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move directory)
+        let mark = join_path(directory.path(), "mark.txt")
+        let cli = fake_cli(directory.path(), "terminal", "echo %AGENT_MARK% > \"%~dp0mark.txt\"")?
+        start_detached(Invocation { program: cli, env: [EnvVar { name: "AGENT_MARK", value: "seen" }] })?
+        for _ in 0..200u64 {
+            let written: Option<str> = try std.sys.Fs.read_text(mark)
+            if written is .Some(text) && text.contains("seen") { break }
+            std.sys.Clock.sleep(std.time.millis(25))
+        }
+        assert std.sys.Fs.read_text(mark)?.contains("seen")
+        assert (try start_detached(Invocation { program: join_path(directory.path(), "none.exe") })).is_err()
+    }
+}

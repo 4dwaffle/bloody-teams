@@ -1,0 +1,346 @@
+namespace teams.calling
+
+// The loop of a call and what goes around it: `drive` and `run_call`.
+//
+// A turn of the loop looks at one kind of news after the other and handles one piece of news; the next turn
+// starts with the kind after that, so none can starve another. The work before every wait (`begin_turn`) runs
+// before each piece.
+
+/// How long a turn without news waits for the media engine.
+const TURN_WAIT_MS: u64 = 10
+const NEWS_KINDS: u64 = 7
+
+priv fn begin_turn(mut s: CallLoop, signaling: Signaling) -> DriveStep needs { CallIo } {
+    settle_microphone(mut s)
+    let promoted = promote_escalation(mut s, signaling)
+    if promoted != .Stay { return promoted }
+    s.recovery.observe_leg(s.keep_alive_link, clock_now())
+    let free = s.remote_set && !s.change_running() && s.next.is_none() && !s.restart_requested
+    if s.meeting_hold.requested.is_some() && free && sync_meeting_hold(mut s, signaling) == .Stop { return .Stop }
+    let interrupted = s.reconnect_deadline.is_some()
+    if interrupted && !s.probe.interrupted() { record_recovery("media disconnected, checking signalling") }
+    if !interrupted && s.probe.interrupted() { record_recovery("media reconnected") }
+    s.probe.observe(s.reconnect_deadline, s.options.reconnect_window, s.is_meeting, s.restart_requested, clock_now())
+    .Stay
+}
+
+/// What looking for news of one kind gave: `.None` when there was none.
+priv fn take_news(mut s: CallLoop, signaling: Signaling, kind: u64) -> Option<DriveStep> needs { CallIo } fails { Error } {
+    match kind {
+        0 => {
+            let .Some(callback) = CallRoutes.next_callback(s.links.call_id()) else { return .None }
+            .Some(on_callback(mut s, signaling, callback)?)
+        },
+        1 => take_route_news(mut s),
+        2 => {
+            let .Some(result) = CallJobs.next_result() else { return .None }
+            .Some(on_job_result(mut s, signaling, result))
+        },
+        3 => {
+            let .Some(event) = MediaEngine.next_event(0) else { return .None }
+            .Some(on_media_event(mut s, event))
+        },
+        4 => {
+            let .Some(command) = s.control.next_command() else { return .None }
+            .Some(on_command(mut s, signaling, command))
+        },
+        5 => take_probe_news(mut s),
+        _ => take_timer(mut s, signaling),
+    }
+}
+
+priv fn take_route_news(mut s: CallLoop) -> Option<DriveStep> needs { CallIo } {
+    let changes = CallRoutes.changes()
+    if changes != s.changes_seen {
+        s.changes_seen = changes
+        s.recovery.reconnect(s.is_meeting, clock_now())
+        return .Some(.Next)
+    }
+    if !s.recovery.is_due(clock_now()) { return .None }
+    let links = CallRoutes.refresh(s.links.call_id())
+    record_recovery(if links == s.links { "refreshing links, address unchanged" } else { "refreshing links, address changed" })
+    s.links = links
+    let (plan, roster_only) = s.recovery.start(s.keep_alive_link, s.remote.conversation.links.contains("notificationLinks"))
+    CallJobs.start(.Refresh { remote: s.remote.clone(), links: s.links.clone(), plan, roster_only })
+    .Some(.Next)
+}
+
+priv fn take_probe_news(mut s: CallLoop) -> Option<DriveStep> needs { CallIo } {
+    match s.probe.step(clock_now()) {
+        .Wait => .None,
+        .Check => {
+            CallJobs.start(.ConfirmSocket)
+            .Some(.Next)
+        },
+        .Unconfirmed => {
+            record_recovery("media interruption: socket unconfirmed")
+            .Some(.Next)
+        },
+    }
+}
+
+priv fn on_refreshed(mut s: CallLoop, signaling: Signaling, refresh: Refresh) -> DriveStep needs { CallIo } {
+    if CallRoutes.changes() != s.changes_seen {
+        // The answer is about an address that is gone.
+        s.changes_seen = CallRoutes.changes()
+        s.recovery.running = false
+        s.recovery.reconnect(s.is_meeting, clock_now())
+        return .Next
+    }
+    let result = Refresh { snapshot: refresh.snapshot.clone(), failed: refresh.failed, roster_only: refresh.roster_only }
+    if refresh.snapshot is .Some(body) && (s.roster.stale_snapshot(body) || s.roster.outdated_lobby_view(body)) { result.snapshot = .None }
+    let details: Vec<str> = []
+    let snapshot = s.recovery.finish(result, clock_now(), mut details)
+    for detail in details { record_recovery(detail) }
+    let .Some(body) = snapshot else { return .Next }
+    on_roster_update(mut s, signaling, body, true)
+}
+
+priv fn on_job_result(mut s: CallLoop, signaling: Signaling, result: JobResult) -> DriveStep needs { CallIo } {
+    match result {
+        .EchoAdded(error) => return on_echo_add(mut s, error),
+        .Refused(refusal) => on_refusal(mut s, refusal),
+        .SourceAnswered(queued) => s.video.source_answered(queued),
+        .Refreshed(refresh) => return on_refreshed(mut s, signaling, refresh),
+        .Confirmed(found) => {
+            if !s.probe.complete() { return .Next }
+            record_recovery(match found {
+                .Alive => "media interruption: socket answered",
+                .Reconnected => "media interruption: socket reconnected",
+                .Unconfirmed => "media interruption: socket unconfirmed",
+                .Unsupported => "media interruption: socket check unavailable",
+            })
+        },
+    }
+    .Stay
+}
+
+pub fn on_echo_add(mut s: CallLoop, failure: Option<Error>) -> DriveStep needs { CallIo } {
+    s.echo_add_pending = false
+    let .Some(error) = failure else { return .Stay }
+    Timeline.record("echo bot add failed", error.text())
+    tell(.Notice(ECHO_TEST_FAILED_NOTICE))
+    s.cancel_leave = true
+    advance(mut s.state, .RemoteEnd(.Unavailable))
+    .Stop
+}
+
+/// Starts the restart of a peer that did not come back by itself.
+priv fn begin_restart(mut s: CallLoop, signaling: Signaling) -> DriveStep needs { CallIo } {
+    // The live peer can recover before its Connected event is read.
+    if s.current.connected() {
+        original_recovered(mut s)
+        return .Next
+    }
+    // A reconnected endpoint may still be in the callback refresh debounce.
+    // The ICE answer must go to the new socket, not the previous one.
+    let links = CallRoutes.refresh(s.links.call_id())
+    if links != s.links {
+        record_recovery("address changed before ICE restart")
+        s.links = links
+    }
+    restart_ice(mut s, signaling)
+}
+
+priv fn take_timer(mut s: CallLoop, signaling: Signaling) -> Option<DriveStep> needs { CallIo } {
+    let now = clock_now()
+    if is_past(s.mic.open_deadline(), now) {
+        // Its thread closes the device when Windows hands it over after all.
+        MediaEngine.cool_microphone()
+        s.mic.note_opened(.Err(.Audio("the device does not answer")), now)
+        return .Some(.Stay)
+    }
+    if s.device_debounce.take_due_devices(now) is .Some(touched_ids) {
+        refresh_devices(mut s, .Some(touched_ids))
+        return .Some(.Stay)
+    }
+    if !s.change_running() && s.next.is_none() && is_past(s.probe.restart_at(s.restart_requested, s.restart_attempted, now), now) { return .Some(begin_restart(mut s, signaling)) }
+    if is_past(s.restart_at, now) {
+        s.restart_at = .None
+        s.restart_requested = s.reconnect_deadline.is_some()
+        if s.restart_requested { Timeline.record("ICE restart", "due, the peer is still not connected") }
+        return .Some(.Stay)
+    }
+    if is_past(s.reconnect_deadline, now) {
+        record_recovery("media recovery timed out")
+        advance(mut s.state, .ReconnectTimedOut)
+        return .Some(.Stop)
+    }
+    if is_past(s.leave_at, now) {
+        advance(mut s.state, .LocalLeave)
+        return .Some(.Stop)
+    }
+    if is_past(next_peer_deadline(s), now) {
+        on_next_peer_timeout(mut s)
+        return .Some(.Stay)
+    }
+    if is_past(glare_at(s), now) { return .Some(on_glare(mut s, signaling)) }
+    if is_past(s.same_peer_deadline, now) {
+        on_same_peer_timeout(mut s)
+        return .Some(.Stay)
+    }
+    if is_past(s.same_peer_grace_until, now) {
+        on_same_peer_grace(mut s)
+        return .Some(.Stay)
+    }
+    if is_past(s.outgoing_deadline, now) { return .Some(on_outgoing_timeout(mut s)) }
+    if is_past(s.keep_alive_at, now) {
+        // Serialize the full notificationLinks body with endpoint repairs.
+        // Resolve the current route when the request actually starts.
+        s.keep_alive_at = .Some(after(now, keep_alive_period(s.keep_alive_seconds)))
+        s.recovery.keep_alive(now)
+        return .Some(.Stay)
+    }
+    if is_past(s.share_carry.deadline(), now) {
+        carry_share_to_own_line(mut s, signaling)
+        return .Some(.Stay)
+    }
+    if is_past(s.description_resend.deadline(), now) {
+        resend_refused_descriptions(mut s)
+        return .Some(.Stay)
+    }
+    if s.remote_set && now >= s.stats_at {
+        on_stats(mut s)
+        s.stats_at = after(now, STATS_PERIOD)
+        return .Some(.Stay)
+    }
+    .None
+}
+
+/// Once the new peer was retargeted without being connected its deadline stays; a switched one has none.
+priv fn next_peer_deadline(s: CallLoop) -> Option<std.time.Instant> { if s.next is .Some(pending) { pending.deadline } else { .None } }
+
+priv fn glare_at(s: CallLoop) -> Option<std.time.Instant> { if s.glare_resend is .Some(resend) { .Some(resend.at) } else { .None } }
+
+/// One turn: at most one piece of news. Fails when the call cannot go on.
+pub fn drive_turn(mut s: CallLoop, signaling: Signaling, wait_ms: u64) -> DriveStep needs { CallIo } fails { Error } {
+    let begun = begin_turn(mut s, signaling)
+    if begun != .Stay { return begun }
+    for offset in 0..NEWS_KINDS {
+        let kind = (s.turn + offset) % NEWS_KINDS
+        if take_news(mut s, signaling, kind)? is .Some(step) {
+            s.turn = kind + 1
+            return step
+        }
+    }
+    if wait_ms > 0 && MediaEngine.next_event(wait_ms) is .Some(event) { return on_media_event(mut s, event) }
+    .Stay
+}
+
+pub fn drive(mut s: CallLoop, signaling: Signaling) needs { CallIo } fails { Error } {
+    while drive_turn(mut s, signaling, TURN_WAIT_MS)? != .Stop {}
+}
+
+/// One call at a time has the devices and the user's attention; a consult call runs next to it.
+pub shareable service CallGate {
+    fn try_enter() -> bool
+    fn leave() -> ()
+}
+
+pub layer CallGate.Live(): CallGate {
+    let taken: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+
+    fn try_enter() -> bool {
+        taken.with { mut held =>
+            if held { return false }
+            held = true
+            true
+        }
+    }
+    fn leave() -> () { taken.with { mut held => { held = false } } }
+}
+
+/// Ends a call that was stopped before it got the engine. It still ends with diagnostics,
+/// like every call, so the app writes its report at once.
+pub fn stop_before_start() needs { CallPipe, std.sys.Clock } {
+    let state: CallState = .Idle
+    advance(mut state, .Dial)
+    advance(mut state, .LocalLeave)
+    tell(.Diagnostics(CallDiagnostics.new(CallReport {}, [])))
+}
+
+/// How a call went. `failure` is set when it ended with an error.
+pub struct CallOutcome { pub report: CallReport, pub failure: Option<Error> }
+
+priv fn drive_plan(identity: CallIdentity, options: CallOptions, plan: CallPlan, signaling: Signaling, mut leaving: Leaving, mut state: CallState, mut report: CallReport) needs { CallIo } fails { Error } {
+    let s = prepare(identity, options, plan, signaling, CallControl {}, mut leaving)?
+    s.state = state.clone()
+    let driven = try drive(mut s, signaling)
+    state = s.state.clone()
+    report = s.report.clone()
+    leaving.peers = s.peers.clone()
+    leaving.call_legs = s.call_legs.clone()
+    leaving.skip_leave = s.skip_leave
+    leaving.cancelled = s.cancel_leave
+    if s.software.is_some() {
+        Timeline.record("software audio", "stopping before tear down")
+        MediaEngine.stop_software_audio()
+    }
+    if driven is .Err(error) { fail error.clone() }
+}
+
+priv fn conduct_call(identity: CallIdentity, options: CallOptions, plan: CallPlan, signaling: Signaling) -> CallOutcome needs { CallIo } {
+    Timeline.record("stay awake", if MediaEngine.keep_awake(true) { "system and display kept awake" } else { "not available" })
+    let state: CallState = .Idle
+    advance(mut state, .Dial)
+    let leaving = Leaving {}
+    let report = CallReport {}
+    let failure: Option<Error> = .None
+    let driven = try drive_plan(identity, options, plan, signaling, mut leaving, mut state, mut report)
+    if driven is .Err(error) {
+        if error == .Cancelled || (accept_found_no_call(error) && state == .Connecting) { advance(mut state, .LocalLeave) }
+        else {
+            advance(mut state, .Error(error.text()))
+            failure = .Some(error.clone())
+        }
+    }
+    Timeline.dump_end(if failure is .Some(error) { .Some(error.text()) } else { .None })
+    leaving.cancelled = leaving.cancelled || state == .Ended(.Cancelled)
+    tear_down(leaving, signaling, mut report)
+    MediaEngine.keep_awake(false)
+    report.timeline = Timeline.entries()
+    tell(.Diagnostics(CallDiagnostics.new(report, Timeline.sdp_summaries())))
+    CallOutcome { report, failure }
+}
+
+/// Runs a call from the first request to the last. `CallPipe`, `CallJobs`, `Timeline` and `MediaEngine` belong to
+/// this call alone; the other services are the engine's.
+pub fn run_call(identity: CallIdentity, options: CallOptions, plan: CallPlan, signaling: Signaling) -> CallOutcome needs { CallIo, CallGate } {
+    if !options.concurrent && !wait_for_gate() {
+        if plan is .Incoming(call) {
+            CallRoutes.unregister(call.links.call_id())
+            if call.attached.links.get_cloned("callLeg") is .Some(leg) { let _ = try signaling.decline(leg) }
+        }
+        stop_before_start()
+        return CallOutcome { report: CallReport {}, failure: .None }
+    }
+    scope {
+        let first = fork { work_jobs(.General, signaling) }
+        let second = fork { work_jobs(.General, signaling) }
+        let sources = fork { work_jobs(.Sources, signaling) }
+        let broker = fork { work_jobs(.Broker, signaling) }
+        let outcome = conduct_and_leave(identity, options, plan, signaling)
+        // A long poll or a source request that is still out has nobody to answer.
+        std.tasks.Task.cancel(move sources)
+        std.tasks.Task.cancel(move broker)
+        std.tasks.Task.join_ok(move first)
+        std.tasks.Task.join_ok(move second)
+        outcome
+    }
+}
+
+/// Lets the next call start before the last jobs of this one are through.
+priv fn conduct_and_leave(identity: CallIdentity, options: CallOptions, plan: CallPlan, signaling: Signaling) -> CallOutcome needs { CallIo, CallGate } {
+    let outcome = conduct_call(identity, options, plan, signaling)
+    if !options.concurrent { CallGate.leave() }
+    outcome
+}
+
+/// False when the user hung up while another call still had the devices.
+priv fn wait_for_gate() -> bool needs { CallGate, CallPipe, std.sys.Clock } {
+    loop {
+        if CallGate.try_enter() { return true }
+        if CallPipe.terminal_sent(false) { return false }
+        std.sys.Clock.sleep(TERMINAL_POLL)
+    }
+}

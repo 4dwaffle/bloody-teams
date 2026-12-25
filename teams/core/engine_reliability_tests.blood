@@ -1,0 +1,229 @@
+/// Calls of the engine that are cancelled, fail or overlap. When the task of a call is cancelled, the
+/// request it waits in comes back.
+namespace teams.core
+
+test "cancelling fetch avatars mid flight releases claimed ids" { provide { BusyWorld } {
+    FakeTeams.with { mut f => f.photos.insert("user-ada", b"jpeg-bytes".to_vec()) }
+    hold("user photos")
+    let engine = engine_with(SyncConfig {})?
+    scope {
+        let first = fork { try engine.fetch_avatars(["user-ada"]) }
+        wait_entered("user photos")
+        std.tasks.Task.cancel(move first)
+    }
+    engine.store.upsert_avatar(teams.store.AvatarRecord { user_id: "user-ada", bytes: .None, content_type: "", fetched_at: at_minute(0) })?
+
+    // If `avatars_in_flight` still had the id, this second call would skip
+    // `user-ada` and leave the avatar uncached.
+    engine.fetch_avatars(["user-ada"])?
+    assert engine.avatar("user-ada").get()?.bytes == b"jpeg-bytes".to_vec()
+} }
+
+test "cancelling refresh activity mid flight resets refreshing flag" { provide { BusyWorld } {
+    hold("activity feed")
+    let engine = engine_with(SyncConfig {})?
+    scope {
+        let first = fork { engine.refresh_activity() }
+        wait_entered("activity feed")
+        std.tasks.Task.cancel(move first)
+    }
+    let before = fake().activity_feed_calls
+
+    // A second refresh must run instead of seeing a stuck `refreshing` flag.
+    engine.refresh_activity()
+    assert fake().activity_feed_calls == before + 1
+} }
+
+test "overlapping activity refresh requests one follow up" { provide { BusyWorld } {
+    hold("activity feed")
+    let engine = engine_with(SyncConfig {})?
+    scope {
+        let first = fork { engine.refresh_activity() }
+        wait_entered("activity feed")
+        engine.refresh_activity()
+        release("activity feed")
+        let _ = std.tasks.Task.join(move first)
+    }
+    assert fake().activity_feed_calls == 2
+} }
+
+test "cancelling load older chats mid flight clears loading flag" { provide { BusyWorld } {
+    FakeTeams.with { mut f =>
+        f.chats = [fake_chat("19:c1@thread.v2", .Some("One"), 30, 30, ME, false), fake_chat("19:c2@thread.v2", .Some("Two"), 20, 20, ME, false), fake_chat("19:c3@thread.v2", .Some("Three"), 10, 10, ME, false)]
+    }
+    let engine = engine_with(SyncConfig { chat_limit: 2, chat_page_size: 2 })?
+    let _ = engine.refresh_sidebar_full()?
+    assert engine.has_older_chats()
+
+    hold("chats at")
+    FakeTeams.with { mut f => f.chats_fail = true }
+    scope {
+        let first = fork { try engine.load_older_chats() }
+        wait_entered("chats at")
+        assert engine.is_loading_older_chats()
+        std.tasks.Task.cancel(move first)
+    }
+
+    assert !engine.is_loading_older_chats()
+    FakeTeams.with { mut f => f.chats_fail = false }
+    assert engine.load_older_chats()? == 1
+    assert !engine.has_older_chats()
+} }
+
+test "cancelling debounced receipt refresh releases pending entry" { provide { BusyWorld } {
+    FakeTeams.with { mut f => f.chats = [fake_chat(CHAT, .None, 5, 5, ME, false)] }
+    let engine = engine_with(SyncConfig { receipt_debounce: std.time.millis(60), ..small_pages() })?
+    let _ = engine.refresh_sidebar()?
+    scope {
+        let first = fork { try engine.refresh_receipts_debounced(CHAT) }
+        std.tasks.Task.cancel(move first)
+    }
+    let before = fake().horizon_calls
+
+    // Must not be stuck in `receipts_pending`.
+    engine.refresh_receipts_debounced(CHAT)?
+    assert fake().horizon_calls == before + 1
+} }
+
+/// What `load_older` answered while another call was held, and the state it left.
+struct OlderPages { lens: Vec<u64> = [], state: Option<teams.store.SyncState> = .None }
+
+fn older_pages(engine: SyncEngine, conversation_id: str, pages: u64) -> OlderPages needs { EngineIo } {
+    let older = OlderPages {}
+    for _ in 0..pages {
+        if (try engine.load_older(conversation_id)) is .Ok(records) { older.lens.push(records.len()) }
+    }
+    if (try engine.store.sync_state(conversation_id)) is .Ok(found) { older.state = found.clone() }
+    older
+}
+
+test "fetch newer chat preserves concurrent load older sync state" { provide { BusyWorld } {
+    FakeTeams.with { mut f => f.chat_messages = numbered(25) }
+    let engine = chat_engine(small_pages())?
+
+    // Initial load fetches messages 16..=25 (oldest_loaded = m0016, has_more = true).
+    let _ = engine.fetch_newer(CHAT)?
+    let before = engine.store.sync_state(CHAT)?.get()?
+    assert before.has_more
+    assert before.older_cursor.is_some()
+
+    // Add a new message (26) and pause `fetch_newer` mid-network before it writes sync_state.
+    FakeTeams.with { mut f => f.chat_messages.push(fake_message(26, 26, "<p>n26</p>")) }
+    hold("newest chat")
+    let older = OlderPages {}
+    let newer: Result<Delta, Error> = .Ok(Delta {})
+    scope {
+        let newer_task = fork { engine.fetch_newer(CHAT)? }
+        wait_entered("newest chat")
+
+        // While `fetch_newer` is in flight, `load_older` loads two older pages down to message 1
+        // (updating `oldest_loaded`, `older_cursor`, and `has_more = false`).
+        older = older_pages(engine, CHAT, 2)
+
+        // Resume `fetch_newer`: it must advance `newest_seen` without clobbering `load_older`.
+        release("newest chat")
+        newer = std.tasks.Task.join(move newer_task)
+    }
+    let _ = newer?
+    assert older.lens == [10, 5]
+    let after_older = older.state.get()?
+    assert !after_older.has_more
+    assert after_older.older_cursor.is_none()
+    assert after_older.oldest_loaded.get()?.ns < before.oldest_loaded.get()?.ns
+
+    let final_state = engine.store.sync_state(CHAT)?.get()?
+    assert final_state.oldest_loaded == after_older.oldest_loaded
+    assert final_state.older_cursor.is_none()
+    assert !final_state.has_more
+    assert final_state.newest_seen.get()?.ns > before.newest_seen.get()?.ns
+} }
+
+test "fetch newer channel preserves concurrent load older sync state" { provide { BusyWorld } {
+    FakeTeams.with { mut f =>
+        f.teams = [squad()]
+        f.channel_pages = [[thread(30, 30, 0)], [thread(10, 10, 0)]]
+    }
+    let engine = engine_with(small_pages())?
+    let _ = engine.refresh_sidebar()?
+    let _ = engine.fetch_newer(CHANNEL)?
+    let before = engine.store.sync_state(CHANNEL)?.get()?
+    assert before.delta_link == .Some("delta:1")
+    assert before.has_more
+    assert before.older_cursor == .Some("page:1")
+
+    // Pause delta fetch mid-network while `load_older` advances channel paging to exhaustion.
+    FakeTeams.with { mut f => f.delta_items = [thread(40, 40, 0)] }
+    hold("channel delta")
+    let older = OlderPages {}
+    let newer: Result<Delta, Error> = .Ok(Delta {})
+    scope {
+        let newer_task = fork { engine.fetch_newer(CHANNEL)? }
+        wait_entered("channel delta")
+
+        older = older_pages(engine, CHANNEL, 1)
+        release("channel delta")
+        newer = std.tasks.Task.join(move newer_task)
+    }
+    let _ = newer?
+    assert older.lens == [1]
+    let after_older = older.state.get()?
+    assert !after_older.has_more
+    assert after_older.older_cursor.is_none()
+
+    let final_state = engine.store.sync_state(CHANNEL)?.get()?
+    assert final_state.oldest_loaded == after_older.oldest_loaded
+    assert final_state.older_cursor.is_none()
+    assert !final_state.has_more
+    assert final_state.delta_link == .Some("delta:2")
+    assert final_state.newest_seen.get()?.ns > before.newest_seen.get()?.ns
+} }
+
+test "transient channel delta errors preserve delta link while rejected token resets it" { provide { World } {
+    let engine = channel_engine()?
+    let _ = engine.fetch_newer(CHANNEL)?
+    assert engine.store.sync_state(CHANNEL)?.get()?.delta_link == .Some("delta:1")
+
+    // Transient failures (network status 0, throttling 429, server 503) must NOT wipe
+    // `delta_link`, but the first page is still refreshed so the channel does not freeze.
+    // The bootstrap delta also fails, so the stored link can only be the preserved one.
+    FakeTeams.with { mut f => f.delta_fails = true }
+    let failures: [(u64, u32); 3] = [(60, 0), (61, 429), (62, 503)]
+    for (fresh, status) in failures {
+        FakeTeams.with { mut f => f.delta_error_status = .Some(status) }
+        FakeTeams.with { mut f => f.channel_pages = [[thread(fresh, fresh.to_i64(), 0)]] }
+        let delta = engine.fetch_newer(CHANNEL)?
+        assert delta.added.any({ m => m.message_id == "m${padded(fresh)}" })
+        assert engine.store.sync_state(CHANNEL)?.get()?.delta_link == .Some("delta:1")
+    }
+
+    // A rejected/expired delta token (HTTP 410 Gone) clears `delta_link` and falls back to
+    // first-page refresh.
+    FakeTeams.with { mut f => f.delta_error_status = .Some(410) }
+    FakeTeams.with { mut f => f.channel_pages = [[thread(50, 50, 0), thread(30, 30, 1)]] }
+    // Prevent bootstrap delta from succeeding so we can inspect the cleared delta_link.
+    FakeTeams.with { mut f => f.delta_fails = true }
+    let delta = engine.fetch_newer(CHANNEL)?
+    assert delta.added.any({ m => m.message_id == "m0050" })
+    assert engine.store.sync_state(CHANNEL)?.get()?.delta_link .is_none()
+} }
+
+// The request for the faces stands still; the group picture comes from another service and must not wait for it.
+test "a group picture does not wait for the photos of people" { provide { BusyWorld } {
+    FakeTeams.with { mut f => f.photos.insert("user-ada", b"jpeg-bytes".to_vec()) }
+    hold("user photos")
+    let engine = engine_with(SyncConfig {})?
+    let events = engine.subscribe()
+    let picture = chat_picture_key("https://eu-prod.asyncgw.teams.microsoft.com/v1/objects/0-a/views/avatar_fullsize")
+    let told: Option<CoreEvent> = .None
+    let photo_came_later = false
+    scope {
+        let all = fork { try engine.fetch_avatars(["user-ada", picture.clone()]) }
+        wait_entered("user photos")
+        told = events.recv(std.time.seconds(5))
+        photo_came_later = engine.avatar("user-ada").is_none()
+        release("user photos")
+        let _ = std.tasks.Task.join(move all)
+    }
+    assert told == .Some(CoreEvent.AvatarsChanged { user_ids: [picture.clone()] })
+    assert photo_came_later && engine.avatar("user-ada").is_some()
+} }

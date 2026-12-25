@@ -1,0 +1,135 @@
+/// Google Calendar: fresh tokens, the events of the selected calendars and changes to single events.
+namespace teams.state.calendar_sync
+
+// Errors stay in English while they are passed around and compared; `localize_error`
+// translates them where they are shown.
+priv const REFRESH_FAILED_PREFIX: str = "google token refresh failed: "
+priv const CREDENTIALS_MISSING: str = "credentials missing; sign in again"
+priv const MISSING_CLIENT_ID: str = "Google Calendar is not included in this build."
+
+/// A calendar that did not load.
+@derive(Eq, Show) pub struct FailedCalendar { pub account_id: str, pub calendar_id: str }
+
+/// Refresh tokens when needed and load events from every selected Google calendar.
+/// `failed` gets the calendars the result has no events of because they did not load.
+/// `oauth` is the client of `resolve_google_client`.
+pub fn fetch_google_events(
+    oauth: Option<teams.chatsvc.GoogleOAuth>, mut accounts: teams.store.CalendarAccounts, start: std.time.Timestamp, end: std.time.Timestamp,
+    mut failed: Vec<FailedCalendar>,
+) -> SourceEvents needs { teams.net.Http, teams.base.Locale, std.sys.Clock, std.Log } fails { CalendarError } {
+    let .Some(client) = oauth else {
+        // Connected accounts but no client id compiled in: say so instead of an empty week.
+        if accounts.has_google() { fail CalendarError { message: MISSING_CLIENT_ID } }
+        return SourceEvents {}
+    }
+    let found = SourceEvents {}
+    // One rejected token must not hide calendars that still refresh.
+    for index in 0..accounts.google_accounts.len() {
+        let account_id = accounts.google_accounts[index].id.clone()
+        let calendars: Vec<(str, str)> = []
+        for calendar in accounts.google_accounts[index].calendars { if calendar.selected { calendars.push((calendar.id.clone(), calendar.summary.clone())) } }
+        // Every calendar turned off (group check box): the account shows nothing.
+        let all_off = calendars.is_empty() && !accounts.google_accounts[index].calendars.is_empty()
+        if calendars.is_empty() { calendars.push(("primary", tr("settings.calendar.primary"))) }
+        if (try ensure_access_token(mut accounts, index, client)) is .Err(error) {
+            remember_account_error(mut found.failures, error.message)
+            if !all_off { for calendar in calendars { failed.push(FailedCalendar { account_id: account_id.clone(), calendar_id: calendar.0.clone() }) } }
+            continue
+        }
+        if all_off { continue }
+        let google = teams.chatsvc.GoogleCalendar.new(accounts.google_accounts[index].tokens.access_token)
+        for calendar in calendars {
+            match (try google.events(calendar.0, start, end)) {
+                .Ok(events) => for event in events {
+                    found.events.push(teams.chatsvc.CalendarEvent {
+                        account_id: .Some(account_id.clone()), calendar_id: .Some(calendar.0.clone()), calendar_name: .Some(calendar.1.clone()), ..event.clone()
+                    })
+                }
+                .Err(error) => {
+                    std.Log.info("calls: google calendar ${calendar.0} not loaded: ${error.to_string()}")
+                    remember_account_error(mut found.failures, error.to_string())
+                    failed.push(FailedCalendar { account_id: account_id.clone(), calendar_id: calendar.0.clone() })
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Keeps a sign-in failure ahead of any other account error. One notice is enough.
+priv fn remember_account_error(mut errors: Vec<str>, error: str) {
+    if needs_sign_in(error) {
+        if !errors.any({ existing => needs_sign_in(existing) }) { errors = [error.clone()] }
+    } else if errors.is_empty() {
+        errors.push(error.clone())
+    }
+}
+
+/// A client with a fresh token for one account.
+priv fn google_client(oauth: Option<teams.chatsvc.GoogleOAuth>, mut accounts: teams.store.CalendarAccounts, account_id: str) -> teams.chatsvc.GoogleCalendar needs {
+    teams.net.Http, teams.base.Locale, std.sys.Clock, std.Log,
+} fails { CalendarError } {
+    let .Some(client) = oauth else { fail CalendarError { message: MISSING_CLIENT_ID } }
+    let .Some(index) = accounts.google_account_index(account_id) else { fail failure_of(tr("state.calendar.google_account_missing")) }
+    ensure_access_token(mut accounts, index, client)?
+    teams.chatsvc.GoogleCalendar.new(accounts.google_accounts[index].tokens.access_token)
+}
+
+pub fn insert_google_event(
+    oauth: Option<teams.chatsvc.GoogleOAuth>, mut accounts: teams.store.CalendarAccounts, account_id: str, calendar_id: str, draft: teams.chatsvc.GoogleEventDraft,
+) needs { teams.net.Http, teams.base.Locale, std.sys.Clock, std.Log } fails { CalendarError } {
+    let google = google_client(oauth, mut accounts, account_id)?
+    if (try google.insert_event(calendar_id, draft)) is .Err(error) { fail failure_of(error.to_string()) }
+}
+
+pub fn respond_google_event(
+    oauth: Option<teams.chatsvc.GoogleOAuth>, mut accounts: teams.store.CalendarAccounts, account_id: str, calendar_id: str, event_id: str,
+    reply: teams.chatsvc.Reply, send_updates: bool,
+) needs { teams.net.Http, teams.base.Locale, std.sys.Clock, std.Log } fails { CalendarError } {
+    let google = google_client(oauth, mut accounts, account_id)?
+    let status = teams.chatsvc.google_rsvp_status(reply)
+    if (try google.respond(calendar_id, event_id, status, send_updates)) is .Err(error) { fail failure_of(error.to_string()) }
+}
+
+pub fn delete_google_event(
+    oauth: Option<teams.chatsvc.GoogleOAuth>, mut accounts: teams.store.CalendarAccounts, account_id: str, calendar_id: str, event_id: str, send_updates: bool,
+) needs { teams.net.Http, teams.base.Locale, std.sys.Clock, std.Log } fails { CalendarError } {
+    let google = google_client(oauth, mut accounts, account_id)?
+    if (try google.delete_event(calendar_id, event_id, send_updates)) is .Err(error) { fail failure_of(error.to_string()) }
+}
+
+priv fn ensure_access_token(mut accounts: teams.store.CalendarAccounts, index: u64, oauth: teams.chatsvc.GoogleOAuth) needs {
+    teams.net.Http, std.sys.Clock, std.Log,
+} fails { CalendarError } {
+    let now = unix_seconds(time_now())
+    let tokens = accounts.google_accounts[index].tokens.clone()
+    if tokens.expires_at > now + 60i64 && !tokens.access_token.is_empty() { return }
+    if tokens.refresh_token.is_empty() { fail refresh_failed(CREDENTIALS_MISSING) }
+    match (try teams.chatsvc.refresh_access_token(oauth, tokens.refresh_token)) {
+        .Ok(bundle) => accounts.google_accounts[index].tokens = teams.store.GoogleTokenSet {
+            access_token: bundle.access_token.clone(),
+            refresh_token: if bundle.refresh_token.is_empty() { tokens.refresh_token.clone() } else { bundle.refresh_token.clone() },
+            expires_at: now + std.num.max(bundle.expires_in, 60i64),
+        }
+        .Err(error) => {
+            // Surface to week load as CalendarLoadFailure, never an empty week for a failed sign-in.
+            let failure = refresh_failed(error.to_string())
+            std.Log.info("calls: ${failure.message}")
+            fail failure
+        }
+    }
+}
+
+priv fn refresh_failed(detail: str) -> CalendarError { CalendarError { message: "$REFRESH_FAILED_PREFIX$detail" } }
+
+/// True when another fetch cannot succeed until the user signs in to Google again.
+pub fn needs_sign_in(message: str) -> bool { message.starts_with(REFRESH_FAILED_PREFIX) || message == MISSING_CLIENT_ID }
+
+/// The error text in the UI language. Other messages are returned as they are.
+pub fn localize_error(message: str) -> str needs { teams.base.Locale } {
+    if message == MISSING_CLIENT_ID { return tr("settings.calendar.not_in_build") }
+    if !message.starts_with(REFRESH_FAILED_PREFIX) { return message.clone() }
+    let detail: str = message[REFRESH_FAILED_PREFIX.len()..message.len()].clone()
+    if detail == CREDENTIALS_MISSING { detail = tr("state.calendar.google_credentials_missing") }
+    teams.base.ui_locale.tr_with("state.calendar.google_refresh_failed", [("error", detail)])
+}

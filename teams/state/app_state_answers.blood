@@ -1,0 +1,395 @@
+/// Everything that comes to `AppState` from beside the window: events of the loops, answers of jobs, timers.
+namespace teams.state
+
+/// Takes what a loop beside the window tells.
+pub fn AppState.apply(mut s: AppState, move event: BackendEvent, mut cx: Cx) needs { Ui } {
+    match event {
+        .Connection { state } => s.apply_connection(state, mut cx),
+        .BrowserSignIn { state } => {
+            if state != s.browser_sign_in { teams.base.diagnostics.record("browser_sign_in: ${debug_name("$state")}") }
+            s.browser_sign_in = state.clone()
+            s.refresh_connection_banner(mut cx)
+            cx.emit(.Status)
+        }
+        .SignInHost { host } => {
+            if host != s.sign_in_host {
+                s.sign_in_host = host.clone()
+                cx.emit(.Status)
+            }
+        }
+        .SwitchToPersonal { account } => s.switch_to_personal(account, mut cx),
+        .PersonalSession { engine } => s.take_personal_session(engine, mut cx),
+        .PersonalPresence { engine, updates } => s.apply_personal_presence(engine, updates, mut cx),
+        .Calls => s.take_calls(mut cx),
+        .CallUpdate { call_id, update } => {
+            s.take_call_update(call_id, update, mut cx)
+            return
+        }
+        .CallStopped { call_id } => {
+            s.call_stopped(call_id, mut cx)
+            return
+        }
+        .Ring { event: ring } => s.on_engine_event(ring, mut cx),
+        .ThreadChanged { conversation_id } => s.on_thread_changed(conversation_id, mut cx),
+        .Calendar { events } => {
+            s.apply_calendar(events, mut cx)
+            cx.emit(.Calendar { request: .AgendaPolled })
+        }
+        .RetryWithoutOsSso => s.retry_without_os_sso(mut cx),
+        .Progress { id, percent } => s.take_progress(id, percent, mut cx),
+        .IncomingImages { images } => s.prefetch_images(images, mut cx),
+        .Engine { engine } => s.take_engine(engine, mut cx),
+        .Core { event: core } => s.apply_core(core, mut cx),
+        .Typing { event: typing } => s.apply_typing(typing, mut cx),
+        .Live { state } => {
+            if s.live == state { return }
+            s.live = state
+            s.refresh_connection_banner(mut cx)
+            cx.emit(.Status)
+        }
+        .Orgs { list } => {
+            if !s.take_org_list(list) { return }
+            s.apply_recording_rights()
+            cx.emit(.Status)
+        }
+        .Opener => {
+            s.org_opener = true
+            cx.emit(.Status)
+        }
+        .GuestOrgRefused { tenant_id } => s.leave_refused_guest_org(tenant_id, mut cx),
+        .OrgGone { org_id } => s.org_gone(org_id, mut cx),
+        .OrgSignIn { org_id, needed } => {
+            let changed = if needed { s.org_sign_in.insert(org_id) } else { s.org_sign_in.remove(org_id) }
+            if changed { cx.emit(.Status) }
+        }
+        .OrgLiveBlocked { org_id, blocked } => {
+            let changed = if blocked { s.blocked_orgs.insert(org_id) } else { s.blocked_orgs.remove(org_id) }
+            // Status shares it with the loaded guest orgs, like the sign-in marks.
+            if changed { cx.emit(.Status) }
+        }
+        .OrgMessage { message } => {
+            let chats = s.org_unread.get_cloned(message.org.id) ?? []
+            push_new(mut chats, message.conversation_id)
+            s.org_unread.insert(message.org.id.clone(), chats)
+            cx.emit(.OrgMessage { message: message.clone() })
+        }
+        .Synced { at, full } => {
+            if full && !s.mode.demo && !s.mode.read_only && s.engine is .Some(engine) { cx.call(engine, .RetryDiscardedAttachments, .DiscardRetry) }
+            let first = s.last_sync.is_none()
+            s.last_sync = .Some(at)
+            if !first { return }
+            s.refresh_saved(mut cx)
+            cx.emit(.Status)
+        }
+    }
+    cx.notify()
+}
+
+fn AppState.apply_connection(mut s: AppState, state: ConnectionState, mut cx: Cx) needs { Ui } {
+    if state is .LoginRequired { s.drop_personal_session() }
+    // A later "sign in again" from another scope must not hide the personal-account stop.
+    if s.connection is .UnsupportedAccount && state is .LoginRequired { return }
+    if state == s.connection { return }
+    teams.base.diagnostics.record("connection: ${debug_name("$state")}")
+    s.connection = state.clone()
+    if state is .Online {
+        // The account that signed in works: the next refusal may retry SSO off again.
+        clear_os_sso_refused(s.account)
+        cx.emit(.Calendar { request: .CameOnline })
+    }
+    s.refresh_connection_banner(mut cx)
+    cx.emit(.Status)
+    if state is .Online {
+        // A read mark is only sent while online; the conversation view reads the
+        // open conversation again on a sidebar event.
+        s.work_read_marks.connection_back()
+        cx.emit(.Sidebar)
+        s.warm_recent_chats(mut cx)
+    }
+}
+
+fn AppState.take_engine(mut s: AppState, engine: EngineId, mut cx: Cx) needs { Ui } {
+    s.engine = .Some(engine)
+    if s.custom_emoji_deferred { s.load_custom_emoji(mut cx) }
+    cx.emit(.EngineReady)
+    s.resend_outbox(mut cx)
+    s.refresh_scheduled(mut cx)
+    s.refresh_translation_settings(mut cx)
+    s.refresh_recording_policy(mut cx)
+    s.refresh_messaging_policy(mut cx)
+    s.refresh_sound_settings(mut cx)
+    s.refresh_chat_settings(mut cx)
+    s.request_presence(s.directory.waiting_presence_ids(), mut cx)
+    s.watch_followed_presence(mut cx)
+    s.refresh_own_status(mut cx)
+    cx.emit(.Status)
+}
+
+fn AppState.apply_core(mut s: AppState, event: teams.core.CoreEvent, mut cx: Cx) needs { Ui } {
+    match event {
+        .SidebarChanged => s.reload_sidebar_after_sync(mut cx),
+        .ChatRekeyed { old_id, new_id, kept_target_draft } => s.rekey_chat(old_id, new_id, kept_target_draft, mut cx),
+        .ActivityChanged => cx.emit(.Activity),
+        .MessagesChanged { conversation_id } | .ReceiptsChanged { conversation_id } => {
+            s.clear_typists_who_sent(conversation_id, mut cx)
+            s.refresh_language_stamps(conversation_id, mut cx)
+            cx.emit(.Messages { conversation_id: conversation_id.clone() })
+        }
+        .MessagesStoredLate { conversation_id, message_ids } => s.late_arrivals.insert(conversation_id, message_ids),
+        .ImagesChanged { keys } => {
+            let changed = [key.clone() for key in keys if s.directory.image_requested(key)]
+            for key in changed { if s.engine_image(key) is .Some(entry) { s.directory.set_image(key, entry.clone()) } }
+            if !changed.is_empty() {
+                cx.emit(.Images { keys: changed })
+                // The shell draws an open task dialog and does not listen to image events.
+                if s.task_dialog.is_some() { cx.emit(.TaskDialog) }
+            }
+        }
+        .PresenceChanged => {
+            let changed = s.sync_presence()
+            s.announce_followed_changes(mut cx)
+            s.directory.save_presence(s.store, changed)
+            cx.emit(.Directory)
+        }
+        .PresenceStatusChanged { status } => {
+            s.apply_own_status(status, mut cx)
+            s.reload_directory()
+        }
+        .PinsChanged { conversation_id } => s.refresh_pins(conversation_id, mut cx),
+        // Only the photos of these people are new; the rest of the directory stays as it is.
+        .AvatarsChanged { user_ids } => { if !s.mode.demo { s.read_fetched_avatars(user_ids, false, mut cx) } }
+        .FoldersChanged | .Error { .. } => {
+            if !s.mode.demo { s.reload_directory() }
+            cx.emit(.Directory)
+        }
+    }
+}
+
+pub fn AppState.on_timer(mut s: AppState, timer: Timer, mut cx: Cx) needs { Ui } {
+    match timer {
+        .NoticeExpired { id } => {
+            let due = if s.notice is .Some(notice) { notice.id == id } else { false }
+            if due { s.dismiss_notice(mut cx) }
+        }
+        .ConnectionBanner => s.refresh_connection_banner(mut cx),
+        .TypingExpiry => s.expire_typing(mut cx),
+        .AutoTranslate { conversation_id } => s.run_auto_translate(conversation_id, mut cx),
+        .FetchDelivered { conversation_id } => { if s.engine is .Some(engine) { cx.call(engine, .FetchNewer { conversation_id: conversation_id.clone() }, .Nothing) } }
+        .DemoDownload { id, step } => s.demo_download_step(id, step, mut cx),
+        .EndDownloadsPeek { generation } => { if s.downloads.peek_generation == generation { s.end_downloads_peek(mut cx) } }
+        .HideDownloads { generation } => s.hide_downloads_in_title(generation, mut cx),
+        .DemoProfile { user_id } => s.finish_demo_profile(user_id, mut cx),
+        .CardDone { scope, action_key } => {
+            s.cards.clear_done(action_key)
+            s.announce_cards(scope, mut cx)
+        }
+        .CloseTaskDialog => s.close_task_dialog(mut cx),
+        .DemoCard { work, task } => s.answer_demo_card(work, task, mut cx),
+        .LinkExpired { since } => s.expire_pending_link(since, mut cx),
+        .PollScheduled => s.tick_scheduled(mut cx),
+        .Resend { group, attempt } => s.retry_resend(group, attempt, mut cx),
+        .Call { timer: call_timer } => s.on_call_timer(call_timer, mut cx),
+    }
+}
+
+/// Takes the answer of a job.
+pub fn AppState.finish(mut s: AppState, move done: Done, mut cx: Cx) needs { Ui } {
+    let Done { job, answer } = move done
+    match move job {
+        .LoadSidebar { local_changes, .. } => s.finish_sidebar_load(answer, local_changes, mut cx),
+        .CachedAvatars { user_ids, .. } => {
+            if move answer is .Avatars { cached, uncached } { s.take_cached_avatars(cached, uncached, mut cx) } else { s.directory.drop_pending_avatars(user_ids) }
+        }
+        .FetchedAvatars { user_ids, asked, .. } => {
+            if move answer is .Avatars { cached, .. } { s.take_fetched_avatars(cached, if asked { user_ids } else { [] }, mut cx) }
+        }
+        .Engine { then, .. } => s.finish_call(then, answer, mut cx),
+        .Download { download, .. } => s.finish_download(download.key, if answer is .Text { text } { .Ok(text.clone()) } else { .Err(answer.failure() ?? "") }, mut cx),
+        .ReadOutbox { cutoff, released, .. } => s.start_resend(answer, cutoff, released, mut cx),
+        .Resend { engine, group, record, attempt, .. } => s.finish_resend(engine, group, record, attempt, answer, mut cx),
+        .LoadSpeller { generation, .. } => s.finish_speller(answer, generation, mut cx),
+        .DownloadDictionary { language, .. } => s.finish_dictionary(language.code, answer, mut cx),
+        .SpellSuggestions { generation, .. } => s.finish_spell_suggestions(answer, generation, mut cx),
+        .Calls { then, .. } => s.finish_call_answer(then, answer, mut cx),
+        .BackgroundImage { image, pick, .. } => s.finish_call_answer(.BackgroundImage { pick, id: image.id }, answer, mut cx),
+        .BackgroundCatalog { .. } => s.finish_call_answer(.BackgroundCatalog, answer, mut cx),
+        .CreateMeeting { id, .. } => s.finish_create_meeting(id, answer, mut cx),
+    }
+}
+
+fn AppState.finish_call(mut s: AppState, move then: Then, move answer: Answer, mut cx: Cx) needs { Ui } {
+    match then {
+        .Nothing => {}
+        .ChatAction { label, revert, next } => {
+            if answer.failure() is .Some(reason) {
+                s.take_back(revert, mut cx)
+                s.raise_notice(teams.base.ui_locale.tr_with("state.action_failed", [("label", label.clone()), ("reason", reason.clone())]), .None, mut cx)
+            } else {
+                s.follow_up(next, mut cx)
+            }
+        }
+        .ChannelAction { failure, revert, success } => {
+            if answer.is_failure() {
+                // The notice says only what failed; the reason goes to the diagnostics log.
+                if answer.server_reason() is .Some(reason) {
+                    log_warning("$failure: $reason")
+                    teams.base.diagnostics.record("channel action: $failure: $reason")
+                }
+                s.take_back(revert, mut cx)
+                s.raise_notice(failure, .None, mut cx)
+            } else if success is .Some(text) {
+                s.raise_notice(text, .None, mut cx)
+            }
+        }
+        .AddressIds { addresses } => {
+            // A dropped job counts as a failed lookup of its whole group.
+            let none: Option<str> = .None
+            if answer is .Addresses { found } { s.apply_address_ids(found, mut cx) }
+            else { s.apply_address_ids([(address.clone(), none.clone()) for address in addresses], mut cx) }
+        }
+        .ActivityRead => { if answer.is_failure() { cx.emit(.Activity) } }
+        .Screen { id } => cx.answers.push(ScreenAnswer { id, answer }),
+        .MessagingPolicy => {
+            if answer is .Flag { on } {
+                s.allow_priority_messages = on
+                s.changed(mut cx)
+            }
+        }
+        .Card { work } => s.finish_card_work(work, answer, mut cx),
+        .CardChoices { scope, key } => s.show_choice_results(scope, key, answer, mut cx),
+        .ChatApps { conversation_id } => s.finish_chat_apps(conversation_id, answer, mut cx),
+        .UserApps => {
+            if answer is .Apps { apps } { s.user_apps = .Some(apps.clone()) }
+            cx.notify()
+        }
+        .CopiedMessageLink => s.copied_message_link(answer, mut cx),
+        .LanguageSettings => s.finish_language_settings(answer, mut cx),
+        .LanguageStamps { conversation_id, unasked } => s.finish_language_stamps(conversation_id, unasked, answer, mut cx),
+        .Pins { chat_id } => { if answer is .Pins { pins } { s.store_pins(chat_id, pins, mut cx) } }
+        .Saved => { if answer is .Saved { items } { s.apply_saved(items, mut cx) } }
+        .Scheduled => { if answer is .Scheduled { drafts } { s.apply_scheduled(drafts, mut cx) } }
+        .ShareToOutlook { record, subject } => s.finish_share(record, subject, answer, mut cx),
+        .Translations { conversation_id, items, target } => s.apply_translations(conversation_id, items, target, answer, mut cx),
+        .Avatars { user_ids } => s.read_fetched_avatars(user_ids, true, mut cx),
+        .Calls { then: next } => s.finish_call_answer(next, answer, mut cx),
+        .ChatSettings => {
+            if answer is .ChatSettings { document } { s.apply_chat_settings(document, mut cx) }
+            else if answer.server_reason() is .Some(reason) { log_warning("chat settings not read: $reason") }
+        }
+        .CustomEmoji => {
+            s.finish_custom_emoji(if answer is .Texts { texts } { .Some(texts.clone()) } else { .None }, instant_now())
+            cx.emit(.CustomEmoji)
+        }
+        .DeletedChannel { channel_id, channel_name, general_id } => s.finish_delete_channel(channel_id, channel_name, general_id, answer, mut cx),
+        .DiscardRetry => { if answer.is_failure() { teams.base.diagnostics.record("attachments: discard retry interrupted") } }
+        .Image { image, started } => s.finish_image(image, started, answer, mut cx),
+        .ImagePrefetch { image, rest } => s.finish_image_prefetch(image, rest, !answer.is_failure(), mut cx),
+        .Link { link_use } => {
+            if answer is .Text { text } { s.use_link(text, link_use, mut cx) }
+            else { s.raise_notice(link_use.failure(answer.failure() ?? ""), .None, mut cx) }
+        }
+        .OlderChats => { if answer.server_reason() is .Some(reason) { teams.base.diagnostics.record("sync: older chats not loaded: $reason") } }
+        .OneOnOne { chat_use } => s.finish_one_on_one(chat_use, answer, mut cx),
+        .PostFollowState { channel_id, root_id } => s.finish_post_follow_state(channel_id, root_id, answer, mut cx),
+        .Presence { user_ids } => s.finish_presence(user_ids, answer, mut cx),
+        .Profile { user_id } => s.finish_profile(user_id, answer, mut cx),
+        .PersonalProfile { user_id } => s.add_personal_details(user_id, answer, mut cx),
+        .QuietImage { image } => s.finish_quiet_image(image, mut cx),
+        .PersonalReceipt { conversation_id, horizon } => s.finish_receipt(conversation_id, horizon, answer),
+        .ReadMark { conversation_id } => s.finish_read_mark(conversation_id, answer, mut cx),
+        .SectionPlaced => s.finish_section_placed(answer, mut cx),
+        .SoundSettings => {
+            if answer is .SoundSettings { settings } { s.apply_account_sounds(settings, mut cx) }
+            else if answer.server_reason() is .Some(reason) { log_warning("sound settings not read: $reason") }
+        }
+        .TeamMembers { team_id } => s.finish_member_load(team_id, answer, mut cx),
+        .WorkLocation { previous } => {
+            if !answer.is_failure() { return }
+            s.own_status = previous.clone()
+            s.raise_notice(teams.base.ui_locale.tr("status.work_location_failed"), .None, mut cx)
+        }
+    }
+}
+
+/// Undoes a change the server refused.
+fn AppState.take_back(mut s: AppState, revert: Revert, mut cx: Cx) needs { Ui } {
+    match revert {
+        .Nothing => {}
+        .Chat { chat } => s.restore_chat_locally(chat, mut cx),
+        .ChatMuted { chat_id, muted } => {
+            let _ = try s.store.set_chat_muted(chat_id, muted)
+            s.reload_sidebar(mut cx)
+        }
+        .ChatSettings { previous } => s.apply_chat_settings(previous, mut cx),
+        .ChannelHidden { channel_id, hidden } => {
+            let _ = try s.store.set_channel_hidden(channel_id, hidden)
+            s.reload_sidebar(mut cx)
+        }
+        .ChannelNotifications { channel_id, previous } => {
+            let _ = try s.store.set_channel_notifications(channel_id, previous)
+            s.reload_sidebar(mut cx)
+        }
+        .DefaultReactions { previous } => {
+            store_account_default_reactions(s.store, .Some(previous.clone()))
+            s.changed(mut cx)
+        }
+        .Activity => cx.emit(.Activity),
+        .MarkingChannels => { s.marking_channels_read = false }
+        .LanguageSettings { previous } => {
+            s.translation.settings = previous.clone()
+            s.save_translation_settings()
+            translation_changed(mut cx)
+        }
+        .Pins { chat_id, previous } => s.store_pins(chat_id, previous, mut cx),
+        .Saved { entry, saved } => s.revert_saved(entry, saved, mut cx),
+        .OwnStatus { previous, presence } => {
+            s.own_status = previous.clone()
+            s.show_own_presence(presence, mut cx)
+        }
+        .Picture { chat_id } => { let _ = s.pictures_in_flight.remove(chat_id) }
+        .PinnedChannels { previous } => s.apply_pinned_channels(previous, mut cx),
+        .PostFollow { channel_id, root_id, previous } => {
+            s.post_follows.set(channel_id, root_id, previous)
+            cx.emit(.Directory)
+            cx.notify()
+        }
+        .SectionChange => s.finish_section_change(mut cx),
+        .SectionSettings { previous, updated } => {
+            if stored_section_settings(s.store) is .Some(stored) { s.apply_section_settings(stored, mut cx) }
+            else if s.directory.section_settings == updated { s.apply_section_settings(previous, mut cx) }
+        }
+        .SkinTone { previous } => store_account_skin_tone(s.store, previous),
+        .Sounds { previous } => s.apply_account_sounds(previous, mut cx),
+        .StatusNote { previous } => {
+            s.own_status = previous.clone()
+            cx.emit(.Directory)
+            cx.notify()
+        }
+        .TeamHidden { team_id, hidden } => {
+            let _ = try s.store.set_team_hidden(team_id, hidden)
+            s.reload_sidebar(mut cx)
+        }
+        .Unread { chat_id, read_at } => {
+            let _ = try s.store.mark_chat_read(chat_id, read_at)
+            if s.keeps_unread(chat_id) { s.keep_unread = .None }
+            s.reload_sidebar(mut cx)
+        }
+    }
+}
+
+fn AppState.follow_up(mut s: AppState, next: Next, mut cx: Cx) needs { Ui } {
+    match next {
+        .Nothing => {}
+        .HiddenChat { chat, text } => {
+            let undo = NoticeAction { label: teams.base.ui_locale.tr("state.label.undo"), run: .UndoHideChat { chat: chat.clone() } }
+            s.raise_notice(text, .Some(undo), mut cx)
+        }
+        .MarkedChannels => {
+            s.marking_channels_read = false
+            s.reload_sidebar(mut cx)
+        }
+        .Picture { chat_id } => { let _ = s.pictures_in_flight.remove(chat_id) }
+        .ReloadSidebar => s.reload_sidebar(mut cx),
+        .SectionChange => s.finish_section_change(mut cx),
+    }
+}

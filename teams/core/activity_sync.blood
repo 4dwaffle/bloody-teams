@@ -1,0 +1,143 @@
+/// The feed of the Activity panel.
+namespace teams.core
+
+priv const META_ACTIVITY_FEED: str = "activity_feed"
+
+pub fn stored_activity_feed(store: teams.store.Store) -> Option<teams.chatsvc.ActivitySnapshot> needs { teams.store.Native } {
+    let text = (store.meta(META_ACTIVITY_FEED) ?? .None)?
+    try { .Some(std.json.decode(text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// The server feed as last read, and the marks set here that it may not show yet.
+struct ActivityState {
+    refreshing: bool = false
+    refresh_requested: bool = false
+    snapshot: Option<teams.chatsvc.ActivitySnapshot> = .None
+    loaded: bool = false
+    marked_read: Vec<str> = []
+    marked_all_read_ms: Option<i64> = .None
+}
+
+fn ActivityState.begin_refresh(mut state: ActivityState) -> bool {
+    if state.refreshing {
+        state.refresh_requested = true
+        return false
+    }
+    state.refreshing = true
+    true
+}
+
+fn ActivityState.refresh_again(mut state: ActivityState) -> bool {
+    let again = state.refresh_requested
+    state.refresh_requested = false
+    state.refreshing = again
+    again
+}
+
+/// A fetch can start before a mark-read PUT lands; keep the mark until the server shows it.
+fn ActivityState.apply_local_marks(mut state: ActivityState, mut snapshot: teams.chatsvc.ActivitySnapshot) {
+    let pending: Vec<str> = []
+    for message_id in state.marked_read {
+        if snapshot.items.any({ item => item.message_id == message_id && !snapshot.is_read(item) }) { pending.push(message_id.clone()) }
+    }
+    for message_id in pending { let _ = snapshot.mark_read(message_id) }
+    state.marked_read = pending
+    if state.marked_all_read_ms is .Some(marked_ms) {
+        if snapshot.horizons.bookmark_ms >= marked_ms { state.marked_all_read_ms = .None } else { snapshot.mark_all_read(marked_ms) }
+    }
+}
+
+fn ActivityState.current(mut state: ActivityState, store: teams.store.Store) -> Option<teams.chatsvc.ActivitySnapshot> from {} needs { teams.store.Native } {
+    if !state.loaded {
+        state.snapshot = stored_activity_feed(store)
+        state.loaded = true
+    }
+    state.snapshot.clone()
+}
+
+fn ActivityState.commit(mut state: ActivityState, store: teams.store.Store, snapshot: teams.chatsvc.ActivitySnapshot) -> bool needs { teams.store.Native } fails { Error } {
+    if state.current(store) == .Some(snapshot.clone()) { return false }
+    stored(try store.set_meta(META_ACTIVITY_FEED, std.json.encode(snapshot)))?
+    state.snapshot = .Some(snapshot.clone())
+    true
+}
+
+/// The activity state for a change that also writes the store; `put_activity` gives it back.
+priv fn SyncEngine.take_activity(e: SyncEngine) -> ActivityState needs { EngineState } {
+    e.enter("activity")
+    let state = ActivityState {}
+    EngineState.with(e.id) { mut s => state = s.activity.clone() }
+    state
+}
+
+priv fn SyncEngine.put_activity(e: SyncEngine, state: ActivityState) needs { EngineState } {
+    EngineState.with(e.id) { mut s => s.activity = state.clone() }
+    e.leave("activity")
+}
+
+/// The server feed, stored for the Activity panel; its mentions feed the channel badges.
+fn SyncEngine.refresh_activity_feed(e: SyncEngine) -> Vec<teams.chatsvc.MentionActivity> needs { EngineIo } fails { Error } {
+    let snapshot = Remote.activity_feed(e.connection)?
+    let state = e.take_activity()
+    state.apply_local_marks(mut snapshot)
+    let mentions = teams.chatsvc.mentions_of(snapshot)
+    let changed = try state.commit(e.store, snapshot)
+    e.put_activity(state)
+    if changed? { e.emit(.ActivityChanged) }
+    mentions
+}
+
+/// A push on the feed conversation: one refresh at a time, a push during it triggers one more.
+pub fn SyncEngine.refresh_activity(e: SyncEngine) needs { EngineIo } {
+    let state = e.take_activity()
+    let mine = state.begin_refresh()
+    e.put_activity(state)
+    if !mine { return () }
+    loop {
+        if (try e.refresh_activity_feed()) is .Err(error) { e.report("cannot refresh the activity feed: $error") }
+        let after = e.take_activity()
+        let again = after.refresh_again()
+        e.put_activity(after)
+        if !again { break }
+    }
+}
+
+pub fn SyncEngine.mark_activity_read(e: SyncEngine, message_id: str) needs { EngineIo } fails { Error } {
+    let state = e.take_activity()
+    if !state.marked_read.contains(message_id) { state.marked_read.push(message_id.clone()) }
+    e.put_activity(state)
+    if (try Remote.mark_activity_read(e.connection, message_id)) is .Err(error) {
+        let failed = e.take_activity()
+        failed.marked_read.retain { marked => marked != message_id }
+        e.put_activity(failed)
+        fail error
+    }
+    e.update_stored_feed(.Some(message_id.clone()), 0)?
+}
+
+pub fn SyncEngine.mark_all_activity_read(e: SyncEngine) needs { EngineIo } fails { Error } {
+    let now_ms = millis_of(std.sys.Clock.wall())
+    let state = e.take_activity()
+    state.marked_all_read_ms = .Some(now_ms)
+    e.put_activity(state)
+    if (try Remote.mark_all_activity_read(e.connection, now_ms)) is .Err(error) {
+        let failed = e.take_activity()
+        failed.marked_all_read_ms = .None
+        e.put_activity(failed)
+        fail error
+    }
+    e.update_stored_feed(.None, now_ms)?
+}
+
+/// Marks one message, or without one everything until `now_ms`, as read in the stored feed.
+priv fn SyncEngine.update_stored_feed(e: SyncEngine, message_id: Option<str>, now_ms: i64) needs { EngineIo } fails { Error } {
+    let state = e.take_activity()
+    let changed: Result<bool, Error> = .Ok(false)
+    if state.current(e.store) is .Some(found) {
+        let snapshot = found.clone()
+        if message_id is .Some(id) { let _ = snapshot.mark_read(id) } else { snapshot.mark_all_read(now_ms) }
+        changed = try state.commit(e.store, snapshot)
+    }
+    e.put_activity(state)
+    if changed? { e.emit(.ActivityChanged) }
+}

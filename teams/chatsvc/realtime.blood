@@ -1,0 +1,175 @@
+namespace teams.chatsvc
+
+const STOP_TIMEOUT: std.time.Duration = std.time.Duration { ns: 15000000000 }
+
+@derive(Show, Eq) pub struct RealtimeConfig {
+    pub app: teams.session.App
+    pub host: Option<str>
+    pub default_host: str
+    pub discover_host: bool
+    pub ensure_interval: std.time.Duration
+    pub navigation_settle: std.time.Duration
+    pub max_reattach_backoff: std.time.Duration
+    pub instance: InstanceNames
+    pub forward_callbacks: bool
+    pub ringable: bool
+    pub initially_active: bool
+    pub native: bool
+}
+
+/// Page globals of one Trouter client; a second client in the same tab needs its own names.
+@derive(Show, Eq) pub struct InstanceNames {
+    pub global: str
+    pub binding: str
+    pub endpoint_storage_key: str
+}
+
+impl std.Default for InstanceNames {
+    fn default() -> InstanceNames {
+        InstanceNames { global: DEFAULT_GLOBAL_NAME, binding: DEFAULT_BINDING_NAME, endpoint_storage_key: DEFAULT_EPID_KEY }
+    }
+}
+
+impl std.Default for RealtimeConfig {
+    fn default() -> RealtimeConfig {
+        RealtimeConfig {
+            app: .Teams,
+            host: .None,
+            default_host: DEFAULT_TROUTER_HOST,
+            discover_host: true,
+            ensure_interval: std.time.seconds(30),
+            navigation_settle: std.time.millis(1500),
+            max_reattach_backoff: std.time.seconds(30),
+            instance: InstanceNames.default(),
+            forward_callbacks: false,
+            ringable: false,
+            initially_active: false,
+            native: true,
+        }
+    }
+}
+
+/// The default settings, with the in-page client when `TEAMS_PAGE_TROUTER` is set.
+pub fn RealtimeConfig.from_env() -> RealtimeConfig needs { std.sys.Env } {
+    RealtimeConfig { native: std.sys.Env.var("TEAMS_PAGE_TROUTER").is_none(), ..RealtimeConfig.default() }
+}
+
+/// Teams Free realtime: page-fetch only, in-page SkypeToken, no work auth or host discovery.
+pub fn RealtimeConfig.personal() -> RealtimeConfig {
+    RealtimeConfig {
+        app: .Personal,
+        default_host: PERSONAL_TROUTER_HOST,
+        discover_host: false,
+        native: false,
+        initially_active: true,
+        instance: InstanceNames {
+            global: "__chatsvcPersonalTrouter",
+            binding: "__chatsvcPersonalRealtime",
+            endpoint_storage_key: "__chatsvcPersonalEpid",
+        },
+        ..RealtimeConfig.default()
+    }
+}
+
+/// One Trouter client. `start_with` sets it up; the caller then runs [[Realtime.run]] in a task of
+/// its own.
+@derive(Show, Eq) pub struct Realtime {
+    client: u64
+    host: str
+    registrar: str
+    native: bool
+    config: RealtimeConfig
+    /// The attached tab of the in-page client.
+    tab: Option<AttachedTab>
+}
+
+/// Answers held Trouter callbacks; unanswered ones get an empty 200 after a few seconds.
+@derive(Show, Copy, Eq) pub struct CallbackReplier { client: u64 }
+
+pub fn CallbackReplier.reply(me: CallbackReplier, request_id: i64, status: u16, body: str) needs { RealtimeHub } {
+    RealtimeHub.push_reply(me.client, CallbackReply { request_id, status, body: body.clone() })
+}
+
+pub bundle RealtimeNeeds = { SessionApi, SessionCache, RealtimeHub, RealtimeTab, teams.net.Ws, std.sys.Clock, std.sys.Random, std.Log, std.tasks.Tasks }
+
+/// Works on a parked tab (same origin, localStorage readable); the CDP attachment keeps it from being parked.
+pub fn Realtime.start() -> Realtime needs { RealtimeNeeds } fails { Error } { Realtime.start_with(RealtimeConfig.default())? }
+
+pub fn Realtime.start_with(config: RealtimeConfig) -> Realtime needs { RealtimeNeeds } fails { Error } {
+    let (host, registrar) = realtime_host_resolve(config)
+    // Personal must never touch the work IC3 token, even when TEAMS_PAGE_TROUTER is unset.
+    std.Log.info("realtime: starting trouter host ${host}, registrar host ${registrar_host(registrar)}")
+    let native = config.native && config.app != .Personal
+    let client = RealtimeHub.open(config.initially_active, native)
+    let realtime = Realtime { client, host, registrar, native, config: config.clone(), tab: .None }
+    if native {
+        let _ = SessionApi.access_token(.Teams, ic3_scope(), false)?
+        return realtime
+    }
+    let runner = Runner.new(realtime)
+    let tab = RealtimeTab.attach(config.app, runner.script.binding_name, runner.script.worker_source)?
+    try { let _ = runner.ensure()? } catch { error => {
+        detach_tab(tab, runner.script)
+        fail error
+    } }
+    Realtime { tab: .Some(tab), ..realtime }
+}
+
+/// Runs the client until it is stopped or Microsoft refuses the sign-in.
+pub fn Realtime.run(me: Realtime) needs { RealtimeNeeds } {
+    if me.native {
+        let trouter = NativeTrouter.new(me) ?? return
+        trouter.run()
+    } else {
+        let runner = Runner.new(me)
+        runner.run(me.tab)
+    }
+    RealtimeHub.set_finished(me.client)
+}
+
+/// Checks that the socket still delivers; see [[Liveness.confirm]].
+pub fn Realtime.liveness(me: Realtime) -> Liveness { Liveness { client: me.client } }
+
+pub fn Realtime.host(me: Realtime) -> str { me.host.clone() }
+
+pub fn Realtime.registrar(me: Realtime) -> str { me.registrar.clone() }
+
+/// Waits for the next event; `.None` once the client has ended and every event was read.
+pub fn Realtime.recv(me: Realtime) -> Option<RealtimeEvent> needs { RealtimeHub, std.sys.Clock } {
+    loop {
+        if RealtimeHub.next_event(me.client) is .Some(event) { return .Some(event) }
+        if RealtimeHub.finished(me.client) { return .None }
+        sleep(LOOK_AGAIN)
+    }
+}
+
+/// The next event that is already there.
+pub fn Realtime.poll_next(me: Realtime) -> Option<RealtimeEvent> needs { RealtimeHub } { RealtimeHub.next_event(me.client) }
+
+/// Callbacks only flow when `forward_callbacks` is set. The next one that is already there.
+pub fn Realtime.next_callback(me: Realtime) -> Option<TrouterCallback> needs { RealtimeHub } { RealtimeHub.next_callback(me.client) }
+
+pub fn Realtime.callback_replier(me: Realtime) -> CallbackReplier { CallbackReplier { client: me.client } }
+
+pub fn Realtime.set_activity(me: Realtime, active: bool) needs { RealtimeHub } { RealtimeHub.set_activity(me.client, active) }
+
+pub fn Realtime.resend_activity(me: Realtime) needs { RealtimeHub } { RealtimeHub.ask(me.client, .Resend) }
+
+/// Wakes the native reconnect backoff early, e.g. from the banner's Retry action.
+pub fn Realtime.retry(me: Realtime) needs { RealtimeHub } { RealtimeHub.ask(me.client, .Retry) }
+
+/// Requests socket closure and registration cleanup. Native cleanup may
+/// finish asynchronously after the wait expires. The page runner must finish
+/// before a replacement can safely install its browser binding.
+pub fn Realtime.stop(me: Realtime) needs { RealtimeHub, std.sys.Clock } { me.stop_within(STOP_TIMEOUT) }
+
+fn Realtime.stop_within(me: Realtime, limit: std.time.Duration) needs { RealtimeHub, std.sys.Clock } {
+    RealtimeHub.stop(me.client)
+    let deadline = after(instant_now(), limit)
+    while !RealtimeHub.finished(me.client) {
+        // The native runner owns its endpoint and can finish teardown after stop returns. Do not
+        // release a page attachment while it can still mutate the shared binding.
+        if me.native && instant_now().ns >= deadline.ns { return }
+        sleep(LOOK_AGAIN)
+    }
+}

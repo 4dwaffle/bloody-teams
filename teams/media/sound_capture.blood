@@ -1,0 +1,122 @@
+/// Our own capture of a microphone and of what the computer plays, straight from WASAPI
+/// with shared-mode streams.
+namespace teams.media.sound_capture
+
+const COMMUNICATIONS: i32 = 0i32
+const EXCLUDE_PROCESS: i32 = 1i32
+const INCLUDE_PROCESS: i32 = 2i32
+const ENDPOINT: i32 = 3i32
+const MICROPHONE: i32 = 4i32
+const DENIED: i32 = 2i32
+const READ_SAMPLES: u64 = 4800
+
+@derive(Eq, Show) pub enum Error { Audio { message: str }, MicrophoneDenied }
+pub fn Error.text(e: Error) -> str { match e { .Audio { message } => message.clone(), .MicrophoneDenied => "microphone access denied" } }
+
+@repr(C) @derive(Copy) pub struct RawInfo { sample_rate: u32, channels: u32, is_float: u32, reserved: u32 }
+
+pub shareable extern service Native {
+    priv fn open(kind: i32, process_id: u32, id: [u8], policy: [u8], mut info: RawInfo, mut handle: u64, mut detail: [u8], mut detail_len: u64) -> i32 = "rt_media_sound_open"
+    priv fn read_i16(sound: u64, mut out: [i16]) -> u64 = "rt_media_sound_read_i16"
+    priv fn read_f32(sound: u64, mut out: [f32]) -> u64 = "rt_media_sound_read_f32"
+    priv fn close(sound: u64) -> () = "rt_media_sound_close"
+    priv fn running() -> i32 = "rt_media_sound_running"
+}
+
+pub fn failure(status: i32, detail: [u8]) -> Error { if status == DENIED { .MicrophoneDenied } else { .Audio { message: std.text.from_utf8_lossy(detail) } } }
+
+@derive(Copy, Eq, Show) pub enum LoopbackKind { ProcessExclude, WholeEndpoint, Monitor, Synthetic }
+
+/// A running stream. Closing it never waits for the driver.
+pub linear struct SoundCapture { priv raw: u64, priv is_float: bool, priv channels: u64, priv resampler: teams.media.pcm.MonoResampler }
+
+/// The stream, the name of the device and what Windows does to the sound.
+priv fn open(kind: i32, process_id: u32, device: str, downmix: teams.media.pcm.Downmix) -> (SoundCapture, str, Vec<teams.media.mic_effects.MicEffect>) needs { Native } fails { Error } {
+    let info = RawInfo { sample_rate: 0u32, channels: 0u32, is_float: 0u32, reserved: 0u32 }
+    let raw: u64 = 0
+    let detail = Vec.filled(4096, 0u8)
+    let len: u64 = 0
+    let status = Native.open(kind, process_id, device, teams.media.mic_effects.policy_text(), mut info, mut raw, mut detail, mut len)
+    if status != 0i32 { fail Error.Audio { message: std.text.from_utf8_lossy(detail[0..len]) } }
+    let (name, effects) = read_detail(std.text.from_utf8_lossy(detail[0..len]))
+    (SoundCapture { raw, is_float: info.is_float != 0u32, channels: info.channels.to_u64(), resampler: teams.media.pcm.MonoResampler.new(info.sample_rate, downmix) }, name, effects)
+}
+
+/// The first line is the name; every other one an effect: its id, whether it runs, whether it can be set.
+priv fn read_detail(text: str) -> (str, Vec<teams.media.mic_effects.MicEffect>) {
+    let name = ""
+    let effects: Vec<teams.media.mic_effects.MicEffect> = []
+    let first = true
+    for line in text.split("\n") {
+        if first {
+            name = line.clone()
+            first = false
+            continue
+        }
+        let parts: Vec<str> = []
+        for part in line.split("\t") { parts.push(part.clone()) }
+        if parts.len() == 3 { effects.push(teams.media.mic_effects.MicEffect { id: parts[0].clone(), enabled: parts[1] == "1", can_set: parts[2] == "1" }) }
+    }
+    (name, effects)
+}
+
+/// Moves what arrived since the last call into the queue, as 48 kHz mono.
+pub fn SoundCapture.read_into(mut c: SoundCapture, mut queue: teams.media.pcm.SampleQueue) needs { Native } {
+    loop {
+        let mono: Vec<i16> = []
+        let count: u64 = 0
+        if c.is_float {
+            let raw = Vec.filled(READ_SAMPLES, 0.0f32)
+            count = Native.read_f32(c.raw, mut raw)
+            c.resampler.convert(raw[0..count], c.channels, mut mono)
+        } else {
+            let raw = Vec.filled(READ_SAMPLES, 0i16)
+            count = Native.read_i16(c.raw, mut raw)
+            if c.channels == 1 && c.resampler.passes_through() { queue.push(raw[0..count]) } else { c.resampler.convert(teams.media.pcm.i16_to_f32(raw[0..count]), c.channels, mut mono) }
+        }
+        queue.push(mono)
+        if count == 0 { return }
+    }
+}
+pub fn SoundCapture.close(move c: SoundCapture) needs { Native } {
+    let SoundCapture { raw, .. } = move c
+    Native.close(raw)
+}
+
+/// Opens the microphone as a communications stream, with the Windows effects our own chain
+/// replaces switched off; when that fails, as an ordinary input. Also gives the line for the call report.
+pub fn start_microphone(choice: teams.media.devices.DeviceChoice, downmix: teams.media.pcm.Downmix) -> (SoundCapture, str) needs { Native } fails { Error } {
+    let device = match choice { .SystemDefault => "", .Device { key } => key.clone() }
+    let failed = ""
+    try {
+        let (capture, name, effects) = open(COMMUNICATIONS, 0u32, device, downmix)?
+        let active = [e.name() for e in effects if e.enabled]
+        return (move capture, "wasapi communications ($name), windows effects: ${std.text.join(active, ", ")}")
+    } catch { e => failed = e.text() }
+    let (capture, name, _effects) = open(MICROPHONE, 0u32, device, downmix)?
+    (move capture, "wasapi ($name), wasapi communications failed: $failed")
+}
+
+/// What the computer plays without what this program plays, so the call does not echo; a warning when that is not possible.
+pub fn start_loopback() -> (SoundCapture, LoopbackKind, Option<str>) needs { Native } fails { Error } {
+    let failed = ""
+    try {
+        let (capture, _name, _effects) = open(EXCLUDE_PROCESS, 0u32, "", .Average)?
+        return (move capture, .ProcessExclude, .None)
+    } catch { e => failed = e.text() }
+    let (capture, _name, _effects) = open(ENDPOINT, 0u32, "", .Average)?
+    (move capture, .WholeEndpoint, .Some("process loopback unavailable ($failed); capturing the whole endpoint, call audio may echo"))
+}
+
+/// Only the audio of `process_id` and its children, for checking what an app plays out.
+pub fn start_process_capture(process_id: u32) -> SoundCapture needs { Native } fails { Error } {
+    let (capture, _name, _effects) = open(INCLUDE_PROCESS, process_id, "", .Average)?
+    capture
+}
+
+/// Opens the microphone the way a call does and lists the Windows effects running on that stream.
+pub fn probe_effects(choice: teams.media.devices.DeviceChoice) -> (str, Vec<teams.media.mic_effects.MicEffect>) needs { Native } fails { Error } {
+    let (capture, name, effects) = open(COMMUNICATIONS, 0u32, match choice { .SystemDefault => "", .Device { key } => key.clone() }, .Speech)?
+    capture.close()
+    (name, effects)
+}

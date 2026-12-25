@@ -1,0 +1,380 @@
+/// What the loops of one organization share with each other and with the window. A running organization is a number, and
+/// this service keeps its state.
+namespace teams.state
+
+/// One organization that syncs, from `open_home` or `open_guest` until `stop_backend`.
+@derive(Copy, Eq, Hash, Show) pub struct BackendId { pub raw: u64 }
+
+/// Work a live event or a finished read starts beside the loop that saw it.
+@derive(Eq, Show)
+pub enum LiveWork {
+    Message { event: teams.chatsvc.MessageEvent },
+    Receipt { event: teams.chatsvc.MessageEvent },
+    ReceiptStatus { status: teams.chatsvc.StatusEvent },
+    Activity,
+    /// Statuses pushed while live updates were down are gone: read them again.
+    PresenceReconnected,
+    OwnStatus,
+    PresenceEndpoint { endpoint: teams.chatsvc.TrouterEndpoint },
+    /// The text of a message that arrived without it, and its pictures.
+    Arrival { conversation_id: str, message_id: str, received_at: std.time.Timestamp },
+    HealForwards,
+    FillLines,
+}
+
+/// Work that takes minutes has a worker of its own, so it never holds up a message.
+pub fn LiveWork.is_long(w: LiveWork) -> bool { w is .HealForwards || w is .FillLines }
+
+/// Which workers do it.
+@derive(Copy, Eq, Show)
+pub enum WorkQueue {
+    Short,
+    /// Waits up to twelve seconds for the server and sleeps most of that time.
+    Arrivals,
+    Long,
+}
+
+pub fn LiveWork.queue(w: LiveWork) -> WorkQueue { if w.is_long() { .Long } else if w is .Arrival { .. } { .Arrivals } else { .Short } }
+
+pub struct BackendState {
+    /// The home organization of the account; the home organization names itself.
+    pub home: BackendId
+    pub engine: Option<teams.core.SyncEngine> = .None
+    /// What the window has not read yet.
+    events: Vec<BackendEvent> = []
+    nudges: Vec<Resync> = []
+    signals: Vec<LinkSignal> = []
+    work: Vec<LiveWork> = []
+    long_work: Vec<LiveWork> = []
+    arrivals: Vec<LiveWork> = []
+    /// See `start_order.blood`. Those of the organization itself.
+    pub marks: StartMarks = StartMarks { listed: false, settled: false, failed: false, begun: .None }
+    /// Whether the user is active. `activity_changes` lets each loop see a change once.
+    pub active: bool = false
+    pub activity_changes: u64 = 0
+    pub call_presence: teams.chatsvc.EndpointPresence = .Available
+    pub call_presence_changes: u64 = 0
+    /// The live connection sends the activity again.
+    resend: bool = false
+    live_retry: bool = false
+    /// The banner's retry and a finished sign-in reconnect everything at once, not only live updates.
+    reconnect: bool = false
+    /// The browser came back from Microsoft's sign-in: a failed sync does not wait for its next try.
+    signed_in: bool = false
+    /// The key of the page's token cache gets its expiry now.
+    key_due: bool = false
+    /// The user is still asked who signs in: see `open_home_later`.
+    pub waits: bool = false
+    /// The agenda is read now.
+    poll_calendar: bool = false
+    /// Counts syncs that worked again after failing. Only a live start waiting out its backoff hears it.
+    pub network_back: u64 = 0
+    pub live_refused: bool = false
+    pub live: bool = false
+    pub first_read_started: bool = false
+    /// The loops end.
+    pub stop: bool = false
+    /// The organization's presence link has started, so quitting waits for it.
+    linked: bool = false
+    unregister: bool = false
+    /// The rest is of the account, so only the home organization's is used.
+    pub renewal: RenewalWait = RenewalWait { since: .None, asked: false }
+    /// One decision per session: the sync and realtime loops and the call engine can refuse at the
+    /// same time, and a second look at the marker (already written) would wrongly adopt the personal
+    /// context.
+    pub refusal_handled: bool = false
+    /// The organization in the window, when that is not the account's own one, and whether one is to come there after the sign-in.
+    on_screen: Option<BackendId> = .None
+    expects_guest: bool = false
+    /// The organizations that are open, so they get no watch.
+    pub opened_orgs: Vec<str> = []
+    desk: CallDesk = CallDesk {}
+    account: Option<teams.store.account.Account> = .None
+    /// See `BackendOptions.pictures`.
+    pictures: Option<str> = .None
+    session: Option<teams.session.Session> = .None
+    /// The store of a personal account, and which of its connections `session` is.
+    personal_store: Option<teams.store.Store> = .None
+    personal_serial: u64 = 0
+    /// The pictures of waiting personal messages that are uploaded already, by row.
+    uploads: std.BTreeMap<str, Vec<teams.chatsvc.AmsImage>> = std.BTreeMap.new()
+    /// See `BackendOptions.native_live`.
+    native_live: bool = true
+    /// See `BackendOptions.read_only`.
+    read_only: bool = false
+    /// Counts how often the machine woke from sleep while a live connection started.
+    resumes: u64 = 0
+}
+
+pub fn BackendState.send(mut s: BackendState, event: BackendEvent) { if !s.stop { s.events.push(event.clone()) } }
+
+pub fn BackendState.nudge(mut s: BackendState, resync: Resync) { s.nudges.push(resync) }
+
+/// The larger of the waiting nudges.
+fn BackendState.take_nudge(mut s: BackendState) -> Option<Resync> {
+    let wanted: Option<Resync> = .None
+    for resync in s.nudges { wanted = .Some(if wanted is .Some(known) { std.num.max(known, resync) } else { resync }) }
+    s.nudges = []
+    wanted
+}
+
+pub fn BackendState.add_work(mut s: BackendState, work: LiveWork) {
+    match work.queue() {
+        .Short => s.work.push(work.clone()),
+        .Arrivals => s.arrivals.push(work.clone()),
+        .Long => if !s.long_work.contains(work) { s.long_work.push(work.clone()) }
+    }
+}
+
+fn BackendState.take_work(mut s: BackendState, long: bool) -> Option<LiveWork> { if long { s.long_work.try_remove(0) } else { s.work.try_remove(0) } }
+
+fn BackendState.take_from(mut s: BackendState, queue: WorkQueue) -> Option<LiveWork> { match queue { .Short => s.take_work(false), .Arrivals => s.arrivals.try_remove(0), .Long => s.take_work(true) } }
+
+fn BackendState.take_live_retry(mut s: BackendState) -> bool {
+    let asked = s.live_retry
+    s.live_retry = false
+    asked
+}
+
+fn BackendState.take_resend(mut s: BackendState) -> bool {
+    let asked = s.resend
+    s.resend = false
+    asked
+}
+
+pub shareable service Backends {
+    /// `home` is the running home organization, `.None` to start one.
+    fn open(home: Option<BackendId>, active: bool) -> BackendId
+    /// Changes the state of one organization and wakes whoever waits. `body` must not wait or call `Backends` again.
+    /// After `close` it gets a stopped state that is thrown away.
+    fn with(id: BackendId, body: |mut BackendState| -> ()) -> ()
+    /// The same for a look, and for taking what waits: it wakes nobody, so two loops that wait never wake each other.
+    fn look(id: BackendId, body: |mut BackendState| -> ()) -> ()
+    fn close(id: BackendId) -> ()
+    fn all() -> Vec<BackendId>
+    /// The sync engine behind an `EngineId`.
+    fn engine(id: EngineId) -> Option<teams.core.SyncEngine>
+    /// Counts the changes so far, for `wait`.
+    fn generation() -> u64
+    /// Waits until something changed after `seen`, the scope is cancelled or the time is up.
+    fn wait(seen: u64, timeout: std.time.Duration) -> ()
+}
+
+priv linear struct OpenBackends {
+    next_id: u64
+    all: std.BTreeMap<u64, BackendState>
+    generation: u64
+    flag: std.sync.Shared<std.sync.WaitFlag>
+}
+
+priv fn OpenBackends.changed(mut open: OpenBackends) {
+    open.generation += 1
+    let old = std.mem.replace(mut open.flag, std.sync.Shared.new(std.sync.WaitFlag.new()))
+    std.sync.Shared.with(old, { flag => flag.notify_all() })
+    std.sync.Shared.release(move old)
+}
+
+priv fn close_backends(move cell: std.sync.Shared<std.sync.Mutex<OpenBackends>>) {
+    std.sync.Shared.release_mutex_with(move cell) { move last =>
+        let OpenBackends { flag, .. } = move last
+        std.sync.Shared.release(move flag)
+    }
+}
+
+priv fn OpenBackends.on(mut open: OpenBackends, id: BackendId, body: |mut BackendState| -> ()) {
+    if move open.all.remove(id.raw) is .Some(found) {
+        let state = move found
+        body(mut state)
+        open.all.insert(id.raw, move state)
+    } else {
+        let gone = BackendState { home: id, stop: true }
+        body(mut gone)
+    }
+}
+
+pub layer Backends.Live(): Backends {
+    let cell: std.sync.Shared<std.sync.Mutex<OpenBackends>> = std.sync.Shared.new_mutex(
+        OpenBackends { next_id: 1, all: std.BTreeMap.new(), generation: 0, flag: std.sync.Shared.new(std.sync.WaitFlag.new()) }
+    )
+    defer close_backends(move cell)
+
+    fn open(home: Option<BackendId>, active: bool) -> BackendId {
+        std.sync.Shared.with_mutex(cell) { mut open =>
+            let id = BackendId { raw: open.next_id }
+            open.next_id += 1
+            open.all.insert(id.raw, BackendState { home: home ?? id, active })
+            open.changed()
+            id
+        }
+    }
+
+    fn with(id: BackendId, body: |mut BackendState| -> ()) -> () {
+        std.sync.Shared.with_mutex(cell) { mut open =>
+            open.on(id, body)
+            open.changed()
+        }
+    }
+
+    fn look(id: BackendId, body: |mut BackendState| -> ()) -> () { std.sync.Shared.with_mutex(cell) { mut open => open.on(id, body) } }
+
+    fn close(id: BackendId) -> () {
+        std.sync.Shared.with_mutex(cell) { mut open =>
+            let _ = open.all.remove(id.raw)
+            open.changed()
+        }
+    }
+
+    fn all() -> Vec<BackendId> { std.sync.Shared.with_mutex(cell, { mut open => [BackendId { raw: id } for id in open.all.keys_cloned()] }) }
+
+    fn engine(id: EngineId) -> Option<teams.core.SyncEngine> {
+        std.sync.Shared.with_mutex(cell) { mut open =>
+            let found: Option<teams.core.SyncEngine> = .None
+            for raw in open.all.keys_cloned() {
+                // Not a copy of the whole state: the window asks many times in one turn, and events and pictures may wait in it.
+                open.on(BackendId { raw }) { mut state => if state.engine is .Some(engine) && engine_id(engine) == id { found = .Some(engine.clone()) } }
+            }
+            found
+        }
+    }
+
+    fn generation() -> u64 { std.sync.Shared.with_mutex(cell, { mut open => open.generation }) }
+
+    fn wait(seen: u64, timeout: std.time.Duration) -> () {
+        let flag: Option<std.sync.Shared<std.sync.WaitFlag>> = std.sync.Shared.with_mutex(cell, { mut open => if open.generation == seen { .Some(open.flag.share()) } else { .None } })
+        if move flag is .Some(held) {
+            std.sync.Shared.with(held, { flag => flag.wait_cancel(.Some(timeout.ns.to_u64())) })
+            std.sync.Shared.release(move held)
+        }
+    }
+}
+
+pub fn engine_id(engine: teams.core.SyncEngine) -> EngineId { EngineId { raw: engine.connection.engine } }
+
+/// Why `BackendId.wait_until` returned.
+@derive(Copy, Eq, Show)
+pub enum WaitEnd {
+    /// What it waited for is there.
+    Ready,
+    TimedOut,
+    /// The machine woke from system sleep during the wait.
+    Resumed,
+    /// The organization stopped, or the scope was cancelled.
+    Stopped,
+}
+
+/// Waits up to `limit` until `ready` answers yes. `ready` may take what it waited for out of the state.
+pub fn BackendId.wait_until(id: BackendId, limit: std.time.Duration, ready: |mut BackendState| -> bool) -> WaitEnd needs { Backends, std.sys.Clock, std.tasks.Tasks } {
+    let deadline = instant_after(instant_now(), std.num.max(limit, std.time.nanos(0)))
+    loop {
+        let seen = Backends.generation()
+        let is_ready = false
+        let stopped = false
+        Backends.look(id) { mut s =>
+            stopped = s.stop
+            if !stopped { is_ready = ready(mut s) }
+        }
+        if is_ready { return .Ready }
+        if stopped || std.tasks.scope_cancelled() { return .Stopped }
+        let now = instant_now()
+        if now >= deadline { return .TimedOut }
+        let slice = std.num.min(std.time.since(now, deadline), SLICE)
+        let wall_before = std.sys.Clock.wall()
+        Backends.wait(seen, slice)
+        if resumed(slice, std.time.between(wall_before, std.sys.Clock.wall())) { return .Resumed }
+    }
+}
+
+/// Waits `limit`; false when the organization stopped meanwhile.
+fn BackendId.pause(id: BackendId, limit: std.time.Duration) -> bool needs { Backends, std.sys.Clock, std.tasks.Tasks } {
+    let deadline = instant_after(instant_now(), std.num.max(limit, std.time.nanos(0)))
+    loop {
+        match id.wait_until(std.time.since(instant_now(), deadline), { mut _s => false }) {
+            .Stopped => return false,
+            .Resumed => {},
+            .Ready | .TimedOut => return true,
+        }
+    }
+}
+
+pub fn BackendId.send(id: BackendId, event: BackendEvent) needs { Backends } { Backends.with(id) { mut s => s.send(event) } }
+
+/// Tells how the connection is. The next sign-in brings Skype tokens of its own.
+fn BackendId.send_connection(id: BackendId, state: ConnectionState) needs { Backends, teams.chatsvc.SessionCache } {
+    if state is .LoginRequired { teams.chatsvc.forget_skype_tokens() }
+    id.send(.Connection { state: state.clone() })
+}
+
+pub fn BackendId.is_stopped(id: BackendId) -> bool needs { Backends } {
+    let stopped = false
+    Backends.look(id) { mut s => stopped = s.stop }
+    stopped
+}
+
+/// The home organization of the account.
+fn BackendId.home(id: BackendId) -> BackendId needs { Backends } {
+    let home = id
+    Backends.look(id) { mut s => home = s.home }
+    home
+}
+
+/// Changes how long the account waits for Teams to renew its session, and logs what that says.
+fn BackendId.renewal(id: BackendId, change: |mut RenewalWait| -> RenewalAnswer) -> ConnectionState needs { Backends, Diagnostics } {
+    let answer = RenewalAnswer { state: .Online, line: .None }
+    Backends.look(id.home()) { mut s => answer = change(mut s.renewal).clone() }
+    if answer.line is .Some(line) { teams.base.diagnostics.record(line) }
+    answer.state.clone()
+}
+
+/// The session works again.
+fn BackendId.renewed(id: BackendId) needs { Backends, Diagnostics } {
+    let now = instant_now()
+    let line: Option<str> = .None
+    Backends.look(id.home()) { mut s => line = s.renewal.renewed(now) }
+    if line is .Some(text) { teams.base.diagnostics.record(text) }
+}
+
+/// What a line in the diagnostics log needs.
+pub bundle Diagnostics = { teams.base.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+
+// What the window does with a running organization.
+
+/// The events since the last look, for `AppState.deliver` in this order.
+pub fn take_backend_events(id: BackendId) -> Vec<BackendEvent> needs { Backends } {
+    let events: Vec<BackendEvent> = []
+    Backends.look(id) { mut s =>
+        events = s.events.clone()
+        s.events = []
+    }
+    events
+}
+
+/// Whether the user is active, for every organization.
+pub fn set_backend_activity(active: bool) needs { Backends } {
+    for id in Backends.all() {
+        Backends.with(id) { mut s =>
+            if s.active != active {
+                s.active = active
+                s.activity_changes += 1
+            }
+        }
+    }
+}
+
+/// What a call shows in the user's presence.
+pub fn set_call_presence(id: BackendId, presence: teams.chatsvc.EndpointPresence) needs { Backends } {
+    Backends.with(id) { mut s =>
+        if s.call_presence != presence {
+            s.call_presence = presence
+            s.call_presence_changes += 1
+        }
+    }
+}
+
+/// `ShellRequest.RetryLive`, and a finished sign-in.
+pub fn retry_backend(id: BackendId) needs { Backends } { Backends.with(id) { mut s => s.reconnect = true } }
+
+/// `ShellRequest.PollCalendar`.
+pub fn poll_backend_calendar(id: BackendId) needs { Backends } { Backends.with(id.home()) { mut s => s.poll_calendar = true } }
+
+/// Ends the loops of an organization. An organization that was open gets no watch again until it is opened again.
+pub fn stop_backend(id: BackendId) needs { Backends } { Backends.with(id) { mut s => s.stop = true } }

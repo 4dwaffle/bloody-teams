@@ -1,0 +1,126 @@
+/// A second call to the person a call may be handed to, while the first is on hold.
+namespace teams.state
+
+const CONSULT_REPORT_NOTE: str = "consult call, the first call is on hold"
+
+pub fn AppState.start_consult(mut s: AppState, target: TransferCandidate, mut cx: Cx) needs { Ui } {
+    s.close_transfer_picker(mut cx)
+    if !s.can_transfer_call() { return }
+    let start: CallStart = .Demo { script: .People { callees: [(target.mri.clone(), target.name.clone())] } }
+    if !s.mode.demo {
+        if !s.calls_ready {
+            s.raise_notice(tr("calls.notice.not_connected"), .None, mut cx)
+            return
+        }
+        let callee = teams.calling.Callee { mri: target.mri.clone(), display_name: target.name.clone() }
+        start = .Place { spec: .People { callees: [callee], thread_id: target.chat_id.clone() }, concurrent: true, camera: .Off }
+    }
+    s.begin_consult(target, start, mut cx)
+}
+
+fn AppState.begin_consult(mut s: AppState, target: TransferCandidate, start: CallStart, mut cx: Cx) needs { Ui } {
+    s.note_call_feature("consult", "start with ${target.mri}")
+    s.send_call_command(.Hold { held: true })
+    let .Some(held) = std.mem.replace(mut s.call, .None) else { return }
+    let held_name = held.model.peer_name.clone()
+    s.held_call = .Some(held)
+    if target.user_id is .Some(user_id) { s.request_avatars([user_id.clone()], mut cx) }
+    let model = teams.call_model.CallModel.people(target.name, [(target.mri.clone(), target.name.clone())])
+    s.begin_call(start, model, .Some(target.chat_id.clone()), mut cx)
+    let _ = s.with_call({ mut call => call.consult = .Some(teams.call_model.ConsultCall.new((target.mri.clone(), target.name.clone()), held_name)) })
+    s.note_call_feature("consult", CONSULT_REPORT_NOTE)
+    cx.notify()
+}
+
+/// Changes the consult of the running call in place, when it is one.
+fn AppState.with_consult(mut s: AppState, change: (mut teams.call_model.ConsultCall) -> ()) {
+    let _ = s.with_call({ mut call =>
+        if std.mem.replace(mut call.consult, .None) is .Some(consult) {
+            change(mut consult)
+            call.consult = .Some(consult)
+        }
+    })
+}
+
+pub fn AppState.transfer_consulted(mut s: AppState, mut cx: Cx) needs { std.sys.Clock } {
+    if s.held_call.is_none() { return }
+    let .Some(call) = s.call else { return }
+    let .Some(consult) = call.consult else { return }
+    if !consult.ready_to_transfer(call.model) { return }
+    let command: teams.calling.CallCommand = .Transfer {
+        target: teams.calling.Callee { mri: consult.target.0.clone(), display_name: consult.target.1.clone() }, replaces: consult.replacement.clone(),
+    }
+    s.with_consult({ mut c => c.transfer = .Pending })
+    let _ = s.send_held_command(command)
+    cx.notify()
+}
+
+pub fn AppState.resume_held_call(mut s: AppState, mut cx: Cx) needs { std.sys.Clock } {
+    let .Some(call) = s.call else { return }
+    if call.consult.is_none() || s.held_call.is_none() { return }
+    let call_id = call.id
+    // Mic settings changed during the consult call reached only that call.
+    let _ = s.send_held_command(.SetMicSettings { settings: s.call_mic })
+    let _ = s.send_held_command(.Hold { held: false })
+    s.report_command(call_id, .Hangup)
+    s.call_work.push(.Command { call_id, command: .Hangup })
+}
+
+fn AppState.is_held_call(s: AppState, call_id: u64) -> bool { if s.held_call is .Some(held) { held.id == call_id } else { false } }
+
+fn AppState.apply_held_call_update(mut s: AppState, update: teams.calling.CallUpdate, mut cx: Cx) needs { Ui } {
+    match update {
+        .Notice { payload } => {
+            s.raise_notice(localize_call_notice(payload), .None, mut cx)
+            return
+        },
+        .TransferResult { succeeded } => {
+            s.settle_consult_transfer(succeeded)
+            cx.notify()
+            return
+        },
+        .VideoReady | .Caption { .. } | .Levels { .. } | .Stats { .. } | .Sample { .. } | .Health { .. } => return,
+        .VideoStopped { key } => {
+            let _ = s.with_held_call({ mut held => held.pictures.forget(key) })
+            return
+        },
+        _ => {},
+    }
+    let .Some(held) = std.mem.replace(mut s.held_call, .None) else { return }
+    let sharer_before = held.model.screen_sharer.clone()
+    held.model.apply(update)
+    if held.model.screen_sharer != sharer_before {
+        // `VideoReady` is ignored while held, so the old sharer's
+        // frame may still wait in the hub to be drained on resume.
+        Calls.forget_picture(held.id, .Screen)
+        held.pictures.forget(.Screen)
+    }
+    drop_stopped_media(mut held)
+    if held.model.ended_reason().is_none() {
+        s.held_call = .Some(held)
+        s.sync_call_presence()
+        return
+    }
+    s.stop_system_mic()
+    if held.chat_thread() is .Some(thread) { cx.emit(.CaptionsEnded { thread: thread.clone(), call_id: held.id }) }
+    s.sync_call_presence()
+    let consult: Option<teams.call_model.ConsultCall> = .None
+    let _ = s.with_call({ mut call =>
+        let transferred = if call.consult is .Some(c) { c.transfer == .Done } else { false }
+        if !transferred { consult = std.mem.replace(mut call.consult, .None) }
+    })
+    if consult is .Some(c) { s.raise_notice(tr_with("calls.notice.consult_hung_up", [("name", c.held_name.clone())]), .None, mut cx) }
+    s.refresh_call_history_after_call(mut cx)
+    cx.emit(.Call)
+    cx.notify()
+}
+
+fn AppState.settle_consult_transfer(mut s: AppState, succeeded: bool) needs { std.sys.Clock } {
+    let .Some(call) = s.call else { return }
+    if call.consult.is_none() { return }
+    let call_id = call.id
+    s.with_consult({ mut consult => consult.transfer = if succeeded { .Done } else { .Idle } })
+    if !succeeded { return }
+    s.report_command(call_id, .Hangup)
+    s.call_work.push(.Command { call_id, command: .Hangup })
+}

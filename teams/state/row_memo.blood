@@ -1,0 +1,139 @@
+/// Rows of messages that were made before. To read the HTML and the cards of a message again for each change in the
+/// chat takes most of the time of a rebuild, and nearly no message of it has changed.
+namespace teams.state
+
+/// How many rows a memo holds before it forgets those that nobody asked for since.
+priv const MEMO_ROWS: u64 = 2000
+
+/// A row with everything it was made from, except `RowMemo.common`.
+struct KeptRow {
+    record: teams.store.MessageRecord
+    translation: RowTranslation
+    /// What the row asked its surroundings for, and the answers: the names of people, and the words of quoted messages.
+    names: Vec<(str, Option<str>)>
+    quoted: Vec<(str, Option<str>)>
+    row: MessageRow
+}
+
+pub struct RowMemo {
+    /// What all rows depend on: the user, the day, the tone of the emoji, the language and the clock.
+    priv common: str = ""
+    priv recent: std.BTreeMap<str, KeptRow>
+    /// Rows from before `recent` was full.
+    priv older: std.BTreeMap<str, KeptRow>
+    /// How many rows had to be made.
+    pub made: u64 = 0
+}
+
+pub fn RowMemo.new() -> RowMemo { RowMemo { recent: std.BTreeMap.new(), older: std.BTreeMap.new() } }
+
+/// A moment whose texts show the language, the pattern of dates and the time zone.
+priv const SAMPLE: std.time.Timestamp = std.time.Timestamp { ns: 1_772_546_645_000_000_000 }
+
+/// Forgets every row when something changed that all of them depend on.
+fn RowMemo.begin(mut m: RowMemo, context: RowContext) needs { teams.base.Locale, std.sys.Clock } {
+    let day = context.today
+    let common = "${context.my_user_id ?? ""}\n${std.time.days_from_civil(day)}\n${context.skin_tone}\n${teams.base.ui_locale.tr("sidebar.message_deleted")}\n${unknown_author()}\n${teams.base.format.post_time_label(SAMPLE, day, context.offset)}\n${day_header(SAMPLE, context)}"
+    if common == m.common { return }
+    m.common = common
+    m.recent = std.BTreeMap.new()
+    m.older = std.BTreeMap.new()
+}
+
+priv fn memo_key(record: teams.store.MessageRecord) -> str { "${record.conversation_id}\u{0}${record.message_id}" }
+
+/// A row that something outside of its record and the memo's keys changes: it is made each time.
+priv fn stands_apart(record: teams.store.MessageRecord, context: RowContext) -> bool {
+    record.call_event_json.is_some() || context.pending_reactions.by_message.contains(record.message_id) || context.card_overrides.contains(record.message_id)
+}
+
+/// Whether the message still has the row it had.
+priv fn KeptRow.fits(k: KeptRow, record: teams.store.MessageRecord, translation: RowTranslation, context: RowContext, quoted: std.BTreeMap<str, str>) -> bool {
+    if k.record != record || k.translation != translation { return false }
+    for one in k.names { if !same_text(context.names.get_view(one.0), one.1) { return false } }
+    for one in k.quoted { if !same_text(quoted.get_view(one.0), one.1) { return false } }
+    true
+}
+
+priv fn same_text(now: Option<view str>, before: Option<str>) -> bool {
+    match now {
+        .Some(text) => if before is .Some(known) { text == known } else { false }
+        .None => before.is_none()
+    }
+}
+
+/// Whether the row of this message is there. For who prepares them ahead.
+pub fn RowMemo.holds(m: RowMemo, record: teams.store.MessageRecord) -> bool {
+    let key = memo_key(record)
+    if m.recent.get_view(key) is .Some(kept) { return kept.record == record }
+    if m.older.get_view(key) is .Some(kept) { kept.record == record } else { false }
+}
+
+/// The row of a message, made before or now.
+fn RowMemo.row(mut m: RowMemo, record: teams.store.MessageRecord, context: RowContext, emoticons: teams.ui_kit.emoticons.Catalog, quoted: std.BTreeMap<str, str>) -> MessageRow needs { teams.base.Locale, teams.core.LocalTime, std.sys.Clock } {
+    if stands_apart(record, context) { return message_row_with(record, context, emoticons, quoted) }
+    let own = context.my_user_id.is_some() && record.sender_id == context.my_user_id
+    let translation = context.translation.resolve(record, own)
+    let key = memo_key(record)
+    if m.recent.get_view(key) is .Some(kept) { if kept.fits(record, translation, context, quoted) { return kept.row.clone() } }
+    else if move m.older.remove(key) is .Some(kept) {
+        if kept.fits(record, translation, context, quoted) {
+            let row = kept.row.clone()
+            m.keep(key, move kept)
+            return row
+        }
+    }
+    let row = message_row_with(record, context, emoticons, quoted)
+    m.made = m.made + 1
+    m.keep(key, KeptRow { record: record.clone(), translation, names: names_asked(record, context), quoted: quotes_asked(record, quoted), row: row.clone() })
+    row
+}
+
+/// How much text the messages without a row hold.
+pub fn RowMemo.missing_bytes(m: RowMemo, records: [teams.store.MessageRecord]) -> u64 {
+    let bytes: u64 = 0
+    for record in records { if record.call_event_json.is_none() && !m.holds(record) { bytes = bytes + record.body_html.len() + record.attachments_json.len() } }
+    bytes
+}
+
+/// Makes the rows of `records`, for a worker. `quotes` as in `flat_rows`: the posts of a channel show the short text of what they quote.
+pub fn RowMemo.prepare(mut m: RowMemo, records: [teams.store.MessageRecord], context: RowContext, emoticons: teams.ui_kit.emoticons.Catalog, quotes: bool) needs { teams.base.Locale, teams.core.LocalTime, std.sys.Clock } {
+    m.begin(context)
+    let quoted: std.BTreeMap<str, str> = if quotes { quoted_texts(records) } else { std.BTreeMap.new() }
+    for record in records { let _ = m.row(record, context, emoticons, quoted) }
+}
+
+/// Takes over rows that were made elsewhere. `begin` drops them again when they were made for another user, day or language.
+pub fn RowMemo.take(mut m: RowMemo, move other: RowMemo) {
+    let RowMemo { common, recent, older, made } = move other
+    if m.common != common {
+        m.common = common
+        m.recent = std.BTreeMap.new()
+        m.older = std.BTreeMap.new()
+    }
+    m.made = m.made + made
+    while move older.pop_first() is .Some(entry) { let (key, kept) = move entry; m.keep(key, move kept) }
+    while move recent.pop_first() is .Some(entry) { let (key, kept) = move entry; m.keep(key, move kept) }
+}
+
+priv fn RowMemo.keep(mut m: RowMemo, key: str, move kept: KeptRow) {
+    if m.recent.len() >= MEMO_ROWS {
+        m.older = std.mem.replace(mut m.recent, std.BTreeMap.new())
+    }
+    m.recent.insert(key.clone(), move kept)
+}
+
+/// The people whose names the row takes from its surroundings.
+priv fn names_asked(record: teams.store.MessageRecord, context: RowContext) -> Vec<(str, Option<str>)> {
+    let ids: Vec<str> = []
+    for one in teams.core.reactions(record) { if one.user_name.is_none() && one.user_id is .Some(id) { push_new(mut ids, id) } }
+    for one in teams.core.forwards(record) { if one.sender_id is .Some(id) { push_new(mut ids, id) } }
+    [(id.clone(), context.names.get_cloned(id)) for id in ids]
+}
+
+/// The messages it quotes. One that is not among those on screen may come later.
+priv fn quotes_asked(record: teams.store.MessageRecord, quoted: std.BTreeMap<str, str>) -> Vec<(str, Option<str>)> {
+    let ids: Vec<str> = []
+    for one in teams.core.quotes(record) { push_new(mut ids, one.message_id) }
+    [(id.clone(), quoted.get_cloned(id)) for id in ids]
+}

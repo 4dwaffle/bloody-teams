@@ -1,0 +1,373 @@
+namespace teams.media.effects
+
+fn camera_frame() -> teams.media.webrtc.I420Buffer {
+    let out = teams.media.webrtc.I420Buffer.new(64u32, 36u32)
+    for i in 0..out.y.len() { out.y[i] = 77u8 }
+    for i in 0..out.u.len() {
+        out.u[i] = 88u8
+        out.v[i] = 99u8
+    }
+    out
+}
+fn all(plane: [u8], value: u8) -> bool {
+    for p in plane { if p != value { return false } }
+    true
+}
+fn bright(plane: [u8]) -> bool {
+    for p in plane { if p <= 220u8 { return false } }
+    true
+}
+fn is_black(f: teams.media.webrtc.I420Buffer) -> bool { f.width == 64u32 && f.height == 36u32 && all(f.y, 16u8) && all(f.u, 128u8) && all(f.v, 128u8) }
+fn white_picture() -> Option<teams.media.background.BackgroundPicture> { teams.media.background.BackgroundPicture.from_rgb(Vec.filled(12, 255u8), 2, 2) }
+fn left_half() -> teams.media.mask.Mask { teams.media.mask.Mask.from_fn(16, 9) { x, _y => if x < 0.5f32 { 1.0f32 } else { 0.0f32 } }.into_matte() }
+
+
+/// A stage and the worker behind it, run in turns: the worker answers a frame after `apply` returned,
+/// as a model that takes one frame.
+linear struct Rig { inbox: std.sync.Channel<teams.media.blur.MaskJob>, results: std.sync.Channel<teams.media.blur.MaskResult>, worker: teams.media.blur.MaskWorker, model: Option<teams.media.mask.Mask>, any_frame: bool }
+
+fn rig(model: Option<teams.media.mask.Mask>) -> Rig {
+    Rig { inbox: teams.media.latest.slot<teams.media.blur.MaskJob>(), results: teams.media.latest.slot<teams.media.blur.MaskResult>(), worker: teams.media.blur.MaskWorker.new(), model: model.clone(), any_frame: false }
+}
+fn done(move r: Rig) {
+    let Rig { inbox, results, .. } = move r
+    std.sync.Channel.release(move inbox)
+    std.sync.Channel.release(move results)
+}
+/// The model answers the waiting frame; `.None` in `r.model` is a failed run.
+fn answer(mut r: Rig) {
+    match r.inbox.try_recv() {
+        .Ok(job) => {
+            // Segment the camera, not the cover.
+            let camera = r.any_frame || job.frame.y[0] == 77u8
+            let result: Option<teams.media.blur.Inference> = if camera && r.model is .Some(mask) { .Some(teams.media.blur.Inference { mask: mask.clone() }) } else { .None }
+            let _ = teams.media.latest.put(r.results, r.worker.finish(job, result, 1_000_000))
+        }
+        .Err(_) => ()
+    }
+}
+fn send(mut r: Rig, mut stage: EffectsStage, settings: teams.media.blur.BlurSettings) -> teams.media.webrtc.I420Buffer needs { teams.media.segmentation.Models, std.sys.Clock, std.tasks.Tasks } {
+    let frame = stage.apply_i420(camera_frame(), settings)
+    answer(mut r)
+    frame
+}
+
+/// Sends camera frames until `ready`, for at most twenty.
+fn frame_until(mut r: Rig, mut stage: EffectsStage, settings: teams.media.blur.BlurSettings, ready: (EffectsStage) -> bool) -> teams.media.webrtc.I420Buffer needs { teams.media.segmentation.Models, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } {
+    for _ in 0..20u64 {
+        let frame = send(mut r, mut stage, settings)
+        if ready(stage) { return frame }
+    }
+    assert false
+    camera_frame()
+}
+
+test "inference errors hide the camera and discard old edges until recovery" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, NoModels } {
+        let settings_state = teams.media.blur.settings_state()
+        let settings = teams.media.blur.BlurSettings.over(settings_state)
+        settings.set_background(true, white_picture())
+        settings.set_standout(true)
+        let r = rig(.Some(teams.media.mask.Mask.filled(16, 9, 1.0f32).into_matte()))
+        let stage = EffectsStage.new(r.inbox, r.results)
+        let visible = frame_until(mut r, mut stage, settings) { s => !s.shown.is_empty() }
+        assert visible.y[0] == 77u8
+        assert settings.cutout_id() != 0
+        r.model = .None
+        let hidden = frame_until(mut r, mut stage, settings) { s => s.shown.is_empty() }
+        assert bright(hidden.y)
+        assert settings.cutout_id() == 0
+        assert send(mut r, mut stage, settings) == hidden
+        r.model = .Some(left_half())
+        let recovered = frame_until(mut r, mut stage, settings) { s => !s.shown.is_empty() }
+        assert recovered.y[0] == 77u8
+        // The old mask must not leak into the recovery.
+        assert recovered.y[63] > 220u8
+        done(move r)
+        std.sync.Shared.release_mutex(move settings_state)
+    }
+}
+
+test "a blurred frame shrinks to the mixer limit and keeps its size without one" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, NoModels } {
+        let settings_state = teams.media.blur.settings_state()
+        let settings = teams.media.blur.BlurSettings.over(settings_state)
+        settings.set_enabled(true)
+        settings.set_send_max_fs(4u32)
+        let r = rig(.Some(teams.media.mask.Mask.filled(16, 9, 1.0f32).into_matte()))
+        let stage = EffectsStage.new(r.inbox, r.results)
+        let shrunk = frame_until(mut r, mut stage, settings) { s => !s.shown.is_empty() }
+        assert shrunk.width < 64u32 && shrunk.height < 36u32
+        assert shrunk.y[0] == 77u8
+        settings.set_send_max_fs(0u32)
+        let full = send(mut r, mut stage, settings)
+        assert (full.width, full.height) == (64u32, 36u32)
+        done(move r)
+        std.sync.Shared.release_mutex(move settings_state)
+    }
+}
+
+test "a pending background only processes frames for a shared cutout" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, NoModels } {
+        let settings_state = teams.media.blur.settings_state()
+        let settings = teams.media.blur.BlurSettings.over(settings_state)
+        settings.wait_for_background()
+        settings.set_effects(CameraEffects { adjust_brightness: true, auto_framing: true, soft_focus: true })
+        let r = rig(.Some(teams.media.mask.Mask.filled(16, 9, 1.0f32)))
+        let stage = EffectsStage.new(r.inbox, r.results)
+        assert is_black(send(mut r, mut stage, settings))
+        assert !stage.masks.started()
+        assert stage.gamma == GAMMA_NEUTRAL
+        settings.set_standout(true)
+        // Brightness changes the frame the model sees, so it answers any luma here.
+        r.any_frame = true
+        assert is_black(frame_until(mut r, mut stage, settings) { _s => settings.cutout_id() != 0 })
+        settings.set_standout(false)
+        assert is_black(send(mut r, mut stage, settings))
+        // The old cutout can't uncover the room while the first post-pause
+        // result is still in flight.
+        settings.set_enabled(true)
+        assert is_black(stage.apply_i420(camera_frame(), settings))
+        done(move r)
+        std.sync.Shared.release_mutex(move settings_state)
+    }
+}
+
+test "only the background is visible until the first mask" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, NoModels } {
+        let settings_state = teams.media.blur.settings_state()
+        let settings = teams.media.blur.BlurSettings.over(settings_state)
+        settings.set_enabled(true)
+        let r = rig(.Some(left_half()))
+        let stage = EffectsStage.new(r.inbox, r.results)
+        // The model does not answer yet.
+        assert is_black(stage.apply_i420(camera_frame(), settings))
+        settings.set_picture(white_picture())
+        let covered = stage.apply_i420(camera_frame(), settings)
+        assert bright(covered.y)
+        assert all(covered.u, 128u8) && all(covered.v, 128u8)
+        let shown = false
+        for _ in 0..20u64 {
+            let frame = send(mut r, mut stage, settings)
+            // The room must stay covered.
+            assert frame.y[63] > 220u8
+            if frame.y[0] == 77u8 {
+                shown = true
+                break
+            }
+            assert frame.y[0] > 220u8
+        }
+        assert shown
+        settings.wait_for_background()
+        assert is_black(send(mut r, mut stage, settings))
+        done(move r)
+        std.sync.Shared.release_mutex(move settings_state)
+    }
+}
+
+test "a failed segmenter does not expose the camera unless the user turns effects off" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, NoModels } {
+        let settings_state = teams.media.blur.settings_state()
+        let settings = teams.media.blur.BlurSettings.over(settings_state)
+        settings.set_enabled(true)
+        let r = rig(.None)
+        let stage = EffectsStage.new(r.inbox, r.results)
+        stage.masks.failed = true
+        stage.shown = teams.media.mask.Mask.filled(16, 9, 1.0f32)
+        assert is_black(send(mut r, mut stage, settings))
+        assert settings.take_unavailable()
+        assert is_black(send(mut r, mut stage, settings))
+        assert !settings.take_unavailable()
+        settings.set_enabled(false)
+        assert send(mut r, mut stage, settings) == camera_frame()
+        done(move r)
+        std.sync.Shared.release_mutex(move settings_state)
+    }
+}
+
+test "the defaults mirror the self view and leave the stream untouched" {
+    let effects = CameraEffects {}
+    assert effects.mirror && !effects.alters_frame() && !effects.needs_mask()
+    assert effects.soft_focus_strength == 50u8
+}
+
+test "the effects survive a round trip through the meta text" {
+    let effects = CameraEffects { mirror: false, auto_framing: true, adjust_brightness: true, soft_focus: true, soft_focus_strength: 80u8 }
+    assert effects.to_meta() == "mirror=0,framing=1,brightness=1,soft_focus=1,strength=80"
+    assert CameraEffects.from_meta(effects.to_meta()) == effects
+    assert CameraEffects.from_meta("") == CameraEffects {}
+    assert CameraEffects.from_meta("strength=900,junk").soft_focus_strength == SOFT_FOCUS_DEFAULT
+    assert CameraEffects.from_meta("strength=200").soft_focus_strength == 100u8
+}
+
+test "only framing and soft focus need the segmenter" {
+    let framing = CameraEffects { auto_framing: true }
+    let brightness = CameraEffects { adjust_brightness: true }
+    assert framing.needs_mask() && framing.alters_frame()
+    assert !brightness.needs_mask() && brightness.alters_frame()
+}
+
+test "an idle stage hands the frame back untouched" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, NoModels } {
+        let settings_state = teams.media.blur.settings_state()
+        let settings = teams.media.blur.BlurSettings.over(settings_state)
+        let r = rig(.None)
+        let stage = EffectsStage.new(r.inbox, r.results)
+        assert send(mut r, mut stage, settings) == camera_frame()
+        settings.set_effects(CameraEffects { adjust_brightness: true })
+        let dark = camera_frame()
+        for i in 0..dark.y.len() { dark.y[i] = 30u8 }
+        std.sys.Clock.Test.set_step(std.time.millis(33))
+        let last: u8 = 0
+        for _ in 0..200u64 { last = stage.apply_i420(dark.clone(), settings).y[0] }
+        assert last > 30u8
+        done(move r)
+        std.sync.Shared.release_mutex(move settings_state)
+    }
+}
+
+/// Delivers slowly and writes down what arrived.
+fn slow_effects(frames: std.sync.Channel<teams.media.webrtc.I420Buffer>, seen: std.sync.Channel<u8>, settings: teams.media.blur.BlurSettings) needs { teams.media.segmentation.Models, std.sys.Clock, std.tasks.Tasks } {
+    run_effects(frames, settings, []) { frame =>
+        std.tasks.sleep(std.time.millis(40)) ?? ()
+        let _ = seen.try_send(frame.y[0])
+    }
+}
+
+/// Never asked: with the effects off no frame reaches a model.
+layer NoModels: teams.media.segmentation.Models {
+    fn open(_spec: teams.media.segmentation.ModelSpec, _device: teams.media.segmentation.Device) -> u64 fails { teams.media.segmentation.ModelError } { fail teams.media.segmentation.ModelError { message: "no model" } }
+    fn run(_id: u64, _spec: teams.media.segmentation.ModelSpec, _input: Vec<f32>) -> Vec<f32> fails { teams.media.segmentation.ModelError } { [] }
+    fn close(_id: u64) -> () {}
+}
+
+test "the effects task never holds capture back and delivers the newest frame" {
+    let frames = teams.media.latest.slot<teams.media.webrtc.I420Buffer>()
+    let seen = std.sync.Channel.new<u8>(64)
+    let dropped: u64 = 0
+    let handed_over: u64 = 0
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, NoModels } {
+        let settings_state = teams.media.blur.settings_state()
+        let settings = teams.media.blur.BlurSettings.over(settings_state)
+        scope {
+            let effects = fork { slow_effects(frames, seen, teams.media.blur.BlurSettings.over(settings_state)) }
+            let started = std.sys.Clock.now()
+            for marker in 1..=30u64 {
+                let frame = teams.media.webrtc.I420Buffer.new_black(4u32, 4u32)
+                for i in 0..16u64 { frame.y[i] = marker.to_u8() }
+                if teams.media.latest.put(frames, frame) { dropped += 1 }
+            }
+            handed_over = std.sys.Clock.now() - started
+            std.tasks.sleep(std.time.millis(400)) ?? ()
+            std.sync.Channel.close(frames)
+            std.tasks.Task.join_ok(move effects)
+        }
+        std.sync.Shared.release_mutex(move settings_state)
+    }
+    assert handed_over < 30_000_000
+    let delivered: Vec<u8> = []
+    while seen.try_recv() is .Ok(v) { delivered.push(v) }
+    assert delivered[delivered.len() - 1] == 30u8
+    assert delivered.len() < 30 && dropped > 0
+    std.sync.Channel.release(move seen)
+    std.sync.Channel.release(move frames)
+}
+
+test "cross mode blend preserves outgoing soft matte alpha" {
+    provide { std.tasks.PoolTasks } {
+        let buffer = teams.media.webrtc.I420Buffer.new_black(320u32, 192u32)
+        for i in 0..buffer.y.len() { buffer.y[i] = 120u8 }
+        let outgoing = teams.media.mask.Mask.filled(320, 192, 0.25f32).into_matte()
+        let incoming = teams.media.mask.Mask.filled(256, 144, 0.0f32)
+        teams.media.matte.tighten_edges(mut outgoing)
+        teams.media.matte.tighten_edges(mut incoming)
+        let old = teams.media.matte.refine(outgoing, buffer)
+        let new = teams.media.matte.refine(incoming, buffer)
+        assert blend_mattes(old, new, 0.0f32).alpha[0] == 64u8
+        assert blend_mattes(old, new, 0.5f32).alpha[0] == 32u8
+        assert blend_mattes(old, new, 1.0f32).alpha[0] == 0u8
+    }
+}
+
+fn texture(column: i64, row: i64) -> f32 {
+    let mixed = ((column * 73856093) ^ (row * 19349663)) % 97
+    40.0f32 + (if mixed < 0 { mixed + 97 } else { mixed }).to_f32() * 1.5f32
+}
+fn person_at(shift: i64) -> teams.media.webrtc.I420Buffer {
+    let buffer = teams.media.webrtc.I420Buffer.new_black(160u32, 90u32)
+    let stride = buffer.y.len() / 90
+    for row in 0..90i64 {
+        for column in 0..160i64 {
+            let person = column >= 60 + shift && column < 100 + shift && row >= 20 && row < 80
+            let value = if person { 60.0f32 + texture(column - shift, row) } else { texture(column / 3, row / 3) }
+            buffer.y[row.to_u64() * stride + column.to_u64()] = value.to_u8()
+        }
+    }
+    buffer
+}
+
+test "a matting mask keeps its edge method when the person moves" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, NoModels } {
+        let mask = teams.media.mask.Mask.from_fn(160, 90) { x, y => if x * 160.0f32 >= 60.0f32 && x * 160.0f32 < 100.0f32 && y * 90.0f32 >= 20.0f32 && y * 90.0f32 < 80.0f32 { 1.0f32 } else { 0.0f32 } }.into_matte()
+        let r = rig(.Some(mask))
+        r.any_frame = true
+        let stage = EffectsStage.new(r.inbox, r.results)
+        let reference = person_at(0)
+        for _ in 0..20u64 {
+            let fresh = refresh_mask(mut stage, reference, std.sys.Clock.now(), false)
+            answer(mut r)
+            if fresh { break }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert stage.shown.matte
+        let _ = refresh_mask(mut stage, person_at(6), std.sys.Clock.now(), false)
+        assert stage.shown.matte
+        done(move r)
+    }
+}
+
+/// A GPU that gives the answers of `script` in turn and then only `.Off`. A frame it composes is all 200.
+layer ScriptedGpu(move script: Vec<teams.media.gpu_effects.GpuAnswer>, closed: std.sync.Channel<u64>): teams.media.segmentation.Models {
+    let left: std.sync.Shared<std.sync.Mutex<Vec<teams.media.gpu_effects.GpuAnswer>>> = std.sync.Shared.new_mutex(move script)
+    fn open(_spec: teams.media.segmentation.ModelSpec, _device: teams.media.segmentation.Device) -> u64 fails { teams.media.segmentation.ModelError } { 1 }
+    fn run(_id: u64, _spec: teams.media.segmentation.ModelSpec, _input: Vec<f32>) -> Vec<f32> fails { teams.media.segmentation.ModelError } { [] }
+    fn close(_id: u64) -> () {}
+    fn open_gpu() -> u64 { 7 }
+    fn close_gpu(id: u64) -> () { let _ = closed.send(id) }
+    fn describe_gpu(_id: u64) -> Option<str> { .Some("Test GPU") }
+    fn mark_gpu_failed(_id: u64) -> () { let _ = closed.send(99) }
+    fn compose(_id: u64, _job: teams.media.gpu_effects.GpuJob, _picture: Option<view teams.media.composite.PicturePlanes>, _picture_id: u64, mut frame: teams.media.webrtc.I420Buffer) -> teams.media.gpu_effects.GpuAnswer {
+        let answer = std.sync.Shared.with_mutex(left, { mut s => if s.is_empty() { teams.media.gpu_effects.GpuAnswer.Off } else { s.try_remove(0) ?? .Off } })
+        if answer == .Composed { for i in 0..frame.y.len() { frame.y[i] = 200u8 } }
+        answer
+    }
+}
+
+test "the gpu composes when it can and the cpu composes every other frame" {
+    let closed = std.sync.Channel.unbounded<u64>()
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, ScriptedGpu([.Opening, .Composed, .Timeout, .Composed, .Timeout, .Timeout, .Timeout, .Timeout, .Timeout, .Composed], closed) } {
+        let settings_state = teams.media.blur.settings_state()
+        let settings = teams.media.blur.BlurSettings.over(settings_state)
+        settings.set_background(true, .None)
+        let r = rig(.Some(left_half()))
+        let stage = EffectsStage.new(r.inbox, r.results)
+        // The first visible frame is the one the GPU still opens for.
+        let _ = frame_until(mut r, mut stage, settings) { s => !s.shown.is_empty() }
+        let on_gpu: Vec<bool> = [settings.composed_on_gpu()]
+        for _ in 0..9u64 {
+            let frame = send(mut r, mut stage, settings)
+            on_gpu.push(settings.composed_on_gpu())
+            // The CPU blurs an even picture into itself.
+            assert frame.y[0] == if settings.composed_on_gpu() { 200u8 } else { 77u8 }
+        }
+        // The fifth late frame in a row ends the use of the GPU: the last answer is never asked for.
+        assert on_gpu == [false, true, false, true, false, false, false, false, false, false]
+        settings.set_background(false, .None)
+        done(move r)
+        std.sync.Shared.release_mutex(move settings_state)
+    }
+    let events: Vec<u64> = []
+    let _ = closed.drain(mut events)
+    assert events == [99, 7]
+    closed.release()
+}

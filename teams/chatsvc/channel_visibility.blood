@@ -1,0 +1,187 @@
+namespace teams.chatsvc
+
+const FAVORITE_PROPERTY: str = "favorite"
+const GENERAL_FAVORITE_PROPERTY: str = "isGeneralChannelFavorite"
+const FOLLOWED_PROPERTY: str = "isfollowed"
+const PERMANENT_JOIN_QUERY: str = "requirePermanentJoinedState=true"
+const FAVORITE_MODE_HEADER: str = "x-ms-favorite-mode"
+const FAVORITE_MODE_MANUAL: str = "manual"
+const HIDDEN_MEMBERSHIP_SECONDS: i64 = 1_209_600
+@derive(Show, Copy, Eq) pub enum ChannelKind {
+    Standard
+    Private
+    Shared
+}
+
+pub fn ChannelKind.from_membership_type(membership_type: Option<str>) -> ChannelKind {
+    match std.text.ascii_lower_str(membership_type.clone() ?? "") {
+        "private" => .Private,
+        "shared" => .Shared,
+        _ => .Standard,
+    }
+}
+
+@derive(Show, Eq) pub struct ChannelTarget {
+    pub channel_id: str
+    pub general: bool
+    pub kind: ChannelKind
+}
+
+/// The own member state of a channel conversation that decides Teams' show and hide steps.
+@derive(Show, Copy, Eq, std.Default) pub struct ChannelMembership {
+    pub moderator: bool
+    pub explicitly_added: bool
+    pub followed: bool
+}
+
+/// Whether the value at `path` counts as true in JavaScript.
+fn truthy(v: std.json.Value, path: str) -> bool {
+    let value = at(v, path) ?? return false
+    if value.as_bool() is .Some(flag) { return flag }
+    if value.as_str() is .Some(text) { return !text.is_empty() }
+    if value.as_f64() is .Some(number) { return number != 0.0 }
+    value.is_array() || value.is_object()
+}
+
+pub fn parse_channel_membership(conversation: std.json.Value) -> ChannelMembership {
+    ChannelMembership {
+        moderator: truthy(conversation, "memberProperties/isModerator"),
+        explicitly_added: truthy(conversation, "memberProperties/explicitlyAdded"),
+        followed: truthy(conversation, "properties/${FOLLOWED_PROPERTY}"),
+    }
+}
+
+/// Teams joins the user to a standard channel thread before it changes the channel's visibility.
+pub fn joins_thread(kind: ChannelKind, membership: ChannelMembership) -> bool {
+    let permanently_joined = kind == ChannelKind.Private || (kind == ChannelKind.Shared && membership.explicitly_added) || membership.moderator
+    !permanently_joined
+}
+
+pub fn membership_expiration(shown: bool, now_ms: i64) -> i64 {
+    if shown {
+        0
+    } else {
+        floor_div(now_ms + 999, 1000) + HIDDEN_MEMBERSHIP_SECONDS
+    }
+}
+
+pub struct ChannelVisibility {
+    conversations_url: str
+    threads_url: str
+}
+
+pub fn ChannelVisibility.new() -> ChannelVisibility {
+    ChannelVisibility.with_transport(DEFAULT_REGION)
+}
+
+pub fn ChannelVisibility.with_transport(region_: str) -> ChannelVisibility {
+    ChannelVisibility {
+        conversations_url: "https://teams.cloud.microsoft/api/chatsvc/${region_}/v1/users/ME/conversations",
+        threads_url: threads_url(region_),
+    }
+}
+
+pub fn ChannelVisibility.conversation_request(me: ChannelVisibility, conversation_id: str) -> teams.session.Request {
+    teams.session.Request.get("${me.conversations_url}/${encode(conversation_id)}?view=msnp24Equivalent")
+}
+
+fn ChannelVisibility.property_request(
+    me: ChannelVisibility,
+    conversation_id: str,
+    name: str,
+    value: std.json.Value,
+) -> teams.session.Request {
+    teams.session.Request.with_body(
+        .Put,
+        "${me.conversations_url}/${encode(conversation_id)}/properties?name=${name}",
+        json_object([(name.clone(), jv(value))]),
+    )
+}
+
+pub fn ChannelVisibility.favorite_request(me: ChannelVisibility, channel_id: str, shown: bool) -> teams.session.Request {
+    let request = me.property_request(channel_id, FAVORITE_PROPERTY, jv("${shown}"))
+    if shown {
+        request.url = "${request.url}&${PERMANENT_JOIN_QUERY}"
+        request.headers.push((FAVORITE_MODE_HEADER, FAVORITE_MODE_MANUAL))
+    }
+    request
+}
+
+pub fn ChannelVisibility.general_favorite_request(me: ChannelVisibility, team_thread_id: str, shown: bool) -> teams.session.Request {
+    me.property_request(team_thread_id, GENERAL_FAVORITE_PROPERTY, jv("${shown}"))
+}
+
+pub fn ChannelVisibility.team_favorite_request(me: ChannelVisibility, team_thread_id: str, shown: bool) -> teams.session.Request {
+    me.property_request(team_thread_id, FAVORITE_PROPERTY, jv("${shown}"))
+}
+
+pub fn ChannelVisibility.unfollow_request(me: ChannelVisibility, channel_id: str) -> teams.session.Request {
+    me.property_request(channel_id, FOLLOWED_PROPERTY, json_bool(false))
+}
+
+pub fn ChannelVisibility.membership_request(
+    me: ChannelVisibility,
+    channel_id: str,
+    own_user_id: str,
+    shown: bool,
+    now_ms: i64,
+) -> teams.session.Request {
+    teams.session.Request.with_body(
+        .Put,
+        "${me.threads_url}/${encode(channel_id)}/members/${user_mri(own_user_id)}",
+        json_object([("expiration", jv(membership_expiration(shown, now_ms)))]),
+    )
+}
+
+/// Teams' order for a channel other than General: join step, `favorite`, then `isfollowed`.
+pub fn ChannelVisibility.channel_requests(
+    me: ChannelVisibility,
+    target: ChannelTarget,
+    membership: ChannelMembership,
+    own_user_id: str,
+    shown: bool,
+    now_ms: i64,
+) -> Vec<teams.session.Request> {
+    if target.general {
+        return [me.general_favorite_request(target.channel_id, shown)]
+    }
+    let requests: Vec<teams.session.Request> = []
+    if joins_thread(target.kind, membership) {
+        requests.push(me.membership_request(target.channel_id, own_user_id, shown, now_ms))
+    }
+    requests.push(me.favorite_request(target.channel_id, shown))
+    if !shown || membership.followed {
+        requests.push(me.unfollow_request(target.channel_id))
+    }
+    requests
+}
+
+pub fn ChannelVisibility.set_channel_shown(
+    me: ChannelVisibility,
+    target: ChannelTarget,
+    own_user_id: str,
+    shown: bool,
+    now_ms: i64,
+) needs { MessageTransport } fails { Error } {
+    let membership = if target.general {
+        ChannelMembership.default()
+    } else {
+        let answer = MessageTransport.send(me.conversation_request(target.channel_id))?
+        ensure_success(answer)?
+        parse_channel_membership(answer.body)
+    }
+    for request in me.channel_requests(target, membership, own_user_id, shown, now_ms) {
+        ensure_success(MessageTransport.send(request)?)?
+    }
+    ()
+}
+
+pub fn ChannelVisibility.set_team_shown(
+    me: ChannelVisibility,
+    team_thread_id: str,
+    shown: bool,
+) needs { MessageTransport } fails { Error } {
+    let answer = MessageTransport.send(me.team_favorite_request(team_thread_id, shown))?
+    ensure_success(answer)?
+}
+

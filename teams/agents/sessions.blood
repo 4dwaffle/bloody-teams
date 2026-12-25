@@ -1,0 +1,259 @@
+/// The Claude Code sessions other programs started: which run now, and which are on disk.
+namespace teams.agents
+
+priv const TITLE_READ_LIMIT: u64 = 1_048_576
+priv const TITLE_READ_CHUNK: u64 = 65_536
+priv const PROJECT_DIR_NAME_LIMIT: u64 = 200
+
+@derive(Eq, Show)
+pub struct ExternalSession {
+    pub session_id: str
+    pub title: str
+    pub modified: std.time.Timestamp
+    pub live: bool
+}
+
+pub fn encode_project_dir(working_dir: str) -> str {
+    let encoded = std.text.with_capacity(working_dir.len())
+    for c in working_dir.chars() {
+        if c < 128 && std.text.is_ascii_alnum(c.to_u8()) { encoded.push_scalar(c) } else { encoded.push("-") }
+    }
+    encoded
+}
+
+pub fn resolve_project_dir(projects_dir: str, working_dir: str) -> str needs { std.sys.Fs } {
+    let end: u64 = working_dir.len()
+    while end > 0 && (working_dir.byte(end - 1) == '/' || working_dir.byte(end - 1) == '\\') { end -= 1 }
+    if end == 0 { end = working_dir.len() }
+    let encoded = encode_project_dir(working_dir[..end])
+    let exact = join_path(projects_dir, encoded)
+    if encoded.len() <= PROJECT_DIR_NAME_LIMIT || kind_of(exact).is_some() { return exact }
+    // The CLI cuts a long name and adds a hash.
+    for name in names_in(projects_dir) {
+        if name.starts_with(encoded[..PROJECT_DIR_NAME_LIMIT]) { return join_path(projects_dir, name) }
+    }
+    exact
+}
+
+/// The folder with one entry per running process of the system the sessions belong to.
+priv fn proc_root(sessions_dir: str) -> Option<str> {
+    for prefix in [r"\\wsl.localhost\", r"\\wsl$\"] {
+        if sessions_dir.starts_with(prefix) {
+            let distro = wsl_unc_distro(sessions_dir) ?? ""
+            return .Some("$prefix$distro\\proc")
+        }
+    }
+    if std.os.windows() { .None } else { .Some("/proc") }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RunningSession {
+    pub session_id: str
+    pub name: Option<str>
+    pub working_dir: str
+    pub socket_path: Option<str>
+    pub process_id: u32
+}
+
+pub fn running_sessions(sessions_dir: str) -> Vec<RunningSession> needs { std.sys.Fs } {
+    running_sessions_in(sessions_dir, proc_root(sessions_dir))
+}
+
+pub fn live_session_names(sessions_dir: str) -> Map<str, Option<str>> needs { std.sys.Fs } {
+    session_names(running_sessions(sessions_dir))
+}
+
+priv fn session_names(sessions: Vec<RunningSession>) -> Map<str, Option<str>> {
+    let names: Map<str, Option<str>> = Map.new()
+    for session in sessions { names.insert(session.session_id.clone(), session.name.clone()) }
+    names
+}
+
+/// The trimmed text of member `key`, when it is not blank.
+priv fn filled_text(value: std.json.Value, key: str) -> Option<str> {
+    let text = json_text(value, key).trim()
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+priv fn parse_process_id(text: str) -> Option<u32> {
+    let .Some(id) = (try std.num.parse_u64(text)).ok() else { return .None }
+    if id <= 4_294_967_295 { .Some(id.to_u32()) } else { .None }
+}
+
+priv fn read_running_session(path: str, stem: str) -> Option<RunningSession> needs { std.sys.Fs } {
+    let value = json_of(path)?
+    let process_id = parse_process_id(stem)
+    if process_id is .None && value.get_view("pid") is .Some(pid) && pid.as_u64() is .Some(id) {
+        process_id = parse_process_id("$id")
+    }
+    let process_id = process_id?
+    let session_id = value.get_view("sessionId")?.as_str()?
+    .Some(RunningSession {
+        session_id
+        name: filled_text(value, "name")
+        working_dir: filled_text(value, "cwd") ?? ""
+        socket_path: filled_text(value, "messagingSocketPath")
+        process_id
+    })
+}
+
+priv fn running_sessions_in(sessions_dir: str, proc_root: Option<str>) -> Vec<RunningSession> needs { std.sys.Fs } {
+    let checkable_root = ""
+    if proc_root is .Some(root) && is_dir(root) { checkable_root = root.clone() }
+    let sessions: Vec<RunningSession> = []
+    for name in names_in(sessions_dir) {
+        if !name.ends_with(".json") || name.len() == 5 { continue }
+        let stem: str = name[..name.len() - 5].clone()
+        if !checkable_root.is_empty() && kind_of(join_path(checkable_root, stem)) is .None { continue }
+        if read_running_session(join_path(sessions_dir, name), stem) is .Some(session) { sessions.push(session.clone()) }
+    }
+    sessions
+}
+
+/// A UUID in its written form.
+priv fn is_session_file_stem(stem: str) -> bool {
+    if stem.len() != 36 { return false }
+    for i in 0..stem.len() {
+        let c = stem.byte(i)
+        let is_dash_place = i == 8 || i == 13 || i == 18 || i == 23
+        if is_dash_place != (c == '-') || (!is_dash_place && !std.text.is_ascii_hexdigit(c)) { return false }
+    }
+    true
+}
+
+/// How many bytes of `text` from `from` on can be a tag's name.
+priv fn tag_name_len(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && (std.text.is_ascii_lower(text.byte(at)) || text.byte(at) == '_' || text.byte(at) == '-') { at += 1 }
+    at - from
+}
+
+/// True for a line that is one opening or closing tag and nothing else.
+priv fn is_lone_tag(line: str) -> bool {
+    if line.len() < 2 || !line.starts_with("<") || !line.ends_with(">") { return false }
+    let end = line.len() - 1
+    let start: u64 = if line.byte(1) == '/' { 2 } else { 1 }
+    if start >= end { return false }
+    let name = tag_name_len(line, start)
+    if name == 0 { return false }
+    let after = start + name
+    if after == end { return true }
+    line.byte(after) == ' ' && !line[after..end].contains(">")
+}
+
+priv fn open_tag_name(line: str) -> Option<str> {
+    if !line.starts_with("<") { return .None }
+    let name = tag_name_len(line, 1)
+    let after = 1 + name
+    if name == 0 || after >= line.len() || (line.byte(after) != '>' && line.byte(after) != ' ') { return .None }
+    .Some(line[1..after].clone())
+}
+
+/// The first line the user typed, without the tagged blocks the CLI and the editors add.
+priv fn plain_line(text: str) -> Option<str> {
+    let lines = text.lines()
+    let index: u64 = 0
+    while index < lines.len() {
+        let line = lines[index].trim()
+        if line.is_empty() {
+            index += 1
+            continue
+        }
+        let block_end: Option<u64> = .None
+        if open_tag_name(line) is .Some(name) {
+            let close = "</$name>"
+            for i in index..lines.len() {
+                if (if i == index { line.ends_with(close) } else { lines[i].contains(close) }) {
+                    block_end = .Some(i)
+                    break
+                }
+            }
+        }
+        if block_end is .Some(at) {
+            index = at + 1
+        } else if is_lone_tag(line) {
+            index += 1
+        } else {
+            return .Some(line)
+        }
+    }
+    .None
+}
+
+/// The title a line of a session file gives: the first plain line of a user message.
+priv fn title_in(line: [u8]) -> Option<str> {
+    let .Some(entry) = (try std.json.Value.parse_bytes(line)).ok() else { return .None }
+    if json_text(entry, "type") != "user" { return .None }
+    if entry.get_view("isMeta") is .Some(meta) && meta.as_bool() == .Some(true) { return .None }
+    let .Some(content) = json_at(entry, ["message", "content"]) else { return .None }
+    if content.as_str() is .Some(text) { return plain_line(text) }
+    for i in 0..json_items(.Some(content)) {
+        let .Some(part) = content.at_view(i) else { break }
+        if json_text(part, "type") != "text" { continue }
+        if plain_line(json_text(part, "text")) is .Some(title) { return .Some(title.clone()) }
+    }
+    .None
+}
+
+priv fn first_user_message_in(file: std.os.Fd) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pending = std.bytes.Bytes.new()
+    let read: u64 = 0
+    while read < TITLE_READ_LIMIT {
+        let got = std.sys.Fs.read_at(file, read, TITLE_READ_CHUNK, mut pending)?
+        read += got
+        let start: u64 = 0
+        let end = std.bytes.find_byte(pending, start, pending.len(), '\n')
+        while end < pending.len() {
+            if title_in(pending.view_of()[start..end]) is .Some(title) { return .Some(title.clone()) }
+            start = end + 1
+            end = std.bytes.find_byte(pending, start, pending.len(), '\n')
+        }
+        pending.consume(start)
+        if got < TITLE_READ_CHUNK { break }
+    }
+    title_in(pending)
+}
+
+priv fn first_user_message(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let file = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        first_user_message_in(file)?
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+priv struct SessionFile { session_id: str, modified: std.time.Timestamp }
+
+/// The newest sessions in `project_dir` that have a title, without the ones in `known_session_ids`.
+pub fn scan_external_sessions(
+    project_dir: str,
+    live_sessions: Map<str, Option<str>>,
+    known_session_ids: Set<str>,
+    limit: u64,
+) -> Vec<ExternalSession> needs { std.sys.Fs } {
+    let files: Vec<SessionFile> = []
+    for name in names_in(project_dir) {
+        if !name.ends_with(".jsonl") { continue }
+        let session_id: str = name[..name.len() - 6].clone()
+        if !is_session_file_stem(session_id) || known_session_ids.contains(session_id) { continue }
+        let .Some(stat) = (try std.sys.Fs.stat(join_path(project_dir, name))).ok() else { continue }
+        files.push(SessionFile { session_id, modified: stat.modified })
+    }
+    files.sort_by { a, b => b.modified.ns.cmp(a.modified.ns) }
+    let sessions: Vec<ExternalSession> = []
+    for file in files {
+        if sessions.len() == limit { break }
+        let live_name = live_sessions.lookup(file.session_id)
+        let title: Option<str> = live_name.clone() ?? .None
+        if title is .None { title = first_user_message(join_path(project_dir, "${file.session_id}.jsonl")) }
+        if title is .Some(found) {
+            sessions.push(ExternalSession {
+                session_id: file.session_id.clone()
+                title: found.clone()
+                modified: file.modified
+                live: live_name.is_some()
+            })
+        }
+    }
+    sessions
+}

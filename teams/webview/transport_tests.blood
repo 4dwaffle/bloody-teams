@@ -1,0 +1,166 @@
+namespace teams.webview
+
+bundle Quiet = { Ui.Live, teams.session.State.Live, std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.Log.Null, Offline }
+
+/// No network at all.
+layer Offline: teams.net.Http {
+    fn send(_req: teams.net.Request) -> teams.net.Response fails { teams.net.Error } { fail .Connect }
+}
+
+const TEAMS: str = "https://teams.cloud.microsoft/"
+
+priv fn ready(urls: Vec<(teams.session.App, str)>, settled: u64) -> HostState { HostState { ready: true, urls: urls.clone(), settled } }
+
+priv fn broken(reason: str) -> HostState { HostState { failure: .Some(reason.clone()) } }
+
+priv fn set_state(next: HostState) needs { Ui, teams.session.State } { publish { mut state => state = next.clone() } }
+
+/// What the host was asked for since the last call.
+priv fn requests() -> Vec<UiRequest> needs { Ui } {
+    let taken: Vec<UiRequest> = []
+    Ui.with { mut ui => taken = std.mem.replace(mut ui.requests, []) }
+    taken
+}
+
+priv fn opens() -> bool needs { teams.session.Transport } { (teams.session.Transport.open(.Teams, false) ?? .None) is .Some(_) }
+
+test "check waits for the webviews" {
+    provide { WebViewTransport(true), Quiet } {
+        let (outcome, _) = all { try teams.session.Transport.check(), { try std.tasks.sleep(std.time.millis(20)); set_state(ready([], 0)) } }
+        assert outcome.is_ok()
+    }
+}
+
+test "check reports a start failure as no browser" {
+    provide { WebViewTransport(true), Quiet } {
+        set_state(broken("WebView2 runtime missing"))
+        assert (try teams.session.Transport.check()) is .Err(error) && "$error" == "no browser on WebView2: WebView2 runtime missing"
+        assert requests() == [UiRequest.Retry]
+    }
+}
+
+test "open after a failed wake asks for a retry and waits for the views" {
+    provide { WebViewTransport(true), Quiet } {
+        set_state(broken("wake failed"))
+        let (opened, _) = all {
+            opens(),
+            {
+                // A view navigating is no outcome; the load that follows is.
+                try std.tasks.sleep(std.time.seconds(1))
+                publish { mut state => state.set_url(.Teams, TEAMS) }
+                try std.tasks.sleep(std.time.seconds(1))
+                set_state(ready([], 1))
+            },
+        }
+        assert opened && std.sys.Clock.now() == 2_000_000_000
+        assert requests()[0] == .Retry
+    }
+}
+
+test "a broken webview is restarted once and then answers at once" {
+    provide { WebViewTransport(true), Quiet } {
+        set_state(broken("WebView2 runtime missing"))
+        let (opened, _) = all { opens(), { try std.tasks.sleep(std.time.seconds(1)); publish { mut state => state.settled = 1 } } }
+        // A failed restart ends the wait, and the next caller does not wait again.
+        assert !opened && std.sys.Clock.now() == 1_000_000_000
+        assert !opens() && std.sys.Clock.now() == 1_000_000_000
+        assert requests() == [UiRequest.Retry]
+        std.time.sleep(std.time.nanos(READY_WAIT_NS))
+        // Asked again once the wait passed.
+        assert !opens()
+        assert requests() == [UiRequest.Retry]
+    }
+}
+
+test "a second caller joins the restart already on its way" {
+    provide { WebViewTransport(true), Quiet } {
+        set_state(broken("wake failed"))
+        let (first, second, _) = all { opens(), opens(), { try std.tasks.sleep(std.time.seconds(1)); set_state(ready([], 1)) } }
+        assert first && second
+        let retries: u64 = 0
+        for request in requests() { if request is .Retry { retries += 1 } }
+        assert retries == 1
+    }
+}
+
+test "open before the first load waits then has no tab" {
+    provide { WebViewTransport(true), Quiet } { assert !opens() && std.sys.Clock.now() == READY_WAIT_NS }
+}
+
+test "show login asks the host with the force flag" {
+    provide { Quiet } {
+        show_login(false)
+        show_login(true)
+        login_settled()
+        assert requests() == [UiRequest.ShowLogin { force: false }, UiRequest.ShowLogin { force: true }, UiRequest.LoginSettled]
+    }
+}
+
+test "calls reach the host and answers come back" {
+    provide { WebViewTransport(true), Quiet } {
+        set_state(ready([], 0))
+        let .Some(opened) = teams.session.Transport.open(.Teams, false)? else { return }
+        assert opened.events is .None
+        let tab = opened.control.tab
+        assert requests() == [UiRequest.Open { app: .Teams, tab }]
+        let (answer, _) = all {
+            try opened.control.call("Page.reload", .Null),
+            {
+                let commands = teams.session.TabCommands { tab }
+                if commands.recv() is .Some(command) {
+                    assert command.method == "Page.reload"
+                    command.clone().respond(.Ok(parse(r#"{"done": true}"#)))
+                }
+            },
+        }
+        assert answer is .Ok(value) && value == parse(r#"{"done": true}"#)
+    }
+}
+
+test "open with events subscribes first" {
+    provide { WebViewTransport(true), Quiet } {
+        set_state(ready([], 0))
+        let .Some(opened) = teams.session.Transport.open(.Teams, true)? else { return }
+        let .Some(events) = opened.events else { return }
+        assert requests() == [UiRequest.Subscribe { app: .Teams, tab: events.tab }, UiRequest.Open { app: .Teams, tab: events.tab }]
+        let event = teams.session.TabEvent { method: "Runtime.bindingCalled", params: parse(r#"{"name": "sink", "payload": "{}"}"#) }
+        let sink = teams.session.EventSink { tab: events.tab }
+        assert sink.send(event.clone())
+        assert events.recv() == .Some(event)
+    }
+}
+
+test "diagnose sees a login page" {
+    provide { WebViewTransport(true), Quiet } {
+        set_state(ready([(teams.session.App.Teams, "https://login.microsoftonline.com/common/oauth2/v2.0/authorize")], 0))
+        assert teams.session.Transport.diagnose([teams.session.App.Teams])? == teams.session.Diagnosis { login_pending: true, app_tab_open: true }
+    }
+}
+
+test "only os sso in the work tab can take a personal account" {
+    let terms = "https://account.live.com/tou/accrue"
+    for (os_sso, app, url, took) in [
+        (true, teams.session.App.Teams, terms.clone(), true),
+        // Without OS single sign-on the user chose the account.
+        (false, .Teams, terms.clone(), false),
+        (true, .Personal, terms, false),
+        (true, .Teams, "https://login.microsoftonline.com/common/oauth2/v2.0/authorize", false),
+    ] {
+        provide { WebViewTransport(os_sso), Quiet } {
+            set_state(ready([(app, url.clone())], 0))
+            assert teams.session.Transport.os_sso_took_personal_account() == took
+        }
+    }
+}
+
+test "the personal account is asked for where Teams Free is shown" {
+    provide { WebViewTransport(true), Quiet } {
+        assert teams.session.Transport.personal_tab() is .None
+        set_state(ready([(teams.session.App.Teams, TEAMS)], 0))
+        assert teams.session.Transport.personal_tab() is .None
+        set_state(ready([(teams.session.App.Teams, "https://teams.live.com/v2/")], 0))
+        assert teams.session.Transport.personal_tab() == .Some(.Teams)
+        set_state(ready([(teams.session.App.Personal, "https://teams.live.com/v2/")], 0))
+        assert teams.session.Transport.personal_tab() == .Some(.Personal)
+    }
+}

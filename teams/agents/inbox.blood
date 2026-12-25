@@ -1,0 +1,85 @@
+/// Delivers a message to a Claude Code session that runs in a terminal, through its own inbox.
+namespace teams.agents
+
+priv const SENDER: str = "bloody-teams"
+priv const SOCKET_RELAY_SCRIPT: str = "import socket,sys;s=socket.socket(socket.AF_UNIX);s.settimeout(5);s.connect(sys.argv[1]);s.sendall(sys.stdin.buffer.read());s.close()"
+
+@derive(Eq)
+pub enum DeliveryError { SessionGone, Failed { message: str } }
+
+impl Show for DeliveryError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .SessionGone => s.push("the session is no longer running"),
+            .Failed(message) => s.push(message),
+        }
+    }
+}
+
+/// The session's message key. It has no `Json`, and its `Show` hides it.
+priv struct PeerToken { secret: str }
+
+impl Show for PeerToken {
+    fn show(_x: Self, mut s: str) { s.push("PeerToken(..)") }
+}
+
+@derive(std.Json)
+priv struct AuthFrame { @std.Json(rename: "type") kind: str, token: str }
+
+@derive(std.Json)
+priv struct UserMessage { content: str }
+
+@derive(std.Json)
+priv struct UserFrame { @std.Json(rename: "type") kind: str, message: UserMessage, from: str, msg_id: str }
+
+pub fn inbox_frame(token: str, content: str, message_id: str) -> str {
+    let auth = AuthFrame { kind: "auth", token: token.clone() }
+    let user = UserFrame { kind: "user", message: UserMessage { content: content.clone() }, from: SENDER, msg_id: message_id.clone() }
+    "${std.json.encode(auth)}\n${std.json.encode(user)}\n"
+}
+
+priv fn read_peer_token(sessions_dir: str, process_id: u32) -> Option<PeerToken> needs { std.sys.Fs } {
+    for name in names_in(sessions_dir) {
+        if !name.starts_with("$process_id.") || !name.ends_with(".key") { continue }
+        let .Some(value) = json_of(join_path(sessions_dir, name)) else { continue }
+        if json_str(value, ["peerToken"]) is .Some(token) { return .Some(PeerToken { secret: token.to_owned() }) }
+    }
+    .None
+}
+
+pub fn deliver(environment: Environment, sessions_dir: str, session: RunningSession, content: str) needs { ChildSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { DeliveryError } {
+    let .Some(socket_path) = session.socket_path else { fail .Failed("the session does not accept messages") }
+    let .Some(token) = read_peer_token(sessions_dir, session.process_id) else {
+        fail .Failed("the session's message key is not readable")
+    }
+    let .Some(message_id) = (try new_session_id()).ok() else { fail .Failed("the system gave no random id") }
+    let frame = inbox_frame(token.secret, content, message_id)
+    match environment {
+        .Wsl { distro } => send_through_wsl(distro, socket_path, frame)?,
+        // Sockets of sessions on this computer are Unix sockets, which only macOS and Linux deliver to.
+        .Host => fail .Failed("delivery to Windows-native sessions is not supported"),
+    }
+}
+
+priv fn send_through_wsl(distro: Option<str>, socket_path: str, frame: str) needs { ChildSys, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { DeliveryError } {
+    let args: Vec<str> = []
+    if distro is .Some(name) { args.append_move(["-d", name.clone()]) }
+    args.append_move(["-e", "python3", "-c", SOCKET_RELAY_SCRIPT, socket_path.clone()])
+    relay_frame(Invocation { program: WSL_PROGRAM, args, stdin: .Some(frame.clone()) })?
+}
+
+/// Runs the relay with the frame on its stdin, where no process list shows it.
+priv fn relay_frame(relay: Invocation) needs { ChildSys, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { DeliveryError } {
+    let child = try { start(relay, PIPE_STDIN | PIPE_OUTPUT)? } catch {
+        SpawnFailure { message } => fail .Failed("cannot start ${relay.program}: $message")
+    }
+    child.write_stdin(relay.stdin.clone() ?? "")
+    let output = collect(child, .None)
+    Child.close(move child)
+    if output.exit_code == .Some(0) { return }
+    let stderr = std.text.from_utf8_lossy(output.stderr)
+    if stderr.contains("ConnectionRefusedError") || stderr.contains("FileNotFoundError") { fail .SessionGone }
+    let lines = stderr.lines()
+    let detail = if lines.is_empty() { "" } else { lines[lines.len() - 1].trim() }
+    fail .Failed("delivery failed: $detail")
+}

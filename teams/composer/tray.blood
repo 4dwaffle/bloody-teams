@@ -1,0 +1,390 @@
+/// The attachments of a message. Pictures sit in the text, files are chips above it.
+namespace teams.composer
+
+pub const MAX_ATTACHMENTS: u64 = 10
+/// Teams on the web sends a GIF over 20 MiB as a file.
+pub const CHAT_INLINE_IMAGE_MAX_BYTES: u64 = 20_971_520
+/// A channel message carries all its images in one request of about 4 MB.
+pub const CHANNEL_INLINE_IMAGE_MAX_BYTES: u64 = 1_048_576
+pub const CHANNEL_INLINE_TOTAL_MAX_BYTES: u64 = 2_621_440
+pub const MAX_FILE_BYTES: u64 = 262_144_000
+const PASTED_IMAGE_STEM: str = "pasted-image"
+pub const FILES_EXTERNAL: str = "attachments.files_external"
+
+@derive(Eq, Show) pub enum Classification { Inline { mime: str }, File { sent_as_file: bool } }
+
+@derive(Copy, Eq, Show) pub enum Destination {
+    NewChat
+    /// Each image uploads on its own.
+    Chat
+    /// A chat with people from another organization: images only, like Teams.
+    ExternalChat
+    Channel
+}
+
+priv fn Destination.fits_inline(d: Destination, size: u64, inline_used: u64) -> bool {
+    if d != .Channel { return size <= CHAT_INLINE_IMAGE_MAX_BYTES }
+    size <= CHANNEL_INLINE_IMAGE_MAX_BYTES && inline_used + size <= CHANNEL_INLINE_TOTAL_MAX_BYTES
+}
+
+/// The kind of picture the app sends inside a message, by its first bytes.
+pub fn inline_mime(bytes: [u8]) -> Option<str> { match teams.image.guess_format(bytes)? { .Bmp => .None, format => .Some(format.mime()) } }
+
+/// `inline_used` is the bytes of the images already in the message.
+pub fn classify(name: str, bytes: [u8], inline_used: u64, destination: Destination) -> Classification {
+    match inline_mime(bytes) {
+        .Some(mime) => if destination.fits_inline(bytes.len(), inline_used) { .Inline { mime: mime.clone() } } else { .File { sent_as_file: true } }
+        .None => .File { sent_as_file: teams.core.FileKind.from_name(name) == .Image }
+    }
+}
+
+pub fn limit_notice(dropped: u64) -> str needs { teams.base.Locale } {
+    if dropped == 1 { teams.base.ui_locale.tr_with("attachments.limit_one", [("max", "$MAX_ATTACHMENTS")]) }
+    else { teams.base.ui_locale.tr_with("attachments.limit_many", [("max", "$MAX_ATTACHMENTS"), ("dropped", "$dropped")]) }
+}
+
+@derive(Eq, Show) pub struct DoneFile { pub reference: teams.graph.FileReference, pub uploaded: Option<teams.graph.UploadedFile> = .None }
+
+@derive(Eq, Show) pub enum UploadState { Uploading { percent: u8 }, Done { file: DoneFile }, Failed, Sharing { file: teams.graph.UploadedFile }, ShareFailed { file: teams.graph.UploadedFile } }
+
+@derive(Eq, Show) pub enum UploadResult {
+    Done { file: DoneFile }
+    /// Sent without access for the members, as Teams does for a guest's file that may not be shared outside.
+    NotShared { file: DoneFile }
+    ShareFailed { file: teams.graph.UploadedFile }
+    Failed
+}
+
+/// How sharing an uploaded file with the chat ended.
+@derive(Eq, Show) pub enum ShareEnd { Linked { url: Option<str> }, Denied, Failed }
+
+pub fn result_of_share(uploaded: teams.graph.UploadedFile, reference: teams.graph.FileReference, end: ShareEnd) -> UploadResult {
+    match end {
+        .Linked { url } => {
+            let kept = reference.clone()
+            if url is .Some(link) && !link.is_empty() { kept.content_url = link.clone() }
+            .Done { file: DoneFile { reference: kept, uploaded: .Some(uploaded.clone()) } }
+        }
+        .Denied => .NotShared { file: DoneFile { reference: reference.clone(), uploaded: .Some(uploaded.clone()) } }
+        .Failed => .ShareFailed { file: uploaded.clone() }
+    }
+}
+
+fn UploadState.uploaded(u: UploadState) -> Option<teams.graph.UploadedFile> {
+    match u {
+        .Done { file } => file.uploaded.clone()
+        .Sharing { file } => .Some(file.clone())
+        .ShareFailed { file } => .Some(file.clone())
+        _ => .None
+    }
+}
+
+@derive(Eq, Show) pub enum ItemKind {
+    Reading
+    Image { mime: str, bytes: Vec<u8>, size: Option<(u32, u32)> }
+    Remote { image: teams.state.RemoteImage }
+    File { bytes: Vec<u8>, upload: UploadState, sent_as_file: bool }
+}
+/// Shown in the text instead of as a chip.
+fn ItemKind.is_object(k: ItemKind) -> bool { k is .Image { .. } | .Remote { .. } }
+
+@derive(Eq, Show) pub struct TrayItem {
+    pub id: u64
+    pub name: str
+    pub size: u64
+    pub kind: ItemKind
+    /// Under which key `Env.picture` has a picture that is not on the net.
+    key: str = ""
+}
+
+fn TrayItem.blocks_send(item: TrayItem) -> bool {
+    match item.kind {
+        .Reading => true
+        .File { upload, .. } => !(upload is .Done { .. })
+        _ => false
+    }
+}
+
+@derive(Eq, Show) pub enum UploadKind { Upload, Share { file: teams.graph.UploadedFile } }
+@derive(Eq, Show) pub struct UploadJob { pub id: u64, pub name: str, pub bytes: Vec<u8>, pub kind: UploadKind }
+
+/// A file that was read, or a picture that was pasted.
+@derive(Eq, Show) pub struct LoadedFile { pub bytes: Vec<u8>, pub size: Option<(u32, u32)> = .None, pub file_name: Option<str> = .None }
+pub fn LoadedFile.of(move bytes: Vec<u8>) -> LoadedFile {
+    let size: Option<(u32, u32)> = if inline_mime(bytes.view_of()).is_some() { teams.image.dimensions(bytes.view_of()) } else { .None }
+    LoadedFile { bytes, size }
+}
+
+@derive(Eq, Show) pub struct AttachmentTray { pub items: Vec<TrayItem> = [], priv next_id: u64 = 0, pub notice: Option<str> = .None }
+
+priv fn AttachmentTray.at(t: AttachmentTray, id: u64) -> Option<u64> { t.items.find_index({ item => item.id == id }) }
+
+pub fn AttachmentTray.has_chips(t: AttachmentTray) -> bool { t.items.any({ item => !item.kind.is_object() }) }
+pub fn AttachmentTray.is_reading(t: AttachmentTray, id: u64) -> bool { t.items.any({ item => item.id == id && item.kind == .Reading }) }
+/// Whether `id` is a picture that can be shown.
+pub fn AttachmentTray.has_image(t: AttachmentTray, id: u64) -> bool { t.items.any({ item => item.id == id && item.kind.is_object() }) }
+/// How large a picture is.
+fn AttachmentTray.dimensions(t: AttachmentTray, id: u64) -> Option<(u32, u32)> {
+    let at = t.at(id)?
+    match t.items[at].kind { .Image { size, .. } => size, .Remote { image } => .Some((image.width, image.height)), _ => .None }
+}
+pub fn AttachmentTray.picture_key(t: AttachmentTray, id: u64) -> Option<str> {
+    let at = t.at(id)?
+    if t.items[at].kind is .Remote { image } { .Some(image.url.clone()) } else { .Some(t.items[at].key.clone()) }
+}
+/// What tells the bytes of one picture from others.
+pub fn memory_key(bytes: Vec<u8>) -> str {
+    let hash = std.crypto.sha256(bytes.view_of())
+    let out = "memory:"
+    for i in 0..12u64 { out.push(std.text.fmt_hex_u64(hash[i].to_u64(), 2)) }
+    out
+}
+/// The bytes behind such a key, for the job that decodes pictures.
+pub fn AttachmentTray.picture_bytes(t: AttachmentTray, key: str) -> Option<Vec<u8>> {
+    for item in t.items { if item.kind is .Image { bytes, .. } && item.key == key { return .Some(bytes.clone()) } }
+    .None
+}
+pub fn AttachmentTray.blocks_send(t: AttachmentTray) -> bool { t.items.any({ item => item.blocks_send() }) }
+
+priv fn AttachmentTray.push(mut t: AttachmentTray, name: str, size: u64, move kind: ItemKind) -> u64 {
+    t.next_id += 1
+    let key: str = if kind is .Image { bytes, .. } { memory_key(bytes) } else { "" }
+    t.items.push(TrayItem { id: t.next_id, name: name.clone(), size, kind, key })
+    t.next_id
+}
+/// False, with a notice, when the tray is full.
+priv fn AttachmentTray.has_room(mut t: AttachmentTray) -> bool needs { teams.base.Locale } {
+    t.notice = if t.items.len() >= MAX_ATTACHMENTS { .Some(limit_notice(1)) } else { .None }
+    t.notice.is_none()
+}
+
+pub fn AttachmentTray.add_remote(mut t: AttachmentTray, image: teams.state.RemoteImage) -> Option<u64> needs { teams.base.Locale } {
+    if !t.has_room() { return .None }
+    .Some(t.push(image.title, 0, .Remote { image: image.clone() }))
+}
+/// A file already in the cloud goes out by reference; removing it deletes nothing.
+pub fn AttachmentTray.add_cloud_file(mut t: AttachmentTray, name: str, size: u64, reference: teams.graph.FileReference) -> Option<u64> needs { teams.base.Locale } {
+    if !t.has_room() { return .None }
+    .Some(t.push(name, size, .File { bytes: [], upload: .Done { file: DoneFile { reference: reference.clone() } }, sent_as_file: false }))
+}
+
+/// Items beyond the limit are dropped; the ids returned belong to the first names.
+pub fn AttachmentTray.add_pending(mut t: AttachmentTray, names: Vec<str>) -> Vec<u64> needs { teams.base.Locale } {
+    t.notice = .None
+    let room = if t.items.len() < MAX_ATTACHMENTS { MAX_ATTACHMENTS - t.items.len() } else { 0 }
+    let accepted = std.num.min(names.len(), room)
+    let ids: Vec<u64> = []
+    for i in 0..accepted { ids.push(t.push(names[i], 0, .Reading)) }
+    if accepted < names.len() { t.notice = .Some(limit_notice(names.len() - accepted)) }
+    ids
+}
+
+priv fn AttachmentTray.inline_bytes(t: AttachmentTray) -> u64 {
+    let sum: u64 = 0
+    for item in t.items { if item.kind is .Image { .. } { sum += item.size } }
+    sum
+}
+
+/// Gives the upload to start when the item turned out to be a file.
+pub fn AttachmentTray.finish_reading(mut t: AttachmentTray, id: u64, loaded: LoadedFile, destination: Destination) -> Option<UploadJob> needs { teams.base.Locale } {
+    let at = t.at(id)?
+    if t.items[at].kind != .Reading { return .None }
+    let name: str = loaded.file_name.clone() ?? t.items[at].name.clone()
+    match classify(name, loaded.bytes.view_of(), t.inline_bytes(), destination) {
+        .Inline { mime } => {
+            t.items[at] = TrayItem { id, name, size: loaded.bytes.len(), kind: .Image { mime: mime.clone(), bytes: loaded.bytes.clone(), size: loaded.size }, key: memory_key(loaded.bytes) }
+            .None
+        }
+        .File { sent_as_file } => {
+            if destination == .NewChat || destination == .ExternalChat {
+                let _ = t.items.try_remove(at)
+                t.notice = .Some(teams.base.ui_locale.tr(if destination == .NewChat { "calls.notice.files_later" } else { FILES_EXTERNAL }))
+                return .None
+            }
+            t.items[at] = TrayItem { id, name: name.clone(), size: loaded.bytes.len(), kind: .File { bytes: loaded.bytes.clone(), upload: .Uploading { percent: 0u8 }, sent_as_file } }
+            .Some(UploadJob { id, name, bytes: loaded.bytes.clone(), kind: .Upload })
+        }
+    }
+}
+
+pub fn AttachmentTray.fail_reading(mut t: AttachmentTray, id: u64, message: str) {
+    if t.at(id) is .Some(at) {
+        let _ = t.items.try_remove(at)
+        t.notice = .Some(message.clone())
+    }
+}
+
+priv fn AttachmentTray.upload_of(t: AttachmentTray, id: u64) -> Option<UploadState> {
+    let at = t.at(id)?
+    if t.items[at].kind is .File { upload, .. } { .Some(upload.clone()) } else { .None }
+}
+priv fn AttachmentTray.set_upload(mut t: AttachmentTray, id: u64, state: UploadState) {
+    let .Some(at) = t.at(id) else { return }
+    if t.items[at].kind.clone() is .File { bytes, sent_as_file, .. } { t.items[at].kind = .File { bytes: bytes.clone(), upload: state.clone(), sent_as_file } }
+}
+
+pub fn AttachmentTray.set_progress(mut t: AttachmentTray, id: u64, percent: u8) { if t.upload_of(id) is .Some(.Uploading { .. }) { t.set_upload(id, .Uploading { percent: std.num.min(percent, 100u8) }) } }
+
+/// The bytes are on the server; from here a remove or switch must delete the item. Gives the file back when its item
+/// is gone, so the caller can delete it.
+pub fn AttachmentTray.mark_uploaded(mut t: AttachmentTray, id: u64, uploaded: teams.graph.UploadedFile) -> Option<teams.graph.UploadedFile> {
+    if t.at(id).is_none() { return .Some(uploaded.clone()) }
+    if t.upload_of(id) is .Some(.Uploading { .. }) { t.set_upload(id, .Sharing { file: uploaded.clone() }) }
+    .None
+}
+
+/// Gives the uploaded file of a result whose item is gone, so the caller can delete it.
+pub fn AttachmentTray.finish_upload(mut t: AttachmentTray, id: u64, result: UploadResult) -> Option<teams.graph.UploadedFile> needs { teams.base.Locale } {
+    let state: UploadState = match result {
+        .Done { file } => .Done { file: file.clone() }
+        .NotShared { file } => .Done { file: file.clone() }
+        .ShareFailed { file } => .ShareFailed { file: file.clone() }
+        .Failed => .Failed
+    }
+    if t.at(id).is_none() { return state.uploaded() }
+    let now = t.upload_of(id)
+    if now is .Some(.Uploading { .. }) || now is .Some(.Sharing { .. }) {
+        t.set_upload(id, state)
+        if result is .NotShared { .. } { t.notice = .Some(teams.base.ui_locale.tr("attachments.not_shared")) }
+    }
+    .None
+}
+
+pub fn AttachmentTray.retry(mut t: AttachmentTray, id: u64) -> Option<UploadJob> {
+    t.notice = .None
+    let at = t.at(id)?
+    let .File { bytes, upload, .. } = t.items[at].kind.clone() else { return .None }
+    let kind: UploadKind = match upload {
+        .Failed => {
+            t.set_upload(id, .Uploading { percent: 0u8 })
+            .Upload
+        }
+        .ShareFailed { file } => {
+            t.set_upload(id, .Sharing { file: file.clone() })
+            .Share { file: file.clone() }
+        }
+        _ => return .None
+    }
+    .Some(UploadJob { id, name: t.items[at].name.clone(), bytes, kind })
+}
+
+priv fn uploaded_of(items: Vec<TrayItem>) -> Vec<teams.graph.UploadedFile> {
+    let out: Vec<teams.graph.UploadedFile> = []
+    for item in items { if item.kind is .File { upload, .. } && upload.uploaded() is .Some(file) { out.push(file.clone()) } }
+    out
+}
+
+/// Gives the uploaded file of the removed item, which was never sent.
+pub fn AttachmentTray.remove(mut t: AttachmentTray, id: u64) -> Option<teams.graph.UploadedFile> {
+    t.notice = .None
+    let at = t.at(id)?
+    let gone = t.items.try_remove(at)?
+    teams.core.first_of(uploaded_of([gone.clone()]).view_of())
+}
+
+/// Gives the uploaded files that were dropped unsent.
+pub fn AttachmentTray.clear(mut t: AttachmentTray) -> Vec<teams.graph.UploadedFile> {
+    t.notice = .None
+    uploaded_of(std.mem.take(mut t.items))
+}
+pub fn AttachmentTray.keep_images_only(mut t: AttachmentTray) -> Vec<teams.graph.UploadedFile> {
+    t.notice = .None
+    let gone = t.items.filter({ item => !item.kind.is_object() })
+    t.items = t.items.filter({ item => item.kind.is_object() })
+    uploaded_of(gone)
+}
+/// Takes the file chips out, keeping images; gives their ids and what was already uploaded.
+pub fn AttachmentTray.take_files(mut t: AttachmentTray) -> (Vec<u64>, Vec<teams.graph.UploadedFile>) {
+    let gone = t.items.filter({ item => item.kind is .File { .. } })
+    t.items = t.items.filter({ item => !(item.kind is .File { .. }) })
+    ([item.id for item in gone], uploaded_of(gone))
+}
+
+/// Puts the attachments of a message back; gives the ids of its pictures.
+pub fn AttachmentTray.restore(mut t: AttachmentTray, images: Vec<teams.state.OutgoingImage>, files: Vec<teams.state.OutgoingFile>) -> Vec<u64> {
+    let _ = t.clear()
+    let ids: Vec<u64> = []
+    for image in images {
+        match image {
+            .Inline { image } => ids.push(t.push(image.name, image.bytes.len(), .Image { mime: image.content_type.clone(), bytes: image.bytes.clone(), size: size_of(image.dimensions) }))
+            .Remote { image } => ids.push(t.push(image.title, 0, .Remote { image: image.clone() }))
+        }
+    }
+    for file in files { let _ = t.push(file.name, file.size, .File { bytes: [], upload: .Done { file: DoneFile { reference: file.reference.clone(), uploaded: file.uploaded.clone() } }, sent_as_file: false }) }
+    ids
+}
+
+fn size_of(d: Option<teams.state.ImageSize>) -> Option<(u32, u32)> { if d is .Some(x) { .Some((x.width, x.height)) } else { .None } }
+pub fn AttachmentTray.images_in(t: AttachmentTray, ids: Vec<u64>) -> Vec<teams.state.OutgoingImage> {
+    let out: Vec<teams.state.OutgoingImage> = []
+    for id in ids {
+        let .Some(at) = t.at(id) else { continue }
+        match t.items[at].kind {
+            .Image { mime, bytes, size } => out.push(.Inline { image: teams.state.InlineImage { name: t.items[at].name.clone(), content_type: mime.clone(), bytes: bytes.clone(), dimensions: if size is .Some((width, height)) { .Some(teams.state.ImageSize { width, height }) } else { .None } } })
+            .Remote { image } => out.push(.Remote { image: image.clone() })
+            _ => ()
+        }
+    }
+    out
+}
+pub fn AttachmentTray.discard_images_except(mut t: AttachmentTray, kept: Vec<u64>) { t.items = t.items.filter({ item => !item.kind.is_object() || kept.contains(item.id) }) }
+
+pub fn AttachmentTray.outgoing_files(t: AttachmentTray) -> Vec<teams.state.OutgoingFile> {
+    let out: Vec<teams.state.OutgoingFile> = []
+    for item in t.items {
+        if item.kind is .File { upload, .. } && upload is .Done { file } {
+            out.push(teams.state.OutgoingFile { name: item.name.clone(), size: item.size, kind: teams.core.FileKind.from_name(item.name), reference: file.reference.clone(), uploaded: file.uploaded.clone() })
+        }
+    }
+    out
+}
+
+/// The last part of a path.
+pub fn display_name(path: str) -> str {
+    let end = path.len()
+    let at = end
+    while at > 0 && path.byte(at - 1) != 47u8 && path.byte(at - 1) != 92u8 { at -= 1 }
+    if at == end { path.clone() } else { path[at..end].clone() }
+}
+
+pub fn pasted_image_name() -> str { "$PASTED_IMAGE_STEM.png" }
+pub fn read_failed(name: str) -> str needs { teams.base.Locale } { teams.base.ui_locale.tr_with("attachments.read_failed", [("name", name.clone())]) }
+
+/// What a paste brings: Office puts a picture of a table beside its text, and a copied picture comes with its address.
+@derive(Copy, Eq, Show) pub enum PasteAction { Text, Files, Image }
+
+pub fn paste_action(clip: teams.ui_kit.clipboard.Clip) -> PasteAction {
+    if !clip.files.is_empty() { return .Files }
+    if clip.png.is_empty() { return .Text }
+    let text = teams.core.trimmed(clip.text)
+    let blank = teams.core.any_char(text, { c => teams.core.is_white(c) })
+    let is_url = if std.text.ascii_lower_str(text).starts_with("http") { (try std.url.parse(text)).is_ok() } else { false }
+    if text.is_empty() || !blank && is_url { .Image } else { .Text }
+}
+
+// ---- the chip ----
+
+@derive(Eq, Show) pub struct ChipState { pub subtitle: str, pub danger: bool = false, pub progress: Option<u8> = .None }
+
+/// `size` is how the app writes the size of the item, or the name of its kind when it is not known.
+pub fn chip_state(item: TrayItem, size: str, strings: teams.ui_kit.Strings) -> ChipState {
+    let .File { upload, sent_as_file, .. } = item.kind else { return ChipState { subtitle: if item.kind == .Reading { strings.tr("attachments.reading") } else { size.clone() } } }
+    match upload {
+        .Uploading { percent } => ChipState { subtitle: strings.tr_with("attachments.uploading", [("percent", "$percent")]), progress: .Some(percent) }
+        .Sharing { .. } => ChipState { subtitle: strings.tr_with("attachments.uploading", [("percent", "100")]), progress: .Some(100u8) }
+        .Done { .. } => ChipState { subtitle: if sent_as_file { strings.tr_with("attachments.sent_as_file", [("size", size.clone())]) } else { size.clone() } }
+        .Failed => ChipState { subtitle: strings.tr("attachments.upload_failed"), danger: true }
+        .ShareFailed { .. } => ChipState { subtitle: strings.tr("attachments.share_failed"), danger: true }
+    }
+}
+pub fn ChipState.failed(c: ChipState) -> bool { c.danger }
+
+const PREVIEW_HEIGHT: f32 = 120.0
+const PREVIEW_GAP: f32 = 4.0
+/// How large a picture shows in the text.
+pub fn preview_size(size: Option<(u32, u32)>, available: f32) -> (f32, f32) {
+    let (w, h) = if size is .Some((w, h)) && w > 0u32 && h > 0u32 { (w.to_f32(), h.to_f32()) } else { (PREVIEW_HEIGHT, PREVIEW_HEIGHT) }
+    let scale = std.num.clamp(std.num.min(PREVIEW_HEIGHT / h, available / w), 0.0f32, 1.0f32)
+    (std.num.max((w * scale).round(), 1.0f32), std.num.max((h * scale).round(), 1.0f32))
+}
+pub fn preview_row_height(h: f32) -> f32 { h + 2.0 * PREVIEW_GAP }

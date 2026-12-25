@@ -1,0 +1,98 @@
+/// Reading files and making pictures ready to send: the background part.
+namespace teams.composer
+
+const TEAMS_SHRINK_ABOVE_BYTES: u64 = 20_971_520
+const TEAMS_SHRINK_TARGET_BYTES: u64 = 12_582_912
+const TEAMS_MAX_IMAGE_SIDE: u32 = 10_000
+const TEAMS_JPEG_GENTLE_BELOW: f64 = 0.7
+const TEAMS_JPEG_KEPT_SHARE: f64 = 0.9
+const REDRAW_MAX_SIDE: u32 = 4_294_967_295
+const REDRAW_MAX_DECODED_BYTES: u64 = 1_073_741_824
+const CANVAS_JPEG_QUALITY: u8 = 92
+
+pub fn read_attachment(path: str) -> Result<LoadedFile, str> needs { std.sys.Fs, teams.base.Locale } {
+    let name = display_name(path)
+    let found = try std.sys.Fs.stat(path)
+    let .Ok(info) = found else { return .Err(read_failed(name)) }
+    if info.kind != .File { return .Err(read_failed(name)) }
+    if info.len > MAX_FILE_BYTES { return .Err(teams.base.ui_locale.tr_with("attachments.too_large", [("name", name), ("size", "${MAX_FILE_BYTES / 1_048_576}")])) }
+    let read = try std.sys.Fs.read(path)
+    let .Ok(bytes) = read else { return .Err(read_failed(name)) }
+    if bytes.is_empty() { return .Err(teams.base.ui_locale.tr_with("attachments.empty_file", [("name", name)])) }
+    .Ok(LoadedFile.of(bytes.clone()))
+}
+
+/// Follows `R` in the picture code of the Teams web client.
+fn teams_scale(width: u32, height: u32, size: u64, format: teams.image.Format) -> f64 {
+    let scale: f64 = 1.0
+    if size > TEAMS_SHRINK_ABOVE_BYTES {
+        if format == .Jpeg {
+            let ratio = TEAMS_SHRINK_ABOVE_BYTES.to_f64() / size.to_f64()
+            scale = if ratio < TEAMS_JPEG_GENTLE_BELOW { ratio + (1.0 - ratio) * TEAMS_JPEG_KEPT_SHARE } else { ratio }
+        } else { scale = (TEAMS_SHRINK_TARGET_BYTES.to_f64() / size.to_f64()).sqrt() }
+    }
+    let longest = std.num.max(width, height)
+    if longest > TEAMS_MAX_IMAGE_SIDE { scale = std.num.min(scale, TEAMS_MAX_IMAGE_SIDE.to_f64() / longest.to_f64()) }
+    if longest > 0u32 { scale = std.num.max(scale, 1.0 / longest.to_f64()) }
+    scale
+}
+
+fn scaled(length: u32, scale: f64) -> u32 { std.num.max((length.to_f64() * scale).to_u32(), 1u32) }
+
+/// A canvas blends colours times their opacity, so a transparent pixel adds no colour of its own. Whether the picture
+/// has any such pixel; without one nothing changes.
+fn multiply_alpha(mut p: teams.image.Picture) -> bool {
+    let found = false
+    let count = p.pixels.len() / 4
+    for i in 0..count {
+        let alpha = p.pixels[i * 4 + 3].to_u32()
+        if alpha == 255u32 { continue }
+        found = true
+        for c in 0..3u64 { p.pixels[i * 4 + c] = ((p.pixels[i * 4 + c].to_u32() * alpha + 127) / 255).to_u8() }
+    }
+    found
+}
+fn divide_alpha(mut p: teams.image.Picture) {
+    let count = p.pixels.len() / 4
+    for i in 0..count {
+        let alpha = p.pixels[i * 4 + 3].to_u32()
+        if alpha == 255u32 { continue }
+        for c in 0..3u64 { p.pixels[i * 4 + c] = if alpha == 0u32 { 0u8 } else { std.num.min((p.pixels[i * 4 + c].to_u32() * 255 + alpha / 2) / alpha, 255u32).to_u8() } }
+    }
+}
+
+/// A picture for a chat is made smaller as Teams on the web does it; one of a channel stays as it is. A shrunk GIF or
+/// WebP becomes a PNG.
+fn shrink_like_teams(bytes: Vec<u8>) -> Vec<u8> needs { teams.image.Native } {
+    let .Some(format) = teams.image.guess_format(bytes.view_of()) else { return bytes.clone() }
+    if format == .Gif && bytes.len() > CHAT_INLINE_IMAGE_MAX_BYTES { return bytes.clone() }
+    let .Some((width, height)) = teams.image.dimensions(bytes.view_of()) else { return bytes.clone() }
+    let scale = teams_scale(width, height, bytes.len(), format)
+    if scale >= 1.0 || width.to_u64() * height.to_u64() * 4 > REDRAW_MAX_DECODED_BYTES { return bytes.clone() }
+    // Longer sides than a picture shown on screen may have: the user picked this file.
+    let limits = teams.image.Limits { max_width: REDRAW_MAX_SIDE, max_height: REDRAW_MAX_SIDE, max_bytes: REDRAW_MAX_DECODED_BYTES, ..teams.image.Limits {} }
+    let decoded = try teams.image.decode(bytes.view_of(), limits)
+    let .Ok(picture) = decoded else { return bytes.clone() }
+    let see_through = format != .Jpeg && multiply_alpha(mut picture)
+    if format == .Jpeg { picture = turned(picture, jpeg_orientation(bytes.view_of())) }
+    let small = picture.resize_exact(scaled(picture.width, scale), scaled(picture.height, scale), .Triangle)
+    if see_through { divide_alpha(mut small) }
+    let out = if format == .Jpeg { small.encode_jpeg(CANVAS_JPEG_QUALITY) } else { small.encode_png() }
+    if out is .Some(made) && made.len() <= std.num.max(CHAT_INLINE_IMAGE_MAX_BYTES, bytes.len()) { made.clone() } else { bytes.clone() }
+}
+
+pub fn prepare_pasted_image(bytes: Vec<u8>, destination: Destination) -> Result<LoadedFile, str> needs { teams.image.Native, teams.base.Locale } {
+    let .Some(format) = teams.image.guess_format(bytes.view_of()) else { return .Err(read_failed(pasted_image_name())) }
+    let made = bytes.clone()
+    if format == .Bmp {
+        // The clipboard of Windows has bitmaps, which no message can hold.
+        let decoded = try teams.image.decode(bytes.view_of(), teams.image.Limits {})
+        let .Ok(picture) = decoded else { return .Err(read_failed(pasted_image_name())) }
+        let .Some(png) = picture.encode_png() else { return .Err(read_failed(pasted_image_name())) }
+        made = png.clone()
+    }
+    if destination != .Channel { made = shrink_like_teams(made) }
+    let extension = match teams.image.guess_format(made.view_of()) { .Some(.Jpeg) => "jpg", .Some(.Gif) => "gif", .Some(.Webp) => "webp", _ => "png" }
+    .Ok(LoadedFile { file_name: .Some("$PASTED_IMAGE_STEM.$extension"), ..LoadedFile.of(made) })
+}
+pub fn prepare_fetched_image(bytes: Vec<u8>, destination: Destination) -> Result<LoadedFile, str> needs { teams.image.Native, teams.base.Locale } { prepare_pasted_image(bytes, destination) }

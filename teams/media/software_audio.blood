@@ -1,0 +1,214 @@
+/// The microphone through our own processing, plus computer sound when planned, as one track that
+/// replaces the device track.
+///
+/// `start` opens the devices and makes the track; `run` is the 10 ms clock and belongs into a task
+/// of its own, until another clock starts or the call stops it.
+namespace teams.media.software_audio
+
+/// Direct capture: a 10 ms frame goes out at once, so the clock never waits for the library.
+const SOURCE_QUEUE_MS: u32 = 0u32
+const FRAME_PERIOD_NS: u64 = 10_000_000
+const MAX_LAG_NS: u64 = 100_000_000
+/// A small cushion for the uneven rhythm of WASAPI before silence goes out.
+const LATE_NS: u64 = 2_000_000
+const SYSTEM_TONE_HZ: f32 = 660.0f32
+const SYNTHETIC_AMPLITUDE: f32 = 0.3f32
+/// The text keys of the notices about the microphone.
+pub const DEFAULT_MICROPHONE_NOTICE: str = "calls.notice.mic_default_fallback"
+pub const NO_MICROPHONE_NOTICE: str = "calls.notice.mic_unavailable_sharing"
+
+/// Everything `run` calls into.
+pub bundle Native = { teams.media.mic_chain.Native, teams.media.sound_capture.Native }
+
+@derive(Copy, Eq, Show) pub struct SoftwareAudioPlan { pub processing: teams.media.mic_processing.ApmConfig, pub ml_noise: bool, pub computer_sound: bool, pub music_mode: bool }
+
+pub fn SoftwareAudioPlan.wanted(mic: teams.media.mic_processing.MicSettings, sharing_sound: bool, uses_devices: bool) -> Option<SoftwareAudioPlan> {
+    if !sharing_sound && (!uses_devices || mic.uses_device_track()) { return .None }
+    .Some(SoftwareAudioPlan { processing: mic.apm_config(), ml_noise: mic.ml_noise_suppression(), computer_sound: sharing_sound, music_mode: mic.music_mode })
+}
+/// Music mode keeps every input channel, like stereo instruments; otherwise the plain capture
+/// drops silent inputs. The communications capture opens mono and ignores this.
+pub fn SoftwareAudioPlan.downmix(p: SoftwareAudioPlan) -> teams.media.pcm.Downmix { if p.music_mode { .Average } else { .Speech } }
+
+/// One of a capture, a tone, or silence. The vector holds at most one stream.
+linear struct FrameSource { capture: Vec<teams.media.sound_capture.SoundCapture>, queue: teams.media.pcm.SampleQueue, tone: Option<teams.media.audio.SineGenerator> }
+
+priv fn quiet() -> FrameSource { FrameSource { capture: Vec.new_linear(), queue: teams.media.pcm.SampleQueue.new(), tone: .None } }
+priv fn tone(hz: f32) -> FrameSource { FrameSource { capture: Vec.new_linear(), queue: teams.media.pcm.SampleQueue.new(), tone: .Some(teams.media.audio.SineGenerator.new(hz, SYNTHETIC_AMPLITUDE)) } }
+priv fn captured(move capture: teams.media.sound_capture.SoundCapture) -> FrameSource {
+    let source = quiet()
+    source.capture.push_linear(move capture)
+    source
+}
+
+priv fn silence() -> Vec<i16> { Vec.filled(teams.media.audio.FRAME_SAMPLES, 0i16) }
+priv fn next_frame(mut s: FrameSource) -> Option<Vec<i16>> needs { teams.media.sound_capture.Native } {
+    if s.capture.len_linear() > 0 {
+        s.capture[0].read_into(mut s.queue)
+        return s.queue.next_frame()
+    }
+    let .Some(kept) = s.tone else { return .Some(silence()) }
+    let generator = kept.clone()
+    let frame = generator.next_frame()
+    s.tone = .Some(generator)
+    .Some(frame)
+}
+priv fn close_source(move s: FrameSource) needs { teams.media.sound_capture.Native } {
+    let FrameSource { capture, .. } = move s
+    capture.drain_with { move c => c.close() }
+}
+
+/// What the call changes while the clock runs. Each clock has a number and ends when another one
+/// is the running one; 0 stops all.
+pub struct SoftwareControl { pub muted: bool = false, pub run: u64 = 0, priv newest: u64 = 0 }
+pub fn SoftwareControl.shared() -> std.sync.Shared<std.sync.Mutex<SoftwareControl>> { std.sync.Shared.new_mutex(SoftwareControl {}) }
+/// The number of a new clock.
+pub fn SoftwareControl.begin(mut c: SoftwareControl, muted: bool) -> u64 {
+    c.newest += 1
+    c.run = c.newest
+    c.muted = muted
+    c.run
+}
+
+pub fn begin_clock(control: std.sync.Shared<std.sync.Mutex<SoftwareControl>>, muted: bool) -> u64 { control.with_mutex() { mut c => c.begin(muted) } }
+pub fn stop_clock(control: std.sync.Shared<std.sync.Mutex<SoftwareControl>>) { control.with_mutex() { mut c => c.run = 0 } }
+pub fn set_muted(control: std.sync.Shared<std.sync.Mutex<SoftwareControl>>, muted: bool) { control.with_mutex() { mut c => c.muted = muted } }
+
+pub linear struct SoftwareAudio {
+    pub track: teams.media.webrtc.MediaStreamTrack
+    pub plan: SoftwareAudioPlan
+    pub loopback: Option<teams.media.sound_capture.LoopbackKind>
+    pub warning: Option<str>
+    pub microphone_source: Option<str>
+    pub microphone_notice: Option<str>
+    priv source: teams.media.webrtc.NativeAudioSource
+    priv microphone: FrameSource
+    priv computer: FrameSource
+    priv far_end: Option<teams.media.webrtc.NativeAudioStream>
+}
+
+struct Opened { warning: Option<str> = .None, source: Option<str> = .None, notice: Option<str> = .None }
+
+priv fn open_microphone(choice: teams.media.devices.DeviceChoice, plan: SoftwareAudioPlan, mut said: Opened) -> FrameSource needs { teams.media.sound_capture.Native } fails { teams.media.sound_capture.Error } {
+    let failed = ""
+    try {
+        let (capture, source) = teams.media.sound_capture.start_microphone(choice, plan.downmix())?
+        said.source = .Some(source)
+        return captured(move capture)
+    } catch { e => {
+        if !plan.computer_sound { fail e }
+        failed = e.text()
+    } }
+    if choice != .SystemDefault {
+        try {
+            let (capture, source) = teams.media.sound_capture.start_microphone(.SystemDefault, plan.downmix())?
+            said.notice = .Some(DEFAULT_MICROPHONE_NOTICE)
+            said.source = .Some("$source, picked one failed: $failed")
+            return captured(move capture)
+        } catch { _ => () }
+    }
+    said.notice = .Some(NO_MICROPHONE_NOTICE)
+    if said.warning.is_none() { said.warning = .Some("microphone not captured while sharing sound: $failed") }
+    quiet()
+}
+
+/// `input` is what `teams.media.devices.input_for_capture` made of the saved choice. `remote` is the track the
+/// echo canceller listens to.
+pub fn SoftwareAudio.start(factory: teams.media.webrtc.PeerConnectionFactory, mode: teams.media.audio_io.AudioMode, tone_hz: f32, input: teams.media.devices.DeviceChoice, plan: SoftwareAudioPlan, remote: Option<teams.media.webrtc.MediaStreamTrack>) -> SoftwareAudio needs { Native } fails { teams.media.sound_capture.Error } {
+    let said = Opened {}
+    let loopback: Option<teams.media.sound_capture.LoopbackKind> = .None
+    let computer = quiet()
+    errdefer close_source(move computer)
+    if plan.computer_sound {
+        if mode == .Platform {
+            let (capture, kind, warning) = teams.media.sound_capture.start_loopback()?
+            close_source(std.mem.replace(mut computer, captured(move capture)))
+            loopback = .Some(kind)
+            said.warning = warning
+        } else {
+            close_source(std.mem.replace(mut computer, tone(SYSTEM_TONE_HZ)))
+            loopback = .Some(.Synthetic)
+        }
+    }
+    let microphone: FrameSource = if mode == .Platform {
+        open_microphone(input, plan, mut said)?
+    } else if mode == .Tone {
+        tone(tone_hz)
+    } else {
+        quiet()
+    }
+    errdefer close_source(move microphone)
+    let source = webrtc(try teams.media.webrtc.NativeAudioSource.new(teams.media.webrtc.AudioSourceOptions {}, teams.media.audio.SAMPLE_RATE, 1u32, SOURCE_QUEUE_MS))?
+    errdefer source.release()
+    let track = webrtc(try factory.create_audio_track("microphone", source))?
+    let far_end: Option<teams.media.webrtc.NativeAudioStream> = .None
+    if remote is .Some(from) { far_end = (try teams.media.webrtc.NativeAudioStream.new(from, teams.media.audio.SAMPLE_RATE, 1u32, 20u32)).ok() }
+    SoftwareAudio { track, plan, loopback, warning: said.warning, microphone_source: said.source, microphone_notice: said.notice, source, microphone: move microphone, computer: move computer, far_end }
+}
+
+priv fn webrtc<T>(move result: Result<T, teams.media.webrtc.RtcError>) -> T fails { teams.media.sound_capture.Error } {
+    match move result {
+        .Ok(value) => value
+        .Err(e) => fail teams.media.sound_capture.Error.Audio { message: e.message.clone() }
+    }
+}
+
+/// For one that never ran.
+pub fn SoftwareAudio.close(move audio: SoftwareAudio) needs { Native } {
+    let SoftwareAudio { track, source, microphone, computer, far_end, .. } = move audio
+    if far_end is .Some(stream) { stream.close() }
+    close_source(move microphone)
+    close_source(move computer)
+    track.release()
+    source.release()
+}
+
+/// Sends a frame every 10 ms while `run` is the running clock, then closes the devices and the track.
+/// `dump_directory` takes a recording of every stage (`CALLING_AUDIO_DUMP`).
+pub fn SoftwareAudio.run(move audio: SoftwareAudio, control: std.sync.Shared<std.sync.Mutex<SoftwareControl>>, run: u64, dump_directory: Option<str>) needs { Native, std.sys.Clock, std.sys.Fs } {
+    let SoftwareAudio { track, plan, source, microphone, computer, far_end, .. } = move audio
+    let far_queue = teams.media.pcm.SampleQueue.new()
+    let started = try teams.media.mic_chain.MicChain.new(plan.processing, plan.ml_noise)
+    let dumps: Vec<teams.media.wav_dump.StageDumps> = Vec.new_linear()
+    if teams.media.wav_dump.StageDumps.open(dump_directory) is .Some(found) { dumps.push_linear(move found) }
+    if move started is .Ok(chain) {
+        let due = std.sys.Clock.now()
+        loop {
+            let (muted, running) = control.with_mutex() { mut c => (c.muted, c.run == run) }
+            if !running { break }
+            due += FRAME_PERIOD_NS
+            let now = std.sys.Clock.now()
+            if due > now { teams.media.capture.pause(due - now) } else if now - due > MAX_LAG_NS { due = now }
+            if far_end is .Some(stream) {
+                while (stream.next(0i32) ?? .None) is .Some(heard) { far_queue.push(heard.data) }
+                if far_queue.next_frame() is .Some(frame) {
+                    let played = frame.clone()
+                    chain.process_far_end(mut played) { stage, samples => if dumps.len_linear() > 0 { dumps[0].write(stage, samples) } }
+                }
+            }
+            let taken = next_frame(mut microphone)
+            if taken.is_none() {
+                teams.media.capture.pause(LATE_NS)
+                taken = next_frame(mut microphone)
+            }
+            // Underrun: send silence without feeding AEC/gain a zero-padded partial.
+            let voice = silence()
+            if taken is .Some(frame) {
+                voice = frame.clone()
+                if !muted { chain.process(mut voice) { stage, samples => if dumps.len_linear() > 0 { dumps[0].write(stage, samples) } } }
+            }
+            let sound = next_frame(mut computer) ?? silence()
+            let sent = try { source.capture_frame(teams.media.mixer.mix_frames(voice, sound, muted), teams.media.audio.SAMPLE_RATE, 1u32)?; true } catch { teams.media.webrtc.RtcError { .. } => false }
+            if !sent { break }
+        }
+        chain.close()
+    }
+    dumps.drain_with { move d => d.finish() }
+    // Until another track replaces it, WebRTC may still send its own recording through this one.
+    track.set_enabled(false)
+    if far_end is .Some(stream) { stream.close() }
+    close_source(move microphone)
+    close_source(move computer)
+    track.release()
+    source.release()
+}

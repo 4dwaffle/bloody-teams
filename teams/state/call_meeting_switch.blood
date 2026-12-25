@@ -1,0 +1,130 @@
+/// From one meeting to another, the first on hold.
+namespace teams.state
+
+/// The destination must not open its microphone until the current media loop
+/// has acknowledged the hold. There is at most one switch in flight.
+pub enum MeetingSwitch { Join { pending: PendingJoin, options: JoinOptions }, Resume { id: u64, was_active: bool } }
+
+fn switchable(call: teams.call_model.ActiveCall) -> bool {
+    // A closed room needs the active call's return-to-main handler.
+    call.model.kind == .Meeting && call.model.is_live() && !call.model.lobby && call.model.breakout.is_none() && call.pending_move.is_none() &&
+        !call.pending_leave && call.consult.is_none()
+}
+
+fn AppState.can_join_another_meeting(s: AppState) -> bool {
+    s.meeting_switch.is_none() && s.held_call.is_none() && (if s.call is .Some(call) { switchable(call) } else { false })
+}
+
+fn AppState.can_join_target(s: AppState, target: teams.calling.MeetingTarget) -> bool {
+    if !s.can_join_another_meeting() { return false }
+    let .Some(call) = s.call else { return false }
+    let .Some(current) = call.meeting_target else { return call.conversation_id != .Some(target.thread_id.clone()) }
+    current.thread_id != target.thread_id || (current.message_id ?? "0") != (target.message_id ?? "0")
+}
+
+pub fn AppState.can_resume_meeting(s: AppState, id: u64) -> bool {
+    if s.meeting_switch.is_some() { return false }
+    let .Some(call) = s.call else { return false }
+    let .Some(held) = s.held_call else { return false }
+    switchable(call) && held.id == id && switchable(held) && held.model.hold == .Local
+}
+
+pub fn AppState.resume_meeting(mut s: AppState, id: u64, mut cx: Cx) needs { Calls, std.sys.Clock } {
+    if s.can_resume_meeting(id) { s.switch_meeting(.Resume { id, was_active: s.call_is({ model => model.hold == .Active }) }, mut cx) }
+}
+
+pub fn AppState.leave_held_meeting(mut s: AppState, id: u64) needs { std.sys.Clock } {
+    let .Some(held) = s.held_call else { return }
+    if held.id != id || held.model.kind != .Meeting || held.pending_leave || s.meeting_switch.is_some() { return }
+    let sent = s.send_held_command(.Hangup)
+    let _ = s.with_held_call({ mut call => call.pending_leave = sent })
+}
+
+fn AppState.switch_meeting(mut s: AppState, destination: MeetingSwitch, mut cx: Cx) needs { Calls, std.sys.Clock } {
+    s.release_push_to_talk(mut cx)
+    s.meeting_switch = .Some(destination.clone())
+    // Even a displayed hold may already have a Resume in the command queue.
+    s.send_call_command(.HoldForSwitch)
+    cx.notify()
+}
+
+fn AppState.park_meeting(mut s: AppState) {
+    let .Some(call) = std.mem.replace(mut s.call, .None) else { return }
+    call.transcript_open = false
+    call.share_menu_open = false
+    call.share_stage.popped = false
+    s.held_call = .Some(call)
+}
+
+/// Restore the stage without opening the microphone. Only an explicit
+/// Resume requests media, after the system mute has been applied.
+fn AppState.restore_held_call(mut s: AppState, move call: teams.call_model.ActiveCall, mut cx: Cx) needs { Ui } {
+    // The video hub sends no further VideoReady until we drain held frames.
+    call.pictures.apply(Calls.take_pictures(call.id), instant_now())
+    drop_stopped_media(mut call)
+    let meeting = call.model.kind == .Meeting
+    if meeting {
+        call.viewing = true
+        s.call_background = call.model.background.clone()
+        s.call_video_quality = call.model.video_quality
+    }
+    s.call = .Some(call)
+    if meeting { s.follow_system_mic() }
+    // Only the consult call received mic settings changed during the consult.
+    else { s.send_call_command(.SetMicSettings { settings: s.call_mic }) }
+}
+
+fn AppState.finish_meeting_switch(mut s: AppState, mut cx: Cx) needs { Ui } {
+    let .Some(destination) = std.mem.replace(mut s.meeting_switch, .None) else { return }
+    let moving = if s.call is .Some(call) { call.pending_move.is_some() } else { true }
+    if moving { return }
+    match destination {
+        .Join { pending, options } => s.connect_pending(pending, options, mut cx),
+        .Resume { id, was_active } => {
+            if !s.is_held_call(id) {
+                // The destination ended while the source was silencing its media.
+                // Consume this hold acknowledgement before allowing another switch.
+                if was_active { s.send_call_command(.Hold { held: false }) }
+                return
+            }
+            let .Some(next) = std.mem.replace(mut s.held_call, .None) else { return }
+            s.park_meeting()
+            s.restore_held_call(next, mut cx)
+            s.send_call_command(.Hold { held: false })
+        },
+    }
+}
+
+// The mute switch of the computer. Only Linux has a watcher for it.
+
+/// Starts following the switch with this call: a new call takes the switch as it stands.
+fn AppState.follow_system_mic(mut s: AppState) needs { Ui } {
+    let ids: Vec<u64> = []
+    if s.call is .Some(call) { ids.push(call.id) }
+    if s.held_call is .Some(call) { ids.push(call.id) }
+    s.system_mic.keep_calls(ids)
+    if s.system_mic.is_muted() { s.apply_system_mic(true, false) }
+}
+
+/// Forgets the switch once no call is left.
+fn AppState.stop_system_mic(mut s: AppState) { if !s.in_call() { s.system_mic = std.Default.default() } }
+
+fn AppState.apply_system_mic(mut s: AppState, system_muted: bool, flipped: bool) needs { Ui } {
+    let .Some(call) = s.call else { return }
+    let restore: Restore = if !call.model.can_unmute() { .Never } else if call.model.hold != .Active || s.meeting_switch.is_some() { .OnResume } else { .Now }
+    let (call_id, muted) = (call.id, call.model.muted)
+    s.send_system_mic_command(s.system_mic.follow(call_id, system_muted, flipped, muted, restore))
+}
+
+fn AppState.restore_system_mic_on_resume(mut s: AppState) needs { Ui } {
+    if s.meeting_switch.is_some() { return }
+    let .Some(call) = s.call else { return }
+    let (call_id, can_unmute) = (call.id, call.model.can_unmute())
+    s.send_system_mic_command(s.system_mic.restore(call_id, can_unmute))
+}
+
+fn AppState.send_system_mic_command(mut s: AppState, command: Option<SwitchCommand>) needs { Ui } {
+    let .Some(wanted) = command else { return }
+    teams.base.diagnostics.record("calls: system microphone switch -> $wanted")
+    s.send_call_command(.Mute { command: if wanted == .Mute { .Mute } else { .Unmute } })
+}

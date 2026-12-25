@@ -1,0 +1,299 @@
+namespace teams.chatsvc
+
+const DEFAULT_GLOBAL_NAME: str = "__chatsvcTrouter"
+const DEFAULT_BINDING_NAME: str = "__chatsvcRealtime"
+const DEFAULT_EPID_KEY: str = "__chatsvcEpid"
+const FORWARD_CALLBACKS_OFF: str = "const FORWARD_CALLBACKS = false;"
+const REGISTRATION_OFF: str = "const RINGABLE = false;"
+const WORK_REGISTRAR: str = "location.origin + '/registrar/prod/V2/registrations'"
+const PERSONAL_REGISTRAR: str = "'https://teams.microsoft.com/registrar/prod/v2/registrations'"
+const BEARER_HEADER: str = "Authorization: 'Bearer ' + state.token"
+const SKYPE_HEADER: str = "'X-Skypetoken': state.token"
+const WORK_CALLING_REGISTRATION: str = "{appId: 'SkypeSpacesWeb', templateKey: 'SkypeSpacesWeb_2.6'}"
+const PERSONAL_CALLING_REGISTRATION: str = "{appId: 'SkypeSpacesWeb', templateKey: 'TFLSkypeSpacesWeb_2.0'}"
+const REGISTRATION_CHOICE: str = "RINGABLE ? CALLING_REGISTRATION : WORKER_REGISTRATION"
+const WORK_UA: str = "ua: 'TeamsCDL'"
+const PERSONAL_UA: str = "ua: 'SkypeSpaces'"
+const WORK_PLATFORM: str = "platform: 'chrome'"
+const PERSONAL_PLATFORM: str = "platform: 'edgeChromium'"
+/// The page worker with this instance's names baked in.
+struct PageScript {
+    pub global_name: str
+    pub binding_name: str
+    pub worker_source: str
+}
+
+fn PageScript.new(config: RealtimeConfig) -> PageScript {
+    let names = config.instance
+    let worker_source = TROUTER_JS.replace(js_quoted(DEFAULT_GLOBAL_NAME), js_quoted(names.global)).replace(js_quoted(DEFAULT_BINDING_NAME), js_quoted(names.binding)).replace(js_quoted(DEFAULT_EPID_KEY), js_quoted(names.endpoint_storage_key))
+    if config.forward_callbacks {
+        worker_source = worker_source.replace(FORWARD_CALLBACKS_OFF, "const FORWARD_CALLBACKS = true;")
+    }
+    if config.ringable {
+        worker_source = worker_source.replace(REGISTRATION_OFF, "const RINGABLE = true;")
+    }
+    if config.app == teams.session.App.Personal {
+        worker_source = worker_source.replace(WORK_REGISTRAR, PERSONAL_REGISTRAR).replace(BEARER_HEADER, SKYPE_HEADER).replace(WORK_CALLING_REGISTRATION, PERSONAL_CALLING_REGISTRATION).replace(REGISTRATION_CHOICE, "CALLING_REGISTRATION").replace(WORK_UA, PERSONAL_UA).replace(WORK_PLATFORM, PERSONAL_PLATFORM)
+    }
+    PageScript { global_name: names.global.clone(), binding_name: names.binding.clone(), worker_source }
+}
+
+fn PageScript.ensure_body(me: PageScript) -> str {
+    "${me.worker_source}\nreturn window.${me.global_name}.ensure({token, host: args.host, registrar: args.registrar, activity: args.activity});"
+}
+
+/// Personal mode primes the SkypeToken inside the page, then hands it to the worker.
+/// The token is never handed to the app.
+fn PageScript.personal_ensure_body(me: PageScript) -> str {
+    "const auth = (async () => {\nconst args = {url: 'https://teams.live.com/', method: 'GET', headers: {}};\n${PERSONAL_COOKIE_FETCH_JS}\n})();\nconst authResult = await auth;\nif (!authResult || !authResult.status || authResult.status >= 400) return {error: 'personal_authz_http_' + (authResult && authResult.status ? authResult.status : 0)};\nconst cached = window.__bloodyTeamsPersonalSkype;\nif (!cached || !cached.token) return {error: 'no_personal_skypetoken'};\n${me.worker_source}\nreturn window.${me.global_name}.ensure({token: cached.token, host: args.host, activity: args.activity});"
+}
+
+fn PageScript.set_activity_expression(me: PageScript, active: bool) -> str {
+    "window.${me.global_name} ? window.${me.global_name}.setActivity('${activity_label(active)}') : null"
+}
+
+fn PageScript.resend_activity_expression(me: PageScript) -> str {
+    "window.${me.global_name} ? window.${me.global_name}.resendActivity() : null"
+}
+
+fn PageScript.stop_expression(me: PageScript) -> str {
+    "window.${me.global_name} ? window.${me.global_name}.stop() : null"
+}
+
+/// Something a tab reported.
+pub enum TabMessage {
+    /// A DevTools event such as `Runtime.bindingCalled` or `Page.frameNavigated`.
+    Event { method: str, params: std.json.Value }
+    Idle
+    /// The connection to the tab is gone.
+    Lost
+}
+
+/// A connection to a tab, and the id under which it keeps the injected worker.
+@derive(Show, Eq) pub struct AttachedTab { pub tab: u64, pub script: str }
+
+/// The tab of the in-page client.
+pub shareable service RealtimeTab {
+    /// Turns on page events, adds the binding `binding` and injects `worker` into every document.
+    fn attach(app: teams.session.App, binding: str, worker: str) -> AttachedTab fails { Error }
+    /// Waits up to `wait_ms` for the next event.
+    fn next(tab: u64, wait_ms: u64) -> TabMessage
+    fn evaluate(tab: u64, expression: str) -> () fails { Error }
+    fn remove_script(tab: u64, script: str) -> () fails { Error }
+    /// Ends the connection.
+    fn close(tab: u64) -> ()
+}
+
+/// The tab of `session`.
+pub layer RealtimeTab.Of(move session: teams.session.Session): RealtimeTab needs { teams.session.Io } {
+    fn attach(app: teams.session.App, binding: str, worker: str) -> AttachedTab fails { Error } {
+        let (control, events) = try { session.subscribe(app)? } catch { error => fail Error.Session { error } }
+        try {
+            control.enable_events()?
+            control.add_binding(binding)?
+            AttachedTab { tab: control.tab, script: control.inject_script(worker)? }
+        } catch { error => {
+            close_tab(control.tab)
+            fail Error.Session { error }
+        } }
+    }
+    fn next(tab: u64, wait_ms: u64) -> TabMessage {
+        match (teams.session.TabEvents { tab }).recv_within(wait_ms) {
+            .Some(.Some(event)) => .Event { method: event.method.clone(), params: event.params.clone() },
+            .Some(.None) => .Idle,
+            .None => .Lost,
+        }
+    }
+    fn evaluate(tab: u64, expression: str) -> () fails { Error } {
+        try { let _ = (teams.session.TabControl { tab }).evaluate(expression)? } catch { error => fail Error.Session { error } }
+    }
+    fn remove_script(tab: u64, script: str) -> () fails { Error } {
+        try { (teams.session.TabControl { tab }).remove_injected_script(script)? } catch { error => fail Error.Session { error } }
+    }
+    fn close(tab: u64) -> () { close_tab(tab) }
+}
+
+/// A connection ends when neither its calls nor its events are wanted anymore.
+fn close_tab(tab: u64) needs { teams.session.Io } {
+    (teams.session.TabControl { tab }).close()
+    (teams.session.TabEvents { tab }).close()
+}
+
+const RUNNER_STOP_STEP_TIMEOUT: std.time.Duration = std.time.Duration { ns: 10000000000 }
+
+/// Stops the worker, takes it out of the tab's coming documents and lets the tab go. What fails or takes too long is
+/// skipped: a page that left has no worker.
+fn detach_tab(attached: AttachedTab, script: PageScript) needs { RealtimeTab, std.tasks.Tasks } {
+    let tab = attached.tab
+    let stop = script.stop_expression()
+    let _ = (try { with_timeout(RUNNER_STOP_STEP_TIMEOUT) { let _ = (try RealtimeTab.evaluate(tab, stop)) } })
+    let id = attached.script.clone()
+    let _ = (try { with_timeout(RUNNER_STOP_STEP_TIMEOUT) { let _ = (try RealtimeTab.remove_script(tab, id)) } })
+    RealtimeTab.close(tab)
+}
+
+/// The payload of a call of the binding `name`.
+fn binding_payload(method: str, params: std.json.Value, name: str) -> Option<str> {
+    if method != "Runtime.bindingCalled" || text_at(params, "name") != .Some(name.clone()) { return .None }
+    text_at(params, "payload")
+}
+
+/// How long one wait for a tab event or a frame may take before the other work is looked at.
+const WAIT_STEP_MS: u64 = 50
+
+struct Runner {
+    client: u64
+    config: RealtimeConfig
+    script: PageScript
+    host: str
+    registrar: str
+    force_refresh: bool
+    last_error: Option<str>
+}
+
+fn Runner.new(realtime: Realtime) -> Runner {
+    Runner {
+        client: realtime.client,
+        config: realtime.config.clone(),
+        script: PageScript.new(realtime.config),
+        host: realtime.host.clone(),
+        registrar: realtime.registrar.clone(),
+        force_refresh: false,
+        last_error: .None,
+    }
+}
+
+fn Runner.ensure(mut me: Runner) -> std.json.Value needs { SessionApi, RealtimeHub } fails { Error } {
+    let args = json_object([
+        ("host", json_text(me.host)),
+        ("registrar", json_text(me.registrar)),
+        ("activity", json_text(activity_label(RealtimeHub.activity(me.client)))),
+    ])
+    if me.config.app == .Personal { return SessionApi.run_page_script(.Personal, me.script.personal_ensure_body(), args, NO_ALLOWANCE, true)? }
+    let answer = SessionApi.run_with_token(.Teams, ic3_scope(), me.script.ensure_body(), args, me.force_refresh, true)?
+    me.force_refresh = false
+    answer
+}
+
+fn Runner.run(mut me: Runner, first: Option<AttachedTab>) needs { RealtimeNeeds } {
+    let attached = first.clone()
+    let backoff = std.time.seconds(1)
+    while !RealtimeHub.stop_asked(me.client) {
+        let tab = if attached is .Some(tab) { tab.clone() } else {
+            match (try RealtimeTab.attach(me.config.app, me.script.binding_name, me.script.worker_source)) {
+                .Ok(tab) => {
+                    backoff = std.time.seconds(1)
+                    tab
+                },
+                .Err(error) => {
+                    me.report_error("reattach_failed: ${error}")
+                    let retried = wait_for_retry(me.client, backoff)
+                    backoff = if retried { std.time.millis(500) } else { backoff }
+                    backoff = std.time.Duration { ns: std.num.min(backoff.ns * 2, me.config.max_reattach_backoff.ns) }
+                    continue
+                },
+            }
+        }
+        attached = .None
+        if me.drive(tab) { return }
+        RealtimeTab.close(tab.tab)
+        me.send(.Status(StatusEvent { kind: .Disconnected, detail: "tab_connection_lost" }))
+        let _ = wait_for_retry(me.client, std.time.seconds(1))
+    }
+}
+
+/// Waits for `limit`, less when the client is stopped or somebody asks for a retry. Answers whether
+/// a retry was asked for.
+fn wait_for_retry(client: u64, limit: std.time.Duration) -> bool needs { RealtimeHub, std.sys.Clock } {
+    let deadline = after(instant_now(), limit)
+    while instant_now().ns < deadline.ns && !RealtimeHub.stop_asked(client) {
+        if RealtimeHub.take_ask(client, .Retry) { return true }
+        sleep(LOOK_AGAIN)
+    }
+    false
+}
+
+/// Answers true when the client was stopped, false when the tab was lost.
+fn Runner.drive(mut me: Runner, attached: AttachedTab) -> bool needs { RealtimeNeeds } {
+    let tab = attached.tab
+    let sent_activity = RealtimeHub.activity(me.client)
+    me.ensure_and_report()
+    let next_ensure = after(instant_now(), me.config.ensure_interval)
+    loop {
+        if RealtimeHub.stop_asked(me.client) {
+            detach_tab(attached, me.script)
+            return true
+        }
+        if instant_now().ns >= next_ensure.ns {
+            me.ensure_and_report()
+            next_ensure = after(instant_now(), me.config.ensure_interval)
+        }
+        if RealtimeHub.take_ask(me.client, .Resend) { evaluate_quietly(tab, me.script.resend_activity_expression()) }
+        let active = RealtimeHub.activity(me.client)
+        if active != sent_activity {
+            sent_activity = active
+            evaluate_quietly(tab, me.script.set_activity_expression(active))
+        }
+        while RealtimeHub.next_reply(me.client) is .Some(reply) { evaluate_quietly(tab, reply_expression(me.script.global_name, reply)) }
+        match RealtimeTab.next(tab, WAIT_STEP_MS) {
+            .Idle => (),
+            .Lost => return false,
+            .Event { method, params } => {
+                if binding_payload(method, params, me.script.binding_name) is .Some(payload) {
+                    me.forward_payload(payload)
+                } else if is_main_frame_navigation(method, params) {
+                    sleep(me.config.navigation_settle)
+                    me.ensure_and_report()
+                }
+            },
+        }
+    }
+}
+
+fn evaluate_quietly(tab: u64, expression: str) needs { RealtimeTab } {
+    let _ = (try RealtimeTab.evaluate(tab, expression))
+}
+
+fn Runner.forward_payload(mut me: Runner, payload: str) needs { RealtimeHub } {
+    if decode_callback(payload) is .Some(callback) {
+        RealtimeHub.push_callback(me.client, callback)
+        return
+    }
+    let event = decode_payload(payload) ?? return
+    if event is .Status { value } && value.kind == .Error && is_auth_failure(value.detail) { me.force_refresh = true }
+    me.send(event)
+}
+
+fn Runner.ensure_and_report(mut me: Runner) needs { SessionApi, RealtimeHub } {
+    match (try me.ensure()) {
+        .Ok(_) => me.last_error = .None,
+        .Err(error) => me.report_error("ensure_failed: ${error}"),
+    }
+}
+
+fn Runner.report_error(mut me: Runner, detail: str) needs { RealtimeHub } {
+    if me.last_error == .Some(detail.clone()) { return }
+    me.last_error = .Some(detail.clone())
+    me.send(.Status(StatusEvent { kind: .Error, detail: detail.clone() }))
+}
+
+fn Runner.send(me: Runner, event: RealtimeEvent) needs { RealtimeHub } { RealtimeHub.push_event(me.client, event) }
+
+fn activity_label(active: bool) -> str {
+    if active {
+        "active"
+    } else {
+        "inactive"
+    }
+}
+
+fn is_main_frame_navigation(method: str, params: std.json.Value) -> bool {
+    method == "Page.frameNavigated" && at(params, "frame/parentId").is_none()
+}
+
+fn is_auth_failure(detail: str) -> bool {
+    detail == "registrar_http_401" || detail == "registrar_http_403"
+}
+
+
+fn js_quoted(name: str) -> str { "'${name}'" }

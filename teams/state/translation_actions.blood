@@ -1,0 +1,347 @@
+/// The `AppState` methods of translation, the regional format and scheduled messages, and the rows of
+/// scheduled messages.
+namespace teams.state
+
+const TRANSLATION_SETTINGS_KEY: str = "translation_settings"
+const TRANSLATION_LANGUAGES_KEY: str = "translation_languages"
+const TRANSLATION_LANGUAGES_AT_KEY: str = "translation_languages_at"
+const LANGUAGES_TTL: std.time.Duration = std.time.seconds(24 * 3600)
+const DEFAULT_LOCALE: str = "en"
+const AUTO_DEBOUNCE: std.time.Duration = std.time.Duration { ns: 300_000_000 }
+const STAMP_WINDOW: u64 = 50
+const SCHEDULED_REFRESH_INTERVAL: std.time.Duration = std.time.seconds(60)
+const DELIVERY_SETTLE: std.time.Duration = std.time.seconds(3)
+
+pub fn AppState.load_cached_translation_settings(mut s: AppState) needs { Ui } {
+    s.translation.settings = .None
+    if stored_meta(s.store, TRANSLATION_SETTINGS_KEY) is .Some(text) && teams.core.parse_json(text) is .Some(value) {
+        let parsed = try teams.chatsvc.parse_language_settings(value)
+        if parsed is .Ok(settings) { s.translation.settings = .Some(settings.clone()) }
+    }
+    s.apply_regional_format()
+    s.translation.languages = []
+    for pair in std.json.decode<Vec<Vec<str>>>(stored_meta(s.store, TRANSLATION_LANGUAGES_KEY) ?? "") ?? [] { if pair.len() == 2 { s.translation.languages.push(teams.chatsvc.Language { code: pair[0].clone(), name: pair[1].clone() }) } }
+    s.translation.languages_fetched_at = teams.core.parse_time(stored_meta(s.store, TRANSLATION_LANGUAGES_AT_KEY) ?? "")
+}
+
+fn AppState.save_translation_settings(s: AppState) needs { teams.store.Native } { if s.translation.settings is .Some(settings) { save_meta(s.store, TRANSLATION_SETTINGS_KEY, settings.to_account_value().encode()) } }
+
+fn AppState.save_translation_languages(s: AppState) needs { teams.store.Native } {
+    let pairs: Vec<Vec<str>> = [[language.code.clone(), language.name.clone()] for language in s.translation.languages]
+    save_meta(s.store, TRANSLATION_LANGUAGES_KEY, std.json.encode(pairs))
+    if s.translation.languages_fetched_at is .Some(at) { save_meta(s.store, TRANSLATION_LANGUAGES_AT_KEY, std.time.format_rfc3339(at)) }
+}
+
+pub fn AppState.refresh_translation_settings(mut s: AppState, mut cx: Cx) needs { Ui } {
+    s.load_cached_translation_settings()
+    let .Some(engine) = s.engine else { return }
+    let stale = s.translation.languages.is_empty()
+    if s.translation.languages_fetched_at is .Some(at) { stale = stale || std.time.between(at, now_utc()) > LANGUAGES_TTL } else { stale = true }
+    let locale: Option<str> = .None
+    if s.translation.settings is .Some(settings) { locale = settings.display_locale.clone() }
+    cx.call(engine, .LanguageSettings { languages_stale: stale, fallback_locale: locale ?? DEFAULT_LOCALE }, .LanguageSettings)
+}
+
+fn AppState.finish_language_settings(mut s: AppState, answer: Answer, mut cx: Cx) needs { Ui } {
+    if answer is .LanguageSettings { settings, languages, failure } {
+        if settings is .Some(found) {
+            s.translation.settings = .Some(found.clone())
+            s.apply_regional_format()
+            s.save_translation_settings()
+        } else {
+            teams.base.diagnostics.record("translation settings: read failed: ${failure ?? ""}")
+        }
+        if !languages.is_empty() {
+            s.translation.languages = languages.clone()
+            s.translation.languages_fetched_at = .Some(now_utc())
+            s.save_translation_languages()
+        }
+    } else {
+        return
+    }
+    translation_changed(mut cx)
+    s.refresh_selected_translation(mut cx)
+}
+
+fn translation_changed(mut cx: Cx) {
+    cx.emit(.Translation)
+    cx.notify()
+}
+
+fn AppState.refresh_selected_translation(mut s: AppState, mut cx: Cx) needs { Ui } {
+    let .Some(selection) = s.selection.clone() else { return }
+    s.refresh_language_stamps(selection.conversation_id(), mut cx)
+    s.schedule_auto_translate(selection.conversation_id(), mut cx)
+}
+
+pub fn AppState.refresh_language_stamps(mut s: AppState, conversation_id: str, mut cx: Cx) needs { teams.store.Native } {
+    if s.translation.settings.is_none() || s.translation.behavior() is .Never { return }
+    if s.mode.demo {
+        if s.translation.merge_stamps(conversation_id, demo_language_stamps(conversation_id)) { translation_changed(mut cx) }
+        s.schedule_auto_translate(conversation_id, mut cx)
+        return
+    }
+    let .Some(engine) = s.engine else { return }
+    let unasked = s.unasked_message_ids(conversation_id)
+    if unasked.is_empty() || !s.translation.stamps_in_flight.insert(conversation_id) { return }
+    cx.call(engine, .LanguageStamps { conversation_id: conversation_id.clone() }, .LanguageStamps { conversation_id: conversation_id.clone(), unasked })
+}
+
+fn AppState.finish_language_stamps(mut s: AppState, conversation_id: str, unasked: Vec<str>, answer: Answer, mut cx: Cx) {
+    let _ = s.translation.stamps_in_flight.remove(conversation_id)
+    let .LanguageStamps { found } = answer else { return }
+    s.translation.mark_asked(conversation_id, unasked)
+    if s.translation.merge_stamps(conversation_id, [(entry.message_id.clone(), entry.stamp.clone()) for entry in found]) { translation_changed(mut cx) }
+    s.schedule_auto_translate(conversation_id, mut cx)
+}
+
+fn AppState.unasked_message_ids(s: AppState, conversation_id: str) -> Vec<str> needs { teams.store.Native } {
+    let me = stored_meta(s.store, "me_user_id")
+    let ids: Vec<str> = []
+    for record in s.store.messages(conversation_id, .None, STAMP_WINDOW) ?? [] {
+        if !record.deleted && record.sender_id != me && !s.translation.was_asked(conversation_id, record.message_id) { ids.push(record.message_id.clone()) }
+    }
+    ids
+}
+
+fn AppState.schedule_auto_translate(mut s: AppState, conversation_id: str, mut cx: Cx) {
+    if !(s.translation.behavior() is .Auto) || !s.translation.auto_scheduled.insert(conversation_id) { return }
+    cx.after(AUTO_DEBOUNCE, .AutoTranslate { conversation_id: conversation_id.clone() })
+}
+
+/// A message to translate, in the version that was read.
+@derive(Eq, Show) pub struct TranslationItem { pub message_id: str, pub version: i64 }
+
+fn AppState.run_auto_translate(mut s: AppState, conversation_id: str, mut cx: Cx) needs { Ui } {
+    let _ = s.translation.auto_scheduled.remove(conversation_id)
+    if !(s.translation.behavior() is .Auto) { return }
+    let stamps: Vec<(str, str)> = []
+    if s.translation.stamps.get_view_str(conversation_id) is .Some(known) { stamps = known.entries_cloned() }
+    let me = stored_meta(s.store, "me_user_id")
+    let target = s.translation.target()
+    let never = s.translation.never_codes()
+    let due: Vec<TranslationItem> = []
+    let ids: Vec<str> = [entry.0.clone() for entry in stamps]
+    let found = try s.store.messages_by_id(conversation_id, ids)
+    if found is .Ok(records) {
+        for entry in stamps {
+            let .Some(record) = records.get_cloned(entry.0) else { continue }
+            if record.deleted || record.sender_id == me { continue }
+            let version = message_version(record)
+            if s.translation.is_pending(conversation_id, entry.0) || s.translation.is_failed(conversation_id, entry.0) || s.translation.is_cached(conversation_id, entry.0, version) { continue }
+            if teams.core.offered_language(entry.1, target, never).is_some() { due.push(TranslationItem { message_id: entry.0.clone(), version }) }
+        }
+    }
+    if due.is_empty() { return }
+    due.sort_by({ a, b => std.text.cmp(a.message_id, b.message_id) })
+    s.request_translation(conversation_id, due, .Automatic { known_languages: never }, mut cx)
+}
+
+/// Offer link, menu item, retry and the See original toggle: flips a stored translation or asks for a new one.
+pub fn AppState.translate_message(mut s: AppState, conversation_id: str, message_id: str, mut cx: Cx) needs { Ui } {
+    let .Some(record) = s.message_record(conversation_id, message_id) else { return }
+    let version = message_version(record)
+    if s.translation.is_cached(conversation_id, message_id, version) {
+        s.translation.toggle(conversation_id, message_id)
+        translation_changed(mut cx)
+        return
+    }
+    s.request_translation(conversation_id, [TranslationItem { message_id: message_id.clone(), version }], .OnDemand, mut cx)
+}
+
+fn AppState.request_translation(mut s: AppState, conversation_id: str, items: Vec<TranslationItem>, trigger: teams.chatsvc.TranslationTrigger, mut cx: Cx) needs { Ui } {
+    if s.engine.is_none() && !s.mode.demo { return }
+    let target = s.translation.target()
+    for item in items { s.translation.start(conversation_id, item.message_id) }
+    translation_changed(mut cx)
+    let message_ids = [item.message_id.clone() for item in items]
+    let .Some(engine) = s.engine else {
+        s.apply_translations(conversation_id, items, target, .Translations { translations: demo_translations(message_ids) }, mut cx)
+        return
+    }
+    let call: EngineCall = .TranslateMessages { conversation_id: conversation_id.clone(), message_ids, target: target.clone(), trigger: trigger.clone() }
+    cx.call(engine, call, .Translations { conversation_id: conversation_id.clone(), items: items.clone(), target })
+}
+
+fn AppState.apply_translations(mut s: AppState, conversation_id: str, items: Vec<TranslationItem>, target: str, answer: Answer, mut cx: Cx) needs { Ui } {
+    let answered: Vec<teams.chatsvc.Translation> = []
+    if answer is .Translations { translations } { answered = translations.clone() }
+    else { teams.base.diagnostics.record("translation: request failed: ${answer.failure() ?? ""}") }
+    for translation in answered { if !(translation.status is .Done | .NotNeeded) { teams.base.diagnostics.record("translation: message not translated: ${translation.status}") } }
+    for item in items {
+        let html: Option<str> = .None
+        for translation in answered { if html.is_none() && translation.message_id == item.message_id && translation.status is .Done { html = translation.content_html.clone() } }
+        if html is .Some(text) { s.translation.finish(conversation_id, item.message_id, item.version, target, text) } else { s.translation.fail(conversation_id, item.message_id) }
+    }
+    translation_changed(mut cx)
+}
+
+pub fn AppState.set_translation_target(mut s: AppState, code: str, mut cx: Cx) needs { Ui } {
+    let .Some(updated) = s.translation.settings.clone() else { return }
+    updated.target_locale = .Some(code.clone())
+    s.update_language_settings(teams.base.ui_locale.tr("state.label.translation_language"), updated, teams.chatsvc.target_patch(code), mut cx)
+}
+
+pub fn AppState.set_translation_behavior(mut s: AppState, behavior: teams.chatsvc.TranslationBehavior, mut cx: Cx) needs { Ui } {
+    let .Some(updated) = s.translation.settings.clone() else { return }
+    let patch = teams.chatsvc.behavior_patch(updated, behavior)
+    updated.behavior = behavior
+    updated.preferences = teams.core.field(patch, "translationPreferences") ?? teams.core.object_of([])
+    s.update_language_settings(teams.base.ui_locale.tr("state.label.translation_setting"), updated, patch, mut cx)
+}
+
+pub fn AppState.never_translate_language(mut s: AppState, code: str, mut cx: Cx) needs { Ui } { if s.translation.settings.clone() is .Some(settings) { s.set_never_translate_locales(settings, settings.with_never_translate(code), mut cx) } }
+
+pub fn AppState.allow_translating_language(mut s: AppState, code: str, mut cx: Cx) needs { Ui } { if s.translation.settings.clone() is .Some(settings) { s.set_never_translate_locales(settings, settings.without_never_translate(code), mut cx) } }
+
+fn AppState.set_never_translate_locales(mut s: AppState, settings: teams.chatsvc.LanguageSettings, locales: Vec<str>, mut cx: Cx) needs { Ui } {
+    let updated = settings.clone()
+    updated.authoring_locales = locales.clone()
+    s.update_language_settings(teams.base.ui_locale.tr("state.label.translation_setting"), updated, teams.chatsvc.authoring_patch(locales), mut cx)
+}
+
+fn AppState.update_language_settings(mut s: AppState, label: str, updated: teams.chatsvc.LanguageSettings, patch: std.json.Value, mut cx: Cx) needs { Ui } {
+    let .Some(engine_or_demo) = s.chat_action_engine(mut cx) else { return }
+    let previous = s.translation.settings.clone()
+    s.translation.settings = .Some(updated.clone())
+    s.save_translation_settings()
+    translation_changed(mut cx)
+    s.refresh_selected_translation(mut cx)
+    let .Some(engine) = engine_or_demo else { return }
+    s.run_chat_action(engine, label, .PatchLanguageSettings { patch: patch.clone() }, .LanguageSettings { previous }, .Nothing, mut cx)
+}
+
+/// The saved choice. Before the first save, a first day set in the calendar settings carries over.
+pub fn load_regional_prefs(store: teams.store.Store) -> teams.base.regional.RegionalPrefs needs { teams.store.Native } {
+    if teams.base.regional.load(store) is .Some(prefs) { return prefs }
+    let prefs: teams.base.regional.RegionalPrefs = teams.base.regional.RegionalPrefs {}
+    if stored_meta(store, teams.call_model.CALENDAR_PREFS_KEY) is .Some(text) { prefs.first_day = teams.call_model.CalendarPrefs.legacy_first_day(text) }
+    if prefs.first_day.is_some() { let _ = try teams.base.regional.save(store, prefs) }
+    prefs
+}
+
+/// The style `prefs` resolve to with the OS, account and mailbox as they are now.
+pub fn AppState.regional_style(s: AppState, prefs: teams.base.regional.RegionalPrefs, system: teams.base.regional.SystemFormat) -> teams.base.format.DateStyle {
+    let display_locale: Option<str> = .None
+    if s.translation.settings is .Some(settings) { display_locale = settings.display_locale.clone() }
+    teams.base.regional.resolve(prefs, teams.base.regional.FormatSources { system: system.clone(), display_locale, mailbox_locale: s.mailbox_locale.clone() })
+}
+
+/// Sets the date style that labels read; call after any of its sources changed.
+pub fn AppState.apply_regional_format(s: AppState) needs { teams.base.Native, teams.base.Locale } {
+    teams.base.format.set_date_style(.Some(s.regional_style(s.regional_prefs, teams.base.regional.SystemFormat.read())))
+}
+
+/// The time under a quoted message in the regional format of the user. The app provides it for
+/// `teams.core.LocalTime`.
+pub layer RegionalQuoteTime: teams.core.LocalTime needs { teams.base.Locale, std.sys.Clock } {
+    fn quote_time(millis: i64) -> str { teams.base.format.quote_time_label(std.time.Timestamp { ns: millis * 1_000_000 }) }
+    fn offset(time: std.time.Timestamp) -> i64 { std.sys.Clock.zone_offset(time) ?? 0 }
+}
+
+/// The mailbox language can move the first day of week and the date labels.
+pub fn AppState.set_mailbox_locale(mut s: AppState, locale: Option<str>, mut cx: Cx) needs { Ui } {
+    if s.mailbox_locale == locale { return }
+    s.mailbox_locale = locale.clone()
+    s.apply_regional_format()
+    s.changed(mut cx)
+}
+
+pub fn AppState.set_regional_prefs(mut s: AppState, prefs: teams.base.regional.RegionalPrefs, mut cx: Cx) needs { Ui } {
+    if prefs == s.regional_prefs { return }
+    s.regional_prefs = prefs
+    let _ = try teams.base.regional.save(s.store, prefs)
+    s.apply_regional_format()
+    cx.emit(.Calendar { request: .WeekStart })
+    s.changed(mut cx)
+}
+
+/// Keeps drafts the server list does not show yet.
+pub fn keep_unconfirmed(incoming: Vec<teams.chatsvc.ScheduledDraft>, known: Vec<teams.chatsvc.ScheduledDraft>) -> Vec<teams.chatsvc.ScheduledDraft> {
+    let kept = incoming.clone()
+    for draft in known { if draft.id.is_empty() && !incoming.any({ found => found.client_message_id == draft.client_message_id }) { kept.push(draft.clone()) } }
+    kept
+}
+
+fn is_due(draft: teams.chatsvc.ScheduledDraft, now: std.time.Timestamp) -> bool { draft.delivery_state.is_none() && draft.send_at <= now }
+
+pub fn pending_drafts(drafts: Vec<teams.chatsvc.ScheduledDraft>, now: std.time.Timestamp) -> Vec<teams.chatsvc.ScheduledDraft> { [draft.clone() for draft in drafts if !is_due(draft, now)] }
+
+pub fn due_conversations(drafts: Vec<teams.chatsvc.ScheduledDraft>, now: std.time.Timestamp) -> Vec<str> {
+    let found: Vec<str> = []
+    for draft in drafts { if is_due(draft, now) { push_new(mut found, conversation_of(draft.inner_thread_id).clone()) } }
+    found
+}
+
+pub fn AppState.refresh_scheduled(mut s: AppState, mut cx: Cx) { if !s.mode.demo && s.engine is .Some(engine) { cx.call(engine, .ScheduledMessages, .Scheduled) } }
+
+pub fn AppState.apply_scheduled(mut s: AppState, drafts: Vec<teams.chatsvc.ScheduledDraft>, mut cx: Cx) needs { std.sys.Clock } {
+    let now = now_utc()
+    // A draft whose time came is a message now: fetch it once the server had time to send it.
+    if s.engine.is_some() && !s.mode.demo { for conversation_id in due_conversations(s.scheduled, now) { cx.after(DELIVERY_SETTLE, .FetchDelivered { conversation_id: conversation_id.clone() }) } }
+    s.scheduled = pending_drafts(keep_unconfirmed(drafts, s.scheduled), now)
+    if !s.scheduled.is_empty() && !s.scheduled_polling {
+        s.scheduled_polling = true
+        cx.after(SCHEDULED_REFRESH_INTERVAL, .PollScheduled)
+    }
+    cx.emit(.Scheduled)
+    cx.notify()
+}
+
+pub fn AppState.scheduled_upserted(mut s: AppState, draft: teams.chatsvc.ScheduledDraft, mut cx: Cx) needs { std.sys.Clock } {
+    let drafts = std.mem.replace(mut s.scheduled, [])
+    let at = drafts.find_index({ known => if draft.id.is_empty() || known.id.is_empty() { known.client_message_id == draft.client_message_id } else { known.id == draft.id } })
+    if at is .Some(i) { drafts[i] = draft.clone() } else { drafts.push(draft.clone()) }
+    s.apply_scheduled(drafts, mut cx)
+    if draft.id.is_empty() { s.refresh_scheduled(mut cx) }
+}
+
+pub fn AppState.scheduled_removed(mut s: AppState, draft_id: str, mut cx: Cx) needs { std.sys.Clock } {
+    let drafts = std.mem.replace(mut s.scheduled, [])
+    drafts.retain({ draft => draft.id != draft_id })
+    s.apply_scheduled(drafts, mut cx)
+}
+
+fn AppState.tick_scheduled(mut s: AppState, mut cx: Cx) needs { std.sys.Clock } {
+    let keep_going = !s.scheduled.is_empty()
+    s.scheduled_polling = keep_going
+    s.apply_scheduled(s.scheduled.clone(), mut cx)
+    s.refresh_scheduled(mut cx)
+    if keep_going { cx.after(SCHEDULED_REFRESH_INTERVAL, .PollScheduled) }
+}
+
+pub fn draft_key(draft: teams.chatsvc.ScheduledDraft) -> str { if draft.id.is_empty() { draft.client_message_id.clone() } else { draft.id.clone() } }
+
+pub fn scheduled_outgoing(html: str) -> Outgoing needs { teams.core.LocalTime } { Outgoing { draft: teams.core.Draft.from_spans(teams.core.html_to_spans(html)).trimmed() } }
+
+pub fn is_visible(draft: teams.chatsvc.ScheduledDraft, now: std.time.Timestamp) -> bool { draft.delivery_state.is_some() || draft.send_at > now }
+
+pub fn scheduled_label(send_at: std.time.Timestamp, now: std.time.Timestamp) -> str needs { teams.base.Locale, std.sys.Clock } { teams.base.schedule_time.describe(send_at, now) }
+
+/// The scheduled messages of one thread.
+pub fn scheduled_rows(drafts: Vec<teams.chatsvc.ScheduledDraft>, inner_thread_id: str, view_: ScheduledView, emoticons: teams.ui_kit.emoticons.Catalog) -> Vec<MessageRow> needs { teams.base.Locale, teams.core.LocalTime, std.sys.Clock } {
+    rows_of_drafts([draft.clone() for draft in drafts if draft.inner_thread_id == inner_thread_id], view_, emoticons)
+}
+
+/// The scheduled posts and replies of a channel.
+pub fn scheduled_feed_rows(drafts: Vec<teams.chatsvc.ScheduledDraft>, view_: ScheduledView, emoticons: teams.ui_kit.emoticons.Catalog) -> Vec<MessageRow> needs { teams.base.Locale, teams.core.LocalTime, std.sys.Clock } {
+    rows_of_drafts([draft.clone() for draft in drafts if conversation_of(draft.inner_thread_id) == view_.conversation_id], view_, emoticons)
+}
+
+/// Where scheduled rows show, and the draft whose last change failed.
+pub struct ScheduledView { pub conversation_id: str, pub my_user_id: Option<str>, pub now: std.time.Timestamp, pub change_failed: Option<str> }
+
+fn rows_of_drafts(drafts: Vec<teams.chatsvc.ScheduledDraft>, at: ScheduledView, emoticons: teams.ui_kit.emoticons.Catalog) -> Vec<MessageRow> needs { teams.base.Locale, teams.core.LocalTime, std.sys.Clock } {
+    let shown = [draft.clone() for draft in drafts if is_visible(draft, at.now)]
+    shown.sort_by_key({ draft => draft.send_at.ns })
+    let rows: Vec<MessageRow> = []
+    for draft in shown {
+        let key = draft_key(draft)
+        let state: ScheduledState = if at.change_failed == .Some(key.clone()) { .ChangeFailed } else if draft.delivery_state.is_some() { .DeliveryFailed } else { .Waiting }
+        let row = pending_row(scheduled_key(key), at.conversation_id, at.my_user_id, draft.send_at, scheduled_outgoing(draft.html), .Scheduled { state }, emoticons)
+        row.time = teams.base.ui_locale.tr_with("state.scheduled.row_time", [("when", scheduled_label(draft.send_at, at.now))])
+        row.reply_root = thread_root_of(draft.inner_thread_id)
+        rows.push(row)
+    }
+    rows
+}

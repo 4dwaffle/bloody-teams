@@ -1,0 +1,149 @@
+/// Which run may use a session: one at a time, the others wait in order.
+namespace teams.agents_state
+
+@derive(Eq)
+pub struct Lane { pub active: Vec<u64> = [], pub kills_pending: u32 = 0, pub waiting: Vec<u64> = [] }
+
+fn Lane.is_idle(l: Lane) -> bool { l.active.is_empty() && l.kills_pending == 0 }
+
+@derive(Copy, Eq, Show)
+pub enum Admit { Launch, Queued }
+
+pub struct RestoreInfo { pub id: u64, pub session_id: str, pub queued: bool, pub kill: Option<teams.agents.Invocation> }
+
+/// A process of an earlier start of the app that has to end.
+pub struct SessionKill { pub session_id: str, pub kill: teams.agents.Invocation }
+
+pub struct Restored { pub lanes: Lanes, pub resume_queue: Vec<u64>, pub interrupted: Vec<u64>, pub kills: Vec<SessionKill> }
+
+pub struct Lanes {
+    priv lanes: Map<str, Lane> = Map.new<str, Lane>()
+    /// The ids sessions had before their CLI named them itself.
+    priv renamed: Map<str, str> = Map.new<str, str>()
+}
+
+pub fn Lanes.get(l: Lanes, session_id: str) -> Option<Lane> { if l.lanes.get_view(session_id) is .Some(lane) { .Some(lane.to_owned()) } else { .None } }
+
+pub fn Lanes.is_empty(l: Lanes) -> bool { l.lanes.is_empty() }
+
+pub fn Lanes.idle_sessions(l: Lanes) -> Vec<str> {
+    let idle: Vec<str> = []
+    for id in l.lanes.keys() { if l.lanes.get_view(id) is .Some(lane) && lane.is_idle() { idle.push(id.clone()) } }
+    idle
+}
+
+pub fn Lanes.has_kills_pending(l: Lanes, session_id: str) -> bool { l.lanes.get_view(session_id) is .Some(lane) && lane.kills_pending > 0 }
+
+/// Changes the lane of a session, which is made when it is missing.
+priv fn Lanes.in_lane(mut l: Lanes, session_id: str, change: |mut Lane| -> ()) {
+    if !l.lanes.contains(session_id) { l.lanes.insert(session_id.clone(), Lane {}) }
+    let _ = l.lanes.modify(session_id, change)
+}
+
+pub fn Lanes.admit(mut l: Lanes, session_id: str, run_id: u64) -> Admit {
+    let admitted = Admit.Queued
+    l.in_lane(session_id) { mut lane =>
+        if lane.is_idle() && lane.waiting.is_empty() {
+            lane.active.push(run_id)
+            admitted = .Launch
+        } else {
+            lane.waiting.push(run_id)
+        }
+    }
+    admitted
+}
+
+pub fn Lanes.finished(mut l: Lanes, session_id: str, run_id: u64) -> bool {
+    let found = false
+    let _ = l.lanes.modify(session_id, { mut lane =>
+        let before = lane.active.len()
+        lane.active = without(lane.active, run_id)
+        found = lane.active.len() != before
+    })
+    found
+}
+
+fn without(ids: Vec<u64>, id: u64) -> Vec<u64> { ids.filter { known => known != id } }
+
+/// The run that may start now in an idle lane. A lane nobody uses goes away.
+pub fn Lanes.next(mut l: Lanes, session_id: str, is_queued: |u64| -> bool) -> Option<u64> {
+    let .Some(lane) = l.get(session_id) else { return .None }
+    if !lane.is_idle() { return .None }
+    let queued = lane.waiting.filter(is_queued)
+    if queued.is_empty() {
+        let _ = l.lanes.remove(session_id)
+        return .None
+    }
+    let next = queued[0]
+    let at = lane.waiting.find_index({ waiting => waiting == next }) ?? 0
+    let rest: Vec<u64> = lane.waiting[at + 1..].to_vec()
+    l.lanes.insert(session_id.clone(), Lane { active: [next], waiting: rest })
+    .Some(next)
+}
+
+pub fn Lanes.kill_started(mut l: Lanes, session_id: str) { l.in_lane(session_id) { mut lane => lane.kills_pending += 1 } }
+
+/// The id a session has now.
+pub fn Lanes.resolve(l: Lanes, session_id: str) -> str {
+    let current = session_id.clone()
+    for _ in 0..l.renamed.len() + 1 {
+        let .Some(next) = l.renamed.lookup(current) else { break }
+        current = next.clone()
+    }
+    current
+}
+
+pub fn Lanes.kill_done(mut l: Lanes, session_id: str) {
+    let now = l.resolve(session_id)
+    let _ = l.lanes.modify(now, { mut lane => if lane.kills_pending > 0 { lane.kills_pending -= 1 } })
+}
+
+pub fn Lanes.remove_waiting(mut l: Lanes, session_id: str, run_id: u64) {
+    let _ = l.lanes.modify(session_id, { mut lane => lane.waiting = without(lane.waiting, run_id) })
+}
+
+pub fn Lanes.drain_waiting(mut l: Lanes, session_id: str) -> Vec<u64> {
+    let waiting: Vec<u64> = []
+    let _ = l.lanes.modify(session_id, { mut lane =>
+        waiting = lane.waiting.clone()
+        lane.waiting.clear()
+    })
+    waiting
+}
+
+/// Moves a lane to the session's new id and gives the runs that wait in it.
+pub fn Lanes.rename(mut l: Lanes, from: str, to: str) -> Vec<u64> {
+    let .Some(lane) = l.lanes.remove(from) else { return [] }
+    l.renamed.insert(from.clone(), to.clone())
+    l.in_lane(to) { mut target =>
+        for active in lane.active { target.active.push(active) }
+        target.kills_pending += lane.kills_pending
+        for waiting in lane.waiting { target.waiting.push(waiting) }
+    }
+    lane.waiting.clone()
+}
+
+/// What goes on after a restart of the app.
+pub fn Lanes.restore(infos: Vec<RestoreInfo>, can_resume: Vec<u64>) -> Restored {
+    let lanes = Lanes {}
+    let resume_queue: Vec<u64> = []
+    let interrupted: Vec<u64> = []
+    let kills: Vec<SessionKill> = []
+    for info in infos {
+        if info.queued { continue }
+        let has_active = lanes.get(info.session_id) is .Some(lane) && !lane.active.is_empty()
+        if !has_active && can_resume.contains(info.id) {
+            let _ = lanes.admit(info.session_id, info.id)
+            lanes.kill_started(info.session_id)
+            resume_queue.push(info.id)
+        } else {
+            interrupted.push(info.id)
+            if info.kill is .Some(kill) {
+                lanes.kill_started(info.session_id)
+                kills.push(SessionKill { session_id: info.session_id.clone(), kill: kill.clone() })
+            }
+        }
+    }
+    for info in infos { if info.queued { lanes.in_lane(info.session_id) { mut lane => lane.waiting.push(info.id) } } }
+    Restored { lanes, resume_queue, interrupted, kills }
+}

@@ -1,0 +1,118 @@
+/// Chats hidden here until the chat service reports it, kept in the database of the account.
+namespace teams.core
+
+pub const META_LOCALLY_HIDDEN: str = "locally_hidden_chats"
+priv const HIDE_PREFIX: str = "hide"
+priv const UNHIDE_PREFIX: str = "unhide"
+/// Ten minutes.
+priv const UNHIDE_OVERRIDE_NS: i64 = 600_000_000_000
+
+@derive(Eq, Show) priv struct HiddenEntry { chat_id: str, at: std.time.Timestamp }
+
+/// Both lists are sorted by chat id.
+@derive(Eq, Show) pub struct LocallyHidden { hidden_after: Vec<HiddenEntry> = [], unhidden_at: Vec<HiddenEntry> = [] }
+
+/// Reads the text stored under `META_LOCALLY_HIDDEN`.
+pub fn LocallyHidden.from_text(text: str) -> LocallyHidden from {} {
+    let locally = LocallyHidden {}
+    for line in text.split("\n") {
+        let .Some((prefix, rest)) = cut(line, "\t") else { continue }
+        let .Some((chat_id, millis)) = cut(rest, "\t") else { continue }
+        let .Some(at) = parse_signed(trimmed_end_of(millis, "\r")) else { continue }
+        if prefix == HIDE_PREFIX { put_entry(mut locally.hidden_after, chat_id, time_from_millis(at)) }
+        if prefix == UNHIDE_PREFIX { put_entry(mut locally.unhidden_at, chat_id, time_from_millis(at)) }
+    }
+    locally
+}
+
+/// The text to store under `META_LOCALLY_HIDDEN`.
+pub fn LocallyHidden.to_text(locally: LocallyHidden) -> str from {} {
+    let lines: Vec<str> = []
+    for entry in locally.hidden_after { lines.push("$HIDE_PREFIX\t${entry.chat_id}\t${millis_of(entry.at)}") }
+    for entry in locally.unhidden_at { lines.push("$UNHIDE_PREFIX\t${entry.chat_id}\t${millis_of(entry.at)}") }
+    lines.sort()
+    std.text.join(lines, "\n")
+}
+
+priv fn put_entry(mut entries: Vec<HiddenEntry>, chat_id: str, at: std.time.Timestamp) {
+    drop_entry(mut entries, chat_id)
+    entries.push(HiddenEntry { chat_id: chat_id.clone(), at })
+    entries.sort_by { left, right => std.text.cmp(left.chat_id, right.chat_id) }
+}
+
+priv fn drop_entry(mut entries: Vec<HiddenEntry>, chat_id: str) { entries.retain { entry => entry.chat_id != chat_id } }
+
+priv fn entry_at(entries: Vec<HiddenEntry>, chat_id: str) -> Option<std.time.Timestamp> {
+    for entry in entries {
+        if entry.chat_id == chat_id { return .Some(entry.at) }
+    }
+    .None
+}
+
+pub fn LocallyHidden.hide(mut locally: LocallyHidden, chat_id: str, last_message_at: std.time.Timestamp) {
+    drop_entry(mut locally.unhidden_at, chat_id)
+    put_entry(mut locally.hidden_after, chat_id, last_message_at)
+}
+
+pub fn LocallyHidden.unhide(mut locally: LocallyHidden, chat_id: str, now: std.time.Timestamp) {
+    drop_entry(mut locally.hidden_after, chat_id)
+    put_entry(mut locally.unhidden_at, chat_id, now)
+}
+
+pub fn LocallyHidden.unhide_override_active(locally: LocallyHidden, chat_id: str, now: std.time.Timestamp) -> bool {
+    if entry_at(locally.unhidden_at, chat_id) is .Some(at) { now.ns - at.ns < UNHIDE_OVERRIDE_NS } else { false }
+}
+
+pub fn LocallyHidden.reported_hidden(mut locally: LocallyHidden, chat_id: str, now: std.time.Timestamp) -> bool {
+    if locally.unhide_override_active(chat_id, now) { return false }
+    drop_entry(mut locally.hidden_after, chat_id)
+    true
+}
+
+/// Whether the chat list leaves this chat out. `state` is what the chat service says about it.
+pub fn resolve_hidden(chat: teams.graph.Chat, state: Option<teams.chatsvc.ConversationState>, mut locally: LocallyHidden, now: std.time.Timestamp) -> bool {
+    let chat_id = chat.id.clone()
+    let known = state.clone() ?? teams.chatsvc.ConversationState.default()
+    let newest_at = chat.last_message_time()
+    if entry_at(locally.unhidden_at, chat_id).is_some() {
+        if known.hidden != .Some(false) && locally.unhide_override_active(chat_id, now) { return false }
+        drop_entry(mut locally.unhidden_at, chat_id)
+    }
+    if history_cleared(newest_at, known.history_cleared_ms) || history_cleared(newest_at, known.hidden_at_ms) { return true }
+    if known.hidden == .Some(true) {
+        drop_entry(mut locally.hidden_after, chat_id)
+        return true
+    }
+    if entry_at(locally.hidden_after, chat_id) is .Some(hidden_after) {
+        if newest_at is .Some(newest) && newest.ns > hidden_after.ns {
+            drop_entry(mut locally.hidden_after, chat_id)
+            return false
+        }
+        return true
+    }
+    known.hidden ?? graph_hidden(chat)
+}
+
+/// Teams stores the last message time plus one millisecond, or now when the chat has no message.
+pub fn cleared_until_ms(last_message_at: Option<std.time.Timestamp>, now: std.time.Timestamp) -> i64 {
+    if last_message_at is .Some(last) { millis_of(last) + 1 } else { millis_of(now) }
+}
+
+/// Teams hides a chat whose history was removed until a newer message arrives.
+pub fn history_cleared(last_message_at: Option<std.time.Timestamp>, cleared_ms: Option<i64>) -> bool {
+    let .Some(until) = cleared_ms else { return false }
+    if last_message_at is .Some(newest) { millis_of(newest) <= until } else { true }
+}
+
+/// The chats hidden here, for one change at a time: give them back with `keep_locally_hidden`.
+fn SyncEngine.locally_hidden(e: SyncEngine) -> LocallyHidden needs { EngineState, teams.store.Native } {
+    e.enter("hidden chats")
+    LocallyHidden.from_text(e.known_meta(META_LOCALLY_HIDDEN) ?? "")
+}
+
+/// Ends what `locally_hidden` began.
+fn SyncEngine.keep_locally_hidden(e: SyncEngine, before: LocallyHidden, after: LocallyHidden) needs { EngineState, teams.store.Native } fails { Error } {
+    let saved: Result<(), teams.store.Error> = if before == after { .Ok(()) } else { try e.store.set_meta(META_LOCALLY_HIDDEN, after.to_text()) }
+    e.leave("hidden chats")
+    stored(saved)?
+}

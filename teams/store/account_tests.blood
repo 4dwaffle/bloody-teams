@@ -1,0 +1,200 @@
+namespace teams.store.account
+
+test "without an account names and ports stay the default" {
+    assert scoped_for("bloody-teams", .None) == "bloody-teams"
+    assert ports_for(9222, .None) == [9222]
+}
+
+test "only the default account falls back below its port" {
+    assert fallback_ports_for(9222, .None) == [9221, 9220, 9219, 9218, 9217, 9216, 9215]
+    assert fallback_ports_for(3, .None) == [2, 1]
+    assert fallback_ports_for(9222, .Some("work")).is_empty()
+}
+
+test "an account suffixes names" {
+    assert scoped_for("bloody-teams", .Some("work")) == "bloody-teams-work"
+}
+
+test "an account port is stable and never the default" {
+    let ports = ports_for(9222, .Some("work"))
+    assert ports == ports_for(9222, .Some("work"))
+    assert ports.len() == PORT_PROBES.to_u64()
+    for i in 1..ports.len() { assert ports[i] == ports[i - 1] + 1 }
+    assert ports[0] >= 9223 && ports[0].to_u32() <= 9222 + PORT_SPAN + PORT_PROBES
+    assert ports[0] != ports_for(9222, .Some("home"))[0]
+}
+
+test "colliding names share their probe order" {
+    assert ports_for(9222, .Some("bad")) == ports_for(9222, .Some("work"))
+}
+
+test "ports near the top of the range stay valid and skip the base" {
+    let bases: [u16; 3] = [65000, 65530, 65534]
+    for base in bases {
+        let ports = ports_for(base, .Some("work"))
+        assert !ports.is_empty()
+        for port in ports { assert port > base }
+    }
+}
+
+test "the legacy folders move to the new name data first" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.r#test.TempDir.with_prefix("teams-store")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let data = std.path.join(root.path(), "data")
+        let cache = std.path.join(root.path(), "cache")
+        let legacy_data = std.path.join(data, teams.store.LEGACY_DATA_DIR_NAME)
+        let legacy_cache = std.path.join(cache, teams.store.LEGACY_DATA_DIR_NAME)
+        std.sys.Fs.make_dir_all(legacy_data)?
+        std.sys.Fs.make_dir_all(legacy_cache)?
+        std.sys.write_text(std.path.join(legacy_data, "cache.sqlite3"), "db")?
+        let pairs: [(str, str); 2] = [
+            (legacy_data, std.path.join(data, teams.store.DATA_DIR_NAME)),
+            (legacy_cache, std.path.join(cache, teams.store.DATA_DIR_NAME)),
+        ]
+        assert move_folders(pairs)?
+        assert std.sys.Fs.read_text(std.path.join(std.path.join(data, teams.store.DATA_DIR_NAME), "cache.sqlite3"))? == "db"
+        assert teams.store.is_dir(std.path.join(cache, teams.store.DATA_DIR_NAME))
+        assert !teams.store.exists(pairs[0].0) && !teams.store.exists(pairs[1].0)
+        // A second start moves nothing.
+        assert !move_folders(pairs)?
+    }
+}
+
+test "a cache folder left behind moves on a later start" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.r#test.TempDir.with_prefix("teams-store")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let old_cache = std.path.join(root.path(), "old-cache")
+        let new_cache = std.path.join(root.path(), "new-cache")
+        std.sys.Fs.make_dir_all(old_cache)?
+        let pairs: [(str, str); 2] = [
+            (std.path.join(root.path(), "old-data"), std.path.join(root.path(), "new-data")),
+            (old_cache, new_cache.clone()),
+        ]
+        std.sys.Fs.make_dir_all(pairs[0].1)?
+        assert move_folders(pairs)?
+        assert teams.store.is_dir(new_cache)
+    }
+}
+
+test "an existing new folder is never overwritten" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.r#test.TempDir.with_prefix("teams-store")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let old = std.path.join(root.path(), "old")
+        let new = std.path.join(root.path(), "new")
+        std.sys.Fs.make_dir_all(old)?
+        std.sys.Fs.make_dir_all(new)?
+        assert (try move_folders([(old.clone(), new)])).is_err()
+        assert teams.store.is_dir(old)
+    }
+}
+
+test "the product folder is the one named after the product" {
+    provide { teams.store.Native } {
+        let legacy = teams.store.some(named_dirs(teams.store.LEGACY_DATA_DIR_NAME, .Some("work")))
+        let new = teams.store.some(named_dirs(teams.store.DATA_DIR_NAME, .Some("work")))
+        let pairs = folder_pairs(legacy, new, .Some("work"))
+        assert !pairs.is_empty() && pairs.len() <= 3
+        for pair in pairs {
+            assert teams.store.file_name(pair.0) == "bloody-teams-old-work"
+            assert std.text.eq_ignore_ascii_case(teams.store.file_name(pair.1), "bloody-teams-work")
+            assert teams.store.parent_path(pair.0) == teams.store.parent_path(pair.1)
+        }
+        assert legacy.data_local_dir().starts_with(pairs[0].0)
+    }
+}
+
+test "an account is selected once and only before it is read" {
+    provide { teams.store.Native } {
+        let selection = Selection { slot: teams.store.Native.selection_new() }
+        assert (try selection.select("Work")).is_err()
+        selection.select("work")?
+        assert (try selection.select("other")).is_err()
+        assert selection.current() == Option.Some("work")
+
+        let late = Selection { slot: teams.store.Native.selection_new() }
+        assert late.current() == .None
+        assert (try late.select("work")).err() == Option.Some(AccountError { message: "the account was read before it was selected" })
+        assert late.current() == .None
+    }
+}
+
+fn as_default(path: str) -> str {
+    path.replace("bloody-teams-work", "bloody-teams")
+}
+
+test "an account gets a sibling data folder and restart flags" {
+    provide { teams.store.Native } {
+        let base = teams.store.some(named_dirs(teams.store.DATA_DIR_NAME, .None))
+        let work = teams.store.some(named_dirs(teams.store.DATA_DIR_NAME, .Some("work")))
+        assert work.data_dir() != base.data_dir() && as_default(work.data_dir()) == base.data_dir()
+        assert work.data_local_dir() != base.data_local_dir() && as_default(work.data_local_dir()) == base.data_local_dir()
+        assert work.cache_dir() != base.cache_dir() && as_default(work.cache_dir()) == base.cache_dir()
+        assert arguments_for(.None).is_empty()
+        assert arguments_for(.Some("work")) == ["--account", "work"]
+    }
+}
+
+test "an account answers for its own name" {
+    provide { teams.store.Native } {
+        assert (try Account.named("Work")).is_err()
+        let work = Account.named("work")?
+        assert work.name() == Option.Some("work")
+        assert work.scoped("bloody-teams") == "bloody-teams-work"
+        assert work.port_candidates(9222) == ports_for(9222, .Some("work"))
+        assert work.fallback_ports(9222).is_empty()
+        assert work.arguments() == ["--account", "work"]
+        assert work == work.clone()
+        assert work != Account.default()
+
+        let base = Account.default()
+        assert base.name() == .None
+        assert base.scoped("bloody-teams") == "bloody-teams"
+        assert base.port_candidates(9222) == [9222]
+        assert base.fallback_ports(9222) == fallback_ports_for(9222, .None)
+        assert base.arguments().is_empty()
+    }
+}
+
+test "two accounts in one process keep their own folders" {
+    provide { teams.store.Native, std.sys.SystemFs } {
+        let work = teams.store.some(Account.named("work")?.dirs())
+        let home = teams.store.some(Account.named("home")?.dirs())
+        assert work.data_local_dir() != home.data_local_dir()
+        assert work.data_local_dir().contains("-work")
+        assert home.data_local_dir().contains("-home")
+    }
+}
+
+test "names that could leave a folder are rejected" {
+    let bad: [str; 6] = ["", "../x", "a/b", "Work", "two words", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"]
+    for name in bad { assert !is_valid_name(name) }
+    let good: [str; 3] = ["work", "client-2", "a_b"]
+    for name in good { assert is_valid_name(name) }
+}
+
+// Clones share the folder name an account resolved first.
+test "a clone keeps the folder name of its account" {
+    provide { teams.store.Native } {
+        let work = Account.named("work")?
+        let other = work.clone()
+        assert teams.store.Native.account_base(work.id, 1) == 1
+        assert teams.store.Native.account_base(other.id, 2) == 1
+        assert teams.store.Native.account_base(Account.named("work")?.id, 2) == 2
+    }
+}
+
+/// The default account whose folders all lie below `root` instead of in the folders of the user, for the tests of every package.
+/// It is in a file of tests, so a program cannot be built with it.
+pub fn Account.below(root: str) -> Account needs { teams.store.Native } { Account { account: .None, id: teams.store.Native.account_new(), root: .Some(root.clone()) } }
+
+test "an account of a test keeps out of the folders of the user" {
+    provide { teams.store.Native, std.sys.SystemFs } {
+        let account = Account.below("C:\\temp\\x")
+        let dirs = teams.store.some(account.dirs())
+        for path in [dirs.data_dir(), dirs.data_local_dir(), dirs.cache_dir(), dirs.config_dir(), dirs.config_local_dir()] { assert path.starts_with("C:\\temp\\x\\") && path.contains(teams.store.DATA_DIR_NAME) }
+        assert account != Account.default() && account == account.clone()
+    }
+}

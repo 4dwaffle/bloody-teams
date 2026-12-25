@@ -1,0 +1,336 @@
+namespace teams.media.matte
+
+const GUIDE_WIDTH: u64 = 160
+const FILTER_RADIUS: u64 = 3
+const FILTER_EPSILON: f32 = 0.003f32
+pub const CHROMA_WEIGHT: f32 = 2.0f32
+const MATTE_LOW: f32 = 0.25f32
+const MATTE_HIGH: f32 = 0.55f32
+const SURE_PERSON: f32 = 0.95f32
+const SURE_BACKGROUND: f32 = 0.05f32
+pub const CERTAINTY_RAMP: f32 = 0.05f32
+pub const MAX_BANDS: u64 = 4
+
+pub fn div_ceil(a: u64, b: u64) -> u64 { (a + b - 1) / b }
+
+/// How the low-resolution mask becomes the full-resolution matte.
+@derive(Copy, Eq) pub struct RefineSettings {
+    pub guide_width: u64 = GUIDE_WIDTH
+    pub edge_low: f32 = MATTE_LOW
+    pub edge_high: f32 = MATTE_HIGH
+    pub sure_person: f32 = SURE_PERSON
+    pub sure_background: f32 = SURE_BACKGROUND
+}
+
+/// Person alpha (0..255) per pixel of a `width` x `height` frame.
+@derive(Eq) pub struct Matte { pub width: u64, pub height: u64, pub alpha: Vec<u8> }
+
+/// Same matte at half resolution, for 4:2:0 chroma planes.
+pub fn Matte.halved(m: Matte) -> Matte {
+    let width = div_ceil(m.width, 2)
+    let height = div_ceil(m.height, 2)
+    let from: [u8] = m.alpha
+    let alpha: Vec<u8> = Vec.with_capacity(width * height)
+    for row in 0..height {
+        let top = row * 2 * m.width
+        let bottom = std.num.min(row * 2 + 1, m.height - 1) * m.width
+        for column in 0..width {
+            let left = column * 2
+            let right = std.num.min(left + 1, m.width - 1)
+            let sum = from[top + left].to_u32() + from[top + right].to_u32() + from[bottom + left].to_u32() + from[bottom + right].to_u32()
+            alpha.push(((sum + 2u32) / 4u32).to_u8())
+        }
+    }
+    Matte { width, height, alpha }
+}
+
+@inline priv fn unit(value: f32) -> f32 { std.f32.min(std.f32.max(value, 0.0f32), 1.0f32) }
+@inline priv fn ramp(value: f32, start: f32) -> f32 { unit((value - start) / CERTAINTY_RAMP) }
+@inline priv fn smooth_step(value: f32, low: f32, high: f32) -> f32 {
+    let t = unit((value - low) / (high - low))
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+/// Cap the outline by how much of the surrounding area belongs to the person.
+/// Matting masks are left untouched, and off-frame cells along the bottom and
+/// side edges count as person so a seated subject is not trimmed there.
+/// A straight edge moves inward by about one cell at 320px, while narrow spikes
+/// lose support on both sides. A cap cannot grow the mask into the room.
+pub fn tighten_edges(mut mask: teams.media.mask.Mask) {
+    if mask.is_empty() || mask.matte || mask.tight { return }
+    let support = edge_support(mask.values, mask.width, mask.height, div_ceil(mask.width, 160))
+    for i in 0..mask.values.len() {
+        mask.values[i] = std.f32.min(mask.values[i], smooth_step(support[i], 0.45f32, 0.95f32))
+    }
+}
+
+priv fn edge_support(input: [f32], width: u64, height: u64, radius: u64) -> Vec<f32> {
+    let window = 2 * radius + 1
+    let across = Vec.filled(input.len(), 0.0f32)
+    let prefix = Vec.filled(width + 1, 0.0f32)
+    for row in 0..height {
+        for i in 0..width { prefix[i + 1] = prefix[i] + input[row * width + i] }
+        for i in 0..width {
+            let low = std.u64.saturating_sub(i, radius)
+            let high = std.num.min(i + radius + 1, width)
+            let outside = window - (high - low)
+            across[row * width + i] = (prefix[high] - prefix[low] + outside.to_f32()) / window.to_f32()
+        }
+    }
+    let output = Vec.filled(input.len(), 0.0f32)
+    let sums = Vec.filled(width, 0.0f32)
+    for row in 0..std.num.min(radius, height) { add_row(mut sums, across, row * width, 1.0f32) }
+    for row in 0..height {
+        if row + radius < height { add_row(mut sums, across, (row + radius) * width, 1.0f32) }
+        if row > radius { add_row(mut sums, across, (row - radius - 1) * width, -1.0f32) }
+        let in_frame = std.num.min(row + radius + 1, height) - std.u64.saturating_sub(row, radius)
+        let bottom_outside = std.u64.saturating_sub(row + radius + 1, height)
+        let count = (in_frame + bottom_outside).to_f32()
+        for i in 0..width { output[row * width + i] = (sums[i] + bottom_outside.to_f32()) / count }
+    }
+    output
+}
+priv fn add_row(mut sums: [f32], from: [f32], start: u64, sign: f32) {
+    let line = from[start..start + sums.len()]
+    for i in 0..sums.len() { sums[i] = sums[i] + sign * line[i] }
+}
+
+/// Mean over a square window that is cut off at the frame.
+pub fn box_filter(input: [f32], width: u64, height: u64, radius: u64) -> Vec<f32> requires input.len() == width * height {
+    let across = Vec.filled(input.len(), 0.0f32)
+    let prefix = Vec.filled(width + 1, 0.0f32)
+    for row in 0..height {
+        let line = input[row * width..row * width + width]
+        for i in 0..width { prefix[i + 1] = prefix[i] + line[i] }
+        for i in 0..width {
+            let low = std.u64.saturating_sub(i, radius)
+            let high = std.num.min(i + radius + 1, width)
+            across[row * width + i] = (prefix[high] - prefix[low]) / (high - low).to_f32()
+        }
+    }
+    let output = Vec.filled(input.len(), 0.0f32)
+    let sums = Vec.filled(width, 0.0f32)
+    for row in 0..std.num.min(radius, height) { add_row(mut sums, across, row * width, 1.0f32) }
+    for row in 0..height {
+        if row + radius < height { add_row(mut sums, across, (row + radius) * width, 1.0f32) }
+        if row > radius { add_row(mut sums, across, (row - radius - 1) * width, -1.0f32) }
+        let count = (std.num.min(row + radius + 1, height) - std.u64.saturating_sub(row, radius)).to_f32()
+        let to = output.slice_mut(row * width, row * width + width)
+        for i in 0..width { to[i] = sums[i] / count }
+    }
+    output
+}
+
+/// The pixels of one plane that a cell of the small grid covers.
+priv fn span(cell: u64, factor: u64, subsampling: u64, limit: u64) -> (u64, u64) {
+    let first = std.num.min(cell * factor / subsampling, limit - 1)
+    (first, std.num.clamp(div_ceil((cell + 1) * factor, subsampling), first + 1, limit))
+}
+
+priv fn cell_means(plane: [u8], subsampling: u64, plane_width: u64, plane_height: u64, factor: u64, small_width: u64, small_height: u64) -> Vec<f32> {
+    let means: Vec<f32> = Vec.with_capacity(small_width * small_height)
+    let sums = Vec.filled(plane_width, 0u32)
+    for row in 0..small_height {
+        let (y0, y1) = span(row, factor, subsampling, plane_height)
+        for i in 0..plane_width { sums[i] = 0u32 }
+        for y in y0..y1 {
+            let line = plane[y * plane_width..(y + 1) * plane_width]
+            for i in 0..plane_width { sums[i] = sums[i] + line[i].to_u32() }
+        }
+        for column in 0..small_width {
+            let (x0, x1) = span(column, factor, subsampling, plane_width)
+            let sum: u32 = 0
+            for x in x0..x1 { sum = sum + sums[x] }
+            means.push(sum.to_f32() / ((y1 - y0) * (x1 - x0)).to_f32())
+        }
+    }
+    means
+}
+
+/// The frame on the small grid the filter runs on: luma and the two weighted chroma channels.
+pub struct Guide { pub luma: Vec<f32>, pub blue: Vec<f32>, pub red: Vec<f32>, pub width: u64, pub height: u64 }
+
+pub fn small_guide(frame: teams.media.webrtc.I420Buffer, factor: u64) -> Guide {
+    let width = frame.width.to_u64()
+    let height = frame.height.to_u64()
+    let sw = div_ceil(width, factor)
+    let sh = div_ceil(height, factor)
+    let cw = div_ceil(width, 2)
+    let ch = div_ceil(height, 2)
+    let luma = cell_means(frame.y, 1, width, height, factor, sw, sh)
+    let blue = cell_means(frame.u, 2, cw, ch, factor, sw, sh)
+    let red = cell_means(frame.v, 2, cw, ch, factor, sw, sh)
+    for i in 0..luma.len() {
+        luma[i] = luma[i] / 255.0f32
+        blue[i] = (blue[i] - 128.0f32) * CHROMA_WEIGHT / 255.0f32
+        red[i] = (red[i] - 128.0f32) * CHROMA_WEIGHT / 255.0f32
+    }
+    Guide { luma, blue, red, width: sw, height: sh }
+}
+
+pub struct Coefficients { pub luma: Vec<f32>, pub blue: Vec<f32>, pub red: Vec<f32>, pub offset: Vec<f32>, pub width: u64 }
+
+priv fn mean_product(a: [f32], b: [f32], width: u64, height: u64) -> Vec<f32> {
+    let product: Vec<f32> = Vec.with_capacity(a.len())
+    for i in 0..a.len() { product.push(a[i] * b[i]) }
+    box_filter(product, width, height, FILTER_RADIUS)
+}
+
+/// The linear model person = slope * colour + offset around each cell (a colour guided filter).
+pub fn coefficients(guide: Guide, person: [f32]) -> Coefficients {
+    let w = guide.width
+    let h = guide.height
+    let my = box_filter(guide.luma, w, h, FILTER_RADIUS)
+    let mu = box_filter(guide.blue, w, h, FILTER_RADIUS)
+    let mv = box_filter(guide.red, w, h, FILTER_RADIUS)
+    let mp = box_filter(person, w, h, FILTER_RADIUS)
+    let yp = mean_product(guide.luma, person, w, h)
+    let up = mean_product(guide.blue, person, w, h)
+    let vp = mean_product(guide.red, person, w, h)
+    let yy = mean_product(guide.luma, guide.luma, w, h)
+    let yu = mean_product(guide.luma, guide.blue, w, h)
+    let yv = mean_product(guide.luma, guide.red, w, h)
+    let uu = mean_product(guide.blue, guide.blue, w, h)
+    let uv = mean_product(guide.blue, guide.red, w, h)
+    let vv = mean_product(guide.red, guide.red, w, h)
+    let n = person.len()
+    let sy = Vec.filled(n, 0.0f32)
+    let su = Vec.filled(n, 0.0f32)
+    let sv = Vec.filled(n, 0.0f32)
+    let so = Vec.filled(n, 0.0f32)
+    for i in 0..n {
+        let a = yy[i] - my[i] * my[i] + FILTER_EPSILON
+        let b = yu[i] - my[i] * mu[i]
+        let c = yv[i] - my[i] * mv[i]
+        let d = uu[i] - mu[i] * mu[i] + FILTER_EPSILON
+        let e = uv[i] - mu[i] * mv[i]
+        let f = vv[i] - mv[i] * mv[i] + FILTER_EPSILON
+        let ty = yp[i] - my[i] * mp[i]
+        let tu = up[i] - mu[i] * mp[i]
+        let tv = vp[i] - mv[i] * mp[i]
+        // Cramer's rule on the symmetric covariance.
+        let c00 = d * f - e * e
+        let c01 = c * e - b * f
+        let c02 = b * e - c * d
+        let c11 = a * f - c * c
+        let c12 = b * c - a * e
+        let c22 = a * d - b * b
+        let determinant = a * c00 + b * c01 + c * c02
+        sy[i] = (c00 * ty + c01 * tu + c02 * tv) / determinant
+        su[i] = (c01 * ty + c11 * tu + c12 * tv) / determinant
+        sv[i] = (c02 * ty + c12 * tu + c22 * tv) / determinant
+        so[i] = mp[i] - (sy[i] * my[i] + su[i] * mu[i] + sv[i] * mv[i])
+    }
+    Coefficients {
+        luma: box_filter(sy, w, h, FILTER_RADIUS)
+        blue: box_filter(su, w, h, FILTER_RADIUS)
+        red: box_filter(sv, w, h, FILTER_RADIUS)
+        offset: box_filter(so, w, h, FILTER_RADIUS)
+        width: w
+    }
+}
+
+pub fn guide_factor(width: u64, settings: RefineSettings) -> u64 { std.num.max(width / settings.guide_width, 1u64) }
+
+/// Rows per task: at most `MAX_BANDS` bands.
+pub fn rows_per_band(rows: u64) -> u64 needs { std.tasks.Tasks } {
+    div_ceil(rows, std.num.min(std.num.max(std.tasks.Tasks.width(), 1u64), MAX_BANDS))
+}
+
+/// One vertical blend of a small grid into `line`.
+priv fn blend_row(mut line: [f32], grid: [f32], top: u64, bottom: u64, weight: f32) {
+    let upper = grid[top..top + line.len()]
+    let lower = grid[bottom..bottom + line.len()]
+    for i in 0..line.len() { line[i] = upper[i] * (1.0f32 - weight) + lower[i] * weight }
+}
+
+/// Snaps the low-resolution `mask` to the colour edges of the full-resolution frame with a fast colour guided filter.
+pub fn refine(mask: teams.media.mask.Mask, frame: teams.media.webrtc.I420Buffer) -> Matte needs { std.tasks.Tasks } {
+    refine_with(mask, frame, RefineSettings {})
+}
+
+pub fn refine_with(mask: teams.media.mask.Mask, frame: teams.media.webrtc.I420Buffer, settings: RefineSettings) -> Matte needs { std.tasks.Tasks } {
+    let width = frame.width.to_u64()
+    let height = frame.height.to_u64()
+    if mask.matte { return upscaled(mask, width, height) }
+    let guide = small_guide(frame, guide_factor(width, settings))
+    let prior = mask.resampled(guide.width, guide.height)
+    let model = coefficients(guide, prior)
+    let across = teams.media.mask.axis(width, guide.width)
+    let down = teams.media.mask.axis(height, guide.height)
+    let alpha = Vec.filled(width * height, 0u8)
+    let rows = rows_per_band(height)
+    std.tasks.par_for_chunks_mut(mut alpha, rows * width) { index, mut band =>
+        upsample(mut band, index * rows, model, prior, frame, across, down, settings)
+    }
+    Matte { width, height, alpha }
+}
+
+priv fn upsample(mut band: [u8], first_row: u64, model: Coefficients, prior: Vec<f32>, frame: teams.media.webrtc.I420Buffer, across: teams.media.mask.Axis, down: teams.media.mask.Axis, settings: RefineSettings) {
+    let width = frame.width.to_u64()
+    let cw = frame.chroma_width().to_u64()
+    let sw = model.width
+    let ly = Vec.filled(sw, 0.0f32)
+    let lu = Vec.filled(sw, 0.0f32)
+    let lv = Vec.filled(sw, 0.0f32)
+    let lo = Vec.filled(sw, 0.0f32)
+    let lp = Vec.filled(sw, 0.0f32)
+    for offset in 0..band.len() / width {
+        let row = first_row + offset
+        let top = down.first[row] * sw
+        let bottom = down.second[row] * sw
+        let weight = down.weight[row]
+        blend_row(mut ly, model.luma, top, bottom, weight)
+        blend_row(mut lu, model.blue, top, bottom, weight)
+        blend_row(mut lv, model.red, top, bottom, weight)
+        blend_row(mut lo, model.offset, top, bottom, weight)
+        blend_row(mut lp, prior, top, bottom, weight)
+        let y: [u8] = frame.y.view_of()[row * width..(row + 1) * width]
+        let u: [u8] = frame.u.view_of()[row / 2 * cw..(row / 2 + 1) * cw]
+        let v: [u8] = frame.v.view_of()[row / 2 * cw..(row / 2 + 1) * cw]
+        let at = offset * width
+        for column in 0..width {
+            let l = across.first[column]
+            let r = across.second[column]
+            let w = across.weight[column]
+            let p = lp[l] * (1.0f32 - w) + lp[r] * w
+            let floor = ramp(p, settings.sure_person)
+            let ceiling = ramp(p, settings.sure_background - CERTAINTY_RAMP)
+            if floor >= 1.0f32 || ceiling <= 0.0f32 {
+                band[at + column] = if floor >= 1.0f32 { 255u8 } else { 0u8 }
+                continue
+            }
+            let person = (ly[l] * (1.0f32 - w) + ly[r] * w) * (y[column].to_f32() / 255.0f32)
+                + (lu[l] * (1.0f32 - w) + lu[r] * w) * ((u[column / 2].to_f32() - 128.0f32) * CHROMA_WEIGHT / 255.0f32)
+                + (lv[l] * (1.0f32 - w) + lv[r] * w) * ((v[column / 2].to_f32() - 128.0f32) * CHROMA_WEIGHT / 255.0f32)
+                + (lo[l] * (1.0f32 - w) + lo[r] * w)
+            let edge = smooth_step(person, settings.edge_low, settings.edge_high)
+            band[at + column] = (std.f32.min(std.f32.max(edge, floor), ceiling) * 255.0f32 + 0.5f32).to_u8()
+        }
+    }
+}
+
+/// A matting model's alpha already follows hair and edges; bilinear scaling keeps it, a guided filter only costs time.
+priv fn upscaled(mask: teams.media.mask.Mask, width: u64, height: u64) -> Matte needs { std.tasks.Tasks } {
+    let across = teams.media.mask.axis(width, mask.width)
+    let down = teams.media.mask.axis(height, mask.height)
+    let alpha = Vec.filled(width * height, 0u8)
+    let rows = rows_per_band(height)
+    std.tasks.par_for_chunks_mut(mut alpha, rows * width) { index, mut band => stretch(mut band, index * rows, mask, across, down, width) }
+    Matte { width, height, alpha }
+}
+priv fn stretch(mut band: [u8], first_row: u64, mask: teams.media.mask.Mask, across: teams.media.mask.Axis, down: teams.media.mask.Axis, width: u64) {
+    let line = Vec.filled(mask.width, 0.0f32)
+    for offset in 0..band.len() / width {
+        let row = first_row + offset
+        blend_row(mut line, mask.values, down.first[row] * mask.width, down.second[row] * mask.width, down.weight[row])
+        for column in 0..width {
+            let w = across.weight[column]
+            band[offset * width + column] = ((line[across.first[column]] * (1.0f32 - w) + line[across.second[column]] * w) * 255.0f32 + 0.5f32).to_u8()
+        }
+    }
+}
+
+pub fn refine_rgba(mask: teams.media.mask.Mask, rgba: [u8], width: u64, height: u64) -> Matte needs { std.tasks.Tasks } {
+    refine(mask, teams.media.yuv.abgr_to_i420(rgba, width * 4, width.to_u32(), height.to_u32()))
+}

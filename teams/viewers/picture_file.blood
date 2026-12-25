@@ -1,0 +1,201 @@
+/// A picture file from a chat or channel that the viewer opened: checked, kept in a folder of its own, and drawn from
+/// there. All of it is work for a job.
+namespace teams.viewers
+
+/// The whole file is held in memory while it is checked.
+pub const PICTURE_MAX_BYTES: u64 = 50 * 1024 * 1024
+/// For all frames of an animation together: the decoder holds every one, and a tiny file can have thousands.
+const ANIMATION_MAX_BYTES: u64 = 256 * 1024 * 1024
+/// The window draws nothing for a side over the texture limit of Direct3D.
+const DRAWN_MAX_SIDE: u32 = 16384
+/// A picture is drawn with four bytes per pixel, whatever the file has. A tiny gray PNG can have 16384 x 16384.
+priv const DRAWN_MAX_BYTES: u64 = 256 * 1024 * 1024
+pub const PICTURE_FOLDER: str = "opened-pictures"
+const ABANDONED_AFTER_NS: i64 = 7 * 24 * 60 * 60 * 1_000_000_000
+
+/// In the account's data folder, so a sign-out removes it. A run with a database of its own can go on during a sign-out
+/// and would fill the folder again, so it has one beside its database. Like that database, it stays after a sign-out.
+pub fn picture_folder(account: teams.store.account.Account, database: Option<str>) -> Option<str> needs { teams.store.Native, std.sys.Fs } {
+    if database is .Some(path) {
+        let name = std.path.file_name_in(std.path.host_flavor(), path) ?? ""
+        let dot = name.rfind(".") catch { std.NotFound {} => name.len() }
+        let stem = name[0..dot]
+        let parent = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+        return .Some(std.path.join_in(std.path.host_flavor(), parent, "$stem.$PICTURE_FOLDER"))
+    }
+    let .Some(folder) = account.data_local_dir() else { return .None }
+    .Some(std.path.join_in(std.path.host_flavor(), folder, PICTURE_FOLDER))
+}
+
+/// Removes the pictures that were handed to another app, or left by a crash, a week after their last change: the other
+/// app may still have one open, or have saved into it.
+pub fn remove_opened_pictures(folder: str) needs { std.sys.Fs, std.sys.Clock } { remove_abandoned(folder, std.time.wall_ns()) }
+
+fn remove_abandoned(parent: str, now_ns: i64) needs { std.sys.Fs } {
+    for one in (try std.sys.Fs.list(parent)).ok() ?? [] {
+        let folder = std.path.join_in(std.path.host_flavor(), parent, one.name)
+        let last = changed_ns(folder) ?? now_ns
+        for file in (try std.sys.Fs.list(folder)).ok() ?? [] {
+            if changed_ns(std.path.join_in(std.path.host_flavor(), folder, file.name)) is .Some(at) { last = std.num.max(last, at) }
+        }
+        if now_ns - last > ABANDONED_AFTER_NS { let _ = (try std.sys.Fs.remove_tree(folder)).ok() }
+    }
+}
+
+priv fn changed_ns(path: str) -> Option<i64> needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)).ok() { .Some(found) => .Some(found.modified.ns), .None => .None }
+}
+
+/// The downloaded picture in its folder. The folder goes away with the viewer (`remove_folder`), unless another app got it.
+@derive(Eq, Show)
+pub struct SavedPicture {
+    pub folder: str
+    /// The file as it was downloaded.
+    pub original: str
+    /// What is drawn: the original, or a copy small enough to draw.
+    pub drawn: str
+    /// Always the size of the original, upright.
+    pub size: (u32, u32)
+}
+
+pub fn remove_folder(folder: str) needs { std.sys.Fs } { let _ = (try std.sys.Fs.remove_tree(folder)).ok() }
+
+/// How many frames the picture has; `.None` when they take more than `max_bytes` together, or when one is cut off.
+fn frame_count(data: Vec<u8>, max_bytes: u64) -> Option<u64> {
+    if has_at(data, 0, "GIF8") { return gif_frames(data, max_bytes) }
+    if has_at(data, 0, "RIFF") && has_at(data, 8, "WEBP") { return webp_frames(data, max_bytes) }
+    .Some(1)
+}
+
+fn has_at(data: Vec<u8>, at: u64, text: str) -> bool {
+    if at + text.len() > data.len() { return false }
+    for i in 0..text.len() { if data[at + i] != text.byte(i) { return false } }
+    true
+}
+
+priv fn little(data: Vec<u8>, at: u64, bytes: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..bytes { out = out + (data[at + i].to_u64() << (8 * i)) }
+    out
+}
+
+priv fn big(data: Vec<u8>, at: u64, bytes: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..bytes { out = out * 256 + data[at + i].to_u64() }
+    out
+}
+
+/// Behind the blocks of data that start at `at`, or `.None` when they are cut off.
+priv fn after_blocks(data: Vec<u8>, from: u64) -> Option<u64> {
+    let at = from
+    while at < data.len() {
+        let size = data[at].to_u64()
+        at += size + 1
+        if size == 0 { return .Some(at) }
+    }
+    .None
+}
+
+priv fn color_table(flags: u8) -> u64 { if flags >= 128 { 3 * (2u64 << (flags % 8).to_u64()) } else { 0 } }
+
+priv fn gif_frames(data: Vec<u8>, max_bytes: u64) -> Option<u64> {
+    if data.len() < 13 { return .None }
+    let allowed = max_bytes / std.num.max<u64>(little(data, 6, 2) * little(data, 8, 2) * 4, 1)
+    let at = 13 + color_table(data[10])
+    let count: u64 = 0
+    while at < data.len() {
+        if data[at] == 0x3b { return .Some(count) }
+        if data[at] == 0x21 {
+            let .Some(next) = after_blocks(data, at + 2) else { return .None }
+            at = next
+            continue
+        }
+        if data[at] != 0x2c || at + 10 >= data.len() || count == allowed { return .None }
+        let .Some(next) = after_blocks(data, at + 11 + color_table(data[at + 9])) else { return .None }
+        at = next
+        count += 1
+    }
+    // Many files lack the last byte. Without a whole frame there is no picture.
+    if count == 0 { .None } else { .Some(count) }
+}
+
+priv fn webp_frames(data: Vec<u8>, max_bytes: u64) -> Option<u64> {
+    let count: u64 = 0
+    let allowed: u64 = max_bytes
+    let at: u64 = 12
+    while at + 8 <= data.len() {
+        let size = little(data, at + 4, 4)
+        if has_at(data, at, "VP8X") && at + 18 <= data.len() { allowed = max_bytes / ((little(data, at + 12, 3) + 1) * (little(data, at + 15, 3) + 1) * 4) }
+        if has_at(data, at, "ANMF") {
+            if count == allowed || at + 8 + size > data.len() { return .None }
+            count += 1
+        }
+        at += 8 + size + size % 2
+    }
+    .Some(std.num.max<u64>(count, 1))
+}
+
+/// The size written in a PNG or JPEG file, before any turn. For pictures the decoder refuses to open whole.
+fn written_size(data: Vec<u8>) -> Option<(u32, u32)> {
+    if has_at(data, 12, "IHDR") && data.len() >= 24 { return .Some((big(data, 16, 4).to_u32(), big(data, 20, 4).to_u32())) }
+    if data.len() < 4 || data[0] != 0xff || data[1] != 0xd8 { return .None }
+    let at: u64 = 2
+    while at + 9 <= data.len() && data[at] == 0xff {
+        let kind = data[at + 1]
+        if kind >= 0xc0 && kind <= 0xcf && kind != 0xc4 && kind != 0xc8 && kind != 0xcc { return .Some((big(data, at + 7, 2).to_u32(), big(data, at + 5, 2).to_u32())) }
+        at += 2 + big(data, at + 2, 2)
+    }
+    .None
+}
+
+/// The size of the copy to draw instead of a picture that is too large for the window.
+fn drawn_size(width: u32, height: u32) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 { return .None }
+    let bytes = width.to_f64() * height.to_f64() * 4.0
+    let scale = std.num.min(DRAWN_MAX_SIDE.to_f64() / std.num.max(width, height).to_f64(), (DRAWN_MAX_BYTES.to_f64() / bytes).sqrt())
+    if scale >= 1.0 { return .None }
+    .Some((scaled_side(width, scale), scaled_side(height, scale)))
+}
+
+priv fn scaled_side(side: u32, scale: f64) -> u32 { std.num.max<u32>((side.to_f64() * scale).round().to_u32(), 1) }
+
+/// The name with an ending that fits a picture: another app may open the file, and Windows goes by the ending.
+fn named_as_picture(data: Vec<u8>, name: str) -> str {
+    let safe = teams.base.downloads.safe_file_name(name)
+    let lower = std.text.ascii_lower_str(safe)
+    for one in [".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tif", ".tiff", ".heic", ".jfif", ".ico"] { if lower.ends_with(one) { return safe } }
+    "$safe.${extension_of(data)}"
+}
+
+/// Checks a downloaded picture and writes it under its own name, which the save dialog and other apps show. `.None` for a
+/// file that cannot be shown. `parent` is where its folder goes.
+pub fn save_picture(data: Vec<u8>, name: str, parent: str) -> Option<SavedPicture> needs { teams.ui_kit.image_memory.Decoder, std.sys.Fs, std.sys.Random } {
+    let .Some(frames) = frame_count(data, ANIMATION_MAX_BYTES) else { return .None }
+    let smaller: Option<(u32, u32)> = match written_size(data) { .Some(size) => drawn_size(size.0, size.1), .None => .None }
+    let edge: Option<u32> = match smaller { .Some(size) => .Some(std.num.max(size.0, size.1)), .None => .None }
+    let .Some(picture) = teams.ui_kit.image_memory.decode(data, edge) else { return .None }
+    // Windows gives the first frame of an animated WebP and stops at a GIF it finds broken: a still that looks like the
+    // whole file.
+    if picture.frames.len() != frames || picture.w > DRAWN_MAX_SIDE || picture.h > DRAWN_MAX_SIDE { return .None }
+    let random = (try std.sys.Random.bytes(8)).ok() ?? []
+    let folder = std.path.join_in(std.path.host_flavor(), parent, "picture-${std.enc.hex_str(random)}")
+    if (try std.sys.Fs.make_dir_all(folder)).ok().is_none() { return .None }
+    let original = std.path.join_in(std.path.host_flavor(), folder, teams.base.downloads.free_name(folder, named_as_picture(data, name)))
+    let drawn = original.clone()
+    let size = (picture.w, picture.h)
+    let written = (try std.sys.Fs.write(original, data)).ok().is_some()
+    if written && smaller.is_some() && written_size(data) is .Some(whole) {
+        // A turned photo comes out of the decoder upright.
+        size = if (picture.w > picture.h) == (whole.0 > whole.1) { whole } else { (whole.1, whole.0) }
+        let beside = std.path.join_in(std.path.host_flavor(), folder, "drawn")
+        drawn = std.path.join_in(std.path.host_flavor(), beside, "picture.png")
+        written = (try std.sys.Fs.make_dir_all(beside)).ok().is_some()
+            && teams.ui_kit.image_memory.encode_png(picture.frames[0].rgba, picture.w, picture.h) is .Some(png)
+            && (try std.sys.Fs.write(drawn, png)).ok().is_some()
+    }
+    if !written {
+        remove_folder(folder)
+        return .None
+    }
+    .Some(SavedPicture { folder, original, drawn, size })
+}

@@ -1,0 +1,349 @@
+namespace teams.calling
+
+/// A meeting the setup joined, connected to the mixer.
+fn joined_meeting(signaling: Signaling) -> CallLoop needs { DriveAll } fails { Error } {
+    let leaving = Leaving {}
+    let s = prepare(demo_identity(), drive_options(), .Outgoing(.Meeting(demo_meeting())), signaling, CallControl {}, mut leaving)?
+    s.remote_set = true
+    s.negotiator.answered_incoming(true)
+    s.media_links.insert("mediaRenegotiation", OFFER_LINK.clone())
+    s
+}
+
+/// A direct call the test placed to one person, answered without the mixer.
+fn answered_direct_call(signaling: Signaling) -> CallLoop needs { DriveAll } fails { Error } {
+    let leaving = Leaving {}
+    let spec: CallSpec = .People { callees: [Callee { mri: "8:orgid:bea", display_name: "Bea" }], thread_id: "" }
+    let s = prepare(demo_identity(), drive_options(), .Outgoing(spec), signaling, CallControl {}, mut leaving)?
+    let offer = if s.offered is .Some(media) { media.signaled.sdp.clone() } else { "" }
+    let body = jo([("callAcceptance", jo([
+        ("mediaContent", jo([("blob", js(mirrored_answer(offer, false)?)), ("fromMixer", jb(false))])),
+        ("links", jo([("mediaRenegotiation", js(OFFER_LINK)), ("callLeg", js(LEG))])),
+    ]))])
+    RouteScript.push_callback("callAgent/${s.links.call_id()}/direct/call/acceptance/", std.json.encode<std.json.Value>(body))
+    MediaScript.connect(s.current.peer, .Connected)
+    run_turns(mut s, signaling, 12)?
+    s
+}
+
+fn run_turns(mut s: CallLoop, signaling: Signaling, count: u64) -> DriveStep needs { CallIo } fails { Error } {
+    let step: DriveStep = .Stay
+    for _ in 0..count {
+        step = drive_turn(mut s, signaling, 0)?
+        run_waiting_jobs(signaling)
+        std.sys.Clock.sleep(std.time.millis(5))
+        if step == .Stop { return step }
+    }
+    step
+}
+
+/// The far side accepts the offer that waits on the same peer.
+fn answer_waiting_offer(mut s: CallLoop, signaling: Signaling) needs { DriveAll } fails { Error } {
+    let .Some(pending) = s.same_peer.clone() else {
+        assert false
+        return
+    }
+    let body = jo([("mediaAnswer", jo([("mediaContent", jo([("blob", js(mirrored_answer(pending.signaled.sdp, false)?)), ("fromMixer", jb(false))])), ("links", jo([]))]))])
+    RouteScript.push_callback("callAgent/${s.links.call_id()}/${pending.reply_tags[0]}/call/mediaAnswer/", std.json.encode<std.json.Value>(body))
+    run_turns(mut s, signaling, 10)?
+    assert s.same_peer.is_none()
+}
+
+test "on peer event failure requests once and keeps the first deadline" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), CallJobs.Live(), CallRoutes.Scripted("https://example.test/before/"), ChatDirectory.Plain(), SessionWire.MeetingTab(false), std.sys.Clock.Test, std.tasks.Tasks.Deterministic, RelayProbe.Unavailable, RelayCache.Live(.None, []), Timeline.Live(0), std.sys.Random.Fixed } {
+        let signaling = Signaling.new(TenantRouting.default())
+        let s = joined_meeting(signaling)?
+        let first_failure = later(clock_now(), 2000)
+        s.state = .Connected(clock_now())
+        assert on_peer_failed(mut s, first_failure) == .Stay
+        assert s.state is .Reconnecting { .. }
+        assert s.restart_requested
+        let first_deadline = after(first_failure, s.options.reconnect_window)
+        assert s.reconnect_deadline == .Some(first_deadline)
+        // restart_ice consumes the request and marks the attempt before a later failure.
+        s.restart_requested = false
+        s.restart_attempted = true
+        assert on_peer_failed(mut s, later(first_failure, 5000)) == .Stay
+        assert !s.restart_requested
+        assert s.reconnect_deadline == .Some(first_deadline)
+        // A connection clears all of it.
+        s.restart_requested = true
+        assert clear_restart_after_connected(mut s)
+        assert !s.restart_requested && !s.restart_attempted
+        assert s.reconnect_deadline == .None
+    }
+}
+
+test "on peer event failure before start stops the call" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), CallJobs.Live(), CallRoutes.Scripted("https://example.test/before/"), ChatDirectory.Plain(), SessionWire.MeetingTab(false), std.sys.Clock.Test, std.tasks.Tasks.Deterministic, RelayProbe.Unavailable, RelayCache.Live(.None, []), Timeline.Live(0), std.sys.Random.Fixed } {
+        let signaling = Signaling.new(TenantRouting.default())
+        let s = joined_meeting(signaling)?
+        assert on_peer_failed(mut s, clock_now()) == .Stop
+        assert s.state is .Ended { .. }
+        assert !s.restart_requested && s.reconnect_deadline == .None
+    }
+}
+
+test "a pre dispatch failure releases the pending offer" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), CallJobs.Live(), CallRoutes.Scripted("https://example.test/before/"), ChatDirectory.Plain(), SessionWire.MeetingTab(false), std.sys.Clock.Test, std.tasks.Tasks.Deterministic, RelayProbe.Unavailable, RelayCache.Live(.None, []), Timeline.Live(0), std.sys.Random.Fixed } {
+        let signaling = Signaling.new(TenantRouting.default())
+        let s = joined_meeting(signaling)?
+        assert s.negotiator.begin_same_peer_offer()
+        build_same_peer_offer(mut s.current, s.layout_plan, .Conference, Wanted { hold: true }, CAMERA_MID, .None, false)?
+        assert !MediaEngine.peer_state(s.current.peer).stable
+        // A URL outside Teams never leaves the machine.
+        let sent_offer = try dispatch_offer(mut s, signaling, "https://attacker.example/offer", jo([]), OfferTerms { interruptible: true })
+        assert sent_offer.is_err()
+        assert MediaEngine.peer_state(s.current.peer).stable
+        assert s.negotiator.begin_same_peer_offer()
+    }
+}
+
+test "terminal commands roll back a stalled meeting hold post" {
+    for ends_meeting in [false, true] {
+        provide { MediaEngine.Fake(), CallPipe.Live(), CallJobs.Live(), CallRoutes.Scripted("https://example.test/before/"), ChatDirectory.Plain(), SessionWire.StalledTab("/stalls"), std.sys.Clock.Live, std.tasks.PoolTasks, RelayProbe.Unavailable, RelayCache.Live(.None, []), Timeline.Live(0), std.sys.Random.Fixed } {
+            let signaling = Signaling.new(TenantRouting.default())
+            let s = joined_meeting(signaling)?
+            assert s.negotiator.begin_same_peer_offer()
+            build_same_peer_offer(mut s.current, s.layout_plan, .Conference, Wanted { hold: true }, CAMERA_MID, .None, false)?
+            // The commands come while the POST hangs.
+            let (outcome, _) = all {
+                stalled_post(signaling),
+                send_late(ends_meeting),
+            }
+            assert outcome == .Some(.Cancelled)
+        }
+    }
+}
+
+/// Posts to a tab that does not answer and gives the error.
+fn stalled_post(signaling: Signaling) -> Option<Error> needs { CallIo } {
+    let control = CallControl {}
+    let posted = try control.wait_step(signaling, .MeetingOffer { url: "https://teams.microsoft.com/stalls", body: jo([]) }, StepLimit { meeting: true })
+    assert control.end_meeting_next() == !CallPipe.terminal_sent(false)
+    let first = control.next_command()
+    if first == .Some(.EndMeeting) { assert control.next_command() == .Some(.HoldForSwitch) } else { assert first == .Some(.HoldForSwitch) }
+    if posted is .Err(error) { .Some(error.clone()) } else { .None }
+}
+
+fn send_late(ends_meeting: bool) needs { CallPipe, std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(200))
+    CallPipe.send_command(.HoldForSwitch)
+    CallPipe.send_command(if ends_meeting { .EndMeeting } else { .Hangup })
+}
+
+test "a hanging setup step ends after the step timeout" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), CallJobs.Live(), CallRoutes.Scripted("https://example.test/before/"), ChatDirectory.Plain(), SessionWire.StalledTab("/stalls"), std.sys.Clock.Live, std.tasks.PoolTasks, RelayProbe.Unavailable, RelayCache.Live(.None, []), Timeline.Live(0), std.sys.Random.Fixed } {
+        let signaling = Signaling.new(TenantRouting.default())
+        let control = CallControl {}
+        let started = clock_now()
+        let timed_out = try control.wait_step(signaling, .Offer { label: "POST test", url: "https://teams.microsoft.com/stalls", body: jo([]) }, StepLimit { limit: .Some(std.time.millis(200)) })
+        assert timed_out is .Err(error) && is_step_timeout(error)
+        assert elapsed(started, clock_now()) >= std.time.millis(200)
+        CallPipe.send_command(.Hangup)
+        let cancelled = try control.wait_step(signaling, .Offer { label: "POST test", url: "https://teams.microsoft.com/stalls", body: jo([]) }, setup_limit())
+        assert cancelled is .Err(error) && error == .Cancelled
+    }
+}
+
+test "a call that ends during its setup lets the warm microphone go" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), CallJobs.Live(), CallRoutes.Scripted("https://example.test/before/"), ChatDirectory.Plain(), SessionWire.MeetingTab(false), std.sys.Clock.Test, std.tasks.Tasks.Deterministic, RelayProbe.Unavailable, RelayCache.Live(.None, []), Timeline.Live(0), std.sys.Random.Fixed } {
+        MediaEngine.warm_microphone(.SystemDefault)
+        let report = CallReport {}
+        tear_down(Leaving {}, Signaling.new(TenantRouting.default()), mut report)
+        assert MediaScript.calls().contains("cool_microphone")
+        assert !MediaScript.calls().contains("stop_audio")
+    }
+}
+
+test "hanging up ends the call before publishing stops and leaves after the limit" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), CallJobs.Live(), CallRoutes.Scripted("https://example.test/before/"), ChatDirectory.Plain(), SessionWire.StalledTab("/stalls"), std.sys.Clock.Live, std.tasks.PoolTasks, RelayProbe.Unavailable, RelayCache.Live(.None, []), Timeline.Live(0), std.sys.Random.Fixed } {
+        let signaling = Signaling.new(TenantRouting.default())
+        let s = joined_meeting(signaling)?
+        s.state = .Connected(clock_now())
+        s.media_links.insert("updateMediaDescriptions", "https://teams.microsoft.com/stalls")
+        MediaEngine.start_camera(.SystemDefault)?
+        sent()
+        assert hangup(mut s, signaling) == .Stop
+        let updates = sent()
+        assert updates[0] is .State(state) && state is .Ended { .. }
+        assert updates.contains(CallUpdate.Camera(false))
+        assert Timeline.entries().any({ entry => entry.detail == "publish-off timed out; leaving anyway" })
+    }
+}
+
+test "parking shared sound drops the bridge and leaves the sender silent until resume" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), CallJobs.Live(), CallRoutes.Scripted("https://example.test/before/"), ChatDirectory.Plain(), SessionWire.MeetingTab(false), std.sys.Clock.Test, std.tasks.Tasks.Deterministic, RelayProbe.Unavailable, RelayCache.Live(.None, []), Timeline.Live(0), std.sys.Random.Fixed } {
+        let signaling = Signaling.new(TenantRouting.default())
+        let s = joined_meeting(signaling)?
+        MediaEngine.start_share(a_screen())?
+        s.share_sound_wanted = true
+        resync_audio(mut s)
+        assert s.software is .Some(running) && running.plan.computer_sound
+        sent()
+        park_share_audio(mut s)
+        assert s.software.is_none()
+        assert sent() == [CallUpdate.ShareSound(false)]
+        // The sender has the device track again, and hold keeps it silent.
+        assert MediaScript.calls().contains("swap_audio_track $FAKE_AUDIO_TRACK")
+        silence_for_hold(s, true)
+        assert !MediaScript.is_sending()
+    }
+}
+
+test "meeting hold isolates both directions and restores only allowed audio" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), CallJobs.Live(), CallRoutes.Scripted("https://example.test/before/"), ChatDirectory.Plain(), SessionWire.MeetingTab(false), std.sys.Clock.Test, std.tasks.Tasks.Deterministic, RelayProbe.Unavailable, RelayCache.Live(.None, []), Timeline.Live(0), std.sys.Random.Fixed } {
+        let signaling = Signaling.new(TenantRouting.default())
+        let s = joined_meeting(signaling)?
+        let other: u64 = 77
+        MediaEngine.set_track_enabled(other, true)
+        s.remote_audio = .Some(70)
+        s.next = .Some(NextPeer { session: s.current.clone(), remote_audio: .Some(71) })
+        s.muted = false
+        meeting_audio(s, true)
+        assert !MediaScript.is_sending()
+        assert !MediaScript.enabled(70) && !MediaScript.enabled(71)
+        assert MediaScript.enabled(other)
+        s.muted = true
+        meeting_audio(s, false)
+        assert !MediaScript.is_sending()
+        assert MediaScript.enabled(70) && MediaScript.enabled(71)
+        s.muted = false
+        s.audio_disabled = true
+        meeting_audio(s, false)
+        assert !MediaScript.is_sending() && !MediaScript.enabled(70)
+        s.audio_disabled = false
+        meeting_audio(s, false)
+        assert MediaScript.is_sending() && MediaScript.enabled(70)
+    }
+}
+
+test "a direct call sends the camera and a share and holds on the same peer" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), CallJobs.Live(), CallRoutes.Scripted("https://example.test/before/"), ChatDirectory.Plain(), SessionWire.MeetingTab(false), std.sys.Clock.Test, std.tasks.Tasks.Deterministic, RelayProbe.Unavailable, RelayCache.Live(.None, []), Timeline.Live(0), std.sys.Random.Fixed } {
+        let signaling = Signaling.new(TenantRouting.default())
+        let s = answered_direct_call(signaling)?
+        assert s.remote_set && s.state is .Connected { .. }
+        assert s.negotiator.path == .Direct
+        CallPipe.send_command(.SetCamera(true))
+        run_turns(mut s, signaling, 8)?
+        answer_waiting_offer(mut s, signaling)?
+        assert MediaEngine.local_video().camera_on
+        assert sent().contains(CallUpdate.Camera(true))
+        CallPipe.send_command(.StartShare(a_screen()))
+        run_turns(mut s, signaling, 8)?
+        answer_waiting_offer(mut s, signaling)?
+        assert MediaEngine.local_video().share_sending
+        CallPipe.send_command(.Hold(true))
+        run_turns(mut s, signaling, 8)?
+        answer_waiting_offer(mut s, signaling)?
+        assert s.local_hold && !MediaScript.is_sending()
+        assert sent().contains(CallUpdate.Hold(.Local))
+        CallPipe.send_command(.Hold(false))
+        run_turns(mut s, signaling, 8)?
+        answer_waiting_offer(mut s, signaling)?
+        assert !s.local_hold && MediaScript.is_sending()
+        assert s.peers.len() == 1
+        CallPipe.send_command(.Hangup)
+        assert run_turns(mut s, signaling, 8)? == .Stop
+    }
+}
+
+test "a ring with video is answered on the direct peer and a re-offer is answered too" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), CallJobs.Live(), CallRoutes.Scripted("https://example.test/before/"), ChatDirectory.Plain(), SessionWire.MeetingTab(false), std.sys.Clock.Test, std.tasks.Tasks.Deterministic, RelayProbe.Unavailable, RelayCache.Live(.None, []), Timeline.Live(0), std.sys.Random.Fixed } {
+        let signaling = Signaling.new(TenantRouting.default())
+        let leaving = Leaving {}
+        let s = prepare(demo_identity(), drive_options(), .Incoming(demo_ring(.Video)), signaling, CallControl {}, mut leaving)?
+        assert s.layout == .OneToOne && s.remote_set
+        assert s.direct_video_mid == .Some("video_1")
+        assert MediaEngine.local_video().camera_on
+        assert s.keep_alive_link == .Some(LEG)
+        assert WireLog.sent_requests().any({ request => request.url.contains("/accept-ring") })
+        let body = jo([("mediaNegotiation", jo([
+            ("mediaContent", jo([("blob", js(with_line(with_data(), "video_2", REMOTE_SHARE)))])),
+            ("links", jo([("mediaAnswer", js("https://teams.microsoft.com/answer"))])),
+        ]))])
+        RouteScript.push_callback("callAgent/${s.links.call_id()}/again/call/mediaRenegotiation/", std.json.encode<std.json.Value>(body))
+        run_turns(mut s, signaling, 8)?
+        assert WireLog.sent_requests().any({ request => request.url.contains("/answer") })
+        assert s.remote_direct_share == .Some("video_2")
+        assert sent().contains(CallUpdate.ScreenShare(.Some("8:orgid:caller")))
+    }
+}
+
+fn demo_ring(mode: AcceptMode) -> IncomingCall {
+    IncomingCall {
+        changes_seen: 0,
+        accept: mode,
+        notification: CallNotification { call_id: "call-1", participant_id: "part-1", caller: Caller { mri: "8:orgid:caller", display_name: "Caller" }, links: StrMap.new<str>(), offer_sdp: .None, controller_name: .None, conversation_controller: .None, is_multi_party: false, subject: .None, thread_id: .None, video: true },
+        attached: Attached {
+            offer_sdp: .Some(TEAMS_P2P_OFFER_FIXTURE),
+            from_mixer: false,
+            modalities: [],
+            links: StrMap.from_pairs<str>([("acceptance", "https://teams.microsoft.com/accept-ring"), ("callLeg", LEG.clone())]),
+            conversation: .Some(Conversation { controller: "https://teams.microsoft.com/join", links: StrMap.new<str>(), chat_thread: .None, roster: .None, meeting_state: .None }),
+        },
+        links: CallbackLinks.new("https://example.test/before/", "ring-1"),
+        participant: demo_identity().participant("part-1"),
+    }
+}
+
+test "a call runs from the first request to the leave" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), CallJobs.Live(), CallRoutes.Scripted("https://example.test/before/"), ChatDirectory.Plain(), SessionWire.StalledTab("/stalls"), std.sys.Clock.Live, std.tasks.PoolTasks, RelayProbe.Unavailable, RelayCache.Live(.None, []), Timeline.Live(0), std.sys.Random.Fixed, CallGate.Live() } {
+        let signaling = Signaling.new(TenantRouting.default())
+        let (outcome, _) = all {
+            run_call(demo_identity(), drive_options(), .Outgoing(.Meeting(demo_meeting())), signaling),
+            hang_up_later(),
+        }
+        assert outcome.failure == .None
+        assert outcome.report.left_cleanly
+        assert CallGate.try_enter()
+        let updates = sent()
+        assert updates[0] == .State(.Connecting)
+        assert updates[updates.len() - 1] is .Diagnostics { .. }
+        assert MediaScript.is_closed(1)
+        assert !RouteScript.is_registered("call-1")
+    }
+}
+
+fn hang_up_later() needs { CallPipe, std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.seconds(2))
+    CallPipe.send_command(.Hangup)
+}
+
+test "a finished step returns its value" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), CallJobs.Live(), CallRoutes.Scripted("https://example.test/before/"), ChatDirectory.Plain(), SessionWire.MeetingTab(false), std.sys.Clock.Test, std.tasks.Tasks.Deterministic, RelayProbe.Unavailable, RelayCache.Live(.None, []), Timeline.Live(0), std.sys.Random.Fixed } {
+        let signaling = Signaling.new(TenantRouting.default())
+        let control = CallControl {}
+        CallPipe.send_command(.SetCamera(true))
+        let found = control.wait_step(signaling, .RelayHost("own.example"), StepLimit {})?
+        assert found is .Host(selection) && selection.host == "own.example"
+        assert control.next_command() == .Some(.SetCamera(true))
+    }
+}
+
+test "a peer to peer offer from the teams client gets an answer" {
+    provide { MediaEngine.Fake(), CallPipe.Live(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let session = open_session(no_relay(), false)?
+        let answered = answer_offer_with(mut session, TEAMS_P2P_OFFER_FIXTURE, AnswerWish { track: .Some(FAKE_AUDIO_TRACK) })?
+        assert MediaEngine.peer_state(session.peer).stable
+        assert directions_labelled(answered.answer_sdp, "main-video") == ["recvonly"]
+    }
+}
+
+test "the call report names a state without its type" {
+    assert bare(PeerConnectionState.Connected) == "Connected"
+    assert bare(QualityLimitationReason.Bandwidth) == "Bandwidth"
+    let direction: Option<LineDirection> = .Some(.SendRecv)
+    assert !bare(direction).contains("LineDirection")
+    assert bare(1.5f32) == "1.5"
+    provide { MediaEngine.Fake(), CallPipe.Live(), CallJobs.Live(), CallRoutes.Scripted("https://example.test/before/"), ChatDirectory.Plain(), SessionWire.MeetingTab(false), std.sys.Clock.Test, std.tasks.Tasks.Deterministic, RelayProbe.Unavailable, RelayCache.Live(.None, []), Timeline.Live(0), std.sys.Random.Fixed } {
+        let s = joined_meeting(Signaling.new(TenantRouting.default()))?
+        on_media_event(mut s, .Ice { peer: s.current.peer, state: .Connected })
+        MediaScript.connect(s.current.peer, .Connected)
+        on_media_event(mut s, .Connection { peer: s.current.peer, state: .Connected })
+        let entries = Timeline.entries()
+        assert entries.any({ entry => entry.label == "ICE state" && entry.detail == "Connected" })
+        assert entries.any({ entry => entry.label == "PeerConnection state" && entry.detail == "Connected" })
+        for entry in entries { for name in ["State.", "Direction.", "Flow.", "Source.", "Mode."] { assert !entry.detail.contains(name) } }
+    }
+}

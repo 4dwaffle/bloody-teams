@@ -1,0 +1,110 @@
+/// The chat service (Skype) token from `POST /api/authsvc/v1.0/authz`, kept in [[SessionCache]].
+namespace teams.chatsvc
+
+const EXPIRY_MARGIN: std.time.Duration = std.time.Duration { ns: 60000000000 }
+
+@derive(Show, Eq) pub struct AuthzInfo {
+    pub skype_token: str
+    pub expires_at: std.time.Instant
+    pub chat_service: Option<str>
+}
+
+/// Whether the token still works for a minute after `now`.
+fn AuthzInfo.usable_at(me: AuthzInfo, now: std.time.Instant) -> bool { after(now, EXPIRY_MARGIN).ns < me.expires_at.ns }
+
+@derive(Show, Eq, Copy) pub struct CacheKey { pub id: u64, pub epoch: u64 }
+
+/// Fetches once per key: a second caller waits for the first and takes its answer.
+fn authz_get_or_fetch(key: CacheKey, fetch: || -> AuthzInfo fails E) -> AuthzInfo needs { SessionCache, std.sys.Clock } fails { E } {
+    if valid_authz(key) is .Some(info) { return info }
+    let gate = "authz ${key.id} ${key.epoch}"
+    SessionCache.enter(gate)
+    defer SessionCache.leave(gate)
+    // Another caller waiting on the same key may have populated the cache while we waited.
+    if valid_authz(key) is .Some(info) { return info }
+    let fresh = fetch()?
+    SessionCache.set_authz(key, fresh, instant_now())
+    fresh
+}
+
+fn valid_authz(key: CacheKey) -> Option<AuthzInfo> needs { SessionCache, std.sys.Clock } {
+    let info = SessionCache.authz(key) ?? return .None
+    if info.usable_at(instant_now()) { .Some(info) } else { .None }
+}
+
+/// The number of sign-ins is part of the key, so a token asked for before the sign-in ran out is
+/// never used after it.
+fn cache_key() -> CacheKey needs { SessionApi, SessionCache } {
+    let (id, epoch) = SessionApi.cache_key()
+    CacheKey { id, epoch: epoch + SessionCache.sign_ins() }
+}
+
+/// The app needs a new sign-in, which can be another user on the same browser.
+pub fn forget_skype_tokens() needs { SessionCache } { SessionCache.new_sign_in() }
+
+/// Returns `(skype_token, chat_service)` for AMS and pinned-post requests, posting only
+/// to the validated `authz_urls` of the session's Teams cloud.
+fn skype_token(authz_urls: Vec<str>) -> (str, Option<str>) needs { SessionApi, SessionCache, std.sys.Clock } fails { Error } {
+    let info = authz_get_or_fetch(cache_key()) { => fetch_authz(authz_urls)? }?
+    (info.skype_token.clone(), info.chat_service.clone())
+}
+
+fn authz_invalidate(rejected_token: str) needs { SessionApi, SessionCache, std.sys.Clock } {
+    SessionCache.drop_authz(cache_key(), rejected_token, instant_now())
+}
+
+fn authz_scope() -> teams.session.Scope { teams.session.Scope.new(teams.session.SPACES, "authorization.readwrite") }
+
+fn fetch_authz(authz_urls: Vec<str>) -> AuthzInfo needs { SessionApi, std.sys.Clock } fails { Error } {
+    // Attach the bearer on an anonymous request so a 401 stays visible here. A
+    // non-anonymous 401 makes Session reload the browser before the commercial
+    // fallback (`teams.microsoft.com`) can run.
+    let response = with_fresh_bearer_after_401(authz_urls)?
+    if !response.is_success() { fail Error.UnexpectedAnswer("authz failed with HTTP ${response.status}") }
+    parse_authz(response.body, instant_now())?
+}
+
+fn post_authz(url: str, bearer: str) -> teams.session.ApiResponse needs { SessionApi } fails { Error } {
+    let request = teams.session.Request { method: .Post, anonymous: true, headers: [("Authorization", "Bearer ${bearer}")], ..teams.session.Request.get(url) }
+    session_one(request, authz_scope())?
+}
+
+/// Runs the walk again with a replaced bearer when one of its hosts refused the first one and
+/// none gave tokens, whichever host that was.
+fn with_fresh_bearer_after_401(urls: Vec<str>) -> teams.session.ApiResponse needs { SessionApi } fails { Error } {
+    let first = walk_authz_urls(urls, SessionApi.access_token(.Teams, authz_scope(), false)?)?
+    if first.response.is_success() || !first.refused { return first.response }
+    walk_authz_urls(urls, SessionApi.access_token(.Teams, authz_scope(), true)?)?.response
+}
+
+struct Walked {
+    response: teams.session.ApiResponse
+    /// A host answered 401, even if a later one did not answer at all.
+    refused: bool
+}
+
+/// Posts each permitted authz URL until one succeeds or the status is not a fallback case.
+/// Every fallback answer replaces the previous one, so a later 500 is what the caller reports.
+fn walk_authz_urls(urls: Vec<str>, bearer: str) -> Walked needs { SessionApi } fails { Error } {
+    if urls.is_empty() { fail Error.UnexpectedAnswer("no validated authz origin") }
+    let response = post_authz(urls[0], bearer)?
+    let refused = response.status == 401
+    for i in 1..urls.len() {
+        if response.status != 0 && response.status != 401 { break }
+        response = post_authz(urls[i], bearer)?
+        refused = refused || response.status == 401
+    }
+    Walked { response, refused }
+}
+
+fn parse_authz(body: std.json.Value, now: std.time.Instant) -> AuthzInfo fails { Error } {
+    if at(body, "tokens") is .None { fail Error.UnexpectedAnswer("authz response missing tokens") }
+    let skype_token = full_text_at(body, "tokens/skypeToken") ?? fail Error.UnexpectedAnswer("authz response missing skypeToken")
+    let expires_in = u64_at(body, "tokens/expiresIn") ?? opt_u64(text_at(body, "tokens/expiresIn") ?? "") ?? 0
+    AuthzInfo {
+        skype_token,
+        // A lifetime this long only has to be longer than the app runs.
+        expires_at: after(now, std.time.seconds(std.num.min(expires_in, 1000000000).to_i64())),
+        chat_service: full_text_at(body, "regionGtms/chatService"),
+    }
+}

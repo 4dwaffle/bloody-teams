@@ -1,0 +1,114 @@
+namespace teams.chatsvc
+
+pub const MAX_PRESENCE_IDS: u64 = 650
+pub const MAX_SUBSCRIBE_IDS: u64 = 200
+const PRESENCE_SERVICE_SCOPE: str = "user_impersonation"
+const PRESENCE_LOOKUP_ORGID_PREFIX: str = "8:orgid:"
+@derive(Show, Eq) pub struct UserPresence {
+    pub user_id: str
+    pub availability: str
+    pub activity: Option<str>
+    pub last_active_at: Option<str>
+    pub device_type: Option<str>
+}
+
+/// Returns `true` when the service reports `Offline` with `activity: "OffWork"`.
+pub fn UserPresence.is_off_work(me: UserPresence) -> bool {
+    me.availability == "Offline" && me.activity == .Some(OFFLINE_ACTIVITY)
+}
+
+@derive(Copy)
+pub struct PresenceLookup { priv unit: () = () }
+
+pub fn PresenceLookup.new() -> PresenceLookup { PresenceLookup {} }
+
+/// Graph `Presence.Read.All` is not in the web app tokens.
+pub fn PresenceLookup.presences(
+    me: PresenceLookup,
+    user_ids: Vec<str>,
+) -> Vec<UserPresence> needs { SessionApi, std.sys.Clock, SessionCache, std.sys.Random, std.Log } fails { Error } {
+    let endpoint = presence_base_resolve()
+    let presences: Vec<UserPresence> = []
+    for chunk in chunks(user_ids, MAX_PRESENCE_IDS) {
+        let answer = match (try me.read(endpoint, chunk)) {
+            .Ok(answer) => answer,
+            .Err(error) => {
+                // Only a refusal by the proxy goes on to the presence host itself.
+                if error_status(error) != .Some(401) { fail error }
+                let direct = direct_after_refusal(endpoint) ?? fail error
+                let answer = me.read(direct, chunk)?
+                keep_direct(endpoint, direct)
+                endpoint = direct
+                answer
+            },
+        }
+        presences.append_move(parse_service_presences(answer.body))
+    }
+    presences
+}
+
+fn PresenceLookup.read(
+    me: PresenceLookup,
+    endpoint: PresenceEndpoint,
+    chunk: Vec<str>,
+) -> teams.session.ApiResponse needs { SessionApi, std.sys.Random } fails { Error } {
+    let body: Vec<std.json.Value> = chunk.map({ user_id => json_object([("mri", jv("${PRESENCE_LOOKUP_ORGID_PREFIX}${user_id}"))]) })
+    let url = "${endpoint.base}/presence/getpresence/"
+    let request = teams.session.Request { headers: service_headers(WEB_USER_AGENT)?, ..teams.session.Request.with_body(.Post, url, json_list(body)) }
+    let scope_ = teams.session.Scope.new(endpoint.resource, PRESENCE_SERVICE_SCOPE)
+    session_send(request, scope_)?
+}
+
+pub fn PresenceLookup.subscribe(
+    me: PresenceLookup,
+    endpoint_id: str,
+    trouter_uri: str,
+    user_ids: Vec<str>,
+    purge: bool,
+) needs { SessionApi, std.sys.Clock, SessionCache, std.sys.Random } fails { Error } {
+    let endpoint = presence_base_resolve()
+    let scope_ = teams.session.Scope.new(endpoint.resource, PRESENCE_SERVICE_SCOPE)
+    let url = "${endpoint.base}/pubsub/subscriptions/${endpoint_id}"
+    let first_chunk = true
+    for chunk in chunks(user_ids, MAX_SUBSCRIBE_IDS) {
+        let body = subscribe_body(trouter_uri, chunk, purge && first_chunk)
+        first_chunk = false
+        session_send(teams.session.Request { headers: subscribe_headers(endpoint_id)?, ..teams.session.Request.with_body(.Post, url, body) }, scope_)?
+    }
+}
+
+// The service answers 400 naming each of the three x-ms-* client headers when one is missing.
+fn subscribe_headers(endpoint_id: str) -> Vec<(str, str)> needs { std.sys.Random } fails { Error } {
+    let headers = service_headers(WEB_USER_AGENT)?
+    headers.push(("x-ms-endpoint-id", endpoint_id.clone()))
+    headers.push(("x-ms-client-type", "cdlworker"))
+    headers
+}
+
+fn subscribe_body(trouter_uri: str, user_ids: Vec<str>, purge: bool) -> std.json.Value {
+    let additions: Vec<std.json.Value> = user_ids.map({ user_id => json_object([("mri", jv("${PRESENCE_LOOKUP_ORGID_PREFIX}${user_id}")), ("source", json_text("ups"))]) })
+    json_object([
+        ("trouterUri", jv(trouter_uri)),
+        ("shouldPurgePreviousSubscriptions", jv(purge)),
+        ("subscriptionsToAdd", jv(additions)),
+        ("subscriptionsToRemove", json_list([])),
+    ])
+}
+
+fn parse_service_presences(body: std.json.Value) -> Vec<UserPresence> {
+    let out: Vec<UserPresence> = []
+    for entry in items(body) {
+        let mri = text_at(entry, "mri") ?? continue
+        let availability = text_at(entry, "presence/availability") ?? continue
+        let away = bool_at(entry, "presence/calendarData/isOutOfOffice") ?? false
+        out.push(UserPresence {
+            user_id: strip_prefix(mri, PRESENCE_LOOKUP_ORGID_PREFIX) ?? mri,
+            availability,
+            activity: if away { .Some("OutOfOffice") } else { text_at(entry, "presence/activity") },
+            last_active_at: trimmed_text_at(entry, "presence/lastActiveTime"),
+            device_type: trimmed_text_at(entry, "presence/deviceType"),
+        })
+    }
+    out
+}
+

@@ -1,0 +1,123 @@
+/// Files from OneDrive and SharePoint: the picker, attaching, and downloads.
+namespace teams.core
+
+priv const RECENT_FETCH: u64 = 40
+pub const RECENT_SHOWN: u64 = 20
+priv const SEARCH_SIZE: u64 = 20
+
+fn recent_documents(files_: Vec<teams.graph.CloudFile>) -> Vec<teams.graph.CloudFile> from {} {
+    let documents = files_.filter { file => FileKind.from_name(file.name).is_document() }
+    documents.truncate(RECENT_SHOWN)
+    documents
+}
+
+/// `None` for a hit without an address.
+fn found_file(file: teams.chatsvc.SearchFile) -> Option<teams.graph.CloudFile> from {} {
+    .Some(teams.graph.CloudFile { name: file.name.clone(), size: file.size ?? 0, web_url: file.url.clone()?, drive_id: .None, item_id: .None, last_opened: file.modified_at })
+}
+
+/// The documents Teams lists under "Recent cloud files", newest first.
+pub fn SyncEngine.recent_cloud_files(e: SyncEngine) -> Vec<teams.graph.CloudFile> needs { Remote } fails { Error } { recent_documents(Remote.recent_files(e.connection, RECENT_FETCH)?) }
+
+/// A file with its owner's name, when the service names one.
+@derive(Eq) pub struct OwnedCloudFile { pub file: teams.graph.CloudFile, pub owner: Option<str> }
+
+/// The picker's Home list: every recently opened file with its owner, newest first.
+pub fn SyncEngine.picker_recent(e: SyncEngine) -> Vec<OwnedCloudFile> needs { Remote } fails { Error } {
+    let (files_, owners) = Remote.recent_files_with_owners(e.connection, RECENT_FETCH)?
+    files_.map { file =>
+        let owner: Option<str> = .None
+        for entry in owners {
+            if owner.is_none() && file.item_id == .Some(entry.0.clone()) { owner = .Some(entry.1.clone()) }
+        }
+        OwnedCloudFile { file: file.clone(), owner }
+    }
+}
+
+pub fn SyncEngine.picker_shared(e: SyncEngine) -> Vec<teams.graph.DriveEntry> needs { Remote } fails { Error } { Remote.shared_with_me(e.connection)? }
+
+pub fn SyncEngine.picker_sites(e: SyncEngine) -> Vec<teams.graph.QuickSite> needs { Remote } fails { Error } { Remote.quick_access_sites(e.connection)? }
+
+/// The root of the user's OneDrive, or of a site's document library, as a folder to list.
+pub fn SyncEngine.picker_root(e: SyncEngine, site_id: Option<str>) -> teams.graph.DriveFolder needs { Remote } fails { Error } { Remote.drive_root(e.connection, site_id)? }
+
+/// Folders first, both by name.
+pub fn SyncEngine.picker_folder(e: SyncEngine, folder: teams.graph.DriveFolder) -> Vec<teams.graph.DriveEntry> needs { Remote } fails { Error } {
+    let entries = Remote.list_children(e.connection, folder)?
+    entries.sort_by { left, right =>
+        if left.is_folder() != right.is_folder() { return if left.is_folder() { std.Ordering.Less } else { std.Ordering.Greater } }
+        teams.store.name_sort_key(left.name).cmp(teams.store.name_sort_key(right.name))
+    }
+    entries
+}
+
+pub fn SyncEngine.search_cloud_files(e: SyncEngine, search_session: teams.chatsvc.SearchSession, text: str) -> Vec<teams.graph.CloudFile> needs { EngineIo } fails { Error } {
+    let request = teams.chatsvc.QueryRequest { size: SEARCH_SIZE, ..teams.chatsvc.QueryRequest.new(text, .Files) }
+    let found: Vec<teams.graph.CloudFile> = []
+    for item in e.server_query(search_session, request)?.files.items {
+        if found_file(item) is .Some(file) { found.push(file.clone()) }
+    }
+    found
+}
+
+/// Shares `file` with the chat like an upload; a file the user cannot share still goes out as a link.
+pub fn SyncEngine.attach_cloud_file(e: SyncEngine, conversation_id: str, file: teams.graph.CloudFile) -> teams.graph.FileReference needs { EngineIo } fails { Error } {
+    let uploaded = e.reclaim_cloud_file(file)?
+    let reference = uploaded.reference() ?? fail Error.Unsupported { what: "a cloud file without an eTag" }
+    let _ = try e.share_attachment(conversation_id, uploaded)
+    reference
+}
+
+/// The file as an upload, which no waiting discard deletes any more.
+priv fn SyncEngine.reclaim_cloud_file(e: SyncEngine, file: teams.graph.CloudFile) -> teams.graph.UploadedFile needs { EngineIo } fails { Error } {
+    let owners = [e.clone()].to_vec()
+    if e.home is .Some(home) { owners.push(home.get().clone()) }
+    // Resolve under the same lock as retries, even for search results with only a URL.
+    for owner in owners { owner.enter(DISCARD_LOCK) }
+    let uploaded = try e.resolve_and_reclaim(owners, file)
+    for owner in owners { owner.leave(DISCARD_LOCK) }
+    uploaded?
+}
+
+priv fn SyncEngine.resolve_and_reclaim(e: SyncEngine, owners: Vec<SyncEngine>, file: teams.graph.CloudFile) -> teams.graph.UploadedFile needs { EngineIo } fails { Error } {
+    let uploaded = Remote.cloud_file_reference(e.connection, file)?
+    if uploaded.reference().is_none() { return uploaded }
+    for owner in owners { stored(try owner.store.finish_discard(uploaded.drive_id, uploaded.item_id, uploaded.etag))? }
+    uploaded
+}
+
+@derive(Eq, Show) pub struct LibraryFile { pub drive_id: str, pub item_id: str, pub name: str, pub size: u64, pub cached_url: Option<str> }
+
+/// Streams the file behind a OneDrive or SharePoint link chunk by chunk into `write`, which answers
+/// why it could not take one.
+pub fn SyncEngine.download_file(e: SyncEngine, open_url: str, write: |[u8]| -> Option<str>, progress: |u8| -> ()) -> teams.graph.SharedFile needs { Remote } fails { Error } {
+    e.stream_file(Remote.resolve_share(e.connection, open_url)?, write, progress)?
+}
+
+/// Like `download_file` for a library entry. A `cached_url` from the listing skips the lookup.
+pub fn SyncEngine.download_library_file(e: SyncEngine, file: LibraryFile, write: |[u8]| -> Option<str>, progress: |u8| -> ()) -> teams.graph.SharedFile needs { Remote } fails { Error } {
+    let shared = if file.cached_url is .Some(download_url) {
+        teams.graph.SharedFile { name: file.name.clone(), size: file.size, download_url: download_url.clone() }
+    } else {
+        Remote.resolve_drive_item(e.connection, file.drive_id, file.item_id)?
+    }
+    e.stream_file(shared, write, progress)?
+}
+
+priv fn SyncEngine.stream_file(e: SyncEngine, shared: teams.graph.SharedFile, write: |[u8]| -> Option<str>, progress: |u8| -> ()) -> teams.graph.SharedFile needs { Remote } fails { Error } {
+    progress(0)
+    let ranges = teams.graph.download_ranges(shared.size, teams.graph.DOWNLOAD_CHUNK_BYTES)
+    for i in 0..ranges.len() {
+        let (start, end) = ranges[i]
+        let is_last = i + 1 == ranges.len()
+        let asked_end: Option<u64> = if is_last { .None } else { .Some(end) }
+        let bytes = Remote.download_range(e.connection, shared.download_url, start, asked_end)?
+        let expected = end - start + 1
+        let received = bytes.len()
+        if received < expected || !is_last && received != expected { fail .Graph { error: .Download { message: "expected $expected bytes, got $received" } } }
+        if write(bytes) is .Some(reason) { fail .Io { message: reason.clone() } }
+        progress(teams.graph.percent_done(start + received, shared.size))
+    }
+    progress(100)
+    shared.clone()
+}

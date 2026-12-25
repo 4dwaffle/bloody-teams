@@ -1,0 +1,151 @@
+/// The sidebar read again after a sync, beside the window, and what the list shows of unsent text and names.
+namespace teams.state
+
+pub struct SidebarLoad { running: bool = false, requested_again: bool = false, local_changes: u64 = 0 }
+
+pub fn SidebarLoad.local_change(mut l: SidebarLoad) { l.local_changes = l.local_changes + 1 }
+
+/// How many messages are unread in each unread chat, and how important the newest is.
+pub struct Unreads { pub counts: std.SecureMap<str, u32>, pub importance: std.SecureMap<str, teams.store.MessageImportance> }
+
+pub struct LoadedSidebar { pub sidebar: teams.store.Sidebar, pub unread: Unreads }
+
+pub fn unread_of(engine: Option<EngineId>, chats: [teams.store.ChatRecord]) -> Unreads needs { Engines, std.sys.Random } fails { std.sys.IoError } {
+    let unread = Unreads { counts: std.SecureMap.new()?, importance: std.SecureMap.new()? }
+    let .Some(id) = engine else { return unread }
+    for chat in chats {
+        if !chat.unread { continue }
+        unread.counts.insert(chat.id.clone(), Engines.unread_count(id, chat.id))
+        let importance = Engines.unread_importance(id, chat.id)
+        if importance.is_marked() { unread.importance.insert(chat.id.clone(), importance) }
+    }
+    unread
+}
+
+pub fn AppState.reload_sidebar_after_sync(mut s: AppState, mut cx: Cx) {
+    if s.sidebar_load.running {
+        s.sidebar_load.requested_again = true
+        return
+    }
+    s.start_sidebar_load(mut cx)
+}
+
+fn AppState.start_sidebar_load(mut s: AppState, mut cx: Cx) {
+    s.sidebar_load.running = true
+    s.sidebar_load.requested_again = false
+    cx.start(.LoadSidebar { store: s.store, engine: s.engine, local_changes: s.sidebar_load.local_changes })
+}
+
+/// A list read before a local change is dropped and read once more.
+fn AppState.finish_sidebar_load(mut s: AppState, move answer: Answer, local_changes: u64, mut cx: Cx) needs { Ui } {
+    let stale = s.sidebar_load.local_changes != local_changes
+    if !stale { if move answer is .Sidebar { loaded } { s.adopt_synced_sidebar(loaded, mut cx) } }
+    s.sidebar_load.running = false
+    if s.sidebar_load.requested_again || stale { s.start_sidebar_load(mut cx) }
+}
+
+fn AppState.adopt_synced_sidebar(mut s: AppState, move loaded: LoadedSidebar, mut cx: Cx) needs { Ui } {
+    let next: Option<str> = .None
+    let removed = false
+    if s.selection is .Some(.Chat { id }) && s.chat_record(id).is_some() && !loaded.sidebar.chats.any({ chat => chat.id == id }) {
+        removed = true
+        next = s.next_chat_after(id)
+    }
+    s.adopt_loaded_sidebar(loaded, mut cx)
+    s.warm_recent_chats(mut cx)
+    if removed { s.leave_removed_selection(next, mut cx) }
+    s.open_pending_link(mut cx)
+}
+
+const RECENT_CHAT_COUNT: u64 = 15
+
+pub fn recent_chat_ids(chats: [teams.store.ChatRecord], count: u64) -> Vec<str> {
+    let recent = [(chat.id.clone(), if chat.last_message_at is .Some(at) { at.ns } else { std.i64.MIN }) for chat in chats]
+    recent.sort_by_key({ entry => -(entry.1 / 2) })
+    recent.truncate(count)
+    [entry.0.clone() for entry in recent]
+}
+
+/// Only once the list is there: until then every request belongs to the list. `apply_connection` asks again.
+fn AppState.warm_recent_chats(mut s: AppState, mut cx: Cx) { if s.connection is .Online { s.warm(recent_chat_ids(s.sidebar.chats, RECENT_CHAT_COUNT), mut cx) } }
+
+pub fn AppState.warm_chat(mut s: AppState, chat_id: str, mut cx: Cx) { s.warm([chat_id.clone()], mut cx) }
+
+/// Fetches the messages of chats the user may open next.
+fn AppState.warm(mut s: AppState, chat_ids: Vec<str>, mut cx: Cx) {
+    let .Some(engine) = s.engine else { return }
+    if s.mode.demo { return }
+    let fresh = s.warm_chats.take_new(chat_ids)
+    if !fresh.is_empty() { cx.call(engine, .WarmChats { chat_ids: fresh }, .Nothing) }
+}
+
+@derive(Eq, Show) pub enum LocalPreview { Draft { text: str }, NotSent }
+
+pub fn load_local_previews(store: teams.store.Store) -> std.SecureMap<str, LocalPreview> needs { teams.store.Native, std.sys.Random } fails { std.sys.IoError } {
+    let previews: std.SecureMap<str, LocalPreview> = std.SecureMap.new()?
+    let drafts = try store.draft_previews()
+    if drafts is .Ok(found) { found.for_each({ conversation_id, text => previews.insert(conversation_id.clone(), .Draft { text: text.clone() }) }) }
+    for conversation_id in store.failed_outbox_conversations() ?? [] { previews.insert(conversation_id.clone(), .NotSent) }
+    previews
+}
+
+pub fn AppState.refresh_local_previews(mut s: AppState, mut cx: Cx) needs { teams.store.Native, std.sys.Random } {
+    let previews = load_local_previews(s.store) ?? return
+    s.set_local_previews(move previews, mut cx)
+}
+
+/// The previews a composer already read with its draft.
+pub fn AppState.set_local_previews(mut s: AppState, move previews: std.SecureMap<str, LocalPreview>, mut cx: Cx) {
+    if same_previews(previews, s.local_previews) { return }
+    s.local_previews = previews
+    cx.emit(.LocalPreviews)
+}
+
+fn same_previews(a: std.SecureMap<str, LocalPreview>, b: std.SecureMap<str, LocalPreview>) -> bool {
+    if a.len() != b.len() { return false }
+    for key in a.keys() { if a.get_cloned(key) != b.get_cloned(key) { return false } }
+    true
+}
+
+pub fn is_placeholder(name: str) -> bool {
+    let trimmed = name.trim()
+    trimmed.is_empty() || trimmed == "?" || trimmed == teams.store.UNKNOWN_USER_NAME
+}
+
+/// The name of everyone the chat list knows.
+pub fn local_names(s: AppState) -> std.BTreeMap<str, str> {
+    let names: std.BTreeMap<str, str> = std.BTreeMap.new()
+    if s.directory.me is .Some(person) && !is_placeholder(person.display_name) { names.insert(person.user_id.clone(), person.display_name.clone()) }
+    for chat in s.sidebar.chats {
+        for member in chat.members {
+            let .Some(user_id) = member.user_id else { continue }
+            if !is_placeholder(member.display_name) && !names.contains(user_id) { names.insert(user_id.clone(), member.display_name.clone()) }
+        }
+    }
+    names
+}
+
+pub fn resolve_names(s: AppState, user_ids: Vec<str>) -> std.BTreeMap<str, str> needs { teams.store.Native } {
+    let names: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let missing: Vec<str> = []
+    for user_id in user_ids { if known_name(s, user_id) is .Some(name) { names.insert(user_id.clone(), name.clone()) } else { missing.push(user_id.clone()) } }
+    for entry in stored_names(s.store, missing) { names.insert(entry.0.clone(), entry.1.clone()) }
+    names
+}
+
+pub fn resolve_name(s: AppState, user_id: str) -> Option<str> needs { teams.store.Native } { resolve_names(s, [user_id.clone()]).get_cloned(user_id) }
+
+fn known_name(s: AppState, user_id: str) -> Option<str> {
+    if s.directory.me is .Some(person) && person.user_id == user_id { return .Some(person.display_name.clone()) }
+    for chat in s.sidebar.chats {
+        for member in chat.members { if member.user_id == .Some(user_id.clone()) { return .Some(member.display_name.clone()) } }
+    }
+    .None
+}
+
+/// Names the cache knows from chat members and sent messages, for people outside the sidebar.
+pub fn stored_names(store: teams.store.Store, user_ids: Vec<str>) -> Vec<(str, str)> needs { teams.store.Native } {
+    if user_ids.is_empty() { return [] }
+    let found = try store.display_names(user_ids)
+    if found is .Ok(names) { [(user_id.clone(), names.get_cloned(user_id) ?? "") for user_id in user_ids if names.contains(user_id)] } else { [] }
+}

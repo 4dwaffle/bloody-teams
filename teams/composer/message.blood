@@ -1,0 +1,403 @@
+/// From the box to a message and back: what is sent, what a reply or an edit puts in, what a change of the conversation
+/// keeps.
+namespace teams.composer
+
+/// The number of a picture's token.
+fn image_id(id: str) -> Option<u64> { teams.core.parse_whole(teams.core.cut_prefix(id, IMAGE_TOKEN_PREFIX)?) }
+fn image_token(id: u64, at: u64) -> teams.composer.box.Token {
+    teams.composer.box.Token { start: at, end: at + teams.core.OBJECT_MARK.len(), id: "$IMAGE_TOKEN_PREFIX$id", text: teams.core.OBJECT_MARK, kind: .Row }
+}
+
+/// The pictures that sit in the text, in its order.
+fn State.live_image_ids(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for t in s.input.tokens { if image_id(t.id) is .Some(id) && s.tray.has_image(id) { out.push(id) } }
+    out
+}
+
+/// The draft, or the plain text of the box while a change is still on its way to the draft.
+fn State.current_draft(s: State) -> teams.core.Draft { if s.in_step() { s.draft.clone() } else { teams.core.Draft.plain(s.input.text) } }
+
+pub fn State.has_attachments(s: State) -> bool { s.tray.has_chips() || !s.live_image_ids().is_empty() }
+pub fn State.is_empty(s: State) -> bool { s.draft.is_blank() && !s.has_attachments() }
+pub fn State.can_send(s: State) -> bool {
+    let has_text = !s.current_draft().is_blank()
+    if s.editing.is_some() { return has_text }
+    (has_text || s.has_attachments()) && !s.tray.blocks_send()
+}
+
+pub fn State.compose(s: State, app: App) -> teams.state.Outgoing {
+    let draft = s.current_draft()
+    let removed: Vec<teams.core.Edit> = []
+    for t in s.input.tokens { if image_id(t.id) is .Some(id) && !s.tray.has_image(id) { removed.push(teams.core.Edit { range: teams.core.Range { start: t.start, end: t.end }, text: "" }) } }
+    for i in 0..removed.len() { draft.replace(removed[removed.len() - 1 - i].range, "") }
+    let _ = draft.take_edits()
+    let mentions: Vec<teams.core.MentionInput> = []
+    for t in s.input.tokens {
+        let .Some(input) = s.mention_input(t.id) else { continue }
+        let .Some(name) = teams.core.cut_prefix(t.text, "@") else { continue }
+        let named = teams.core.MentionInput { text: name.clone(), ..input.clone() }
+        if named.at_offset(draft, teams.core.map_offset(removed, t.start)) is .Some(placed) { mentions.push(placed.clone()) }
+    }
+    let out = draft.trimmed()
+    if s.undone_value != .Some(s.input.text.clone()) && teams.ui_kit.emoji.trailing_smiley(out.text()) is .Some((range, glyph)) && !out.in_code(range.end - 1) {
+        out.replace(teams.core.Range { start: range.start, end: range.end }, glyph)
+        let _ = out.take_edits()
+    }
+    let ids = s.live_image_ids()
+    if app.markdown_mode && mentions.is_empty() && ids.is_empty() { out = out.into_markdown() }
+    let fresh = s.editing.is_none()
+    teams.state.Outgoing {
+        draft: out, subject: s.post_subject_text(), mentions, reply: s.reply.clone(), edit: s.editing.clone()
+        link_preview: if fresh { s.link.preview.clone() } else { .None }
+        images: if fresh { s.tray.images_in(ids) } else { [] }
+        files: if fresh { s.tray.outgoing_files() } else { [] }
+        importance: s.sendable_importance(app), banner: s.announcement_banner()
+    }
+}
+/// What was typed and not sent yet, for a parent that closes.
+pub fn State.unsent(s: State, app: App) -> Option<teams.state.Outgoing> { if !s.draft.is_blank() && s.editing.is_none() { .Some(s.compose(app)) } else { .None } }
+
+pub fn State.submit_current(mut s: State, app: App) needs { teams.base.Locale } {
+    if s.scheduling.is_some() && s.scheduling_for == s.conversation_id { return }
+    if app.chat.external && s.drop_refused_files() { return }
+    if !s.can_send() { return }
+    let outgoing = s.compose(app)
+    let was_editing = s.editing.is_some()
+    let _ = s.stop_typing()
+    s.load_draft(teams.core.Draft.plain(""), [])
+    s.mention_inputs = []
+    if !was_editing {
+        let _ = s.tray.clear()
+        s.clear_stored_draft()
+    }
+    s.reply = .None
+    s.editing = .None
+    s.link = ComposeLink {}
+    s.close_popup()
+    s.reset_importance()
+    s.close_announcement()
+    if was_editing { s.restore_draft_before_edit(app) }
+    else { s.set_post_subject("") }
+    if !was_editing && s.preserve_stored_draft.is_some() { s.load_stored_draft() }
+    s.out.actions.push(.Submit { outgoing })
+}
+
+// ---- putting a message back ----
+
+fn State.mention_tokens(mut s: State, draft: teams.core.Draft, mentions: Vec<teams.core.MentionInput>) -> Vec<teams.composer.box.Token> {
+    let out: Vec<teams.composer.box.Token> = []
+    let cursor: u64 = 0
+    for m in mentions {
+        let .Some(range) = m.draft_range(draft, cursor) else { continue }
+        s.counter += 1
+        let id = "mention-${s.counter}"
+        out.push(teams.composer.box.Token { start: range.start, end: range.end, id: id.clone(), text: draft.text()[range.start..range.end].clone(), kind: if m.target is .User { .. } { .AsText } else { .Inline } })
+        s.mention_inputs.push((id, m.without_occurrence()))
+        cursor = range.end
+    }
+    out
+}
+
+/// Puts a message back into the box: one that failed, or one to change.
+pub fn State.restore(mut s: State, outgoing: teams.state.Outgoing) {
+    let ids: Vec<u64> = []
+    if outgoing.edit.is_none() {
+        s.cancel_uploads()
+        ids = s.tray.restore(outgoing.images, outgoing.files)
+    }
+    s.restore_content(outgoing, ids)
+}
+
+fn State.restore_content(mut s: State, outgoing: teams.state.Outgoing, ids: Vec<u64>) {
+    s.mention_inputs = []
+    let tokens = s.mention_tokens(outgoing.draft, outgoing.mentions)
+    let marks = teams.core.matches_of(outgoing.draft.text(), teams.core.OBJECT_MARK)
+    for i in 0..std.num.min(marks.len(), ids.len()) { tokens.push(image_token(ids[i], marks[i])) }
+    tokens.sort_by_key({ t => t.start })
+    s.load_draft(outgoing.draft, tokens)
+    s.reply = outgoing.reply.clone()
+    s.editing = outgoing.edit.clone()
+    s.link = ComposeLink.of(outgoing.link_preview)
+    if outgoing.edit.is_none() {
+        s.restore_announcement(outgoing.banner)
+        if !s.inline && (outgoing.subject.is_some() || outgoing.banner.is_some()) { s.out.actions.push(.RestorePost { subject: outgoing.subject.clone() }) }
+    }
+    s.close_popup()
+    s.schedule_draft_save()
+}
+
+/// A message an agent proposes: text and people replace the draft, pictures join the tray, where large ones upload as
+/// files. False when not all pictures had room.
+pub fn State.load_proposal(mut s: State, text: str, mentions: Vec<teams.core.MentionInput>, pictures: Vec<(str, Vec<u8>)>, app: App) -> bool needs { teams.base.Locale } {
+    if s.editing.is_some() { s.abandon_edit() }
+    // Files stay, so a running upload is not dropped, and so do reads that still run.
+    s.tray.discard_images_except([])
+    let draft = teams.core.Draft.from_markdown(text)
+    s.mention_inputs = []
+    let tokens = s.mention_tokens(draft, mentions)
+    s.load_draft(draft, tokens)
+    s.dirty = true
+    let all = true
+    for (name, bytes) in pictures {
+        let ids = s.add_pending([name.clone()])
+        if ids.is_empty() {
+            all = false
+            continue
+        }
+        s.finish_reading(ids[0], .Ok(LoadedFile { file_name: .Some(name.clone()), ..LoadedFile.of(bytes.clone()) }), app)
+    }
+    all
+}
+
+/// Markdown in `text` arrives formatted.
+pub fn State.set_text(mut s: State, text: str) {
+    s.load_draft(teams.core.Draft.from_markdown(text), [])
+    s.mention_inputs = []
+    s.dirty = true
+}
+
+pub fn State.set_reply(mut s: State, reply: Option<teams.state.ReplyPreview>) {
+    s.reply = reply.clone()
+    if reply.is_some() { s.editing = .None }
+    s.schedule_draft_save()
+}
+
+// ---- changing a message ----
+
+pub fn State.begin_edit(mut s: State, outgoing: teams.state.Outgoing, app: App) needs { teams.base.Locale, std.sys.Clock } {
+    if outgoing.edit is .Some(edit) && edit.scheduled is .Some(at) { s.edit_time = teams.state.scheduled_label(at, now()) }
+    if s.editing.is_none() {
+        s.save_draft_now(app)
+        s.draft_before_edit = .Some((s.compose(app), s.live_image_ids(), s.pending_anchors.clone()))
+    }
+    s.restore(outgoing)
+    if outgoing.edit is .Some(edit) && edit.post {
+        s.close_announcement()
+        s.post = .Some(PostDraft {})
+        s.set_post_subject(outgoing.subject ?? "")
+    }
+    s.focus_text()
+}
+pub fn State.cancel_edit(mut s: State, app: App) needs { teams.base.Locale } {
+    s.editing = .None
+    s.restore_draft_before_edit(app)
+}
+/// Leaves the edit without putting the draft before it back, because something else replaces it.
+pub fn State.abandon_edit(mut s: State) {
+    s.editing = .None
+    s.draft_before_edit = .None
+}
+fn State.restore_draft_before_edit(mut s: State, app: App) needs { teams.base.Locale } {
+    let .Some((outgoing, images, loading)) = std.mem.replace(mut s.draft_before_edit, .None) else {
+        s.set_post_subject("")
+        s.set_text("")
+        return
+    }
+    s.set_post_subject(outgoing.subject ?? "")
+    s.restore_content(outgoing, images.filter({ id => s.tray.has_image(id) }))
+    // Pictures that arrived meanwhile go in at their places, others are still on their way.
+    let loaded: Vec<u64> = []
+    for (id, anchor) in loading {
+        if s.tray.has_image(id) { loaded.push(id) } else if !s.tray.is_reading(id) { continue }
+        s.pending_anchors.push((id, anchor))
+    }
+    loaded.sort()
+    for id in loaded { s.insert_image_token(id, app) }
+}
+pub fn State.is_editing_message(s: State, message_id: str) -> bool { if s.editing is .Some(e) { e.scheduled.is_none() && e.message_id == message_id } else { false } }
+
+// ---- the conversation ----
+
+/// The open conversation changed. Its draft comes back, the one of the old one is saved.
+pub fn State.set_conversation(mut s: State, conversation_id: str, app: App) needs { teams.base.Locale } {
+    s.placeholder = .None
+    if s.conversation_id == .Some(conversation_id.clone()) {
+        s.carry_images_into = .None
+        return
+    }
+    s.save_draft_now(app)
+    s.preserve_stored_draft = .None
+    s.draft_save = .None
+    s.saved_images = .None
+    s.draft_before_edit = .None
+    let carry = std.mem.replace(mut s.carry_images_into, .None) == .Some(conversation_id.clone())
+    s.conversation_id = .Some(conversation_id.clone())
+    s.cancel_uploads()
+    s.discard_uploaded(if carry { s.tray.keep_images_only() } else { s.tray.clear() })
+    s.remove_orphan_image_tokens(app)
+    s.reply = .None
+    s.link = ComposeLink {}
+    if s.editing.is_some() { s.load_draft(teams.core.Draft.plain(""), []) }
+    s.editing = .None
+    s.mention_inputs = if carry { s.mention_inputs.clone() } else { [] }
+    s.close_popup()
+    s.schedule = .None
+    s.close_format_popups()
+    s.reset_importance()
+    let kept = std.mem.replace(mut s.kept_target_draft, .None) == .Some(conversation_id.clone())
+    if !carry { s.load_stored_draft() } else if kept { s.preserve_stored_draft = .Some(conversation_id.clone()) }
+}
+/// The draft's pictures follow the user into this chat; any other change clears the tray.
+pub fn State.carry_images_into(mut s: State, conversation_id: str) { s.carry_images_into = .Some(conversation_id.clone()) }
+pub fn State.set_placeholder(mut s: State, text: str) { s.placeholder = .Some(text.clone()) }
+
+/// Saves the draft with its subject and banner before the post card closes.
+pub fn State.leave_conversation(mut s: State, next: str, app: App) needs { teams.base.Locale } {
+    if s.conversation_id == .Some(next.clone()) { return }
+    s.save_draft_now(app)
+    s.conversation_id = .None
+}
+
+// ---- a post in a channel ----
+
+pub const BANNER_COLORS: [str; 4] = ["periwinkleBlue", "indigo", "rose", "orangeSherbet"]
+/// The banner over a post. Its headline is the field of that name.
+@derive(Eq, Show) pub struct AnnouncementDraft { pub color: str, pub image: Option<str> = .None }
+/// The card of a new post. Its subject is the field of that name.
+@derive(Eq, Show) pub struct PostDraft { pub announcement: Option<AnnouncementDraft> = .None }
+
+/// Shows the post card, or the box of a chat.
+pub fn State.set_post_layout(mut s: State, open: bool) {
+    if s.post.is_some() == open { return }
+    s.post = if open { .Some(PostDraft {}) } else { .None }
+    s.fields[FieldId.Subject.ix()].set("")
+    s.fields[FieldId.Headline.ix()].set("")
+    s.schedule_draft_save()
+}
+pub fn State.post_layout(s: State) -> bool { s.post.is_some() && (if s.editing is .Some(e) { e.post } else { true }) }
+pub fn State.set_post_subject(mut s: State, subject: str) { if s.post.is_some() { s.fields[FieldId.Subject.ix()].set(subject) } }
+fn State.post_subject_text(s: State) -> Option<str> {
+    if !s.post_layout() { return .None }
+    let text = teams.core.trimmed(s.fields[FieldId.Subject.ix()].text)
+    if text.is_empty() { .None } else { .Some(text) }
+}
+fn State.announcement_banner(s: State) -> Option<teams.core.AnnouncementBanner> {
+    if !s.post_layout() { return .None }
+    let a = s.post?.announcement?
+    let title = teams.core.trimmed(s.fields[FieldId.Headline.ix()].text)
+    if title.is_empty() { return .None }
+    .Some(teams.core.AnnouncementBanner { title, background: if a.image is .Some(path) { .LocalImage(path.clone()) } else { .Color(a.color.clone()) } })
+}
+fn State.restore_announcement(mut s: State, banner: Option<teams.core.AnnouncementBanner>) {
+    let .Some(b) = banner else {
+        s.close_announcement()
+        return
+    }
+    let draft = AnnouncementDraft { color: BANNER_COLORS[0].clone() }
+    if b.background is .Color(color) && teams.core.one_of(color, BANNER_COLORS) { draft.color = color.clone() }
+    if b.background is .LocalImage(path) { draft.image = .Some(path.clone()) }
+    s.fields[FieldId.Headline.ix()].set(b.title)
+    s.put_announcement(.Some(draft))
+    s.load_audience()
+}
+fn State.put_announcement(mut s: State, announcement: Option<AnnouncementDraft>) {
+    let p = s.post.clone() ?? PostDraft {}
+    s.post = .Some(PostDraft { announcement: announcement.clone(), ..p })
+    s.schedule_draft_save()
+}
+pub fn State.toggle_announcement(mut s: State) {
+    let open = if s.post is .Some(p) { p.announcement.is_some() } else { false }
+    if open {
+        s.close_announcement()
+        s.focus_text()
+        return
+    }
+    s.put_announcement(.Some(AnnouncementDraft { color: BANNER_COLORS[0].clone() }))
+    s.fields[FieldId.Headline.ix()].set("")
+    s.focus_on(.Field { id: .Headline })
+    s.load_audience()
+}
+fn State.load_audience(mut s: State) {
+    if s.conversation_id.clone() is .Some(id) && (if s.audience is .Some((known, _)) { known != id } else { true }) { s.out.jobs.push(.Audience { conversation_id: id }) }
+}
+fn State.close_announcement(mut s: State) { if s.post is .Some(p) && p.announcement.is_some() { s.put_announcement(.None) } }
+
+/// How many people an announcement reaches.
+pub fn audience_hint(count: u64, strings: teams.ui_kit.Strings) -> str { if count == 1 { strings.tr("composer.post.audience_one") } else { strings.tr_with("composer.post.audience_many", [("count", "$count")]) } }
+
+// ---- importance ----
+
+/// Teams sends edits and scheduled messages as Standard, and drops Urgent where it is no longer offered.
+fn State.sendable_importance(s: State, app: App) -> teams.store.MessageImportance {
+    if s.editing.is_some() || s.importance == .Urgent && app.chat.urgent != .Available { .Normal } else { s.importance }
+}
+fn State.reset_importance(mut s: State) {
+    s.importance = .Normal
+    s.delivery_menu = false
+}
+pub fn State.choose_importance(mut s: State, importance: teams.store.MessageImportance) {
+    s.importance = importance
+    s.delivery_menu = false
+    s.focus_text()
+}
+
+// ---- the preview of a link ----
+
+@derive(Eq, Show) pub struct ComposeLink {
+    url: Option<str> = .None
+    pub preview: Option<teams.core.LinkPreview> = .None
+    dismissed: Option<str> = .None
+    /// A Teams meeting the text links to.
+    pub meeting: Option<str> = .None
+}
+fn ComposeLink.of(preview: Option<teams.core.LinkPreview>) -> ComposeLink { ComposeLink { url: if preview is .Some(p) { .Some(p.url.clone()) } else { .None }, preview: preview.clone() } }
+
+/// The link to look up when the draft's link changed.
+pub fn ComposeLink.observe(mut l: ComposeLink, link: Option<str>, blank: bool) -> Option<str> {
+    if blank {
+        l = ComposeLink {}
+        return .None
+    }
+    if link.is_some() && l.url == link { return .None }
+    l.preview = .None
+    l.url = link.clone()
+    if link.is_none() || l.dismissed == link { .None } else { link.clone() }
+}
+/// The link is still the one to show.
+fn ComposeLink.wants(l: ComposeLink, url: str) -> bool { l.url == .Some(url.clone()) && l.dismissed != .Some(url.clone()) }
+pub fn ComposeLink.apply(mut l: ComposeLink, url: str, preview: Option<teams.core.LinkPreview>) -> bool {
+    let current = l.wants(url)
+    if current { l.preview = preview.clone() }
+    current
+}
+pub fn ComposeLink.dismiss(mut l: ComposeLink) {
+    l.dismissed = l.url.clone()
+    l.preview = .None
+}
+
+const LINK_PREVIEW_DEBOUNCE_MS: u64 = 600
+/// The first link of a message that others can open.
+pub fn draft_link(d: teams.core.Draft) -> Option<str> { draft_links(d).get_cloned(0) }
+/// All of them: first the links, then the addresses that are plain text.
+fn draft_links(d: teams.core.Draft) -> Vec<str> {
+    let found = teams.core.public_links_in(d.to_html())
+    let text = d.plain_text()
+    let at: u64 = 0
+    while at < text.len() {
+        while at < text.len() && teams.core.is_white(teams.core.scalar(text, at)) { at += std.text.scalar_len(text.byte(at)) }
+        let start = at
+        while at < text.len() && !teams.core.is_white(teams.core.scalar(text, at)) { at += std.text.scalar_len(text.byte(at)) }
+        let word = teams.core.trimmed_end_of(text[start..at], ".,;:!?)")
+        let lower = std.text.ascii_lower_str(word)
+        if (lower.starts_with("http://") || lower.starts_with("https://")) && teams.core.is_public_link(word) { found.push(word) }
+    }
+    found
+}
+
+fn State.update_link_preview(mut s: State) {
+    if s.editing.is_some() {
+        s.link = ComposeLink {}
+        return
+    }
+    let draft = s.current_draft()
+    let html = draft.to_html()
+    // Every host of a meeting holds "teams.", so other text needs no closer look.
+    s.link.meeting = if std.text.ascii_lower_str(html).contains("teams.") { teams.core.meeting_link_in_html(html) } else { .None }
+    let meeting = s.link.meeting.clone()
+    if s.link.observe(draft_link(draft), draft.is_blank()) is .Some(url) {
+        // Forgotten again, so that the same link counts as new when the user pastes it.
+        if s.loaded_links.contains(url) { s.link.url = .None } else { s.out.timers.push((LINK_PREVIEW_DEBOUNCE_MS, .LinkDue { url: url.clone() })) }
+    }
+    s.link.meeting = meeting
+}

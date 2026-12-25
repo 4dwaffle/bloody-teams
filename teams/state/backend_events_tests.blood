@@ -1,0 +1,171 @@
+namespace teams.state.backend_events_tests
+
+fn no_token(detail: str) -> teams.session.Error { .NoFreshToken { scope: "s", detail: detail.clone() } }
+
+fn live(error: teams.session.Error) -> teams.chatsvc.Error { .Session { error: error.clone() } }
+
+fn renewal() -> teams.state.RenewalWait { std.Default.default() }
+
+fn at(s: u64) -> std.time.Instant { std.time.Instant { ns: (1000 + s) * 1_000_000_000 } }
+
+fn event(kind: teams.chatsvc.EventKind, conversation: Option<str>, message: Option<str>) -> teams.chatsvc.MessageEvent {
+    teams.chatsvc.MessageEvent { resource_type: "x", kind, conversation_id: conversation.clone(), message_id: message.clone(), received_at: std.time.Timestamp { ns: 0 } }
+}
+
+test "a start that awaits a sign in keeps the base wait" {
+    assert teams.state.awaits_sign_in(live(.LoginRequired { detail: "x" }))
+    assert teams.state.awaits_sign_in(live(no_token("invalid_grant")))
+    assert !teams.state.awaits_sign_in(live(.NoAppTab))
+    let failed: u32 = 0
+    for _ in 0..4 { failed = teams.state.failures_after_error(failed, true) }
+    assert teams.state.realtime_retry(failed) == teams.state.REALTIME_RETRY
+    failed = teams.state.failures_after_error(failed, false)
+    assert teams.state.realtime_retry(failed).ns == teams.state.REALTIME_RETRY.ns * 2
+}
+
+fn status(kind: teams.chatsvc.StatusKind) -> teams.chatsvc.RealtimeEvent { .Status { value: teams.chatsvc.StatusEvent { kind, detail: "" } } }
+
+test "only a connected status or a push proves the connection" {
+    assert teams.state.proves_live(status(.Connected))
+    assert !teams.state.proves_live(status(.Disconnected))
+    assert teams.state.proves_live(.Presence { value: [] })
+}
+
+test "a message loss and an error count by what they say about the socket" {
+    let gap: teams.state.LiveGap = std.Default.default()
+    assert gap.resync_after(.Connected, true) == .Some(.Chats)
+    assert gap.resync_after(.Connected, true) == .None
+    assert gap.resync_after(.Disconnected, true) == .None
+    assert gap.resync_after(.Connected, true) == .Some(.Full)
+    assert gap.resync_after(.MessageLoss, true) == .Some(.Full)
+    assert gap.resync_after(.Error, true) == .None
+    assert gap.resync_after(.Connected, true) == .Some(.Full)
+    let early: teams.state.LiveGap = std.Default.default()
+    assert early.resync_after(.Connected, false) == .None && early.resync_after(.Connected, true) == .None
+    assert teams.state.live_after(.MessageLoss, true) && !teams.state.live_after(.Error, true) && !teams.state.live_after(.MessageLoss, false)
+    assert teams.state.live_after(.Connected, false) && !teams.state.live_after(.Disconnected, true)
+}
+
+test "live events read only the chat list and merge into a full resync" {
+    assert teams.state.event_resync(.NewMessage, false) == .Some(.Chats)
+    assert teams.state.event_resync(.ThreadUpdate, false) == .Some(.Chats)
+    assert teams.state.event_resync(.MessageUpdate, true) == .Some(.Chats)
+    assert teams.state.event_resync(.MessageUpdate, false) == .None
+    assert teams.state.event_resync(.ReadReceipt, false) == .None
+    let chats: teams.state.Resync = .Chats
+    assert std.num.max(chats, .Full) == .Full
+}
+
+test "only the open sign in page counts as waiting" {
+    assert teams.state.live_start_waits_for_sign_in(live(.LoginRequired { detail: "sign in in the browser window" }))
+    assert !teams.state.live_start_waits_for_sign_in(live(.LoginRequired { detail: "the Teams web app is not granted x" }))
+}
+
+test "a refused live start asks for sign in until live works again" {
+    assert teams.state.live_start_refused(live(no_token(" (token refresh failed in teams: interaction_required: the refresh token expired)")))
+    let waiting = live(no_token(" [teams: https://teams.cloud.microsoft/]"))
+    assert !teams.state.live_start_refused(waiting) && !teams.state.live_start_refused(.UnexpectedAnswer { value: "x" })
+    let renewing = live(no_token(" (token refresh failed in teams: Teams web renews its tokens itself)"))
+    assert teams.state.live_session_expired(renewing) && teams.state.awaits_sign_in(renewing) && !teams.state.live_session_expired(waiting)
+    let wait = renewal()
+    assert teams.state.connection_after_sync(true, mut wait, at(0)).state == .LoginRequired
+    assert teams.state.connection_after_sync(false, mut wait, at(0)).state == .Online
+}
+
+test "an expired teams session waits but a refusal asks to sign in" {
+    let wait = renewal()
+    let mfa = no_token(" (token refresh failed in teams: invalid_grant: AADSTS50076: MFA)")
+    assert teams.state.session_error_state(mfa, mut wait, at(0)).state == .LoginRequired
+    let expired = no_token(" (token refresh failed in teams: interaction_required: Teams web asks to sign in again)")
+    assert teams.state.session_error_state(expired, mut wait, at(0)).state == .Connecting
+    let core: teams.core.Error = .Graph { error: .Session { error: expired.clone() } }
+    assert teams.state.core_error_state(core, mut wait, at(1)).state == .Connecting
+    // Live updates refused while the session expired: the sync keeps waiting too.
+    assert teams.state.connection_after_sync(true, mut wait, at(2)).state == .Connecting
+}
+
+test "arrival previews warm only a bounded set of teams pictures" {
+    let host = "https://eu-api.asm.skype.com/v1/objects"
+    let html = "<img src='https://example.org/tracker'><img src='$host/1/views/imgpsh_fullsize'>"
+    for id in 0..5 { html = "$html<img src='$host/$id/views/imgo'>" }
+    let previews = teams.state.arrival_previews(teams.store.MessageRecord { body_html: html })
+    assert previews.len() == 4
+    for i in 0..previews.len() { assert previews[i].url == "$host/$i/views/imgo" }
+}
+
+test "a new message waits for its arrival and an update refreshes one message" {
+    assert teams.state.refresh_plan(event(.NewMessage, .Some("c"), .Some("m"))) == .Some(.Arrival { conversation_id: "c", message_id: "m" })
+    assert teams.state.refresh_plan(event(.NewMessage, .Some("c"), .None)) == .Some(.Newer { conversation_id: "c" })
+    assert teams.state.refresh_plan(event(.MessageUpdate, .Some("c"), .Some("m"))) == .Some(.Message { conversation_id: "c", message_id: "m" })
+    assert teams.state.refresh_plan(event(.MessageUpdate, .Some("c"), .None)) == .Some(.Newer { conversation_id: "c" })
+}
+
+test "thread updates and new messages signal a possible meeting change" {
+    assert teams.state.thread_signal(event(.ThreadUpdate, .Some("c"), .None)) == .Some("c")
+    assert teams.state.thread_signal(event(.NewMessage, .Some("c"), .Some("m"))) == .Some("c")
+    assert teams.state.thread_signal(event(.Typing, .Some("c"), .None)) == .None
+    assert teams.state.thread_signal(event(.ThreadUpdate, .None, .None)) == .None
+}
+
+test "typing and missing conversation are ignored" {
+    assert teams.state.refresh_plan(event(.Typing, .Some("c"), .None)) == .None
+    assert teams.state.refresh_plan(event(.NewMessage, .None, .None)) == .None
+}
+
+test "session errors map to states" {
+    assert teams.state.classify_session_error(.NoAppTab) == .NoAppTab
+    assert teams.state.classify_session_error(.LoginRequired { detail: "x" }) == .LoginRequired
+    let refused = " (token refresh failed in teams: invalid_request: AADSTS9002332: Application 'ic3'(IC3 Gateway) is configured for use by Azure Active Directory users only. Please do not use the /consumers endpoint to serve this request.)"
+    assert teams.state.classify_session_error(.NoFreshToken { scope: "https://ic3.teams.office.com/Teams.AccessAsUser.All", detail: refused.clone() }) == .UnsupportedAccount
+    assert teams.state.classify_session_error(.LoginRequired { detail: "invalid_request: AADSTS9002332: Application 'ic3' is configured for Azure AD users only" }) == .UnsupportedAccount
+    assert teams.state.classify_session_error(.LoginRequired { detail: teams.session.OS_SSO_TOOK_PERSONAL_ACCOUNT.clone() }) == .UnsupportedAccount
+    assert teams.state.live_state_for(.Connected) == .Live
+}
+
+test "a personal account retries slowly and other failures keep the short wait" {
+    assert teams.state.retry_after(.UnsupportedAccount) == std.time.seconds(60)
+    assert teams.state.retry_after(.LoginRequired) == std.time.seconds(8)
+    assert teams.state.retry_after(.Failed { detail: "down" }) == std.time.seconds(8)
+}
+
+test "a refused consumer token follows the account once os sso was retried" {
+    assert teams.state.consumer_refusal(true) == .FollowPersonal
+    assert teams.state.consumer_refusal(false) == (if std.os.windows() { .RetryWithoutOsSso } else { .FollowPersonal })
+}
+
+test "only connect and disconnect move the link" {
+    assert teams.state.link_signal_for(.Connected) == .Some(.Connected)
+    assert teams.state.link_signal_for(.Disconnected) == .Some(.Disconnected)
+    assert teams.state.link_signal_for(.MessageLoss) == .None && teams.state.link_signal_for(.Error) == .None
+}
+
+fn org() -> teams.base.orgs.Org { teams.base.orgs.Org { id: "bbbb", name: "Guest Org", guest: true } }
+
+fn message(from: str, kind: str, content: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("messagetype", .Str { value: kind.clone() })
+    out.push("from", .Str { value: "https://x/v1/users/ME/contacts/8:orgid:$from" })
+    out.push("imdisplayname", .Str { value: "Ann Example" })
+    out.push("content", .Str { value: content.clone() })
+    out.finish()
+}
+
+test "a chat message from someone else becomes a toast with the topic" {
+    let properties = std.json.object()
+    properties.push("topic", .Str { value: "Release" })
+    let conversation = std.json.object()
+    conversation.push("threadProperties", properties.finish())
+    let .Some(parsed) = teams.state.org_message(org(), ["me-1", "me-at-home"], "19:abc@thread.v2", "1", message("ann-2", "RichText/Html", "<p>Hello <b>there</b></p>"), .Some(conversation.finish())) else { assert false; return }
+    assert parsed.chat_title == "Release" && parsed.sender_name == "Ann Example"
+    assert parsed.preview.starts_with("Hello") && !parsed.direct
+}
+
+test "own messages control messages and channels stay quiet" {
+    let mine: Vec<str> = ["me-1", "me-at-home"]
+    assert teams.state.org_message(org(), mine, "19:a@thread.v2", "1", message("ME-1", "RichText/Html", "hi"), .None) == .None
+    let at_home = message("me-at-home", "RichText/Html", "hi")
+    assert teams.state.org_message(org(), mine, "19:a@thread.v2", "1", at_home, .None) == .None
+    // The id in the watched org alone does not cover it.
+    assert teams.state.org_message(org(), ["me-1"], "19:a@thread.v2", "1", at_home, .None).is_some()
+    assert teams.state.org_message(org(), mine, "19:a@thread.v2", "1", message("ann-2", "ThreadActivity/AddMember", "x"), .None) == .None
+}

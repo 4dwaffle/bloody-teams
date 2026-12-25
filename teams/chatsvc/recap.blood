@@ -1,0 +1,273 @@
+namespace teams.chatsvc
+
+const RECAP_RECORDING_EVENT: str = "#microsoft.graph.callRecordingEventMessageDetail"
+const RECAP_RECORDING_SUCCESS: str = "success"
+const RECAP_SITE_SCOPE: str = ".default"
+const ATTENDANCE_SCOPE: str = "OnlineMeetingArtifact.Read.All"
+const AUDIO_ONLY_MARKER: str = r#"videoContent="CurtainOnly""#
+const ORIGINAL_NAME_OPEN: str = r#"<OriginalName v=""#
+@derive(Show, Eq) pub struct Occurrence {
+    pub message_id: str
+    pub started_at: Option<std.time.Timestamp>
+    pub recording_url: str
+    pub recording_name: Option<str>
+    pub duration_seconds: Option<u64>
+    pub organizer_id: Option<str>
+    pub audio_only: bool
+}
+
+@derive(Show, Eq) pub struct RecordingDetails {
+    pub item_url: str
+    pub audio_only: bool
+    pub transcript_only: bool
+    pub duration_seconds: Option<u64>
+    pub expires_at: Option<std.time.Timestamp>
+    pub transcript_id: Option<str>
+}
+
+@derive(Show, Copy, Eq, Hash) pub enum TranscriptFormat {
+    Vtt
+    Docx
+}
+
+pub fn TranscriptFormat.query(me: TranscriptFormat) -> str {
+    match me {
+        .Vtt => "vtt",
+        .Docx => "docx",
+    }
+}
+
+@derive(Show, Eq) pub struct AttendanceRecord {
+    pub name: str
+    pub joined_at: Option<std.time.Timestamp>
+    pub left_at: Option<std.time.Timestamp>
+    pub duration_seconds: u64
+}
+
+@derive(Show, Eq) pub enum Attendance {
+    TurnedOff
+    Report { value: Vec<AttendanceRecord> }
+}
+
+pub struct Recap {
+    transcripts: Transcripts
+}
+
+pub fn Recap.new() -> Recap {
+    Recap { transcripts: Transcripts.new() }
+}
+
+pub fn Recap.occurrences(me: Recap, thread_id: str) -> Vec<Occurrence> needs { MessageTransport, SessionApi, std.Log } fails { TranscriptError } {
+    let found: Vec<Occurrence> = []
+    let audio_only_names: std.BTreeSet<str> = std.BTreeSet.new()
+    me.transcripts.visit_message_pages(thread_id, { page =>
+        found.append_move(parse_occurrences(graph_event_page(thread_id, page)))
+        for name in parse_audio_only_names(page).to_vec_cloned() { audio_only_names.insert(name.clone()) }
+        false
+    })?
+    let occurrences = sorted_occurrences(with_audio_only(found, audio_only_names))
+    let deleted = me.deleted_recordings(occurrences)
+    without_deleted(occurrences, deleted)
+}
+
+fn Recap.deleted_recordings(me: Recap, occurrences: Vec<Occurrence>) -> std.BTreeSet<str> needs { SessionApi } {
+    let deleted: std.BTreeSet<str> = std.BTreeSet.new()
+    let sites: std.BTreeSet<str> = std.BTreeSet.new()
+    for occurrence in occurrences { sites.insert(site_origin(occurrence.recording_url)) }
+    for site in sites.to_vec_cloned() {
+        let urls: Vec<str> = []
+        let requests: Vec<teams.session.Request> = []
+        for occurrence in occurrences {
+            if site_origin(occurrence.recording_url) != site { continue }
+            urls.push(occurrence.recording_url.clone())
+            requests.push(teams.session.Request.get("${site}/_api/v2.1/shares/${share_id(occurrence.recording_url)}/driveItem?$$select=id"))
+        }
+        // A site that does not answer hides nothing.
+        let answers = SessionApi.batch(requests, teams.session.Scope.new(site, RECAP_SITE_SCOPE)) ?? continue
+        for (url, answer) in zip(urls, answers) { if answer.status == 404 { deleted.insert(url.clone()) } }
+    }
+    deleted
+}
+
+pub fn Recap.details(
+    me: Recap,
+    occurrence: Occurrence,
+) -> RecordingDetails needs { SessionApi } fails { TranscriptError } {
+    let site = site_origin(occurrence.recording_url)
+    let site_scope = teams.session.Scope.new(site, RECAP_SITE_SCOPE)
+    let item = me.transcripts.get("${site}/_api/v2.1/shares/${share_id(occurrence.recording_url)}/driveItem?$$select=id,parentReference,video,file,media", site_scope, TranscriptError.NoRecording)?
+    let item_url = item_url(site, item) ?? fail TranscriptError.NoRecording
+    let expiration = (try me.transcripts.get("${item_url}/listItem?$$expand=fields($$select=_ExpirationDate)", site_scope, TranscriptError.NoRecording)).ok()
+    let listing = (try me.transcripts.get("${item_url}/media/transcripts", site_scope, TranscriptError.NoTranscript)).ok()
+    RecordingDetails {
+        audio_only: occurrence.audio_only || is_audio_only(item),
+        transcript_only: is_transcript_only(item),
+        duration_seconds: or_opt(item_duration_seconds(item), occurrence.duration_seconds),
+        expires_at: expiration.and_then({ move x => parse_expiration(x) }),
+        transcript_id: if newest_transcript(parse_transcript_list(listing ?? .Null)) is .Some(newest) { .Some(newest.id.clone()) } else { .None },
+        item_url: item_url.clone(),
+    }
+}
+
+pub fn Recap.transcript(
+    me: Recap,
+    details: RecordingDetails,
+) -> Vec<TranscriptTurn> needs { SessionApi } fails { TranscriptError } {
+    let transcript_id = details.transcript_id.clone() ??  fail TranscriptError.NoTranscript
+    let site_scope = teams.session.Scope.new(site_origin(details.item_url), RECAP_SITE_SCOPE)
+    let content = me.transcripts.get(transcript_url(details.item_url, transcript_id, "json"), site_scope, TranscriptError.NoTranscript)?
+    parse_turns(content)
+}
+
+pub fn Recap.transcript_file(
+    me: Recap,
+    details: RecordingDetails,
+    format: TranscriptFormat,
+) -> Vec<u8> needs { SessionApi } fails { TranscriptError } {
+    let transcript_id = details.transcript_id.clone() ??  fail TranscriptError.NoTranscript
+    let site_scope = teams.session.Scope.new(site_origin(details.item_url), RECAP_SITE_SCOPE)
+    let request = teams.session.Request.binary_get(transcript_url(details.item_url, transcript_id, format.query()))
+    let answer = try { session_send(request, site_scope)? } catch { error => fail request_failure(error) }
+    decode_binary(answer.body) ?? fail TranscriptError.NoTranscript
+}
+
+pub fn Recap.delete_recording(me: Recap, details: RecordingDetails) needs { SessionApi } fails { TranscriptError } {
+    let site_scope = teams.session.Scope.new(site_origin(details.item_url), RECAP_SITE_SCOPE)
+    try { let _ = session_send(teams.session.Request.delete(details.item_url), site_scope)? } catch { error => fail request_failure(error) }
+}
+
+pub fn Recap.attendance(me: Recap, thread_id: str) -> Attendance needs { CsaTransport, SessionApi } fails { TranscriptError } {
+    // Without a right to read them, attendance reports count as turned off.
+    try { me.attendance_report(thread_id)? } catch {
+        TranscriptError.NoRecording | TranscriptError.AccessDenied => .TurnedOff,
+        _ => ?,
+    }
+}
+
+fn Recap.attendance_report(me: Recap, thread_id: str) -> Attendance needs { CsaTransport, SessionApi } fails { TranscriptError } {
+    let chat = try { aggregator_chat(thread_id)? } catch { error => fail chatsvc_failure(error) }
+    let join_url = text_at(chat, "meetingInformation/meetingJoinUrl") ?? return .TurnedOff
+    let scope_ = teams.session.Scope.graph(ATTENDANCE_SCOPE)
+    let lookup = "${teams.session.GRAPH}/v1.0/me/onlineMeetings?$$filter=${encode("JoinWebUrl eq '${join_url.replace("'", "''")}'")}&$$select=id"
+    let meeting_id = text_at(me.transcripts.get(lookup, scope_, TranscriptError.NoRecording)?, "value/0/id") ?? return .TurnedOff
+    let reports_url = "${teams.session.GRAPH}/v1.0/me/onlineMeetings/${encode(meeting_id)}/attendanceReports"
+    let report_id = text_at(me.transcripts.get(reports_url, scope_, TranscriptError.NoRecording)?, "value/0/id") ?? return .TurnedOff
+    let report = me.transcripts.get("${reports_url}/${encode(report_id)}?$$expand=attendanceRecords", scope_, TranscriptError.NoRecording)?
+    .Report(parse_attendance(report))
+}
+
+fn request_failure(error: Error) -> TranscriptError {
+    let status = error_status(error) ?? 0
+    if status == 401 || status == 403 { TranscriptError.AccessDenied } else { TranscriptError.Request(error.clone()) }
+}
+
+fn transcript_url(item_url: str, transcript_id: str, format: str) -> str {
+    "${item_url}/media/transcripts/${encode(transcript_id)}/streamContent?format=${format}"
+}
+
+fn item_url(site: str, item: std.json.Value) -> Option<str> {
+    let drive_id = text_at(item, "parentReference/driveId") ?? return .None
+    let item_id = text_at(item, "id") ?? return .None
+    .Some("${site}/_api/v2.1/drives/${drive_id}/items/${item_id}")
+}
+
+fn decode_binary(body: std.json.Value) -> Option<Vec<u8>> { base64_decode(text_at(body, "base64") ?? return .None) }
+
+pub fn parse_occurrences(messages_json: std.json.Value) -> Vec<Occurrence> {
+    let out: Vec<Occurrence> = []
+    for message in items_at(messages_json, "value") {
+        if text_at(message, "eventDetail/@odata.type") != .Some(RECAP_RECORDING_EVENT) || text_at(message, "eventDetail/callRecordingStatus") != .Some(RECAP_RECORDING_SUCCESS) { continue }
+        let url = text_at(message, "eventDetail/callRecordingUrl") ?? continue
+        if !url.starts_with("https://") { continue }
+        out.push(Occurrence {
+            message_id: text_at(message, "id") ?? continue,
+            started_at: parse_time(text_at(message, "createdDateTime") ?? ""),
+            recording_url: url,
+            recording_name: full_text_at(message, "eventDetail/callRecordingDisplayName"),
+            duration_seconds: parse_iso_duration(text_at(message, "eventDetail/callRecordingDuration") ?? ""),
+            organizer_id: text_at(message, "eventDetail/meetingOrganizer/user/id"),
+            audio_only: false,
+        })
+    }
+    out
+}
+
+pub fn parse_audio_only_names(chatsvc_messages_json: std.json.Value) -> std.BTreeSet<str> {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    for message in items_at(chatsvc_messages_json, "messages") {
+        if text_at(message, "messagetype") != .Some("RichText/Media_CallRecording") { continue }
+        let content = text_at(message, "content") ?? continue
+        if !content.contains(AUDIO_ONLY_MARKER) { continue }
+        let start: u64 = (content.find(ORIGINAL_NAME_OPEN) ?? continue) + ORIGINAL_NAME_OPEN.len()
+        let end: u64 = content.find_from("\"", start) ?? continue
+        out.insert(content[start..end].clone())
+    }
+    out
+}
+
+pub fn with_audio_only(occurrences: Vec<Occurrence>, audio_only_names: std.BTreeSet<str>) -> Vec<Occurrence> {
+    occurrences.map({ occurrence => Occurrence {
+        audio_only: audio_only_names.contains(occurrence.recording_name.clone() ?? ""),
+        ..occurrence.clone(),
+    } })
+}
+
+pub fn sorted_occurrences(occurrences: Vec<Occurrence>) -> Vec<Occurrence> {
+    let sorted = occurrences.clone()
+    // Newest first; one without a time goes last.
+    sort_by_key_desc(mut sorted, { occurrence => if occurrence.started_at is .Some(at) { at.ns } else { -9223372036854775807 } })
+    sorted.dedup_by({ left, right => left.recording_url == right.recording_url })
+    sorted
+}
+
+pub fn without_deleted(occurrences: Vec<Occurrence>, deleted: std.BTreeSet<str>) -> Vec<Occurrence> {
+    occurrences.filter({ occurrence => !deleted.contains(occurrence.recording_url) })
+}
+
+pub fn parse_iso_duration(text: str) -> Option<u64> {
+    let total = 0.0
+    let number = ""
+    for character in (strip_prefix(text, "PT") ?? return .None).chars() {
+        let unit = if character == 'H' { 3600.0 } else if character == 'M' { 60.0 } else if character == 'S' { 1.0 } else {
+            std.text.push_scalar(mut number, character)
+            continue
+        }
+        total += (opt_f64(number) ?? return .None) * unit
+        number = ""
+    }
+    if number.is_empty() && total >= 0.0 { .Some(total.to_u64()) } else { .None }
+}
+
+pub fn parse_expiration(listing_json: std.json.Value) -> Option<std.time.Timestamp> {
+    parse_time(text_at(listing_json, "fields/_ExpirationDate") ?? return .None)
+}
+
+pub fn is_audio_only(item_json: std.json.Value) -> bool { (u64_at(item_json, "video/width") ?? 0) == 0 }
+
+pub fn is_transcript_only(item_json: std.json.Value) -> bool {
+    text_at(item_json, "media/mediaSource/contentType") == .Some("Transcript")
+}
+
+pub fn item_duration_seconds(item_json: std.json.Value) -> Option<u64> {
+    u64_at(item_json, "video/duration").map({ move milliseconds => milliseconds / 1000 })
+}
+
+pub fn days_until_expiry(expires_at: std.time.Timestamp, now: std.time.Timestamp) -> i64 {
+    let seconds = (expires_at.ns - now.ns) / 1000000000
+    std.num.max(floor_div(seconds + 86399, 86400), 0)
+}
+
+pub fn parse_attendance(report_json: std.json.Value) -> Vec<AttendanceRecord> {
+    let out: Vec<AttendanceRecord> = []
+    for record in items_at(report_json, "attendanceRecords") {
+        let intervals = items_at(record, "attendanceIntervals")
+        out.push(AttendanceRecord {
+            name: full_text_at(record, "identity/displayName") ?? text_at(record, "emailAddress") ?? "?",
+            joined_at: min_of(filter_map(intervals, { interval => parse_time(text_at(interval, "joinDateTime") ?? "") })),
+            left_at: max_of(filter_map(intervals, { interval => parse_time(text_at(interval, "leaveDateTime") ?? "") })),
+            duration_seconds: u64_at(record, "totalAttendanceInSeconds") ?? 0,
+        })
+    }
+    out
+}
+

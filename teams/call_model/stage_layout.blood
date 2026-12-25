@@ -1,0 +1,241 @@
+/// Where the tiles of a call go, and who is on screen.
+namespace teams.call_model
+
+pub const GALLERY_MAX: u64 = 9u64
+pub const FILMSTRIP_MAX: u64 = 6u64
+pub const FILMSTRIP_MIN_WIDTH: f32 = 160.0
+pub const SWAP_AFTER_SPEAKING: std.time.Duration = std.time.Duration { ns: 2000000000i64 }
+pub const SWAP_INTERVAL: std.time.Duration = std.time.Duration { ns: 5000000000i64 }
+pub const SPEAKER_HOLD: std.time.Duration = std.time.Duration { ns: 1500000000i64 }
+pub const SPEAKER_SWITCH_AFTER: std.time.Duration = std.time.Duration { ns: 800000000i64 }
+pub const RECENT_SPEAKER: std.time.Duration = std.time.Duration { ns: 3000000000i64 }
+priv const KEEP_RECENT_ON_TOP: std.time.Duration = std.time.Duration { ns: 20000000000i64 }
+priv const TILE_ASPECT: f32 = 1.7777778
+
+@derive(Copy, Eq, Show)
+pub struct GalleryGrid { pub columns: u64, pub tile_width: f32, pub tile_height: f32 }
+
+pub fn gallery_grid(cells: u64, stage_width: f32, stage_height: f32, gap: f32) -> GalleryGrid {
+    let count = std.num.max(cells, 1u64)
+    let best = GalleryGrid { columns: 1u64, tile_width: 0.0, tile_height: 0.0 }
+    for columns in 1..=count {
+        let rows = (count + columns - 1u64) / columns
+        let cell_width = (stage_width - gap * (columns - 1u64).to_f32()) / columns.to_f32()
+        let cell_height = (stage_height - gap * (rows - 1u64).to_f32()) / rows.to_f32()
+        let tile_width = std.f32.max(std.f32.min(cell_width, cell_height * TILE_ASPECT), 0.0)
+        if tile_width > best.tile_width { best = GalleryGrid { columns, tile_width, tile_height: tile_width / TILE_ASPECT } }
+    }
+    best
+}
+
+@derive(Copy, Eq, Show) pub struct Overflow { pub shown: u64, pub hidden: u64 }
+
+pub fn split_overflow(others: u64, own_cells: u64, capacity: u64) -> Overflow {
+    if others + own_cells <= capacity { return Overflow { shown: others, hidden: 0u64 } }
+    let shown = capacity.saturating_sub(own_cells + 1u64)
+    Overflow { shown, hidden: others - shown }
+}
+
+/// The first gallery page holds the own tile and the speakers; later pages hold the rest, a full grid each, like Teams.
+pub fn first_page_size(others: u64, own_cells: u64) -> u64 {
+    std.num.min(others, std.num.max(GALLERY_MAX.saturating_sub(own_cells), 1u64))
+}
+
+pub fn gallery_pages(others: u64, own_cells: u64) -> u64 {
+    1u64 + (others - first_page_size(others, own_cells) + GALLERY_MAX - 1u64) / GALLERY_MAX
+}
+
+/// The first person of a page and the one after its last.
+pub fn gallery_page_range(others: u64, own_cells: u64, page: u64) -> (u64, u64) {
+    let first = first_page_size(others, own_cells)
+    if page == 0u64 { return (0u64, first) }
+    let start = std.num.min(first + (page - 1u64) * GALLERY_MAX, others)
+    (start, std.num.min(start + GALLERY_MAX, others))
+}
+
+@derive(Copy, Eq, Show)
+pub struct Filmstrip { pub tile_width: f32, pub tile_height: f32, pub overflow: Overflow }
+
+pub fn focus_stage_size(stage: (f32, f32), padding: f32, gap: f32, filmstrip_height: Option<f32>) -> (f32, f32) {
+    let strip: f32 = if filmstrip_height is .Some(height) { height + gap } else { 0.0 }
+    (std.f32.max(stage.0 - 2.0 * padding, 0.0), std.f32.max(stage.1 - 2.0 * padding - strip, 0.0))
+}
+
+pub fn contain_size(container: (f32, f32), picture: (f32, f32)) -> (f32, f32) {
+    if picture.0 <= 0.0 || picture.1 <= 0.0 { return (0.0, 0.0) }
+    let scale = std.f32.max(std.f32.min(container.0 / picture.0, container.1 / picture.1), 0.0)
+    (picture.0 * scale, picture.1 * scale)
+}
+
+pub fn filmstrip(others: u64, own_cells: u64, stage_width: f32, gap: f32, max_tile_width: f32) -> Filmstrip {
+    let fitting = std.f32.max((stage_width + gap) / (FILMSTRIP_MIN_WIDTH + gap), 1.0).to_u64()
+    let overflow = split_overflow(others, own_cells, std.num.min(FILMSTRIP_MAX, fitting))
+    let cells = std.num.max(overflow.shown + own_cells + (if overflow.hidden > 0u64 { 1u64 } else { 0u64 }), 1u64)
+    let tile_width = std.f32.clamp((stage_width - gap * (cells - 1u64).to_f32()) / cells.to_f32(), FILMSTRIP_MIN_WIDTH, max_tile_width)
+    Filmstrip { tile_width, tile_height: tile_width / TILE_ASPECT, overflow }
+}
+
+priv struct SpokenAt { mri: str, at: std.time.Instant }
+
+priv fn time_of(times: Vec<SpokenAt>, mri: str) -> Option<std.time.Instant> {
+    for t in times { if t.mri == mri { return .Some(t.at) } }
+    .None
+}
+
+/// Who is on screen, in which order.
+/// Only people who spoke have an entry in the two lists, so a search through them is short.
+pub struct VisibleRotation {
+    priv order: Vec<str>
+    priv speaking_since: Vec<SpokenAt>
+    priv last_spoke: Vec<SpokenAt>
+    priv last_swap: Option<std.time.Instant>
+}
+
+pub fn VisibleRotation.new() -> VisibleRotation { VisibleRotation { order: [], speaking_since: [], last_spoke: [], last_swap: .None } }
+
+pub fn VisibleRotation.order(r: VisibleRotation) -> Vec<str> { r.order.clone() }
+
+pub fn VisibleRotation.last_speaker(r: VisibleRotation) -> Option<str> {
+    let best: Option<u64> = .None
+    let best_at = std.time.Instant { ns: 0u64 }
+    for i in 0..r.order.len() {
+        if time_of(r.last_spoke, r.order[i]) is .Some(at) {
+            if best is .None || at >= best_at {
+                best = .Some(i)
+                best_at = at
+            }
+        }
+    }
+    if best is .Some(i) { .Some(r.order[i].clone()) } else { .None }
+}
+
+pub fn VisibleRotation.spoke_within(r: VisibleRotation, mri: str, now: std.time.Instant, window: std.time.Duration) -> bool {
+    if time_of(r.last_spoke, mri) is .Some(at) { std.time.since(at, now) <= window } else { false }
+}
+
+pub fn VisibleRotation.steady_speaker(r: VisibleRotation, now: std.time.Instant, members: Vec<str>) -> Option<str> {
+    let best: Option<u64> = .None
+    for i in 0..r.speaking_since.len() {
+        let s = r.speaking_since[i]
+        if !members.contains(s.mri) || std.time.since(s.at, now) < SPEAKER_SWITCH_AFTER { continue }
+        if best is .Some(b) { if r.speaking_since[b].at <= s.at { continue } }
+        best = .Some(i)
+    }
+    if best is .Some(i) { .Some(r.speaking_since[i].mri.clone()) } else { .None }
+}
+
+@derive(Copy) priv struct Arrival { index: u64, priority: bool, spoke: Option<std.time.Instant> }
+
+/// People with priority first, then the latest speakers, then in the order they joined.
+priv fn arrival_order(a: Arrival, b: Arrival) -> std.Ordering {
+    if a.priority != b.priority { return if a.priority { .Less } else { .Greater } }
+    let at_a = if a.spoke is .Some(at) { at.ns + 1u64 } else { 0u64 }
+    let at_b = if b.spoke is .Some(at) { at.ns + 1u64 } else { 0u64 }
+    if at_a != at_b { return at_b.cmp(at_a) }
+    a.index.cmp(b.index)
+}
+
+/// Takes in who is here, who has priority (pinned, in the spotlight) and who speaks.
+/// Says whether the order changed.
+pub fn VisibleRotation.update(mut r: VisibleRotation, now: std.time.Instant, members: Vec<str>, priority: Vec<str>, speaking: Vec<str>, capacity: u64) -> bool {
+    let before = r.order.clone()
+    r.track_speakers(now, speaking)
+    r.order.retain({ mri => members.contains(mri) })
+    let arrivals: Vec<Arrival> = []
+    for index in 0..members.len() {
+        if !r.order.contains(members[index]) {
+            arrivals.push(Arrival { index, priority: priority.contains(members[index]), spoke: time_of(r.last_spoke, members[index]) })
+        }
+    }
+    arrivals.sort_by({ a, b => arrival_order(a, b) })
+    let front = r.front_slot(priority)
+    for a in arrivals {
+        if !a.priority && a.spoke is .Some(_) {
+            r.order.insert(front, members[a.index].clone()) ?? ()
+            front += 1u64
+        }
+    }
+    for a in arrivals { if a.priority || a.spoke is .None { r.order.push(members[a.index].clone()) } }
+    if capacity > 0u64 && capacity < r.order.len() { r.pull_in_priority(priority, capacity) }
+    r.promote_speaker(now, priority, capacity)
+    r.order != before
+}
+
+priv fn VisibleRotation.track_speakers(mut r: VisibleRotation, now: std.time.Instant, speaking: Vec<str>) {
+    r.speaking_since.retain({ s => speaking.contains(s.mri) })
+    for mri in speaking {
+        if time_of(r.speaking_since, mri) is .None { r.speaking_since.push(SpokenAt { mri: mri.clone(), at: now }) }
+        match r.last_spoke.find_index({ s => s.mri == mri }) {
+            .Some(i) => { r.last_spoke[i].at = now }
+            .None => r.last_spoke.push(SpokenAt { mri: mri.clone(), at: now })
+        }
+    }
+}
+
+/// Moves the person at `from` to `to`.
+priv fn VisibleRotation.move_to(mut r: VisibleRotation, from: u64, to: u64) {
+    let mri = r.order.remove(from) ?? ""
+    r.order.insert(to, mri) ?? ()
+}
+
+priv fn VisibleRotation.pull_in_priority(mut r: VisibleRotation, priority: Vec<str>, capacity: u64) {
+    for mri in priority {
+        let .Some(index) = r.order.find_index({ other => other == mri }) else { continue }
+        if index < capacity { continue }
+        let front = r.front_slot(priority)
+        r.move_to(index, front)
+        r.drop_least_recent(front, priority, capacity)
+    }
+}
+
+priv fn VisibleRotation.front_slot(r: VisibleRotation, priority: Vec<str>) -> u64 {
+    r.order.find_index({ mri => !priority.contains(mri) }) ?? r.order.len()
+}
+
+/// Like Teams, a steady speaker moves up ahead of everyone who spoke less recently, so recent speakers stay on top.
+priv fn VisibleRotation.promote_speaker(mut r: VisibleRotation, now: std.time.Instant, priority: Vec<str>, capacity: u64) {
+    if r.last_swap is .Some(swapped) { if std.time.since(swapped, now) < SWAP_INTERVAL { return } }
+    let front = r.front_slot(priority)
+    // Whoever speaks longest comes first, then whoever sits further up.
+    let candidates: Vec<(u64, std.time.Instant)> = []
+    for index in front..r.order.len() {
+        if priority.contains(r.order[index]) { continue }
+        if time_of(r.speaking_since, r.order[index]) is .Some(since) {
+            if std.time.since(since, now) >= SWAP_AFTER_SPEAKING { candidates.push((index, since)) }
+        }
+    }
+    candidates.sort_by({ a, b => if a.1 != b.1 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } })
+    for candidate in candidates {
+        let index = candidate.0
+        let .Some(target) = r.promotion_target(front, index, candidate.1, priority) else { continue }
+        r.move_to(index, target)
+        if capacity > 0u64 && index >= capacity { r.drop_least_recent(target, priority, capacity) }
+        r.last_swap = .Some(now)
+        return
+    }
+}
+
+priv fn VisibleRotation.promotion_target(r: VisibleRotation, front: u64, index: u64, since: std.time.Instant, priority: Vec<str>) -> Option<u64> {
+    for at in front..index {
+        let mri: view str = r.order[at]
+        if priority.contains(mri) || time_of(r.speaking_since, mri) is .Some(_) { continue }
+        let .Some(spoke) = time_of(r.last_spoke, mri) else { return .Some(at) }
+        if std.time.since(spoke, since) >= KEEP_RECENT_ON_TOP { return .Some(at) }
+    }
+    .None
+}
+
+/// Of those on screen, moves out whoever spoke longest ago, and among equals the last one.
+priv fn VisibleRotation.drop_least_recent(mut r: VisibleRotation, newcomer: u64, priority: Vec<str>, capacity: u64) {
+    let victim: Option<u64> = .None
+    let victim_at = 0u64
+    for position in 0..=capacity {
+        if position == newcomer || priority.contains(r.order[position]) { continue }
+        let at = if time_of(r.last_spoke, r.order[position]) is .Some(t) { t.ns + 1u64 } else { 0u64 }
+        if victim is .None || at <= victim_at {
+            victim = .Some(position)
+            victim_at = at
+        }
+    }
+    if victim is .Some(position) { r.move_to(position, capacity) }
+}

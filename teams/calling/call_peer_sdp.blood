@@ -1,0 +1,470 @@
+namespace teams.calling
+
+const GATHERING_LIMIT: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+const RELAY_SETTLE: std.time.Duration = std.time.Duration { ns: 200_000_000 }
+const GATHERING_POLL: std.time.Duration = std.time.Duration { ns: 50_000_000 }
+const MIC_STREAM: str = "microphone"
+const CAMERA_STREAM: str = "camera"
+pub const DATA_CHANNEL_LABEL: str = "main-channel"
+const GLARE_CODE: i64 = 491
+/// How long our offer waits after the far side's offer was answered first.
+const GLARE_RESEND_LIMIT: std.time.Duration = std.time.Duration { ns: 3_000_000_000 }
+
+pub fn clock_now() -> std.time.Instant needs { std.sys.Clock } { std.time.Instant { ns: std.sys.Clock.now() } }
+
+/// A peer connection of the call. Its events come through `MediaEngine.next_event`.
+@derive(Eq, Show)
+pub struct PeerSession {
+    pub peer: u64
+    /// Moves with the peer on promotion. Only its latest answer owns controls.
+    pub answer_ack: Option<str> = .None
+    pub held_camera_mid: Option<str> = .None
+    pub data_channel: bool = false
+    /// The candidates were waited for; ICE has to restart before that happens again.
+    pub gathered: bool = false
+    pub candidates: Vec<str> = []
+    pub waited_ms: u64 = 0
+}
+
+pub fn open_session(ice: IceServer, with_data_channel: bool) -> PeerSession needs { MediaEngine } fails { Error } {
+    let peer = MediaEngine.open_peer(ice, if with_data_channel { .Some(DATA_CHANNEL_LABEL) } else { .None })?
+    PeerSession { peer, data_channel: with_data_channel }
+}
+
+/// A rejection leaves the previous answer in force. A lost transport
+/// response is different: Teams may still acknowledge the new answer.
+pub fn PeerSession.note_answer(mut session: PeerSession, tag: Option<str>, rejected: bool) {
+    if !rejected { session.answer_ack = tag.clone() }
+}
+
+pub fn PeerSession.acknowledge(mut session: PeerSession, tag: str) -> bool {
+    if !holds(session.answer_ack, tag) { return false }
+    session.answer_ack = .None
+    true
+}
+
+pub fn PeerSession.connected(session: PeerSession) -> bool needs { MediaEngine } { MediaEngine.peer_state(session.peer).connection == .Connected }
+
+/// libwebrtc gathers continually here, and TCP/TLS relays trickle in late, so a UDP relay plus a short settle is enough.
+pub fn gathering_settled(complete: bool, since_udp_relay: Option<std.time.Duration>) -> bool {
+    complete || (match since_udp_relay {
+        .Some(since) => since >= RELAY_SETTLE,
+        .None => false,
+    })
+}
+
+pub fn PeerSession.restart(mut session: PeerSession) needs { MediaEngine } {
+    session.gathered = false
+    session.candidates = []
+    MediaEngine.restart_ice(session.peer)
+}
+
+/// Waits for the candidates of a direct call. A hangup or an end of the meeting cuts the wait short.
+pub fn PeerSession.gather(mut session: PeerSession) needs { MediaEngine, CallPipe, std.sys.Clock } {
+    if session.gathered { return }
+    let started = clock_now()
+    let relay_seen: Option<std.time.Instant> = .None
+    loop {
+        let now = clock_now()
+        let state = MediaEngine.peer_state(session.peer)
+        session.candidates = state.candidates.clone()
+        if relay_seen.is_none() && state.candidates.any({ candidate => is_udp_relay(candidate) }) { relay_seen = .Some(now) }
+        let since: Option<std.time.Duration> = match relay_seen {
+            .Some(at) => .Some(elapsed(at, now)),
+            .None => .None,
+        }
+        if gathering_settled(state.gathering_complete, since) || elapsed(started, now) >= GATHERING_LIMIT || CallPipe.terminal_sent(true) { break }
+        std.sys.Clock.sleep(GATHERING_POLL)
+    }
+    session.gathered = true
+    session.waited_ms = elapsed_ms(started, clock_now())
+}
+
+pub fn PeerSession.gathering_summary(session: PeerSession) -> str { "${session.candidates.len()} candidate(s) after ${session.waited_ms} ms" }
+
+priv fn direct_sdp(mut session: PeerSession, teams_sdp: str, direct: bool, kind: SdpKind) -> str needs { MediaEngine, CallPipe, std.sys.Clock } fails { Error } {
+    if !direct { return teams_sdp.clone() }
+    session.gather()
+    with_candidates(teams_sdp, session.candidates, kind)?
+}
+
+/// An offer of a new peer that waits for its answer, with the lines the camera and the share send on.
+@derive(Eq, Show)
+pub struct OfferedMedia {
+    pub browser_offer: str
+    pub signaled: SignaledOffer
+    pub video: VideoLines
+    pub plan: OfferPlan
+    pub modalities: Vec<str>
+}
+
+pub fn Change.remember_hold_camera(mut change: Change, peer: u64, camera_mid: str) needs { MediaEngine } {
+    let .Hold(remembered) = change else { return }
+    let sends = RemoteSends.of(peer, camera_mid, .None, remembered).camera
+    change = .Hold(if sends { .Some(camera_mid.clone()) } else { .None })
+}
+
+@derive(Eq, Show)
+pub struct SamePeerOffer { pub browser_offer: str, pub signaled: SignaledOffer, pub change: Change, pub reply_tags: Vec<str> }
+
+@derive(Eq, Show)
+pub struct GlareResend { pub change: Change, pub reply_tags: Vec<str>, pub at: std.time.Instant }
+
+pub fn SamePeerOffer.rollback_for_glare(offer: SamePeerOffer, peer: u64, camera_mid: str, now: std.time.Instant) -> GlareResend needs { MediaEngine } {
+    rollback_offer(peer)
+    let change = offer.change.clone()
+    change.remember_hold_camera(peer, camera_mid)
+    GlareResend { change, reply_tags: offer.reply_tags.clone(), at: after(now, GLARE_RESEND_LIMIT) }
+}
+
+/// Renegotiation usually carries only `mediaAnswer`/`rejection`; keep the other leg links unless replaced.
+pub fn replace_leg_media_links(mut media_links: StrMap<str>, leg_links: StrMap<str>) { media_links.extend(leg_links.clone()) }
+
+pub fn answers_offer(callback_path: str, reply_tags: Vec<str>) -> bool {
+    match callback_tag(callback_path) {
+        .Some(tag) => reply_tags.is_empty() || reply_tags.contains(tag),
+        .None => true,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RemoteSends { pub camera: bool = false, pub share: bool = false }
+
+priv fn sending_direction(sdp: str, mid: str) -> bool {
+    match direction_of(sdp, mid) {
+        .Some(direction) => direction == "sendonly" || direction == "sendrecv",
+        .None => false,
+    }
+}
+
+pub fn RemoteSends.of(peer: u64, camera_mid: str, share_mid: Option<str>, held_camera_mid: Option<str>) -> RemoteSends needs { MediaEngine } {
+    let .Some(remote) = MediaEngine.peer_state(peer).remote_sdp else { return RemoteSends {} }
+    RemoteSends {
+        camera: sending_direction(remote, camera_mid) || (holds(direction_of(remote, camera_mid), INACTIVE) && holds(held_camera_mid, camera_mid)),
+        share: match share_mid {
+            .Some(mid) => sending_direction(remote, mid),
+            .None => false,
+        },
+    }
+}
+
+priv fn one_to_one_direction(line: MediaLine, camera: bool, share: bool, camera_mid: str, share_mid: Option<str>, remote: RemoteSends) -> Option<str> {
+    if line.kind != "video" { return .None }
+    if line.mid == camera_mid { return .Some(if camera { "sendrecv" } else if remote.camera { "recvonly" } else { INACTIVE }) }
+    if !holds(share_mid, line.mid) { return .None }
+    .Some(if share && remote.share { "sendrecv" } else if share { "sendonly" } else if remote.share { "recvonly" } else { INACTIVE })
+}
+
+pub fn share_mid_in(offer_text: str) -> Option<str> {
+    let mid: Option<str> = .None
+    for raw in offer_text.split("\n") {
+        let line = trim_end_of(raw, '\r')
+        if line.starts_with("m=") { mid = .None }
+        else if after_prefix(line, "a=mid:") is .Some(value) { mid = .Some(value) }
+        else if line.starts_with("a=msid:$SCREEN_STREAM ") && mid.is_some() { return mid }
+    }
+    .None
+}
+
+/// What our side wants of a renegotiation.
+@derive(Copy, Eq, Show)
+pub struct Wanted { pub hold: bool = false, pub camera: bool = false, pub share: bool = false }
+
+pub fn directions_for(layout: Layout, wanted: Wanted, camera_mid: str, share_mid: Option<str>, remote: RemoteSends, text: str) -> str {
+    if wanted.hold { return all_inactive(text) }
+    if layout == .Conference { return text.clone() }
+    rewrite_directions(text) { line => one_to_one_direction(line, wanted.camera, wanted.share, camera_mid, share_mid, remote) }
+}
+
+const SEND_VIDEO: LineDirection = .SendRecv
+
+/// The camera, the receive slots and the share of a conference.
+pub fn add_video_lines(peer: u64) -> VideoLines needs { MediaEngine } fails { Error } {
+    let camera = MediaEngine.add_line(peer, LineInit { kind: .Video, direction: .SendRecv, stream: .Some(CAMERA_STREAM), simulcast: true })?
+    for _ in 0..RECEIVE_SLOTS { MediaEngine.add_line(peer, LineInit { kind: .Video, direction: .RecvOnly })? }
+    VideoLines { camera, share: .Some(add_share_line(peer)?) }
+}
+
+/// A sharing line added to a running direct call, the way Teams adds it before its share offer.
+pub fn add_share_line(peer: u64) -> u64 needs { MediaEngine } fails { Error } {
+    MediaEngine.add_line(peer, LineInit { kind: .Video, direction: .SendRecv, stream: .Some(SCREEN_STREAM) })?
+}
+
+pub fn add_one_to_one_lines(peer: u64) -> VideoLines needs { MediaEngine } fails { Error } {
+    let camera = MediaEngine.add_line(peer, LineInit { kind: .Video, direction: .SendRecv, stream: .Some(CAMERA_STREAM) })?
+    VideoLines { camera, share: .Some(add_share_line(peer)?) }
+}
+
+pub fn peer_line(peer: u64, mid: str) -> Option<LineState> needs { MediaEngine } {
+    for line in MediaEngine.lines(peer) {
+        if holds(line.mid, mid) { return .Some(line.clone()) }
+    }
+    .None
+}
+
+/// What building an offer or an answer needs besides signaling.
+pub bundle SdpIo = { MediaEngine, CallPipe, std.sys.Clock, std.sys.Random }
+
+pub fn create_offer(mut session: PeerSession, track: u64, layout: Layout, direct: bool) -> OfferedMedia needs { SdpIo } fails { Error } {
+    let peer = session.peer
+    MediaEngine.add_line(peer, LineInit { kind: .Audio, direction: .SendRecv, stream: .Some(MIC_STREAM), track: .Some(track) })?
+    let video = if layout == .Conference { add_video_lines(peer)? } else { add_one_to_one_lines(peer)? }
+    let plan = if layout == .Conference { offer_plan() } else { one_to_one_plan() }
+    let offer = with_teams_red_payload(MediaEngine.create_offer(peer)?)
+    let browser_offer = directions_for(layout, Wanted {}, CAMERA_MID, .Some(ONE_TO_ONE_SHARE_MID), RemoteSends {}, offer)
+    MediaEngine.set_local_description(peer, .Offer, browser_offer)?
+    let numbers = NumberSource { next: 0, random: true }
+    let signaled = to_teams_offer(browser_offer, plan, mut numbers)?
+    signaled.sdp = direct_sdp(mut session, signaled.sdp, direct, .Offer)?
+    // A new peer's offer views screen shares, like every other offer without our own.
+    OfferedMedia { browser_offer, signaled, video, plan, modalities: offer_modalities(false, false) }
+}
+
+@derive(Eq, Show)
+pub struct AnsweredMedia {
+    pub remote: RemoteOffer
+    pub offer_sdp: str
+    pub answer_sdp: str
+    pub camera_mid: Option<str>
+    pub receiving_share_mid: Option<str>
+}
+
+pub fn main_video_mid(remote: RemoteOffer) -> Option<str> {
+    let first: Option<str> = .None
+    for line in remote.lines {
+        if line.role != .MainVideo || line.browser_mids.is_empty() { continue }
+        let mid = line.browser_mids[0].clone()
+        let direction = direction_of(remote.browser_sdp, mid)
+        if holds(direction, "sendrecv") || holds(direction, "recvonly") { return .Some(mid) }
+        if first.is_none() { first = .Some(mid) }
+    }
+    first
+}
+
+/// The camera line when a re-offer moved the main video to another mid. The answer
+/// stops the old line, so local video and later camera offers must follow the new one.
+pub fn moved_camera_line(peer: u64, known: Option<str>, answered: Option<str>) -> Option<(str, u64)> needs { MediaEngine } {
+    let .Some(mid) = answered else { return .None }
+    if known.is_none() || holds(known, mid) { return .None }
+    match peer_line(peer, mid) {
+        .Some(line) => .Some((mid.clone(), line.line)),
+        .None => .None,
+    }
+}
+
+pub fn share_mids(remote: RemoteOffer) -> Vec<str> {
+    let mids: Vec<str> = []
+    for line in remote.lines {
+        if line.role != .ScreenShare { continue }
+        for mid in line.browser_mids { mids.push(mid.clone()) }
+    }
+    mids
+}
+
+pub fn share_carrier_mid(remote: RemoteOffer) -> Option<str> {
+    for line in remote.lines {
+        if line.role == .ScreenShare { return line.browser_mids.get_cloned(line.browser_mids.len().saturating_sub(1)) }
+    }
+    .None
+}
+
+pub fn remember_share_mids(mut plan: OfferPlan, remote: RemoteOffer) {
+    for line in remote.lines {
+        if line.role == .ScreenShare && line.browser_mids.len() > 1 && !plan.fold_groups.contains(line.browser_mids) {
+            if plan.fold_groups.is_empty() && plan.gallery_mids.len() > 1 { plan.fold_groups.push(plan.gallery_mids.clone()) }
+            plan.fold_groups.push(line.browser_mids.clone())
+        }
+    }
+    for mid in share_mids(remote) {
+        if !plan.screen_share_mids.contains(mid) { plan.screen_share_mids.push(mid.clone()) }
+    }
+}
+
+pub fn adopt_negotiated_share(peer: u64, remote: RemoteOffer) needs { MediaEngine } fails { Error } {
+    let mids = share_mids(remote)
+    if mids.len() != 1 { return }
+    let .Some(line) = peer_line(peer, mids[0]) else { return }
+    let current = line.current_direction ?? .SendRecv
+    if (current == .RecvOnly || current == .Inactive) && line.direction != .Stopped { MediaEngine.replace_unbound_share(line.line)? }
+}
+
+/// How an offer of the far side is answered.
+@derive(Eq, Show)
+pub struct AnswerWish {
+    /// The audio track to add; `.None` on a peer that sends already.
+    pub track: Option<u64> = .None
+    pub previous: Option<OfferPlan> = .None
+    /// The camera track to send at once; `.None` only receives.
+    pub camera: Option<u64> = .None
+    pub sending_share_mid: Option<str> = .None
+    pub share_track: Option<u64> = .None
+    pub camera_on: bool = false
+    /// Gathers candidates for a direct call.
+    pub direct: bool = false
+    pub keep_receive_slots: bool = false
+    pub mixer: bool = false
+    pub hold: bool = false
+}
+
+pub fn answer_offer_with(mut session: PeerSession, teams_offer: str, wish: AnswerWish) -> AnsweredMedia needs { SdpIo } fails { Error } {
+    let peer = session.peer
+    let remote = translate_offer(teams_offer, wish.previous)?
+    let applied = try MediaEngine.set_remote_description(peer, .Offer, remote.browser_sdp)
+    if applied is .Err(error) {
+        let lines = std.text.join(["${line.role.label()}[${std.text.join(line.browser_mids, ", ")}]" for line in remote.lines], " ")
+        fail .Webrtc("${error.text()} (offer lines: $lines)")
+    }
+    let camera_mid = main_video_mid(remote)
+    let kept_share_mids = share_mids(remote)
+    if !wish.keep_receive_slots {
+        for line in MediaEngine.lines(peer) {
+            let .Some(mid) = line.mid else { continue }
+            if line.kind == .Video && !holds(camera_mid, mid) && !kept_share_mids.contains(mid) && !holds(wish.sending_share_mid, mid) { MediaEngine.stop_line(line.line) }
+        }
+    }
+    if wish.track is .Some(track) { MediaEngine.add_track(peer, track, MIC_STREAM)? }
+    let sends_camera = wish.camera_on || wish.camera.is_some()
+    let camera_line: Option<u64> = match camera_mid {
+        .Some(mid) => match peer_line(peer, mid) {
+            .Some(line) => .Some(line.line),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    if wish.mixer {
+        // Keep camera sendrecv so a later set_track / updateMediaDescriptions
+        // can start sending without renegotiation. Do NOT force folded
+        // x-multi-stream share lines to sendrecv: Teams rejects that answer
+        // with SdpParsingFailure (301000); starting share upgrades the peer.
+        if camera_line is .Some(line) {
+            let _ = try MediaEngine.set_line_direction(line, SEND_VIDEO)
+            if wish.camera.is_some() { let _ = try MediaEngine.set_line_track(line, wish.camera, false) }
+        }
+        if wish.sending_share_mid is .Some(mid) {
+            if peer_line(peer, mid) is .Some(share) {
+                let _ = try MediaEngine.set_line_direction(share.line, SEND_VIDEO)
+                if wish.share_track.is_some() { let _ = try MediaEngine.set_line_track(share.line, wish.share_track, true) }
+            }
+        }
+    } else if wish.camera is .Some(camera) && camera_mid.is_some() {
+        // A re-offer on a live peer finds the camera on its sender already (bind_lines or
+        // the first answer). A second add_track fails with "Sender already exists for
+        // track", and Teams gets a rejection for every offer while the camera is on.
+        let live = MediaEngine.peer_state(peer).local_sdp.is_some()
+        if live && camera_line is .Some(line) {
+            MediaEngine.set_line_direction(line, SEND_VIDEO)?
+            MediaEngine.set_line_track(line, .Some(camera), false)?
+        } else { MediaEngine.add_track(peer, camera, CAMERA_STREAM)? }
+    }
+    let answer_text = MediaEngine.create_answer(peer)?
+    for mid in kept_share_mids {
+        if !holds(wish.sending_share_mid, mid) { answer_text = stop_sending_on(answer_text, mid) }
+    }
+    if !wish.mixer && !sends_camera && camera_mid is .Some(mid) { answer_text = stop_sending_on(answer_text, mid) }
+    MediaEngine.set_local_description(peer, .Answer, answer_text)?
+    if wish.mixer && !sends_camera && camera_line is .Some(line) { let _ = try MediaEngine.set_line_active(line, false) }
+    let receiving_share_mid: Option<str> = .None
+    let possible: Vec<str> = []
+    if share_carrier_mid(remote) is .Some(mid) { possible.push(mid) }
+    for mid in kept_share_mids { possible.push(mid.clone()) }
+    for mid in possible {
+        if receiving_share_mid.is_some() || holds(wish.sending_share_mid, mid) { continue }
+        let direction = direction_of(answer_text, mid)
+        if holds(direction, "recvonly") || holds(direction, "sendrecv") { receiving_share_mid = .Some(mid.clone()) }
+    }
+    let numbers = NumberSource { next: 0, random: true }
+    // During local hold the answer to Teams mirrors the hold (all lines inactive), while
+    // the local description stays active like after our own hold offer: libwebrtc does
+    // not restart a send stream that an inactive local answer stopped.
+    let signaled = to_teams_answer(if wish.hold { all_inactive(answer_text) } else { answer_text.clone() }, remote, mut numbers)?
+    // Conversion adds a sendrecv x-data line of its own.
+    if wish.hold && wish.mixer { signaled.sdp = all_inactive(signaled.sdp) }
+    let answer_sdp = direct_sdp(mut session, signaled.sdp, wish.direct, .Answer)?
+    AnsweredMedia { remote, offer_sdp: teams_offer.clone(), answer_sdp, camera_mid, receiving_share_mid }
+}
+
+pub fn new_media_leg_id() -> str needs { std.sys.Random } { std.text.ascii_upper_str(new_uuid().replace("-", "")) }
+
+pub fn renegotiation_modalities(layout: Layout, wanted: Wanted) -> Vec<str> {
+    // Teams' getSignalingMediaTypes omits even Audio when all streams are inactive.
+    if layout == .Conference && wanted.hold { return [] }
+    offer_modalities(layout == .OneToOne && wanted.camera && !wanted.hold, wanted.share && !wanted.hold)
+}
+
+/// A new offer on a peer that runs: its browser text and what Teams gets.
+pub fn build_same_peer_offer(mut session: PeerSession, plan: OfferPlan, layout: Layout, wanted: Wanted, camera_mid: str, own_share_mid: Option<str>, direct: bool) -> (str, SignaledOffer) needs { SdpIo } fails { Error } {
+    let peer = session.peer
+    let offer_text = with_teams_red_payload(MediaEngine.create_offer(peer)?)
+    let share_mid = if own_share_mid.is_some() { own_share_mid.clone() } else { share_mid_in(offer_text) }
+    let remote = RemoteSends.of(peer, camera_mid, share_mid, session.held_camera_mid)
+    let text = directions_for(layout, Wanted { hold: false, ..wanted }, camera_mid, share_mid, remote, offer_text)
+    MediaEngine.set_local_description(peer, .Offer, text)?
+    let numbers = NumberSource { next: 0, random: true }
+    let full_plan = plan.clone()
+    if share_mid is .Some(mid) && !full_plan.screen_share_mids.contains(mid) { full_plan.screen_share_mids.push(mid.clone()) }
+    let signaled = to_teams_offer(directions_for(layout, wanted, camera_mid, share_mid, remote, text), full_plan, mut numbers)?
+    // Include x-data, which the Teams converter synthesizes after the
+    // browser directions were set. The roster checks every media stream.
+    if wanted.hold && layout == .Conference { signaled.sdp = all_inactive(signaled.sdp) }
+    signaled.sdp = direct_sdp(mut session, signaled.sdp, direct, .Offer)?
+    if direct {
+        let state = MediaEngine.peer_state(peer)
+        if negotiated_setup(state.local_sdp, state.remote_sdp) is .Some(role) { signaled.sdp = signaled.sdp.replace("a=setup:actpass", "a=setup:$role") }
+    }
+    (text, signaled)
+}
+
+pub fn rollback_offer(peer: u64) needs { MediaEngine } { let _ = try MediaEngine.set_local_description(peer, .Rollback, "") }
+
+pub fn rollback_remote_offer(peer: u64) needs { MediaEngine } { let _ = try MediaEngine.set_remote_description(peer, .Rollback, "") }
+
+pub fn is_glare_rejection(body: std.json.Value) -> bool { json_i64(body, "mediaNegotiationFailure/code") == .Some(GLARE_CODE) }
+
+pub fn offer_reply_tags(body: std.json.Value) -> Vec<str> {
+    let tags: Vec<str> = []
+    for name in ["mediaAnswer", "rejection"] {
+        let .Some(link) = json_owned(body, "mediaNegotiation/links/$name") else { continue }
+        if callback_tag(link) is .Some(tag) { tags.push(tag) }
+    }
+    tags
+}
+
+pub fn apply_answer(peer: u64, teams_answer: str, signaled: SignaledOffer, browser_offer: str) needs { MediaEngine } fails { Error } {
+    MediaEngine.set_remote_description(peer, .Answer, to_browser_answer(teams_answer, signaled, browser_offer)?)?
+}
+
+/// libwebrtc does not restart a send stream that an inactive answer stopped, so a hold keeps the streams and only mutes.
+/// `direct_camera_mid` names the camera line of a direct call.
+pub fn apply_hold_answer(mut session: PeerSession, teams_answer: str, offer: SamePeerOffer, direct_camera_mid: Option<str>) needs { MediaEngine } fails { Error } {
+    let answer = to_browser_answer(teams_answer, offer.signaled, offer.browser_offer)?
+    let running = keep_media_running(answer, offer.browser_offer)
+    let sending_camera: Option<str> = .None
+    // A hold answer is always inactive. On resume the answer is authoritative again.
+    if direct_camera_mid is .Some(mid) {
+        match offer.change {
+            .Hold(remembered) => {
+                if RemoteSends.of(session.peer, mid, .None, remembered).camera { sending_camera = .Some(mid.clone()) }
+                else { running = stop_sending_on(running, mid) }
+            },
+            .Resume => {
+                let direction = direction_of(answer, mid)
+                if holds(direction, "recvonly") || holds(direction, INACTIVE) { running = stop_sending_on(running, mid) }
+            },
+            _ => (),
+        }
+    }
+    MediaEngine.set_remote_description(session.peer, .Answer, running)?
+    if offer.change is .Hold { .. } | .Resume { session.held_camera_mid = sending_camera }
+}
+
+/// Detaches the senders of a peer that was never promoted, which can already send local video, without
+/// disturbing the current (or another pending) peer.
+pub fn close_pending_peer(peer: u64) needs { MediaEngine } {
+    for line in MediaEngine.lines(peer) {
+        if line.direction != .Stopped && line.kind == .Video {
+            let _ = try MediaEngine.set_line_track(line.line, .None, false)
+            let _ = try MediaEngine.set_line_active(line.line, false)
+        }
+    }
+    MediaEngine.close_peer(peer)
+}

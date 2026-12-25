@@ -1,0 +1,167 @@
+namespace teams.chatsvc
+
+test "series occurrences get distinct ids" {
+    let start_a = utc_at(2026, 1, 5, 9, 0, 0)
+    let start_b = utc_at(2026, 1, 12, 9, 0, 0)
+    let a = object_id_for("https://dav.example/cal/evt.ics", "series", true, start_a)
+    let b = object_id_for("https://dav.example/cal/evt.ics", "series", true, start_b)
+    assert a != b
+    assert a.ends_with("#20260105T090000Z")
+    assert href_from_object_id(a) == "https://dav.example/cal/evt.ics"
+}
+
+
+struct DavState { answers: Vec<DavResponse>, requests: Vec<DavRequest> }
+
+shareable service DavLog { fn requests() -> Vec<DavRequest> }
+
+fn dav_open(move answers: Vec<DavResponse>) -> std.sync.Shared<std.sync.Mutex<DavState>> {
+    std.sync.Shared.new_mutex<DavState>(DavState { answers, requests: [] })
+}
+
+fn dav_answer(mut st: DavState, request: DavRequest) -> DavResponse {
+    st.requests.push(request.clone())
+    must(st.answers.try_remove(0))
+}
+
+layer CannedDav(move answers: Vec<DavResponse>): DavTransport, DavLog {
+    let state: std.sync.Shared<std.sync.Mutex<DavState>> = dav_open(move answers)
+    fn send(request: DavRequest) -> DavResponse {
+        std.sync.Shared.with_mutex<DavState, DavResponse>(state, { (mut st: DavState) -> DavResponse => dav_answer(mut st, request) })
+    }
+    fn requests() -> Vec<DavRequest> { std.sync.Shared.with_mutex<DavState, Vec<DavRequest>>(state, { (mut st: DavState) -> Vec<DavRequest> => st.requests.clone() }) }
+}
+
+fn dav(status: u32, headers: Vec<(str, str)>, body: str) -> DavResponse {
+    DavResponse { status, url: "", headers: headers.map { h => web_header(h.0, h.1) }, body: body.clone() }
+}
+
+fn dav_header(request: DavRequest, name: str) -> str { teams.net.header(request.headers, name) ?? "" }
+
+const DAV_EVENT: str = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:series\r\nDTSTART:20260105T090000Z\r\nDTEND:20260105T093000Z\r\nRRULE:FREQ=WEEKLY\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:Me@example.com\r\nATTENDEE;CN=Ada:mailto:ada@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+
+test "discovery falls back from the well known address and follows the principal" {
+    let principal = "<m><response><current-user-principal><href>/p/</href></current-user-principal></response></m>"
+    let home = "<m><response><calendar-home-set><href>https://p52-caldav.icloud.com/home/</href></calendar-home-set></response></m>"
+    let addresses = "<m><response><calendar-user-address-set><href>mailto:me@example.com</href></calendar-user-address-set></response></m>"
+    provide { CannedDav([dav(404, [], ""), dav(207, [], principal), dav(207, [], home), dav(207, [], addresses)]) } {
+        let found = CalDavClient.new("me", "secret").discover("https://caldav.icloud.com/dav/?x=1")?
+        assert found.principal == "https://caldav.icloud.com/p/" && found.home_set == "https://p52-caldav.icloud.com/home/"
+        assert found.user_addresses == ["mailto:me@example.com"] && found.schedule_outbox == .None
+        let sent = DavLog.requests()
+        assert sent[0].method == .Propfind && sent[0].url == "https://caldav.icloud.com/.well-known/caldav"
+        assert dav_header(sent[0], "authorization") == "Basic bWU6c2VjcmV0" && dav_header(sent[0], "depth") == "0"
+        assert dav_header(sent[0], "content-type") == "application/xml; charset=utf-8"
+        assert sent[1].url == "https://caldav.icloud.com/dav/?x=1" && sent[2].url == found.principal
+    }
+}
+
+test "calendars are listed with their full address" {
+    provide { CannedDav([dav(207, [], COLLECTION_XML)]) } {
+        let found = CalDavClient.new("me", "secret").list_calendars("https://dav.example.com/calendars/joe/")?
+        assert found == [ListedCalendar { href: "https://dav.example.com/calendars/joe/personal/", summary: "Personal", color: .None, writable: true }]
+        assert dav_header(DavLog.requests()[0], "depth") == "1"
+    }
+}
+
+test "events are repeated in the window and a refused expansion is asked for again without it" {
+    provide { CannedDav([dav(400, [], ""), dav(207, [], calendar_data("e1", DAV_EVENT))]), std.sys.Clock.Live, std.Log.Null } {
+        let client = CalDavClient.new("me", "secret")
+        let events = client.fetch_events("https://dav.example.com/calendars/", "acc", .Some("Home"), utc_at(2026, 1, 1, 0, 0, 0), utc_at(2026, 1, 15, 0, 0, 0))?
+        assert events.len() == 2
+        assert events[1].event.object_id == "https://dav.example.com/calendars/joe/personal/abc.ics#series#20260112T090000Z"
+        assert events[1].event.series && events[1].event.calendar_name == .Some("Home") && events[1].etag == .Some("e1")
+        assert events[1].event.attendees[1].name == "Ada" && events[1].event.source == .CalDav
+        let sent = DavLog.requests()
+        assert sent[0].method == .Report && sent[0].body.contains("<c:expand") && !sent[1].body.contains("<c:expand")
+    }
+}
+
+test "an answer changes only the own line and keeps the version" {
+    provide { CannedDav([dav(200, [("ETag", "\"v1\"")], DAV_EVENT), dav(204, [], "")]) } {
+        CalDavClient.new("me", "secret").update_partstat("https://dav.example.com/e.ics", .None, "mailto:me@example.com", "ACCEPTED")?
+        let sent = DavLog.requests()
+        assert sent[0].method == .Get && sent[1].method == .Put
+        assert dav_header(sent[1], "if-match") == "\"v1\"" && dav_header(sent[1], "content-type") == "text/calendar; charset=utf-8"
+        assert sent[1].body == DAV_EVENT.replace("NEEDS-ACTION", "ACCEPTED")
+    }
+    assert patch_partstat("ATTENDEE;CN=Ada:mailto:ada@example.com\n", "ada@example.com", "DECLINED") == "ATTENDEE;CN=Ada;PARTSTAT=DECLINED:mailto:ada@example.com\r\n"
+}
+
+test "excluding an occurrence of a changed event fails" {
+    provide { CannedDav([dav(200, [], DAV_EVENT), dav(412, [], "")]) } {
+        let .Err(error) = (try CalDavClient.new("me", "secret").exclude_occurrence("https://dav.example.com/e.ics", utc_at(2026, 1, 12, 9, 0, 0), .Some("v0"))) else { assert false; return }
+        assert error.to_string().contains("changed on the server")
+        let sent = DavLog.requests()
+        assert dav_header(sent[1], "if-match") == "\"v0\"" && sent[1].body.contains("EXDATE:20260112T090000Z")
+    }
+}
+
+test "a new event never overwrites one and a missing one counts as deleted" {
+    let draft = CalDavEventDraft {
+        uid: "u1", summary: "Meet", start: utc_at(2026, 1, 1, 10, 0, 0), end: utc_at(2026, 1, 1, 11, 0, 0), all_day: false, description: .None,
+        location: .None, join_url: .None, attendees: [], repeat: .Never, sequence: 0, transparent: false,
+    }
+    provide { CannedDav([dav(201, [], ""), dav(404, [], ""), dav(401, [], ""), dav(423, [], "")]) } {
+        let client = CalDavClient.new("me", "secret")
+        assert client.put_event("https://dav.example.com/cal", draft, utc_at(2026, 1, 1, 9, 0, 0))? == "https://dav.example.com/cal/u1.ics"
+        client.delete("https://dav.example.com/cal/u1.ics", .Some("e"))?
+        assert dav_header(DavLog.requests()[0], "if-none-match") == "*" && dav_header(DavLog.requests()[1], "if-match") == "\"e\""
+        let .Err(refused) = (try client.delete("https://dav.example.com/x", .None)) else { assert false; return }
+        assert refused.to_string().contains("CalDAV unauthorized")
+        let .Err(locked) = (try client.delete("https://dav.example.com/x", .None)) else { assert false; return }
+        assert locked.to_string().contains("CalDAV DELETE failed: 423 Locked")
+    }
+}
+
+test "digest sign in is named" {
+    provide { CannedDav([dav(401, [("WWW-Authenticate", "Digest realm=x")], "")]) } {
+        let .Err(error) = (try CalDavClient.new("me", "secret").propfind("https://dav.example.com/", "0", "")) else { assert false; return }
+        assert error.to_string().contains("Digest authentication is not supported")
+    }
+}
+
+/// Answers the requests of a CalDAV client on 127.0.0.1 in turn and gives back what came.
+fn serve_dav(listener: std.os.Fd, answers: Vec<(str, str, str)>) -> Vec<str> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let seen: Vec<str> = []
+    for (status, extra, body) in answers {
+        let peer = teams.net.loopback.accept(listener)?
+        defer peer.close()
+        seen.push(peer.read_request()?)
+        peer.reply(status, extra, body)?
+    }
+    seen
+}
+
+/// The calendar the server lists below `base`, and its events in the first half of January.
+fn first_events(base: str) -> Vec<CalDavEvent> from {} needs { DavTransport, std.sys.Clock, std.Log } fails { Error } {
+    let client = CalDavClient.new("me", "secret")
+    let found = client.list_calendars("${base}/")?
+    assert found[0].href == "${base}/cal/me/" && found[0].summary == "Work"
+    client.fetch_events(found[0].href, "acc", .None, utc_at(2026, 1, 1, 0, 0, 0), utc_at(2026, 1, 15, 0, 0, 0))?
+}
+
+test "live: calendars are listed and their events read from a server" {
+    let calendar = "<m><response><href>/cal/me/</href><resourcetype><calendar/></resourcetype><displayname>Work</displayname></response></m>"
+    let answers: Vec<(str, str, str)> = [
+        ("301 Moved Permanently", "Location: /cal/\r\n", ""),
+        ("207 Multi-Status", "", calendar),
+        ("207 Multi-Status", "", calendar_data("e1", DAV_EVENT)),
+    ]
+    provide { teams.net.Live, std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = teams.net.loopback.base(listener)?
+        provide { DavTransport.Live } {
+            scope {
+                let server = fork { try serve_dav(listener, answers) }
+                let read = try first_events(base)
+                assert read is .Ok(events) && events.len() == 2 && events[0].etag == .Some("e1")
+                let .Ok(seen) = std.tasks.Task.join_ok(move server) else { assert false; return }
+                assert seen[1].starts_with("PROPFIND /cal/ HTTP/1.1") && seen[2].starts_with("REPORT /cal/me/ HTTP/1.1")
+                assert std.text.ascii_lower_str(seen[1]).contains("depth: 1") && seen[1].contains("Basic bWU6c2VjcmV0")
+                assert seen[1].contains("<d:displayname/>") && seen[2].contains("<c:expand")
+            }
+        }
+    }
+}

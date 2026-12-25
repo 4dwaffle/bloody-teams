@@ -1,0 +1,117 @@
+/// A part of a chat far from its newest message, loaded around a message that was jumped to.
+namespace teams.chat_pane
+
+struct Detached {
+    anchor_id: str
+    oldest: std.time.Timestamp
+    newest: std.time.Timestamp
+    older_cursor: Option<str>
+    newer_cursor: Option<str>
+    loading: bool = false
+}
+
+fn State.is_detached(s: State) -> bool { s.current is .Some(c) && c.detached.is_some() }
+
+fn State.jump_plan_for(s: State, app: teams.state.AppState, created_at: Option<std.time.Timestamp>) -> teams.core.JumpPlan needs { teams.store.Native } {
+    let .Some(c) = s.current else { return .InPlace }
+    let oldest: Option<std.time.Timestamp> = .None
+    if (app.store.sync_state(c.selection.conversation_id()) ?? .None) is .Some(state) { oldest = state.oldest_loaded }
+    let window: Option<teams.core.TimeSpan> = if c.detached is .Some(d) { .Some(teams.core.TimeSpan { oldest: d.oldest, newest: d.newest }) } else { .None }
+    teams.core.jump_plan(window, created_at, oldest)
+}
+
+/// Asks for the messages around `message_id`. False without a connection.
+fn State.open_detached(mut s: State, mut app: teams.state.AppState, message_id: str, mut cx: teams.state.Cx) -> bool needs { teams.state.Ui } {
+    let .Some(c) = s.current else { return false }
+    if app.engine.is_none() { return false }
+    if c.window_request == .Some(message_id.clone()) { return true }
+    let id = c.selection.conversation_id()
+    s.change { mut now => now.window_request = .Some(message_id.clone()) }
+    s.expect(app.request(.LoadWindow { chat_id: id.clone(), anchor_id: message_id.clone() }, mut cx), .Window { chat_id: id, message_id: message_id.clone() })
+    s.furnish(app)
+    true
+}
+
+fn State.finish_open_detached(mut s: State, mut app: teams.state.AppState, chat_id: str, message_id: str, move answer: teams.state.Answer, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    if s.chat_id() != .Some(chat_id.clone()) || !(s.current is .Some(c) && c.window_request == .Some(message_id.clone())) { return }
+    s.change { mut c => c.window_request = .None }
+    if answer.failure() is .Some(reason) {
+        s.notice = failed_with("conversation.notice.load_message_failed", reason)
+        return s.furnish(app)
+    }
+    let page: teams.state.WindowPage = teams.state.WindowPage {}
+    if answer is .Window { page: found } { page = found.clone() }
+    let (.Some(oldest), .Some(newest)) = (page.oldest, page.newest) else {
+        s.notice = teams.base.ui_locale.tr("conversation.notice.message_not_found")
+        return s.furnish(app)
+    }
+    s.change { mut c =>
+        c.first_unread = .None
+        c.detached = .Some(Detached { anchor_id: message_id.clone(), oldest, newest, older_cursor: page.older_cursor.clone(), newer_cursor: page.newer_cursor.clone() })
+    }
+    s.reload_pending(app)
+    s.reset(mut app, turn, mut cx, mut fx)
+    s.reveal(message_id, turn, mut fx)
+}
+
+/// Back to the newest messages.
+fn State.leave_detached(mut s: State, mut app: teams.state.AppState, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    if !s.is_detached() { return }
+    s.change { mut c => c.detached = .None }
+    s.reset(mut app, turn, mut cx, mut fx)
+}
+
+fn State.request_window_page(mut s: State, mut app: teams.state.AppState, direction: teams.chatsvc.WindowDirection, mut cx: teams.state.Cx) {
+    let .Some(id) = s.chat_id() else { return }
+    let .Some(c) = s.current else { return }
+    let .Some(d) = c.detached else { return }
+    if app.engine.is_none() || d.loading { return }
+    let wanted: Option<str> = match direction { .Backward => d.older_cursor.clone(), .Forward => d.newer_cursor.clone(), .Bidirectional => .None }
+    let .Some(cursor) = wanted else { return }
+    let anchor_id = d.anchor_id.clone()
+    s.change_window { mut now => now.loading = true }
+    s.expect(app.request(.LoadWindowPage { chat_id: id.clone(), cursor, direction }, mut cx), .WindowPage { chat_id: id, anchor_id, direction })
+}
+
+priv fn State.change_window(mut s: State, body: |mut Detached| -> ()) {
+    s.change { mut c =>
+        let taken = std.mem.replace(mut c.detached, .None)
+        if move taken is .Some(d) {
+            body(mut d)
+            c.detached = .Some(move d)
+        }
+    }
+}
+
+fn State.finish_window_page(mut s: State, mut app: teams.state.AppState, chat_id: str, anchor_id: str, direction: teams.chatsvc.WindowDirection, move answer: teams.state.Answer, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    if s.chat_id() != .Some(chat_id.clone()) || !(s.current is .Some(c) && c.detached is .Some(d) && d.anchor_id == anchor_id) { return }
+    let back = direction is .Backward
+    let .Window { page } = answer else {
+        s.change_window { mut d =>
+            d.loading = false
+            if back { d.older_cursor = .None } else { d.newer_cursor = .None }
+        }
+        if answer.failure() is .Some(reason) { s.notice = failed_with("conversation.notice.load_messages_failed", reason) }
+        return s.rebuild(mut app, turn, mut cx, mut fx)
+    }
+    let ends = false
+    let newest = std.time.Timestamp { ns: 0 }
+    s.change_window { mut d =>
+        d.loading = false
+        if back {
+            d.older_cursor = page.older_cursor.clone()
+            if page.oldest is .Some(at) && at < d.oldest { d.oldest = at }
+        } else {
+            d.newer_cursor = page.newer_cursor.clone()
+            if page.newest is .Some(at) && at > d.newest { d.newest = at }
+        }
+        ends = d.newer_cursor.is_none()
+        newest = d.newest
+    }
+    if !back && (ends || reaches_newest_cached(app, chat_id, newest)) { s.leave_detached(mut app, turn, mut cx, mut fx) } else { s.rebuild(mut app, turn, mut cx, mut fx) }
+}
+
+priv fn reaches_newest_cached(app: teams.state.AppState, chat_id: str, newest: std.time.Timestamp) -> bool needs { teams.store.Native } {
+    let latest = app.store.messages(chat_id, .None, 1) ?? []
+    latest.is_empty() || newest >= latest[latest.len() - 1].created_at
+}

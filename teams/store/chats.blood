@@ -1,0 +1,357 @@
+namespace teams.store
+
+const CHAT_COLUMNS: str = "id, kind, title, member_summary, last_message_at, last_read_at, unread, last_message_preview, last_message_sender_id, last_message_sender_name, last_message_deleted, muted, preview_at, picture_url"
+
+/// A listing older than the stored line: its line time is older, or it has a line it cannot read
+/// (no line time, not a kept line) and its last message is older than a known line (a line, a
+/// deletion, or known empty).
+const OLDER_LISTING: str = "(excluded.preview_at < chats.preview_at
+    OR (excluded.preview_at IS NULL AND NOT ?13 AND excluded.last_message_at < chats.preview_at))"
+/// The stored line stays when the listing is older, when a listed line it cannot read is the same
+/// message the stored line or deletion already came from, or when a line is known (also known
+/// empty) and the listing names no newer last message than the stored one.
+const KEEPS_STORED_LINE: str = "(excluded.preview_at < chats.preview_at
+    OR (excluded.preview_at IS NULL AND excluded.last_message_at <= chats.preview_at
+        AND (chats.last_message_preview IS NOT NULL OR chats.last_message_deleted))
+    OR (excluded.preview_at IS NULL AND chats.preview_at IS NOT NULL
+        AND excluded.last_message_at <= chats.last_message_at))"
+
+fn upsert_chat_sql() -> str {
+    "INSERT INTO chats (id, kind, title, member_summary, last_message_at, last_read_at, unread,
+        last_message_preview, last_message_sender_id, last_message_sender_name, last_message_deleted, preview_at, picture_url)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?14, ?16)
+     ON CONFLICT (id) DO UPDATE SET
+        kind = excluded.kind,
+        title = CASE WHEN excluded.title IN ('(only you)', 'Unknown User') AND chats.title NOT IN ('', '?', '(only you)', 'Unknown User')
+            THEN chats.title ELSE excluded.title END,
+        member_summary = excluded.member_summary,
+        last_message_at = CASE WHEN ?15 THEN COALESCE((
+            SELECT MAX(created_at) FROM messages
+            WHERE conversation_id = excluded.id
+              AND (call_event_json IS NULL OR NOT json_valid(call_event_json)
+                   OR COALESCE(json_extract(call_event_json, '$$.roster.change'), 'Added') = 'Added')
+        ), excluded.last_message_at)
+            WHEN $OLDER_LISTING
+                THEN MAX(COALESCE(excluded.last_message_at, chats.last_message_at), COALESCE(chats.last_message_at, excluded.last_message_at))
+            ELSE excluded.last_message_at END,
+        last_read_at = CASE WHEN ?18 AND NOT COALESCE($OLDER_LISTING, FALSE) THEN excluded.last_read_at
+             ELSE COALESCE(MAX(chats.last_read_at, excluded.last_read_at), chats.last_read_at, excluded.last_read_at)
+             END,
+        unread = CASE WHEN ?12 THEN chats.unread
+            WHEN $OLDER_LISTING THEN chats.unread AND (
+                chats.last_message_at IS NULL
+                OR COALESCE(MAX(chats.last_read_at, excluded.last_read_at), chats.last_read_at, excluded.last_read_at) IS NULL
+                OR chats.last_message_at > COALESCE(MAX(chats.last_read_at, excluded.last_read_at), chats.last_read_at, excluded.last_read_at)
+            )
+             WHEN ?18 THEN excluded.unread
+             ELSE excluded.unread AND (
+            excluded.last_message_at IS NULL
+            OR COALESCE(MAX(chats.last_read_at, excluded.last_read_at), chats.last_read_at, excluded.last_read_at) IS NULL
+            OR excluded.last_message_at > COALESCE(MAX(chats.last_read_at, excluded.last_read_at), chats.last_read_at, excluded.last_read_at)
+        ) END,
+        last_message_preview = CASE WHEN ?13 OR $KEEPS_STORED_LINE THEN chats.last_message_preview ELSE excluded.last_message_preview END,
+        last_message_sender_id = CASE WHEN ?13 OR $KEEPS_STORED_LINE THEN chats.last_message_sender_id ELSE excluded.last_message_sender_id END,
+        last_message_sender_name = CASE WHEN ?13 OR $KEEPS_STORED_LINE THEN chats.last_message_sender_name ELSE excluded.last_message_sender_name END,
+        last_message_deleted = CASE WHEN ?13 OR $KEEPS_STORED_LINE THEN chats.last_message_deleted ELSE excluded.last_message_deleted END,
+        preview_at = CASE WHEN ?13 OR $KEEPS_STORED_LINE THEN chats.preview_at ELSE excluded.preview_at END,
+        picture_url = CASE WHEN ?17 THEN excluded.picture_url ELSE chats.picture_url END"
+}
+
+pub fn Store.upsert_chats(s: Store, chats: [ChatRecord]) needs { Native } fails { Error } {
+    let c = s.lock("upsert_chats")?
+    defer Conn.unlock(move c)
+    c.begin()?
+    {
+        let upsert = c.prepare(upsert_chat_sql())?
+        defer Stmt.finish(move upsert)
+        let insert_member = c.prepare("INSERT INTO chat_members (chat_id, position, user_id, display_name) VALUES (?1, ?2, ?3, ?4)")?
+        defer Stmt.finish(move insert_member)
+        for chat in chats {
+            upsert.text(chat.id)
+            upsert.text(chat.kind)
+            upsert.text(chat.title)
+            upsert.text(chat.member_summary)
+            upsert.opt_time(chat.last_message_at)
+            upsert.opt_time(chat.last_read_at)
+            upsert.bool(chat.unread)
+            upsert.opt_text(chat.last_message_preview)
+            upsert.opt_text(chat.last_message_sender_id)
+            upsert.opt_text(chat.last_message_sender_name)
+            upsert.bool(chat.last_message_deleted)
+            upsert.bool(chat.last_event_system)
+            upsert.bool(chat.keeps_stored_preview)
+            upsert.opt_time(chat.preview_at)
+            upsert.bool(chat.without_last_message)
+            upsert.opt_text(chat.picture_url)
+            upsert.bool(chat.picture_known)
+            upsert.bool(chat.read_from_server)
+            let _ = upsert.run()?
+            let _ = c.run_text("DELETE FROM chat_members WHERE chat_id = ?1", [chat.id])?
+            for position in 0..chat.members.len() {
+                let member = chat.members[position]
+                insert_member.text(chat.id)
+                insert_member.size(position)
+                insert_member.opt_text(member.user_id)
+                insert_member.text(member.display_name)
+                let _ = insert_member.run()?
+            }
+        }
+    }
+    c.commit()?
+}
+
+pub fn Store.chat_last_message_times(s: Store, chat_ids: [str]) -> std.SecureMap<str, Option<std.time.Timestamp>> needs { Native } fails { Error } {
+    let out: std.SecureMap<str, Option<std.time.Timestamp>> = new_map()?
+    if chat_ids.is_empty() { return out }
+    let c = s.read("chat_last_message_times")?
+    defer Conn.unlock(move c)
+    let q = c.prepare("SELECT id, last_message_at FROM chats WHERE id IN (SELECT value FROM json_each(?1))")?
+    defer Stmt.finish(move q)
+    q.text(json_ids(chat_ids))
+    while q.next()? { out.insert(q.get_text(0)?, q.get_time(1)?) }
+    out
+}
+
+/// The ids among `chat_ids` that are stored, each once.
+pub fn Store.existing_chat_ids(s: Store, chat_ids: [str]) -> Vec<str> needs { Native } fails { Error } {
+    if chat_ids.is_empty() { return [] }
+    let c = s.read("existing_chat_ids")?
+    defer Conn.unlock(move c)
+    c.texts("SELECT id FROM chats WHERE id IN (SELECT value FROM json_each(?1))", [json_ids(chat_ids)])?
+}
+
+pub fn Store.chat_count(s: Store) -> u64 needs { Native } fails { Error } {
+    let c = s.read("chat_count")?
+    defer Conn.unlock(move c)
+    let count = c.query_int("SELECT COUNT(*) FROM chats")?
+    count.to_u64()
+}
+
+pub fn Store.remove_chats(s: Store, chat_ids: [str]) -> u64 needs { Native } fails { Error } {
+    if chat_ids.is_empty() { return 0 }
+    let c = s.lock("remove_chats")?
+    defer Conn.unlock(move c)
+    c.run_text("DELETE FROM chats WHERE id IN (SELECT value FROM json_each(?1))", [json_ids(chat_ids)])?
+}
+
+pub fn Store.remove_chats_except(s: Store, kept_chat_ids: [str]) -> u64 needs { Native } fails { Error } {
+    let c = s.lock("remove_chats_except")?
+    defer Conn.unlock(move c)
+    c.run_text("DELETE FROM chats WHERE id NOT IN (SELECT value FROM json_each(?1))", [json_ids(kept_chat_ids)])?
+}
+
+/// Runs an update of one chat whose `?2` is a time, and answers how many rows changed.
+fn Store.update_chat_time(s: Store, label: str, sql: str, chat_id: str, at: std.time.Timestamp) -> u64 needs { Native } fails { Error } {
+    let c = s.lock(label)?
+    defer Conn.unlock(move c)
+    let q = c.prepare(sql)?
+    defer Stmt.finish(move q)
+    q.text(chat_id)
+    q.time(at)
+    q.run()?
+}
+
+pub fn Store.mark_chat_read(s: Store, chat_id: str, read_at: std.time.Timestamp) needs { Native } fails { Error } {
+    let _ = s.update_chat_time("mark_chat_read", "UPDATE chats SET unread = 0, last_read_at = ?2 WHERE id = ?1", chat_id, read_at)?
+}
+
+pub fn Store.mark_chat_unread(s: Store, chat_id: str, last_read_at: std.time.Timestamp) needs { Native } fails { Error } {
+    let _ = s.update_chat_time("mark_chat_unread", "UPDATE chats SET unread = 1, last_read_at = ?2 WHERE id = ?1", chat_id, last_read_at)?
+}
+
+/// Marks the chat unread when the message is its last one and newer than its last read. Returns
+/// whether it changed.
+pub fn Store.mark_chat_unread_since_read(s: Store, chat_id: str, message_at: std.time.Timestamp) -> bool needs { Native } fails { Error } {
+    let sql = "UPDATE chats SET unread = 1
+               WHERE id = ?1 AND NOT unread AND last_message_at <= ?2
+                 AND (last_read_at IS NULL OR last_read_at < ?2)"
+    s.update_chat_time("mark_chat_unread_since_read", sql, chat_id, message_at)? > 0
+}
+
+fn update_muted(c: Conn, chat_id: str, muted: bool) needs { Native } fails { Error } {
+    let q = c.prepare("UPDATE chats SET muted = ?2 WHERE id = ?1")?
+    defer Stmt.finish(move q)
+    q.text(chat_id)
+    q.bool(muted)
+    let _ = q.run()?
+}
+
+pub fn Store.set_chat_muted(s: Store, chat_id: str, muted: bool) needs { Native } fails { Error } {
+    let c = s.lock("set_chat_muted")?
+    defer Conn.unlock(move c)
+    update_muted(c, chat_id, muted)?
+}
+
+pub fn Store.apply_muted_states(s: Store, states: [(str, bool)]) needs { Native } fails { Error } {
+    let c = s.lock("apply_muted_states")?
+    defer Conn.unlock(move c)
+    c.begin()?
+    for state in states { update_muted(c, state.0, state.1)? }
+    c.commit()?
+}
+
+/// Applies the preview when the message is at least as new as the line (a newer call keeps the
+/// line) or, without a line time, as the chat's last message. With `fill_unknown` it also fills a
+/// line never known (no line, no line time, not deleted) from an older message; only paths that
+/// read the newest messages pass it, so an older page never sets it. Moves the chat time only
+/// forward. Returns whether the row changed.
+pub fn Store.update_chat_preview(
+    s: Store,
+    chat_id: str,
+    message_at: std.time.Timestamp,
+    preview: ChatPreview,
+    fill_unknown: bool,
+) -> bool needs { Native } fails { Error } {
+    let c = s.lock("update_chat_preview")?
+    defer Conn.unlock(move c)
+    let q = c.prepare(
+        "UPDATE chats SET last_message_at = MAX(COALESCE(last_message_at, ?2), ?2), preview_at = ?2, last_message_preview = ?3,
+            last_message_sender_id = ?4, last_message_sender_name = ?5, last_message_deleted = ?6
+         WHERE id = ?1
+           AND (preview_at <= ?2
+                OR (preview_at IS NULL AND (last_message_at IS NULL OR last_message_at <= ?2))
+                OR (?7 AND preview_at IS NULL AND last_message_preview IS NULL AND NOT last_message_deleted))
+           AND (last_message_at IS NULL OR last_message_at < ?2 OR preview_at IS NOT ?2 OR last_message_preview IS NOT ?3
+                OR last_message_sender_id IS NOT ?4 OR last_message_sender_name IS NOT ?5 OR last_message_deleted IS NOT ?6)",
+    )?
+    defer Stmt.finish(move q)
+    q.text(chat_id)
+    q.time(message_at)
+    q.opt_text(preview.text)
+    q.opt_text(preview.sender_id)
+    q.opt_text(preview.sender_name)
+    q.bool(preview.deleted)
+    q.bool(fill_unknown)
+    q.run()? > 0
+}
+
+/// Chats among the `top_rows` first rows of the chat list ([[Store.recent_chats]] order) whose
+/// list line was never known (no line, no line time, not deleted), newest first, with the listed
+/// last message time.
+pub fn Store.chats_with_unknown_line(s: Store, top_rows: u64) -> Vec<(str, std.time.Timestamp)> needs { Native } fails { Error } {
+    let c = s.read("chats_with_unknown_line")?
+    defer Conn.unlock(move c)
+    let q = c.prepare(
+        "SELECT id, last_message_at FROM chats
+         WHERE preview_at IS NULL AND last_message_preview IS NULL AND NOT last_message_deleted
+           AND last_message_at IS NOT NULL
+           AND id IN (SELECT id FROM chats
+                      ORDER BY last_message_at DESC, id LIMIT ?1)
+         ORDER BY last_message_at DESC, id",
+    )?
+    defer Stmt.finish(move q)
+    q.size(top_rows)
+    let out: Vec<(str, std.time.Timestamp)> = []
+    while q.next()? { out.push((q.get_text(0)?, q.need_time(1)?)) }
+    out
+}
+
+/// Writes a list line read from the chat's newest messages, and only the line: the chat time and
+/// unread stay. `read_until` is the newest message the read saw. The line is stored only when
+/// that read reaches the chat's last message, the line is not newer than it, and no newer line
+/// is stored. Returns whether the row changed.
+pub fn Store.fill_chat_line(
+    s: Store,
+    chat_id: str,
+    read_until: std.time.Timestamp,
+    line_at: std.time.Timestamp,
+    preview: ChatPreview,
+) -> bool needs { Native } fails { Error } {
+    let c = s.lock("fill_chat_line")?
+    defer Conn.unlock(move c)
+    let q = c.prepare(
+        "UPDATE chats SET preview_at = ?2, last_message_preview = ?3, last_message_sender_id = ?4,
+            last_message_sender_name = ?5, last_message_deleted = ?6
+         WHERE id = ?1
+           AND (last_message_at IS NULL OR (last_message_at <= ?7 AND ?2 <= last_message_at))
+           AND (preview_at IS NULL OR preview_at <= ?2)
+           AND (preview_at IS NOT ?2 OR last_message_preview IS NOT ?3 OR last_message_sender_id IS NOT ?4
+                OR last_message_sender_name IS NOT ?5 OR last_message_deleted IS NOT ?6)",
+    )?
+    defer Stmt.finish(move q)
+    q.text(chat_id)
+    q.time(line_at)
+    q.opt_text(preview.text)
+    q.opt_text(preview.sender_id)
+    q.opt_text(preview.sender_name)
+    q.bool(preview.deleted)
+    q.time(read_until)
+    q.run()? > 0
+}
+
+pub fn Store.touch_chat_time(s: Store, chat_id: str, at: std.time.Timestamp) -> bool needs { Native } fails { Error } {
+    let sql = "UPDATE chats SET last_message_at = ?2
+               WHERE id = ?1 AND (last_message_at IS NULL OR last_message_at < ?2)"
+    s.update_chat_time("touch_chat_time", sql, chat_id, at)? > 0
+}
+
+pub fn Store.recent_chats(s: Store, limit: u64) -> Vec<ChatRecord> needs { Native } fails { Error } {
+    let c = s.read("recent_chats")?
+    defer Conn.unlock(move c)
+    let chats: Vec<ChatRecord> = []
+    {
+        let q = c.prepare("SELECT $CHAT_COLUMNS FROM chats ORDER BY last_message_at DESC, id LIMIT ?1")?
+        defer Stmt.finish(move q)
+        q.size(limit)
+        while q.next()? { chats.push(chat_from_row(q)?) }
+    }
+    load_members(c, mut chats)?
+    chats
+}
+
+pub fn Store.chat(s: Store, chat_id: str) -> Option<ChatRecord> needs { Native } fails { Error } {
+    let c = s.read("chat")?
+    defer Conn.unlock(move c)
+    let q = c.prepare("SELECT $CHAT_COLUMNS FROM chats WHERE id = ?1")?
+    defer Stmt.finish(move q)
+    q.text(chat_id)
+    if !q.next()? { return .None }
+    let chat = chat_from_row(q)?
+    let members = c.prepare("SELECT user_id, display_name FROM chat_members WHERE chat_id = ?1 ORDER BY position")?
+    defer Stmt.finish(move members)
+    members.text(chat_id)
+    while members.next()? {
+        chat.members.push(MemberRecord { user_id: members.get_opt_text(0)?, display_name: members.get_text(1)? })
+    }
+    .Some(chat)
+}
+
+fn chat_from_row(q: Stmt) -> ChatRecord needs { Native } fails { Error } {
+    ChatRecord {
+        id: q.get_text(0)?,
+        kind: q.get_text(1)?,
+        title: q.get_text(2)?,
+        member_summary: q.get_text(3)?,
+        last_message_at: q.get_time(4)?,
+        last_read_at: q.get_time(5)?,
+        unread: q.get_bool(6)?,
+        last_message_preview: q.get_opt_text(7)?,
+        last_message_sender_id: q.get_opt_text(8)?,
+        last_message_sender_name: q.get_opt_text(9)?,
+        last_message_deleted: q.get_bool(10)?,
+        muted: q.get_bool(11)?,
+        preview_at: q.get_time(12)?,
+        picture_url: q.get_opt_text(13)?,
+    }
+}
+
+fn load_members(c: Conn, mut chats: Vec<ChatRecord>) needs { Native } fails { Error } {
+    if chats.is_empty() { return }
+    let index: std.SecureMap<str, u64> = new_map()?
+    let ids: Vec<str> = []
+    for i in 0..chats.len() {
+        index.insert(chats[i].id.clone(), i)
+        ids.push(chats[i].id.clone())
+    }
+    let q = c.prepare(
+        "SELECT chat_id, user_id, display_name FROM chat_members
+         WHERE chat_id IN (SELECT value FROM json_each(?1))
+         ORDER BY chat_id, position",
+    )?
+    defer Stmt.finish(move q)
+    q.text(json_ids(ids))
+    while q.next()? {
+        let .Some(i) = index.get_cloned_str(q.get_text(0)?) else { continue }
+        chats[i].members.push(MemberRecord { user_id: q.get_opt_text(1)?, display_name: q.get_text(2)? })
+    }
+}

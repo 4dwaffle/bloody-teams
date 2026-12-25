@@ -1,0 +1,308 @@
+/// What cards remember and what a click on them does. One `State` serves every card of a window.
+///
+/// The parent draws cards with `draw_card`, gives `Msg` to `State.on`, and does what the returned `Request` asks: open
+/// the url, send the action to the app, search the choices. It answers with `Msg.Answered` and `Msg.Found`.
+namespace teams.cards
+
+priv const NUMBER_CHARS: str = "0123456789.-"
+priv const SEARCH_DEBOUNCE: std.time.Duration = std.time.millis(300)
+
+/// Where an input stands: the card, its key and the input itself.
+@derive(Eq, Show)
+pub struct Field { pub scope: teams.state.CardScope, pub key: str, pub input: teams.core.CardInput }
+
+/// Everything needed to run an action of a card.
+@derive(Eq, Show)
+pub struct Press { pub scope: teams.state.CardScope, pub key: str, pub action: teams.core.CardAction, pub inputs: Vec<teams.core.CardInput> }
+
+@derive(Eq, Show)
+pub struct ElementSwitch { pub id: str, pub initial: bool, pub forced: Option<bool> }
+
+/// What came back for an action. A new card is given to the parent's own list of cards before.
+@derive(Eq, Show)
+pub enum Answer { Sent, Message { text: str }, Replaced, Failed { reason: str } }
+
+@derive(Copy, Eq, Show)
+pub enum PictureAct { Copy, Download, Share }
+
+@derive(Eq, Show)
+pub enum Msg {
+    OpenUrl { url: str }
+    Run { press: Press }
+    ShowCard { key: str, index: u64 }
+    Elements { root: str, switches: Vec<ElementSwitch> }
+    Slot { key: str, value: u64 }
+    Pick { key: str, value: str }
+    Edit { field: Field, inputs: Vec<teams.core.CardInput>, msg: teams.ui_kit.widgets.EditMsg }
+    CopyCode { code: str }
+    Body { msg: teams.ui_kit.render.BlockMsg }
+    PictureMenu { url: str, share: bool, x: f32, y: f32 }
+    Menu { msg: teams.ui_kit.widgets.MenuMsg }
+    /// Opens the choices or the calendar of an input below it.
+    Open { field: Field, x: f32, y: f32, w: f32, h: f32 }
+    Popup { msg: PopupMsg }
+    /// The answer to `Request.Search`; `.None` when the search failed.
+    Found { key: str, text: str, choices: Option<Vec<teams.core.InputChoice>> }
+    /// The answer to `Request.Run`.
+    Answered { scope: teams.state.CardScope, key: str, answer: Answer }
+    ClearDone { key: str }
+    /// A part with a background picture is `h` points high now.
+    Measured { key: str, h: f32 }
+    CloseDialog
+    Nothing
+}
+
+@derive(Eq)
+pub enum Task { Action { action: teams.core.CardAction }, Submit { data: std.json.Value } }
+
+/// What the parent has to do.
+@derive(Eq)
+pub enum Request {
+    None
+    OpenUrl { url: str }
+    Run { scope: teams.state.CardScope, key: str, task: Task }
+    Search { scope: teams.state.CardScope, key: str, query: teams.core.ChoiceQuery, text: str }
+    OpenPicture { url: str }
+    Picture { act: PictureAct, url: str }
+    CloseDialog
+}
+
+pub struct State {
+    pub cards: teams.state.CardState
+    priv edits: Vec<(str, teams.ui_kit.widgets.Edit)>
+    blocks: teams.ui_kit.render.BlockState
+    menu: Option<teams.ui_kit.widgets.Menu<PictureAct>>
+    priv menu_url: str
+    popup: Option<Popup>
+    priv searches: u64
+    /// The input whose last search for choices failed.
+    failed_search: str
+    /// The value and title an input took from a search, by its key.
+    titles: Map<str, (str, str)>
+    /// How high the parts with a background picture are, by their id.
+    heights: Map<str, f32>
+}
+
+pub fn State.new() -> State needs { std.sys.Random } fails { std.sys.IoError } {
+    State { cards: teams.state.CardState.new()?, edits: [], blocks: std.Default.default(), menu: .None, menu_url: "", popup: .None, searches: 0, failed_search: "", heights: Map.new<str, f32>(), titles: Map.new<str, (str, str)>() }
+}
+
+/// Fills the inputs of a card with their first values. Call it when a card comes on screen; it does nothing twice.
+pub fn State.ensure(mut s: State, scope: teams.state.CardScope, card: teams.core.AdaptiveCard) {
+    for input in card.all_inputs() {
+        let key = scope.input_key(input.id)
+        if s.cards.has_input(key) { continue }
+        let value = input.initial_value()
+        s.cards.seed_input(key, value)
+        if is_typed(input) { s.edits.push((key.clone(), teams.ui_kit.widgets.Edit.of(value))) }
+    }
+}
+
+/// Forgets a card whose content was replaced.
+pub fn State.clear_card(mut s: State, card_key: str) {
+    s.cards.clear_card(card_key)
+    s.edits.retain { entry => !entry.0.starts_with(card_key) }
+    s.popup = .None
+}
+
+fn State.edit(s: State, key: str) -> Option<u64> { s.edits.find_index { entry => entry.0 == key } }
+
+fn is_typed(input: teams.core.CardInput) -> bool { input.kind is .Text(_) | .Number(_) | .Time(_) }
+
+/// Whether the choices open in a list of their own instead of standing in the card.
+pub fn uses_select(choice: teams.core.ChoiceInput) -> bool { choice.query.is_some() || !choice.multi && choice.style != .Expanded }
+
+pub fn inline_action_key(input_key: str) -> str { "$input_key-inline" }
+
+/// What an input takes of typed or pasted text when `rest` characters stand beside it.
+priv fn accepted(input: teams.core.CardInput, text: str, whole: str, rest: u64) -> str {
+    match input.kind {
+        .Text(line) => {
+            let clean = if line.multiline { text.clone() } else { text.replace("\r", "").replace("\n", " ").clone() }
+            let .Some(most) = line.max_length else { return clean }
+            first_chars(clean, if most > rest { most - rest } else { 0 })
+        }
+        .Number(_) => if is_number_start(whole) { text.clone() } else { "" }
+        .Time(_) => if is_time_start(whole) { text.clone() } else { "" }
+        _ => text.clone()
+    }
+}
+
+priv fn first_chars(text: str, count: u64) -> str {
+    let end: u64 = 0
+    for _ in 0..count {
+        if end >= text.len() { break }
+        end = end + std.text.scalar_len(text.byte(end))
+    }
+    "${text[..end]}"
+}
+
+/// `^-?\d*\.?\d*$`
+fn is_number_start(text: str) -> bool {
+    let dots: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '-' { if i != 0 { return false } }
+        else if c == '.' { dots = dots + 1 }
+        else if !std.text.is_ascii_digit(c) { return false }
+    }
+    dots <= 1
+}
+
+/// `H:MM` or `HH:MM` as far as it is typed.
+fn is_time_start(text: str) -> bool {
+    if text.len() > 5 { return false }
+    let colons: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == ':' { colons = colons + 1 } else if !std.text.is_ascii_digit(text.byte(i)) { return false }
+    }
+    colons <= 1
+}
+
+/// The text of a password field, one dot per character, and where a byte of one stands in the other.
+fn masked(text: str) -> str { std.text.repeat("\u{2022}", std.text.char_count(text)) }
+
+priv fn unmasked_at(text: str, at: u64) -> u64 { first_chars(text, at / 3).len() }
+
+priv fn unmask(text: str, move msg: teams.ui_kit.widgets.EditMsg) -> teams.ui_kit.widgets.EditMsg {
+    match move msg {
+        .Move { to, extend, goal_x } => .Move { to: unmasked_at(text, to), extend, goal_x }
+        .Delete { from, to } => .Delete { from: unmasked_at(text, from), to: unmasked_at(text, to) }
+        .Press { from, to } => .Press { from: unmasked_at(text, from), to: unmasked_at(text, to) }
+        .Drag { to } => .Drag { to: unmasked_at(text, to) }
+        other => move other
+    }
+}
+
+fn is_password(input: teams.core.CardInput) -> bool { input.kind is .Text(line) && line.style == .Password }
+
+fn State.validate(mut s: State, field: Field) needs { teams.base.Locale } {
+    match field.input.validate(s.cards.input_value(field.key)) {
+        .Some(message) => s.cards.set_input_error(field.key, message)
+        .None => s.cards.clear_input_errors([field.key.clone()])
+    }
+}
+
+/// Checks the inputs and puts their values into the action. `.None` when an input refuses; the card then shows why.
+pub fn State.task(mut s: State, press: Press) -> Option<Task> needs { teams.base.Locale } {
+    let submits = press.action.kind is .Submit(_) | .Execute(_)
+    let action = press.action.clone()
+    if submits && action.collects_inputs {
+        s.cards.clear_input_errors([press.scope.input_key(input.id) for input in press.inputs])
+        let cards = s.cards
+        let collected = try teams.core.collect_input_values(press.inputs, { input => cards.input_value(press.scope.input_key(input.id)) })
+        match collected {
+            .Ok(values) => { action = action.with_inputs(values) }
+            .Err(refused) => {
+                for error in refused.errors { s.cards.set_input_error(press.scope.input_key(error.id), error.message) }
+                return .None
+            }
+        }
+    }
+    if press.scope.surface == .Dialog && action.kind is .Submit(submit) { return .Some(.Submit { data: submit.data.clone() }) }
+    .Some(.Action { action })
+}
+
+priv fn State.run(mut s: State, press: Press) -> Request needs { teams.base.Locale } {
+    if press.action.kind is .OpenUrl(url) { return open_url(url) }
+    if s.cards.is_busy(press.key) { return .None }
+    let .Some(task) = s.task(press) else { return .None }
+    s.cards.set_phase(press.key, .Busy)
+    s.cards.clear_note(press.scope.card_key())
+    .Run { scope: press.scope.clone(), key: press.key.clone(), task }
+}
+
+/// A card may open web addresses only, checked as every link of the app.
+priv fn open_url(url: str) -> Request {
+    match teams.base.open_link.openable_url(url) {
+        .Some(checked) => .OpenUrl { url: checked }
+        .None => .None
+    }
+}
+
+priv fn State.edited(mut s: State, field: Field, inputs: Vec<teams.core.CardInput>, move msg: teams.ui_kit.widgets.EditMsg) -> Request needs { teams.ui_kit.clipboard.Clipboard, teams.base.Locale } {
+    let .Some(ix) = s.edit(field.key) else { return .None }
+    let secret = is_password(field.input)
+    let change = if secret { unmask(s.edits[ix].1.text, move msg) } else { move msg }
+    if change is .Insert { text } {
+        let before = s.edits[ix].1.text
+        let (from, to) = s.edits[ix].1.marked()
+        let whole = "${before[..from]}$text${before[to..]}"
+        let rest = std.text.char_count(before) - std.text.char_count(before[from..to])
+        let taken = accepted(field.input, text, whole, rest)
+        if taken.is_empty() && !text.is_empty() { return .None }
+        change = .Insert { text: taken }
+    }
+    let leaves = change == .Focus { on: false }
+    match s.edits[ix].1.on(move change) {
+        .Changed => { let _ = s.cards.set_input_value(field.key, s.edits[ix].1.text) }
+        .Copy { text } => {
+            if !secret { let _ = teams.ui_kit.clipboard.Clipboard.write(teams.ui_kit.clipboard.Clip.of_text(text)) }
+            let _ = s.cards.set_input_value(field.key, s.edits[ix].1.text)
+        }
+        .Paste => {
+            let clip = teams.ui_kit.clipboard.Clipboard.read()
+            if !clip.text.is_empty() { return s.edited(field, inputs, .Insert { text: clip.text }) }
+        }
+        .Submit => {
+            if field.input.kind is .Text(line) && line.inline_action is .Some(inline) {
+                return s.run(Press { scope: field.scope.clone(), key: inline_action_key(field.key), action: inline.get().action, inputs: inputs.clone() })
+            }
+        }
+        .None => ()
+    }
+    if leaves { s.validate(field) }
+    .None
+}
+
+pub fn State.on<Job>(mut s: State, move msg: Msg, mut fx: teams.ui_kit.Fx<Msg, Job>) -> Request needs { teams.ui_kit.clipboard.Clipboard, teams.base.Locale } {
+    match move msg {
+        .OpenUrl { url } => return open_url(url)
+        .Run { press } => return s.run(press)
+        .ShowCard { key, index } => s.cards.toggle_open_card(key, index)
+        .Elements { root, switches } => { for one in switches { s.cards.toggle_visibility("$root/${one.id}", one.initial, one.forced) } }
+        .Slot { key, value } => s.cards.set_slot(key, value)
+        .Pick { key, value } => { let _ = s.cards.set_input_value(key, value) }
+        .Edit { field, inputs, msg } => return s.edited(field, inputs, move msg)
+        .CopyCode { code } => { let _ = teams.ui_kit.clipboard.Clipboard.write(teams.ui_kit.clipboard.Clip.of_text(code)) }
+        .Body { msg } => {
+            let left: teams.ui_kit.render.BlockAction = .None
+            fx.scope({ move msg: teams.ui_kit.render.BlockMsg => Msg.Body { msg } }, { move job: Job => job }) { mut fx => left = s.blocks.on(move msg, mut fx) }
+            match move left {
+                .Copy { text } => { let _ = teams.ui_kit.clipboard.Clipboard.write(teams.ui_kit.clipboard.Clip.of_text(text)) }
+                .OpenImage { url } => return .OpenPicture { url }
+                .None => ()
+            }
+        }
+        .PictureMenu { url, share, x, y } => {
+            s.menu_url = url
+            s.menu = .Some(teams.ui_kit.widgets.Menu.at_point(picture_items(share), x, y))
+        }
+        .Menu { msg } => {
+            if teams.ui_kit.widgets.menu_on(mut s.menu, msg) is .Some(act) { return .Picture { act, url: s.menu_url.clone() } }
+        }
+        .Open { field, x, y, w, h } => {
+            s.popup = .Some(Popup.open(field, s.cards.input_value(field.key), ui.Rect.new(x, y, w, h)))
+        }
+        .Popup { msg } => return s.on_popup(move msg, mut fx)
+        .Found { key, text, choices } => s.found(key, text, move choices)
+        .Answered { scope, key, answer } => {
+            match move answer {
+                .Failed { reason } => {
+                    s.cards.set_phase(key, .Failed { reason: teams.ui_kit.own(teams.state.short_reason(reason)) })
+                    return .None
+                }
+                .Message { text } => s.cards.set_note(scope.card_key(), text)
+                .Replaced => s.clear_card(scope.card_key())
+                .Sent => ()
+            }
+            s.cards.set_phase(key, .Done)
+            fx.after(teams.state.DONE_HOLD, Msg.ClearDone { key })
+        }
+        .ClearDone { key } => s.cards.clear_done(key)
+        .Measured { key, h } => { s.heights.insert(key, h) }
+        .CloseDialog => return .CloseDialog
+        .Nothing => ()
+    }
+    .None
+}

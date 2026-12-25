@@ -1,0 +1,160 @@
+namespace teams.chatsvc
+
+pub const GOOGLE_CLIENT_ID_ENV: str = "TEAMS_GOOGLE_CLIENT_ID"
+pub const GOOGLE_CLIENT_SECRET_ENV: str = "TEAMS_GOOGLE_CLIENT_SECRET"
+const AUTH_URL: str = "https://accounts.google.com/o/oauth2/v2/auth"
+const TOKEN_URL: str = "https://oauth2.googleapis.com/token"
+const SCOPES: str = "https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/userinfo.email"
+@derive(Show, Eq) pub struct GoogleOAuth {
+    pub client_id: str
+    pub client_secret: str
+}
+
+@derive(Show, Eq) pub struct AuthPending {
+    pub authorize_url: str
+    pub redirect_uri: str
+    pub state: str
+    pub code_verifier: str
+}
+
+@derive(Show, Eq, std.Json) pub struct TokenBundle {
+    pub access_token: str
+    @std.Json(default) pub refresh_token: str
+    @std.Json(default) pub expires_in: i64
+    @std.Json(default) pub token_type: str
+}
+
+/// The hash of the operating system, for the one-way form of a sign-in secret. `std.crypto` is not audited and
+/// stays out of sign-ins.
+pub shareable service Sha256 { fn digest(bytes: Vec<u8>) -> Vec<u8> }
+
+/// The runtime environment, then `built_in`, a client that the caller has. Empty strings count as missing.
+/// Used when Settings has no saved pair.
+pub fn client_id_from_env(built_in: Option<GoogleOAuth>) -> Option<GoogleOAuth> needs { std.sys.Env } {
+    client_from_stored(.None, .None, built_in)
+}
+
+/// A saved id and secret win only together. Otherwise the same order as
+/// [`client_id_from_env`]: runtime env, then the built-in client.
+pub fn client_from_stored(stored_id: Option<str>, stored_secret: Option<str>, built_in: Option<GoogleOAuth>) -> Option<GoogleOAuth> needs { std.sys.Env } {
+    let built_in_id: Option<str> = .None
+    let built_in_secret: Option<str> = .None
+    if built_in is .Some(client) {
+        built_in_id = .Some(client.client_id.clone())
+        built_in_secret = .Some(client.client_secret.clone())
+    }
+    resolve_oauth(
+        stored_id,
+        stored_secret,
+        std.sys.Env.var(GOOGLE_CLIENT_ID_ENV),
+        std.sys.Env.var(GOOGLE_CLIENT_SECRET_ENV),
+        built_in_id,
+        built_in_secret,
+    )
+}
+
+fn resolve_oauth(
+    stored_id: Option<str>,
+    stored_secret: Option<str>,
+    runtime_id: Option<str>,
+    runtime_secret: Option<str>,
+    compile_id: Option<str>,
+    compile_secret: Option<str>,
+) -> Option<GoogleOAuth> {
+    if first_non_empty(stored_id) is .Some(client_id) && first_non_empty(stored_secret) is .Some(client_secret) {
+        return .Some(GoogleOAuth { client_id, client_secret })
+    }
+    let client_id = or_opt(first_non_empty(runtime_id), first_non_empty(compile_id)) ?? return .None
+    let client_secret = or_default(or_opt(first_non_empty(runtime_secret), first_non_empty(compile_secret)))
+    .Some(GoogleOAuth { client_id, client_secret })
+}
+
+fn first_non_empty(value: Option<str>) -> Option<str> {
+    let text = (value.clone() ?? return .None).trim().clone()
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+pub fn GoogleOAuth.begin(me: GoogleOAuth, redirect_uri: str) -> AuthPending needs { std.sys.Random, Sha256 } fails { Error } {
+    let state = random_url_token(16)?
+    let code_verifier = random_url_token(32)?
+    let query = form_encoded([
+        ("client_id", me.client_id.clone()),
+        ("redirect_uri", redirect_uri.clone()),
+        ("response_type", "code"),
+        ("scope", SCOPES),
+        ("access_type", "offline"),
+        ("prompt", "consent"),
+        ("state", state.clone()),
+        ("code_challenge", code_challenge(code_verifier)),
+        ("code_challenge_method", "S256"),
+    ])
+    AuthPending { authorize_url: "${AUTH_URL}?${query}", redirect_uri: redirect_uri.clone(), state, code_verifier }
+}
+
+/// `application/x-www-form-urlencoded`
+fn form_encoded(pairs: Vec<(str, str)>) -> str {
+    let out = ""
+    for (key, value) in pairs {
+        if !out.is_empty() { out.push("&") }
+        push_form(mut out, key)
+        out.push("=")
+        push_form(mut out, value)
+    }
+    out
+}
+
+fn push_form(mut out: str, text: str) {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '*' || b == '-' || b == '.' || b == '_' {
+            std.text.push_byte(mut out, b & 127)
+        } else if b == ' ' {
+            out.push("+")
+        } else {
+            push_percent(mut out, b)
+        }
+    }
+}
+
+pub fn exchange_code(
+    oauth: GoogleOAuth,
+    pending: AuthPending,
+    code: str,
+) -> TokenBundle needs { teams.net.Http } fails { Error } {
+    let form: Vec<(str, str)> = [
+        ("code", code.clone()),
+        ("client_id", oauth.client_id.clone()),
+        ("redirect_uri", pending.redirect_uri.clone()),
+        ("grant_type", "authorization_code"),
+        ("code_verifier", pending.code_verifier.clone()),
+    ]
+    if !oauth.client_secret.is_empty() { form.push(("client_secret", oauth.client_secret.clone())) }
+    ask_for_token(form)?
+}
+
+pub fn refresh_access_token(oauth: GoogleOAuth, refresh_token: str) -> TokenBundle needs { teams.net.Http } fails { Error } {
+    let form: Vec<(str, str)> = [
+        ("client_id", oauth.client_id.clone()),
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh_token.clone()),
+    ]
+    if !oauth.client_secret.is_empty() { form.push(("client_secret", oauth.client_secret.clone())) }
+    let tokens = ask_for_token(form)?
+    if tokens.refresh_token.is_empty() { tokens.refresh_token = refresh_token.clone() }
+    tokens
+}
+
+fn ask_for_token(form: Vec<(str, str)>) -> TokenBundle needs { teams.net.Http } fails { Error } {
+    let answer = google_send(.Post, TOKEN_URL, [web_header("Content-Type", "application/x-www-form-urlencoded")], form_encoded(form))?
+    let body = answer.json()?
+    if !answer.is_success() { fail api_error(answer.status, TOKEN_URL, body) }
+    (try std.json.decode<TokenBundle>(body.encode())).ok() ?? fail Error.UnexpectedAnswer { value: "the answer carries no access token" }
+}
+
+fn random_url_token(bytes: u64) -> str needs { std.sys.Random } fails { Error } {
+    let buffer: Vec<u8> = []
+    for _ in 0..bytes { buffer.push((std.rand.below(256) ?? fail no_random()).to_u8()) }
+    base64_url_of(buffer)
+}
+
+fn code_challenge(verifier: str) -> str needs { Sha256 } { base64_url_of(Sha256.digest(std.slice.to_vec(std.bytes.of_str(verifier)))) }

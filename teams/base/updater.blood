@@ -1,0 +1,235 @@
+/// Installing a staged update: which files move where, the restart into the new program and the
+/// clean-up after it.
+namespace teams.base.updater
+
+pub const POLL_INTERVAL: std.time.Duration = std.time.Duration { ns: 15_000_000_000 }
+
+const UPDATE_DIRECTORY: str = "update"
+const EXE_NAME: str = "teams.exe"
+const OLD_EXE_NAME: str = "teams.old.exe"
+const PDB_NAME: str = "teams.pdb"
+const VERSION_FILE_NAME: str = "version.txt"
+pub const RELAUNCH_ENV: str = "BLOODY_TEAMS_RELAUNCH"
+const CLEANUP_ATTEMPTS: u32 = 30
+const CLEANUP_INTERVAL: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
+/// The kill is only the backstop when the stop hangs. 8 s because stopping a hung
+/// Firefox on Linux needs up to 6 s.
+const QUIT_GRACE_MS: u32 = 8000
+const PREVIOUS_EXIT_TIMEOUT_MS: u32 = 30000
+
+pub fn running_version() -> str needs { teams.base.Native } { teams.base.version.build_version() }
+
+@derive(Eq, Show)
+pub enum UpdateStatus { UpToDate, Ready, Installing, Failed { reason: str } }
+
+@derive(Copy, Eq, Show)
+pub struct IdleInputs { pub window_active: bool, pub composer_empty: bool, pub send_in_flight: bool, pub in_call: bool }
+
+pub fn is_idle(inputs: IdleInputs) -> bool { !inputs.window_active && inputs.composer_empty && !inputs.send_in_flight && !inputs.in_call }
+
+pub fn update_is_ready(running: str, published: Option<str>, update_exe_exists: bool) -> bool {
+    let version = (published ?? "").trim().clone()
+    update_exe_exists && !version.is_empty() && version != running
+}
+
+@derive(Eq, Show)
+pub struct UpdatePaths {
+    pub exe: str,
+    pub old_exe: str,
+    pub update_exe: str,
+    pub version_file: str,
+    pub pdb: str,
+    pub update_pdb: str,
+}
+
+pub fn UpdatePaths.beside(exe: str) -> UpdatePaths {
+    let directory = teams.base.path_parent(exe) ?? "."
+    let update_directory = teams.base.join_path(directory, UPDATE_DIRECTORY)
+    UpdatePaths {
+        exe: exe.clone(),
+        old_exe: teams.base.join_path(directory, OLD_EXE_NAME),
+        update_exe: teams.base.join_path(update_directory, EXE_NAME),
+        version_file: teams.base.join_path(update_directory, VERSION_FILE_NAME),
+        pdb: teams.base.join_path(directory, PDB_NAME),
+        update_pdb: teams.base.join_path(update_directory, PDB_NAME),
+    }
+}
+
+@derive(Eq, Show)
+pub enum FileOperation {
+    RemoveIfExists { path: str },
+    Rename { source: str, target: str },
+    ReplaceIfPresent { source: str, target: str },
+}
+
+pub fn swap_plan(paths: UpdatePaths) -> Vec<FileOperation> {
+    [
+        .RemoveIfExists { path: paths.old_exe.clone() },
+        .Rename { source: paths.exe.clone(), target: paths.old_exe.clone() },
+        .Rename { source: paths.update_exe.clone(), target: paths.exe.clone() },
+        .ReplaceIfPresent { source: paths.update_pdb.clone(), target: paths.pdb.clone() },
+        .RemoveIfExists { path: paths.version_file.clone() },
+    ]
+}
+
+fn apply_operation(operation: FileOperation) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match operation {
+        .RemoveIfExists { path } => if teams.base.exists(path) { std.sys.Fs.remove(path)? },
+        .Rename { source, target } => std.sys.Fs.rename(source, target)?,
+        .ReplaceIfPresent { source, target } => if teams.base.exists(source) {
+            if teams.base.exists(target) { std.sys.Fs.remove(target) ?? () }
+            std.sys.Fs.rename(source, target) ?? ()
+        },
+    }
+}
+
+/// Runs the plan. On failure undoes the completed renames and returns the error.
+pub fn apply_plan(plan: Vec<FileOperation>) -> Vec<FileOperation> needs { std.sys.Fs } fails { teams.base.release_signature.UpdateError } {
+    let completed: Vec<FileOperation> = []
+    for operation in plan {
+        if (try apply_operation(operation)) is .Err { error } {
+            roll_back(completed)
+            fail teams.base.release_signature.refused("$operation: ${teams.base.io_text(error)}")
+        }
+        completed.push(operation.clone())
+    }
+    completed
+}
+
+pub fn roll_back(completed: Vec<FileOperation>) needs { std.sys.Fs } {
+    let left = completed.len()
+    while left > 0 {
+        left -= 1
+        if completed[left] is .Rename { source, target } { std.sys.Fs.rename(target, source) ?? () }
+    }
+}
+
+const DISABLE_VARIABLE: str = "BLOODY_TEAMS_DISABLE_UPDATES"
+
+/// Set by IT to keep the installed version: no release checks, no downloads, no swaps.
+pub fn updates_disabled() -> bool needs { std.sys.Env } {
+    let value = std.sys.Env.var(DISABLE_VARIABLE) ?? ""
+    !value.is_empty() && value != "0"
+}
+
+pub fn check(paths: UpdatePaths) -> bool needs { teams.base.Native, std.sys.Fs, std.sys.Env } {
+    if updates_disabled() { return false }
+    let published: Option<str> = .Some(std.sys.Fs.read_text(paths.version_file) ?? "")
+    update_is_ready(running_version(), published, teams.base.exists(paths.update_exe))
+        && (try teams.base.release_signature.verify_file(paths.update_exe)) is .Ok { .. }
+}
+
+pub fn current_paths() -> Option<UpdatePaths> needs { teams.base.Native } {
+    match teams.base.current_exe() {
+        .Some(exe) => .Some(UpdatePaths.beside(exe)),
+        .None => .None,
+    }
+}
+
+/// `open_link` is a message link still waiting for its chat; the new version opens it.
+pub fn install_and_relaunch(paths: UpdatePaths, open_link: Option<str>)
+    needs { teams.base.Native, std.sys.Fs, std.sys.Env }
+    fails { teams.base.release_signature.UpdateError }
+{
+    teams.base.release_signature.verify_file(paths.update_exe)?
+    let completed = apply_plan(swap_plan(paths))?
+    // A message link still waiting for its chat opens in the new version.
+    let arguments = teams.base.start_flags.restart_arguments_with_link(open_link)
+    let previous = "${teams.base.Native.process_id()}"
+    let code = teams.base.Native.spawn(command_line(paths.exe, arguments), RELAUNCH_ENV, previous)
+    if code != 0 {
+        roll_back(completed)
+        fail teams.base.release_signature.refused("Start: ${teams.base.error_text(code)}")
+    }
+}
+
+/// The command line that a program reads back as `arguments`, by the rules of the Microsoft C runtime.
+fn command_line(program: str, arguments: [str]) -> str {
+    let line = "\"$program\""
+    for argument in arguments {
+        line.push(" ")
+        line.push(quoted(argument))
+    }
+    line
+}
+
+fn quoted(argument: str) -> str {
+    let plain = !argument.is_empty()
+    for i in 0..argument.len() {
+        let b = argument.byte(i)
+        if b == ' ' || b == '\t' || b == '"' || b == '\n' { plain = false }
+    }
+    if plain { return argument.clone() }
+    let out = "\""
+    // Backslashes count double only in front of a quote.
+    let slashes = 0u64
+    let start = 0u64
+    for i in 0..argument.len() {
+        let b = argument.byte(i)
+        if b == '\\' {
+            slashes += 1
+            continue
+        }
+        if b == '"' {
+            out.push(argument[start..i])
+            for _ in 0..slashes + 1 { out.push("\\") }
+            start = i
+        }
+        slashes = 0
+    }
+    out.push(argument[start..argument.len()])
+    for _ in 0..slashes { out.push("\\") }
+    "$out\""
+}
+
+pub fn previous_process_id(relaunch_value: str) -> Option<u32> {
+    let id = std.text.parse_u64(relaunch_value.trim()) ?? return .None
+    if id > 0xffff_ffff { .None } else { .Some(id.to_u32()) }
+}
+
+pub fn wait_for_previous_exit(relaunch_value: str) needs { teams.base.Native } {
+    if previous_process_id(relaunch_value) is .Some(id) { teams.base.Native.wait_for_exit(id, PREVIOUS_EXIT_TIMEOUT_MS) }
+}
+
+pub fn exit_after_grace() needs { teams.base.Native } { teams.base.Native.terminate_after(QUIT_GRACE_MS) }
+
+/// Skips DLL unload, which takes seconds with WebRTC and WebView2 loaded and keeps the database locked.
+pub fn exit_now() needs { teams.base.Native } { teams.base.Native.terminate() }
+
+/// Whether this build may replace itself from GitHub releases. macOS ships a `.app` and does not
+/// swap its Mach-O in place, and an update on Linux is not implemented.
+pub fn self_update_allowed() -> bool needs { teams.base.Native } {
+    teams.base.release_signature.required() && std.os.target() is .Windows
+}
+
+const PRESCAN_CHUNK: u64 = 1048576
+
+/// Reading the new exe once lets the virus scanner finish before the restart, which otherwise blocks process start for seconds.
+pub fn prescan(update_exe: str) needs { std.sys.Fs } {
+    let file = std.sys.Fs.open(update_exe, .Read) ?? return
+    let buffer = std.bytes.Bytes.new()
+    let at = 0u64
+    loop {
+        buffer.clear()
+        let got = std.sys.Fs.read_at(file, at, PRESCAN_CHUNK, mut buffer) ?? 0
+        if got == 0 { break }
+        at += got
+    }
+    std.sys.Fs.close(move file) ?? ()
+}
+
+/// Deletes the program an update replaced. It retries for half a minute while the old process still
+/// ends, so call it from a task.
+pub fn clean_up_old_binary() needs { teams.base.Native, std.sys.Fs, std.sys.Clock } {
+    let .Some(paths) = current_paths() else { return }
+    remove_old_binary(paths.old_exe)
+}
+
+fn remove_old_binary(old_exe: str) needs { std.sys.Fs, std.sys.Clock } {
+    if !teams.base.exists(old_exe) { return }
+    for _ in 0..CLEANUP_ATTEMPTS {
+        std.sys.Fs.remove(old_exe) ?? ()
+        if !teams.base.exists(old_exe) { return }
+        std.sys.Clock.sleep(CLEANUP_INTERVAL)
+    }
+}

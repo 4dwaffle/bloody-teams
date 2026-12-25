@@ -1,0 +1,181 @@
+/// A small HTTP and WebSocket server on 127.0.0.1 for tests, also those of other packages. Every wait
+/// ends when its scope is cancelled, so a failed client never leaves a test hanging.
+namespace teams.net.loopback
+
+pub linear struct Peer { priv fd: std.os.Fd, priv got: std.bytes.Bytes }
+
+/// Adds what has arrived to `got` without waiting: how many bytes, `0` when the other side is gone, `.None` when nothing is there yet.
+pub fn Peer.take_arrived(p: Peer, mut got: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } {
+    try { .Some(std.sys.Net.recv(p.fd, mut got)?) } catch { std.sys.IoError { kind, .. } => if kind is .WouldBlock { .None } else { .Some(0) } }
+}
+
+priv fn wait_more() needs { std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    if teams.net.cancelled() { fail std.sys.io(.TimedOut, "loopback") }
+    std.time.sleep(std.time.millis(1))
+}
+
+pub fn listen() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } { listen_on(std.sys.SocketAddr.localhost(0))? }
+
+pub fn listen_on(addr: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    listener
+}
+
+/// `http://127.0.0.1:<port>`.
+pub fn base(listener: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } { "http://127.0.0.1:${std.sys.Net.local_port(listener)?}" }
+
+/// The address of a port nobody listens on.
+pub fn closed_port() -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    base(listener)?
+}
+
+pub fn accept(listener: std.os.Fd) -> Peer needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    loop {
+        let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(listener)?) } catch {
+            std.sys.IoError { kind, path } => if kind is .WouldBlock { .None } else { fail std.sys.IoError { kind, path: path.clone() } }
+        }
+        if move next is .Some(fd) { break Peer { fd, got: std.bytes.Bytes.new() } }
+        wait_more()?
+    }
+}
+
+/// Whether nobody connects within `ms`.
+pub fn stays_quiet(listener: std.os.Fd, ms: i64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    std.time.sleep(std.time.millis(ms))
+    let next = try std.sys.Net.accept_nonblocking(listener)
+    match move next {
+        .Ok(fd) => { std.sys.Net.close_quiet(move fd); false }
+        .Err(_) => true,
+    }
+}
+
+/// Reads once more; false at the end of the stream, also a broken one.
+priv fn Peer.fill(mut p: Peer) -> bool needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    loop {
+        let read: Option<u64> = try { .Some(std.sys.Net.recv(p.fd, mut p.got)?) } catch {
+            std.sys.IoError { kind, .. } => if kind is .WouldBlock { .None } else { .Some(0) }
+        }
+        if read is .Some(count) { break count > 0 }
+        wait_more()?
+    }
+}
+
+/// The next request with its body, by `Content-Length`. Empty when the client left.
+pub fn Peer.read_request(mut p: Peer) -> str needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let looked: u64 = 0
+    loop {
+        let end = std.bytes.find(p.got, looked, p.got.len(), "\r\n\r\n")
+        if end < p.got.len() {
+            let head = std.text.ascii_lower_str(std.text.from_utf8_lossy(p.got.view_range(0, end)))
+            let length: u64 = 0
+            for line in head.split("\r\n") {
+                if line.starts_with("content-length:") { length = std.num.parse_u64(line[15..line.len()].trim()) ?? 0 }
+            }
+            looked = end
+            let whole = end + 4 + length
+            if p.got.len() >= whole {
+                let text = std.text.from_utf8_lossy(p.got.view_range(0, whole))
+                p.got.consume(whole)
+                break text
+            }
+        }
+        if !p.fill()? { break "" }
+    }
+}
+
+pub fn Peer.send(p: Peer, bytes: [u8]) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.from_vec(bytes.to_vec())
+    let at: u64 = 0
+    while at < out.len() {
+        let wrote = try { std.sys.Net.send_from(p.fd, out, at)? } catch {
+            std.sys.IoError { kind, path } => if kind is .WouldBlock { 0u64 } else { fail std.sys.IoError { kind, path: path.clone() } }
+        }
+        if wrote == 0 { wait_more()? }
+        at += wrote
+    }
+}
+
+/// An answer that closes the connection.
+pub fn Peer.reply(p: Peer, status: str, extra: str, body: str) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    p.send("HTTP/1.1 $status\r\n${extra}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")?
+}
+
+pub fn Peer.close(move p: Peer) needs { std.sys.Net } {
+    let Peer { fd, .. } = move p
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Answers the WebSocket handshake in `request`.
+pub fn Peer.upgrade(p: Peer, request: str) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let key = ""
+    for line in request.split("\r\n") {
+        if std.text.ascii_lower_str(line).starts_with("sec-websocket-key:") { key = line[18..line.len()].trim() }
+    }
+    let digest = std.crypto.sha1("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    p.send("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${std.enc.base64_str(digest, .Standard)}\r\n\r\n")?
+}
+
+/// One raw frame. `opcode` 0 continues a message, 1 is text, 2 binary, 8 close.
+pub fn Peer.send_raw(p: Peer, last: bool, opcode: u8, payload: [u8]) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(payload.len + 10)
+    out.push_byte(if last { 128u8 | opcode } else { opcode })
+    if payload.len < 126 {
+        out.push_byte(payload.len.to_u8())
+    } else if payload.len < 65536 {
+        out.push_byte(126)
+        out.push_u16_be(payload.len.to_u16())
+    } else {
+        out.push_byte(127)
+        out.push_u64_be(payload.len)
+    }
+    out.push_bytes(payload)
+    p.send(out)?
+}
+
+pub fn Peer.send_frame(p: Peer, frame: teams.net.Frame) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    match frame {
+        .Text { text } => p.send_raw(true, 1, text)?,
+        .Binary { bytes } => p.send_raw(true, 2, bytes)?,
+        .Closed { code } => p.send_raw(true, 8, [(code >> 8).to_u8(), (code & 255).to_u8()])?,
+        .Idle => (),
+    }
+}
+
+/// The client's next message; `.Closed` when it says goodbye, `.None` when the connection ended.
+pub fn Peer.recv_frame(mut p: Peer) -> Option<teams.net.Frame> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let message = std.bytes.Bytes.new()
+    let kind: u8 = 0
+    loop {
+        while p.got.len() < 2 { if !p.fill()? { return .None } }
+        let first = p.got.view_range(0, 1)[0]
+        let short = (p.got.view_range(1, 2)[0] & 127u8).to_u64()
+        let start: u64 = if short == 127 { 10 } else if short == 126 { 4 } else { 2 }
+        while p.got.len() < start + 4 { if !p.fill()? { return .None } }
+        let len: u64 = short
+        if short > 125 {
+            len = 0
+            for i in 2..start { len = len * 256 + p.got.view_range(i, i + 1)[0].to_u64() }
+        }
+        // A client always masks.
+        while p.got.len() < start + 4 + len { if !p.fill()? { return .None } }
+        let mask = p.got.view_range(start, start + 4).to_vec()
+        let payload = p.got.view_range(start + 4, start + 4 + len).to_vec()
+        for i in 0..len { payload[i] = payload[i] ^ mask[i % 4] }
+        p.got.consume(start + 4 + len)
+        let opcode = first & 15u8
+        if opcode == 8 {
+            return .Some(.Closed { code: if len >= 2 { payload[0].to_u32() * 256 + payload[1].to_u32() } else { 1005 } })
+        }
+        if opcode == 9 || opcode == 10 { continue }
+        if opcode != 0 { kind = opcode }
+        message.push_bytes(payload)
+        if first >= 128 {
+            if kind == 1 { return .Some(.Text { text: std.text.from_utf8_lossy(message) }) }
+            return .Some(.Binary { bytes: message.into_vec() })
+        }
+    }
+}

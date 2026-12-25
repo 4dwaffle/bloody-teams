@@ -1,0 +1,642 @@
+/// Starting calls, their updates and their end.
+namespace teams.state
+
+const LOBBY_TONE_THROTTLE: std.time.Duration = std.time.seconds(30)
+const TIMER_REFRESH: std.time.Duration = std.time.millis(500)
+const SHARE_SOURCES_EVERY_TICKS: u64 = 10
+const DEMO_LOBBY_MEETING: str = "demo-chat-meeting-retro"
+const DEMO_CROWD: u64 = 11
+const DEMO_SMALL_MEETING: u64 = 4
+
+/// The report of a call. It outlives its call.
+struct CallReport { call_id: u64, pending: teams.call_model.PendingReport }
+
+pub fn AppState.start_test_call(mut s: AppState, mut cx: Cx) needs { Ui } {
+    if s.call.is_some() {
+        s.show_call(true, mut cx)
+        return
+    }
+    let .Some(start) = s.place_call(.Echo, .Test, .Off, mut cx) else { return }
+    s.begin_call(start, teams.call_model.CallModel.test_call(), .None, mut cx)
+}
+
+pub fn AppState.start_chat_call(mut s: AppState, conversation_id: str, mut cx: Cx) needs { Ui } { s.start_chat_call_with(conversation_id, false, mut cx) }
+
+pub fn AppState.start_chat_video_call(mut s: AppState, conversation_id: str, mut cx: Cx) needs { Ui } { s.start_chat_call_with(conversation_id, true, mut cx) }
+
+fn AppState.start_chat_call_with(mut s: AppState, conversation_id: str, with_video: bool, mut cx: Cx) needs { Ui } {
+    if s.call.is_some() {
+        s.show_call(true, mut cx)
+        return
+    }
+    let chat = s.sidebar.chats.find({ known => known.id == conversation_id })
+    if chat is .Some(found) && is_echo_chat(found) {
+        s.start_test_call(mut cx)
+        return
+    }
+    let group_chat = if chat is .Some(found) { std.text.eq_ignore_ascii_case(found.kind, "group") } else { false }
+    let plan: Option<CallPlan> = if chat is .Some(found) { plan_for_chat(found, s.directory.me) } else { .None }
+    let .Some(call) = plan else {
+        s.raise_notice(tr("calls.notice.not_callable"), .None, mut cx)
+        return
+    }
+    let callees = [teams.calling.Callee { mri: callee.0.clone(), display_name: callee.1.clone() } for callee in call.callees]
+    let spec: teams.calling.CallSpec = .People { callees, thread_id: conversation_id.clone() }
+    let .Some(start) = s.place_call(spec, .People { callees: call.callees.clone() }, if with_video { .Saved } else { .Off }, mut cx) else { return }
+    let user_ids: Vec<str> = []
+    for callee in call.callees { if orgid_of(callee.0) is .Some(id) { user_ids.push(id.clone()) } }
+    s.request_avatars(user_ids, mut cx)
+    let model = teams.call_model.CallModel.people(call.title, call.callees)
+    // A group chat stays a group call even when only one other person is left, matching
+    // the invitation Teams receives and the incoming-ring path.
+    if group_chat { model.kind = .Group }
+    s.begin_call(start, model, .Some(conversation_id.clone()), mut cx)
+    if with_video && s.mode.demo { s.send_call_command(.SetCamera { on: true }) }
+}
+
+pub fn AppState.join_meeting_call(mut s: AppState, conversation_id: str, mut cx: Cx) needs { Ui } {
+    if s.call.is_some() && !s.can_join_another_meeting() {
+        s.show_call(true, mut cx)
+        return
+    }
+    let running = s.running_meeting(conversation_id)
+    let target: Option<teams.calling.MeetingTarget> = if running is .Some(meeting) { meeting.target() } else { .None }
+    if running.is_none() || target.is_none() {
+        s.raise_notice(tr("calls.notice.meeting_unavailable"), .None, mut cx)
+        return
+    }
+    let .Some(meeting) = running else { return }
+    let .Some(place) = target else { return }
+    let small = conversation_id == DEMO_LOBBY_MEETING
+    let title = "Meeting"
+    if meeting.subject is .Some(subject) { title = subject.clone() }
+    else if selection_for(s.sidebar, conversation_id) is .Some(selection) { title = selection_title(s.sidebar, selection) }
+    let join = MeetingJoin {
+        organizer: is_organizer(meeting, s.directory.me), conversation_id: .Some(conversation_id.clone()), target: place, title,
+        demo: DemoMeeting { guests: if small { DEMO_SMALL_MEETING } else { DEMO_CROWD }, lobby: small, organizer: !small },
+    }
+    s.stage_meeting_join(join, mut cx)
+}
+
+/// How to run the call, or none with a notice when it cannot start.
+fn AppState.place_call(mut s: AppState, spec: teams.calling.CallSpec, demo: teams.call_model.DemoCall, camera: CameraStart, mut cx: Cx) -> Option<CallStart> needs { teams.base.Locale } {
+    if s.call_elsewhere {
+        s.raise_notice(tr("calls.notice.call_elsewhere"), .None, mut cx)
+        return .None
+    }
+    if s.mode.demo { return .Some(.Demo { script: demo.clone() }) }
+    if s.mode.read_only {
+        s.raise_notice(tr("calls.notice.read_only"), .None, mut cx)
+        return .None
+    }
+    if !s.calls_ready {
+        s.raise_notice(tr("calls.notice.not_connected"), .None, mut cx)
+        return .None
+    }
+    let concurrent = spec is .Meeting { .. } && s.in_call()
+    .Some(.Place { spec: spec.clone(), concurrent, camera: camera.clone() })
+}
+
+pub fn AppState.begin_call(mut s: AppState, start: CallStart, model: teams.call_model.CallModel, conversation_id: Option<str>, mut cx: Cx) needs { Ui } {
+    s.begin_call_with_camera(start, model, conversation_id, false, mut cx)
+}
+
+fn AppState.begin_call_with_camera(mut s: AppState, start: CallStart, model: teams.call_model.CallModel, conversation_id: Option<str>, preview_bound: bool, mut cx: Cx) needs { Ui } {
+    s.call_count += 1
+    s.meeting_switch = .None
+    let call_id = s.call_count
+    s.call_end = .None
+    s.prejoin = .None
+    s.call = .Some(teams.call_model.ActiveCall.new(call_id, model.clone(), conversation_id))
+    s.call_work.push(.Start { call_id, start: start.clone() })
+    s.sync_call_presence()
+    teams.base.diagnostics.record("calls: start kind=${model.kind} incoming=${model.incoming} peer_chars=${std.text.char_count(model.peer_name)}")
+    if s.call_share_sound { s.send_call_command(.SetShareSound { on: true }) }
+    if s.call_share_motion { s.send_call_command(.SetShareMotion { on: true }) }
+    if s.call_share_standout { s.send_call_command(.SetShareStandout { on: true }) }
+    if s.call_mic != (teams.calling.MicSettings {}) { s.send_call_command(.SetMicSettings { settings: s.call_mic }) }
+    s.send_call_command(.SetVideoQuality { quality: s.call_video_quality })
+    let (background, quality, camera, view, now) = (s.call_background.clone(), s.call_video_quality, s.call_camera.clone(), s.call_view, instant_now())
+    let _ = s.with_call({ mut call =>
+        call.model.background = background.clone()
+        call.model.video_quality = quality
+        call.model.camera = camera.clone()
+        call.model.view = view
+        call.model.refresh_layout(now)
+    })
+    // A startup SelectCamera would discard the preview binding just like a user pick.
+    if !preview_bound && s.call_camera != .SystemDefault { s.send_call_command(.SelectCamera { choice: s.call_camera.clone() }) }
+    if s.call_input != .SystemDefault { s.send_call_command(.SelectInput { choice: s.call_input.clone() }) }
+    if s.call_output != .SystemDefault { s.send_call_command(.SelectOutput { choice: s.call_output.clone() }) }
+    s.send_background_command(mut cx)
+    s.send_call_command(.SetCameraEffects { effects: s.call_effects.clone() })
+    s.refresh_call_backgrounds(mut cx)
+    s.new_chat = false
+    s.start_call_report()
+    s.apply_recording_rights()
+    cx.after(TIMER_REFRESH, .Call { timer: .Tick { call_id, ticks: 1 } })
+    s.follow_system_mic()
+    cx.emit(.Call)
+    cx.notify()
+}
+
+// The report of a call.
+
+fn AppState.start_call_report(mut s: AppState) needs { std.sys.Clock } {
+    if !s.call_report_enabled { return }
+    let .Some(call) = s.call else { return }
+    let own = teams.call_model.OwnIdentity { mri: "", display_name: "", email: s.own_email.clone() }
+    if s.directory.me is .Some(me) {
+        own.mri = "$ORGID_PREFIX${me.user_id}"
+        own.display_name = me.display_name.clone()
+    }
+    let people = [(tile.mri.clone(), tile.name.clone()) for tile in call.model.tiles]
+    if people.is_empty() { people.push(("", call.model.peer_name.clone())) }
+    let recorder = teams.call_model.CallRecorder.begin(call.model.kind, call.model.incoming, s.mode.demo, own, people)
+    // Settled: final with its diagnostics, or its call stopped after the
+    // fallback wrote it. A later quit has nothing left to write for it.
+    let call_id = call.id
+    s.call_reports.retain({ report => !report.pending.settled() })
+    s.call_reports.push(CallReport { call_id, pending: teams.call_model.PendingReport.new(recorder, s.call_report_dir) })
+}
+
+fn AppState.report_place(s: AppState, call_id: u64) -> Option<u64> { s.call_reports.find_index({ report => report.call_id == call_id }) }
+
+fn AppState.note_call_feature(mut s: AppState, feature: str, detail: str) needs { std.sys.Clock } {
+    let .Some(call) = s.call else { return }
+    let call_id = call.id
+    if s.report_place(call_id) is .Some(at) { s.call_reports[at].pending.recorder.local_feature(feature, detail) }
+}
+
+/// A call report still waits for the engine's diagnostics. "Hang up and quit"
+/// waits for them, so the report it writes on quit carries them.
+pub fn AppState.call_reports_awaiting_diagnostics(s: AppState) -> bool { s.call_reports.any({ report => report.pending.awaits_diagnostics() }) }
+
+fn quit_report(mut pending: teams.call_model.PendingReport) -> str needs { Ui } fails { std.sys.IoError, regex.Refused } {
+    let _ = pending.write_on_quit()?
+    ""
+}
+
+/// The app quits: writes every call report still owed now, as the process ends before their diagnostics come.
+pub fn AppState.write_call_reports_on_quit(mut s: AppState) needs { Ui } {
+    for report in mut s.call_reports {
+        let reason = try { quit_report(mut report.pending)? } catch {
+            std.sys.IoError { kind, .. } => "$kind",
+            regex.Refused { .. } => "names not removed",
+        }
+        if !reason.is_empty() { report_not_saved(reason, " on quit") }
+    }
+    s.call_reports = []
+}
+
+pub fn AppState.set_call_report_enabled(mut s: AppState, on: bool, mut cx: Cx) needs { teams.store.Native } {
+    s.call_report_enabled = on
+    save_meta(s.store, REPORT_META_KEY, flag_meta(on))
+    cx.notify()
+}
+
+/// The two files are small, so they are written here, before the next update can change them.
+fn AppState.write_call_report(mut s: AppState, at: u64) needs { Ui } {
+    s.call_reports[at].pending.recorder.end_if_open()
+    let job = s.call_reports[at].pending.files.book()
+    match (try s.call_reports[at].pending.recorder.document()) {
+        .Err { error } => report_not_saved("$error", ""),
+        .Ok { value } => { if (try s.call_reports[at].pending.files.write(job, value)) is .Err { error } { report_not_saved("${error.kind}", "") } },
+    }
+}
+
+/// `when` names the moment, e.g. " on quit". The reason has no path and no names.
+fn report_not_saved(reason: str, when: str) needs { teams.base.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    teams.base.diagnostics.record("calls: report not saved$when")
+    log_warning("call test report not saved$when: $reason")
+}
+
+fn AppState.report_fallback(mut s: AppState, call_id: u64) needs { Ui } {
+    let .Some(at) = s.report_place(call_id) else { return }
+    if s.call_reports[at].pending.finish.fallback_elapsed() != .Write { return }
+    s.call_reports[at].pending.recorder.observe(.Notice { payload: teams.call_model.missing_diagnostics_notice() })
+    s.write_call_report(at)
+}
+
+// What the call tells.
+
+/// Takes one update of a call.
+pub fn AppState.take_call_update(mut s: AppState, call_id: u64, update: teams.calling.CallUpdate, mut cx: Cx) needs { Ui } {
+    let step: teams.call_model.ReportStep = .Wait
+    if s.report_place(call_id) is .Some(at) {
+        s.call_reports[at].pending.recorder.observe(update)
+        step = s.call_reports[at].pending.finish.observe(update)
+    }
+    s.apply_call_update(call_id, update, mut cx)
+    match step {
+        .Write | .Rewrite => { if s.report_place(call_id) is .Some(at) { s.write_call_report(at) } },
+        .StartFallback => cx.after(teams.call_model.REPORT_FALLBACK, .Call { timer: .ReportFallback { call_id } }),
+        .Wait => {},
+    }
+}
+
+/// The task of a call is over and no update follows.
+pub fn AppState.call_stopped(mut s: AppState, call_id: u64, mut cx: Cx) needs { Ui } {
+    let active = if s.call is .Some(call) { call.id == call_id && call.model.is_active() } else { false }
+    let held = if s.held_call is .Some(call) { call.id == call_id && call.model.is_active() } else { false }
+    if active || held { s.apply_call_update(call_id, .State { state: .Ended { reason: .Failed { message: "The call stopped unexpectedly" } } }, mut cx) }
+    let .Some(at) = s.report_place(call_id) else { return }
+    if s.call_reports[at].pending.finish.channel_closed() == .Write { s.write_call_report(at) }
+}
+
+fn AppState.call_tick(mut s: AppState, call_id: u64, ticks: u64, mut cx: Cx) needs { Ui } {
+    let visible = if s.call is .Some(call) { call.id == call_id } else { false }
+    if visible {
+        if ticks % SHARE_SOURCES_EVERY_TICKS == 0 { s.list_share_sources_while_empty() }
+        s.tick_call_layout(mut cx)
+        s.media_changed(mut cx)
+    }
+    if visible || s.is_held_call(call_id) { cx.after(TIMER_REFRESH, .Call { timer: .Tick { call_id, ticks: ticks + 1 } }) }
+}
+
+fn AppState.with_known_names(s: AppState, update: teams.calling.CallUpdate) -> teams.calling.CallUpdate needs { teams.store.Native } {
+    let .Roster { entries } = update else { return update.clone() }
+    let missing: Vec<str> = []
+    for entry in entries { if entry.display_name.is_empty() && orgid_of(entry.mri) is .Some(id) { missing.push(id.clone()) } }
+    if missing.is_empty() { return update.clone() }
+    let names = resolve_names(s, missing)
+    let named = entries.clone()
+    for entry in mut named {
+        if !entry.display_name.is_empty() { continue }
+        if orgid_of(entry.mri) is .Some(id) && names.get_cloned(id) is .Some(name) { entry.display_name = name.clone() }
+    }
+    .Roster { entries: named }
+}
+
+/// Clears the pictures and share stage of a share or camera that is no longer on.
+fn drop_stopped_media(mut call: teams.call_model.ActiveCall) {
+    if call.model.local_share_source.is_none() { call.pictures.forget(.LocalScreen) }
+    if call.model.screen_sharer.is_none() {
+        call.stage_fullscreen = false
+        call.share_stage.end()
+        call.pictures.forget(.Screen)
+    }
+    if !call.model.camera_on { call.pictures.forget(.LocalCamera) }
+}
+
+fn AppState.apply_call_update(mut s: AppState, call_id: u64, given: teams.calling.CallUpdate, mut cx: Cx) needs { Ui } {
+    let update = s.with_known_names(given)
+    if update is .Cameras { cameras } { let _ = s.adopt_camera_list(cameras) }
+    if update is .Muted { muted } { s.system_mic.saw_mute(call_id, muted) }
+    if s.is_held_call(call_id) {
+        s.apply_held_call_update(update, mut cx)
+        return
+    }
+    let running = if s.call is .Some(call) { call.id == call_id } else { false }
+    if !running || s.apply_call_news(call_id, update, mut cx) { return }
+    s.apply_call_state(call_id, update, mut cx)
+}
+
+/// The updates that change no state of the call for the rows. Says whether `update` was one.
+fn AppState.apply_call_news(mut s: AppState, call_id: u64, update: teams.calling.CallUpdate, mut cx: Cx) -> bool needs { Ui } {
+    match update {
+        .Camera { .. } => {
+            s.camera_starting = .None
+            false
+        },
+        .VideoReady => {
+            let pictures = Calls.take_pictures(call_id)
+            let now = instant_now()
+            let _ = s.with_call({ mut call => call.pictures.apply(pictures.clone(), now) })
+            s.media_changed(mut cx)
+            true
+        },
+        .VideoStopped { key } => {
+            let _ = s.with_call({ mut call => call.pictures.forget(key) })
+            s.media_changed(mut cx)
+            true
+        },
+        .Stats { .. } => true,
+        .Levels { .. } => {
+            let changed = s.with_call({ mut call =>
+                let before = (call.model.local_speaking, call.model.remote_speaking, call.model.mic_level)
+                call.model.apply(update)
+                (before.0 != call.model.local_speaking || before.1 != call.model.remote_speaking, before.2 != call.model.mic_level)
+            }) ?? (false, false)
+            if changed.0 { s.media_changed(mut cx) }
+            // The mic level row redraws only when a segment lights or goes dark.
+            if changed.1 {
+                s.call_mic_level += 1
+                cx.dirty = true
+            }
+            true
+        },
+        .Notice { payload } => {
+            // An immediate camera-open failure can report only a notice.
+            let ends_start = payload.starts_with(teams.calling.CAMERA_START_NOTICE) ||
+                (payload == teams.calling.ON_HOLD_NOTICE && s.call_is({ model => model.hold == .Local })) ||
+                (payload == teams.calling.CONSENT_FIRST_NOTICE && s.call_is({ model => model.consent_required }))
+            if ends_start {
+                s.camera_starting = .None
+                cx.notify()
+            }
+            s.raise_notice(localize_call_notice(payload), .None, mut cx)
+            true
+        },
+        .WhiteboardUrl { url } => {
+            cx.ask(.OpenUrl { url: url.clone() })
+            true
+        },
+        .BreakoutMove { room } => {
+            s.begin_breakout_move(room, mut cx)
+            true
+        },
+        .MeetingOptions { options, error } => {
+            let _ = s.with_call({ mut call =>
+                if std.mem.replace(mut call.options_dialog, .None) is .Some(dialog) {
+                    dialog.loaded(options, error)
+                    call.options_dialog = .Some(dialog)
+                }
+            })
+            cx.notify()
+            true
+        },
+        .ReplacementLink { replacement } => {
+            let _ = s.with_call({ mut call =>
+                if std.mem.replace(mut call.consult, .None) is .Some(consult) {
+                    consult.replacement = .Some(replacement.clone())
+                    call.consult = .Some(consult)
+                }
+            })
+            cx.notify()
+            true
+        },
+        .MeetingOptionsSaved { options, error } => {
+            let _ = s.with_call({ mut call =>
+                if std.mem.replace(mut call.options_dialog, .None) is .Some(dialog) {
+                    if !dialog.saved(options, error) { call.options_dialog = .Some(dialog) }
+                }
+            })
+            cx.notify()
+            true
+        },
+        _ => false,
+    }
+}
+
+fn AppState.apply_call_state(mut s: AppState, call_id: u64, update: teams.calling.CallUpdate, mut cx: Cx) needs { Ui } {
+    let .Some(call) = std.mem.replace(mut s.call, .None) else { return }
+    if update is .Caption { entry } && call.chat_thread() is .Some(thread) {
+        let speaker = if entry.display_name.is_empty() { "Someone" } else { entry.display_name.clone() }
+        cx.emit(.Caption { line: CaptionLine { thread: thread.clone(), call_id: call.id, caption_id: entry.id.clone(), speaker, text: entry.text.clone() } })
+    }
+    let sharer_before = call.model.screen_sharer.clone()
+    let shared_before = call.model.local_share_source.is_some()
+    let lobby_before = call.model.lobby_mris()
+    call.model.apply(update)
+    let now = instant_now()
+    let tone_is_due = if call.lobby_tone_at is .Some(played) { std.time.since(played, now) >= LOBBY_TONE_THROTTLE } else { true }
+    if tone_is_due && call.model.someone_entered_the_lobby(lobby_before) {
+        call.lobby_tone_at = .Some(now)
+        cx.emit(.CallTone { tone: .MeetingReminder })
+    }
+    // The banner goes when nobody waits or the user may no longer admit; its guest list
+    // closes with it, so it does not open by itself when the next guest knocks.
+    if !call.model.can_admit() || call.model.lobby_guests().is_empty() { call.lobby_list_open = false }
+    if !shared_before && call.model.local_share_source.is_some() && CallChatTarget.resolve(call, s.sidebar).is_some() {
+        call.chat_open = true
+        call.transcript_open = false
+        call.people_open = false
+    }
+    if call.model.screen_sharer != sharer_before { call.pictures.forget(.Screen) }
+    if call.model.take_ready_caption_language() is .Some(tag) { s.call_work.push(.Command { call_id, command: .SetCaptionLanguage { tag: tag.clone() } }) }
+    drop_stopped_media(mut call)
+    let ended = call.model.ended_reason()
+    if ended is .Some(reason) {
+        s.finish_ended_call(call, reason, mut cx)
+        return
+    }
+    let local_hold = call.model.hold == .Local
+    s.call = .Some(call)
+    if update is .HeldForSwitch && local_hold { s.finish_meeting_switch(mut cx) }
+    else if update is .Hold { state } && state == .Active { s.restore_system_mic_on_resume() }
+    s.sync_call_presence()
+    cx.emit(.Call)
+    cx.notify()
+}
+
+/// `call` has left the state already.
+fn AppState.finish_ended_call(mut s: AppState, move call: teams.call_model.ActiveCall, reason: teams.calling.EndReason, mut cx: Cx) needs { Ui } {
+    let elapsed = call.model.elapsed(instant_now())
+    let elapsed_ms = if elapsed is .Some(span) { span.ns / 1_000_000 } else { 0i64 }
+    teams.base.diagnostics.record("calls: end kind=${call.model.kind} reason=$reason elapsed_ms=$elapsed_ms")
+    let consult = std.mem.replace(mut call.consult, .None)
+    let transferred = if consult is .Some(c) { c.transfer == .Done } else { false }
+    let notice = ended_text(reason, elapsed, call.model.peer_name, consult, s.held_call.is_some())
+    s.meeting_switch = .None
+    let next_move = std.mem.replace(mut call.pending_move, .None)
+    if next_move.is_none() { next_move = room_closed_move(call, reason) }
+    let back_to_held = next_move.is_none() && s.held_call.is_some() && !transferred
+    if teams.call_model.end_tone(call.model.kind, next_move.is_some()) is .Some(tone) { cx.emit(.CallTone { tone }) }
+    let end_screen: Option<teams.call_model.CallEndScreen> =
+        if call.viewing && !back_to_held && next_move.is_none() { teams.call_model.CallEndScreen.for_call(call, reason) } else { .None }
+    if call.chat_thread() is .Some(thread) { cx.emit(.CaptionsEnded { thread: thread.clone(), call_id: call.id }) }
+    // A drag that was still going when the call ended never saw its
+    // mouse-up.
+    s.save_call_side_panel_width()
+    if back_to_held {
+        if std.mem.replace(mut s.held_call, .None) is .Some(held) { s.restore_held_call(held, mut cx) }
+    }
+    s.stop_system_mic()
+    s.sync_call_presence()
+    if next_move is .Some(moved) {
+        s.join_moved_call(moved, mut cx)
+    } else if end_screen is .Some(screen) {
+        s.call_end = .Some(screen.clone())
+    } else if reason is .Failed { message } && message == sign_in_needed() {
+        s.raise_sign_in_notice(mut cx)
+    } else {
+        s.raise_notice(notice, .None, mut cx)
+    }
+    s.refresh_call_history_after_call(mut cx)
+    cx.emit(.Call)
+    cx.notify()
+}
+
+fn ended_text(
+    reason: teams.calling.EndReason,
+    elapsed: Option<std.time.Duration>,
+    peer_name: str,
+    consult: Option<teams.call_model.ConsultCall>,
+    has_held: bool,
+) -> str needs { teams.base.Locale } {
+    if consult is .Some(c) {
+        if c.transfer == .Done { return tr_with("calls.notice.call_transferred_to", [("name", c.target.1.clone())]) }
+        if has_held { return tr("calls.notice.consult_ended") }
+    }
+    teams.call_model.ended_notice(reason, elapsed, peer_name)
+}
+
+/// Calls need a new sign-in. Offers the sign-in window where the app has one and it helps.
+fn AppState.raise_sign_in_notice(mut s: AppState, mut cx: Cx) needs { Calls, teams.base.Locale } {
+    let helps = s.has_browser && s.calls_ready && Calls.asks_for_sign_in()
+    s.raise_notice(sign_in_needed(), if helps { .Some(NoticeAction { label: tr("auth.sign_in"), run: .SignIn }) } else { .None }, mut cx)
+}
+
+// Commands.
+
+fn AppState.report_command(mut s: AppState, call_id: u64, command: teams.calling.CallCommand) needs { std.sys.Clock } {
+    if s.report_place(call_id) is .Some(at) { s.call_reports[at].pending.recorder.command(command) }
+}
+
+fn AppState.send_call_command(mut s: AppState, command: teams.calling.CallCommand) needs { Calls, std.sys.Clock } {
+    if s.meeting_switch.is_some() && command == (.Hold { held: false }) { return }
+    let .Some(call) = s.call else { return }
+    let (call_id, camera_on) = (call.id, call.model.camera_on)
+    s.report_command(call_id, command)
+    // The media loop opens the device before it reports Camera(true).
+    // Stop any preview first, including for remote camera commands.
+    let starting = command == (.SetCamera { on: true }) && !camera_on
+    let picking = command is .SelectCamera { .. }
+    if picking { Calls.queue_camera_pick(call_id) }
+    if starting || (picking && camera_on) { s.release_preview() }
+    if starting { s.camera_starting = .Some(call_id) }
+    s.call_work.push(.Command { call_id, command: command.clone() })
+}
+
+/// To the call on hold. Says whether there is one.
+fn AppState.send_held_command(mut s: AppState, command: teams.calling.CallCommand) -> bool needs { std.sys.Clock } {
+    let .Some(held) = s.held_call else { return false }
+    let call_id = held.id
+    s.report_command(call_id, command)
+    s.call_work.push(.Command { call_id, command: command.clone() })
+    true
+}
+
+fn AppState.release_preview(mut s: AppState) { if s.preview_capture is .Some(preview_id) { s.call_work.push(.ReleasePreview { preview_id }) } }
+
+/// The camera preview of a window. Only the newest one keeps the camera.
+pub fn AppState.register_preview_camera(mut s: AppState, preview_id: u64) {
+    s.release_preview()
+    s.preview_capture = .Some(preview_id)
+}
+
+pub fn AppState.live_camera_starting(s: AppState) -> bool needs { Calls } {
+    let .Some(call) = s.call else { return false }
+    s.camera_starting == .Some(call.id) || Calls.camera_pick_pending(call.id)
+}
+
+pub fn AppState.leave_call(mut s: AppState, mut cx: Cx) needs { Calls, std.sys.Clock } {
+    s.meeting_switch = .None
+    s.send_call_command(.Hangup)
+}
+
+/// A call is running or on hold, including one still connecting or ringing out.
+pub fn AppState.in_call(s: AppState) -> bool { s.call.is_some() || s.held_call.is_some() }
+
+/// Hangs up the call and a held one, so the server drops us before the app quits.
+/// A pending breakout move is dropped, so the end of the call joins no room.
+pub fn AppState.hang_up_all(mut s: AppState, mut cx: Cx) needs { Calls, std.sys.Clock } {
+    let _ = s.with_call({ mut call => call.pending_move = .None })
+    s.leave_call(mut cx)
+    let _ = s.send_held_command(.Hangup)
+}
+
+pub fn AppState.show_call(mut s: AppState, viewing: bool, mut cx: Cx) {
+    let changes = if s.call is .Some(call) { call.viewing != viewing } else { false }
+    if !changes { return }
+    let _ = s.with_call({ mut call => call.viewing = viewing })
+    if viewing { s.new_chat = false }
+    cx.emit(.Call)
+    cx.notify()
+}
+
+pub fn AppState.viewing_call(s: AppState) -> bool { if s.call is .Some(call) { call.viewing } else { false } }
+
+/// Runs a timer of a call.
+fn AppState.on_call_timer(mut s: AppState, timer: CallTimer, mut cx: Cx) needs { Ui } {
+    match timer {
+        .Tick { call_id, ticks } => s.call_tick(call_id, ticks, mut cx),
+        .ReportFallback { call_id } => s.report_fallback(call_id),
+        .RefreshHistory => s.refresh_call_history(mut cx),
+        .Redraw => cx.notify(),
+        .Fullscreen { call_id } => s.fullscreen_tick(call_id, mut cx),
+        .DemoBubble { conversation_id, index } => s.show_demo_bubble(conversation_id, index, mut cx),
+    }
+}
+
+/// Takes the answer of an engine call or of a question to the calling service.
+fn AppState.finish_call_answer(mut s: AppState, move then: CallThen, move answer: Answer, mut cx: Cx) needs { Ui } {
+    match move then {
+        .AcceptedRing { ring_id, conversation_id, model } => {
+            if answer.is_failure() { s.raise_notice(tr("calls.notice.answer_failed"), .None, mut cx) }
+            else { s.begin_call(.Ring { ring_id }, model, conversation_id, mut cx) }
+        },
+        .BackgroundImage { pick, id } => {
+            s.call_backgrounds.finish_download(id)
+            s.finish_background_download(pick, if answer is .Text { text } { .Some(text.clone()) } else { .None }, mut cx)
+        },
+        .BackgroundCatalog => s.finish_background_refresh(if answer is .Backgrounds { catalog } { .Some(catalog.clone()) } else { .None }, mut cx),
+        .LiveMeeting { conversation_id } => s.finish_live_meeting(conversation_id, answer, mut cx),
+        .Rejoin { target, title, screen, generation } => s.finish_rejoin(target, title, screen, generation, answer, mut cx),
+        .ResolvedCode { mode } => s.finish_resolved_code(mode, answer, mut cx),
+        .MeetNow => s.finish_meet_now(answer, mut cx),
+        .ChatMeeting => s.finish_chat_meeting(answer, mut cx),
+        .ChannelMeeting { thread_id, organizer_id, generation } => {
+            let target: Option<teams.calling.MeetingTarget> = .None
+            if answer is .Text { text } {
+                target = .Some(teams.calling.MeetingTarget { thread_id, message_id: .None, tenant_id: text.clone(), organizer_id, meeting_data: .None })
+            }
+            s.finish_channel_meeting_lookup(generation, target, mut cx)
+        },
+        .InviteGroup { call_id, callee } => s.finish_invite(call_id, callee, answer, mut cx),
+        .RecordingPolicy => { if answer is .RecordingPolicy { policy } { s.take_recording_policy(policy) } },
+        .CallHistory => s.finish_call_history(answer, mut cx),
+        .OwnTimeZone => {
+            s.own_time_zone = if answer is .Text { text } { .Some(text.clone()) } else { .None }
+            s.own_time_zone_requested = s.own_time_zone.is_some()
+        },
+        .OutlookReminders { span } => s.finish_outlook_reminders(span, answer),
+        .WroteReminder { write } => { if answer.failure() is .Some(error) { teams.base.diagnostics.record("calendar: Outlook reminder $write not saved: $error") } },
+        .Dialog { id } => {
+            cx.answers.push(ScreenAnswer { id, answer })
+            cx.notify()
+        },
+    }
+}
+
+/// The calling service is there.
+fn AppState.take_calls(mut s: AppState, mut cx: Cx) needs { Ui } {
+    s.calls_ready = true
+    s.call_work.push(.DefaultCamera { choice: s.call_camera.clone() })
+    s.call_work.push(.DefaultMic { settings: s.call_mic })
+    if s.preview_backgrounds_pending { s.prepare_preview_backgrounds(mut cx) }
+    s.load_own_time_zone(mut cx)
+    // A conversation reopened at start asked before calls were ready.
+    if s.selection is .Some(selection) { s.refresh_live_meeting(selection.conversation_id(), mut cx) }
+}
+
+fn rekeyed(id: Option<str>, old_id: str, new_id: str) -> (Option<str>, bool) { if id == .Some(old_id.clone()) { (.Some(new_id.clone()), true) } else { (id.clone(), false) } }
+
+/// A chat got a new id. Says whether a call, the screen after one or a join has it.
+fn AppState.rekey_calls(mut s: AppState, old_id: str, new_id: str) -> bool {
+    let changed = false
+    let _ = s.with_call({ mut call =>
+        let next = rekeyed(call.conversation_id, old_id, new_id)
+        call.conversation_id = next.0
+        changed = changed || next.1
+    })
+    let _ = s.with_held_call({ mut call =>
+        let next = rekeyed(call.conversation_id, old_id, new_id)
+        call.conversation_id = next.0
+        changed = changed || next.1
+    })
+    if std.mem.replace(mut s.call_end, .None) is .Some(end) {
+        let next = rekeyed(end.conversation_id, old_id, new_id)
+        end.conversation_id = next.0
+        changed = changed || next.1
+        s.call_end = .Some(end)
+    }
+    if std.mem.replace(mut s.prejoin, .None) is .Some(prejoin) {
+        let next = rekeyed(prejoin.join.conversation_id, old_id, new_id)
+        prejoin.join.conversation_id = next.0
+        changed = changed || next.1
+        s.prejoin = .Some(prejoin)
+    }
+    changed
+}

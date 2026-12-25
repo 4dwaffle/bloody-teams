@@ -1,0 +1,237 @@
+/// Two whole calls of `teams.calling` in one process: each has its own loop and its own live
+/// engine, and a scripted server passes on what they send each other. The voice is a tone, the
+/// pictures are test patterns. No camera, microphone or screen, and no Teams server.
+namespace teams.media.engine
+
+const CALLER: str = "caller"
+const CALLEE: str = "callee"
+const HOST: str = "https://teams.microsoft.com"
+
+struct Posted { to: str, path: str, body: str }
+struct ServerState { offer: Option<str> = .None, acceptance: str = "", posted: Vec<Posted> = [] }
+
+/// The server between the two: callbacks go to the call their address names.
+shareable service Server {
+    fn request(url: str, body: str, deletes: bool) -> str
+    fn next(call_id: str) -> Option<(str, str)>
+    /// The offer of the caller and where its acceptance goes, once it rang.
+    fn ring() -> Option<(str, str)>
+}
+
+fn call_of(path: str) -> str {
+    let rest: str = path["callAgent/".len()..].clone()
+    teams.calling.before(rest, "/")
+}
+
+fn deliver(mut s: ServerState, url: str, body: str, deletes: bool) -> str {
+    let path: str = url[(url.find("callAgent/") ?? url.len())..].clone()
+    if path != "" {
+        // The server adds the leg to the acceptance.
+        let sent = body.clone()
+        if path.contains("/call/acceptance") { sent = sent.replace("\"links\":{", "\"links\":{\"callLeg\":\"$HOST/leg/$CALLEE\",") }
+        s.posted.push(Posted { to: call_of(path), path, body: sent })
+        return "{}"
+    }
+    if deletes && url.contains("/leg/") {
+        for id in [CALLER, CALLEE] { s.posted.push(Posted { to: id.clone(), path: "callAgent/$id/ended/call/end/", body: "{\"callEnd\":{\"code\":0,\"subCode\":0,\"phrase\":\"CallEndReasonLocalUserInitiated\"}}" }) }
+        return "{}"
+    }
+    if url.contains("/trap/tokens") { return "{\"tokens\":[{\"username\":\"demo\",\"password\":\"demo\"}],\"expires\":3600}" }
+    if url.contains("/epconv") {
+        if teams.calling.json_parse(body) is .Some(invitation) {
+            s.offer = teams.calling.json_owned(invitation, "callInvitation/mediaContent/blob")
+            s.acceptance = teams.calling.json_text(invitation, "callInvitation/links/acceptance")
+        }
+        return conversation_text()
+    }
+    "{}"
+}
+fn conversation_text() -> str { "{\"conversationController\":\"$HOST/join\",\"links\":{\"leave\":\"$HOST/do/leave\",\"updateEndpointState\":\"$HOST/do/state\",\"updateEndpointMetadata\":\"$HOST/do/metadata\"}}" }
+
+fn pass_on(shared: std.sync.Mutex<ServerState>, url: str, body: str, deletes: bool) -> str { shared.with { mut s => deliver(mut s, url, body, deletes) } }
+fn take_posted(mut s: ServerState, call_id: str) -> Option<(str, str)> {
+    let at = s.posted.find_index({ p => p.to == call_id })?
+    let found = s.posted.try_remove(at)?
+    .Some((found.path.clone(), found.body.clone()))
+}
+
+layer Server.Between(): Server {
+    let shared: std.sync.Mutex<ServerState> = std.sync.Mutex.new(ServerState {})
+
+    fn request(url: str, body: str, deletes: bool) -> str { pass_on(shared, url, body, deletes) }
+    fn next(call_id: str) -> Option<(str, str)> { shared.with { mut s => take_posted(mut s, call_id) } }
+    fn ring() -> Option<(str, str)> { shared.with { mut s => if s.offer is .Some(sdp) { .Some((sdp.clone(), s.acceptance.clone())) } else { .None } } }
+}
+
+layer CallRoutes.Between(own: str): teams.calling.CallRoutes needs { Server } {
+    fn register() -> teams.calling.CallbackLinks { teams.calling.CallbackLinks.new(HOST, own) }
+    fn refresh(call_id: str) -> teams.calling.CallbackLinks { teams.calling.CallbackLinks.new(HOST, call_id) }
+    fn unregister(call_id: str) -> () {}
+    fn next_callback(call_id: str) -> Option<teams.calling.TrouterCallback> {
+        let (path, body) = Server.next(call_id)?
+        .Some(teams.calling.TrouterCallback { request_id: 1, path, content_encoding: .None, body })
+    }
+    fn changes() -> u64 { 0 }
+    fn confirm() -> teams.calling.Confirmed { .Alive }
+    fn note_recovery(detail: str) -> () {}
+}
+
+layer SessionWire.Between(): teams.calling.SessionWire needs { Server } {
+    fn batch(lane: teams.calling.SessionLane, request: teams.calling.SessionRequest, scope: teams.calling.SessionScope, trace: Option<str>) -> teams.calling.ApiResponse fails { teams.calling.WireError } {
+        let body = if request.body is .Some(sent) { std.json.encode<std.json.Value>(sent) } else { "" }
+        teams.calling.ApiResponse { status: 200u32, body: teams.calling.json_parse(Server.request(request.url, body, request.method == .Delete)) ?? .Null }
+    }
+    fn run_with_token(scope: teams.calling.SessionScope, script: str, arguments: std.json.Value) -> std.json.Value fails { teams.calling.WireError } { .Null }
+}
+
+layer ChatDirectory.Empty(): teams.calling.ChatDirectory {
+    fn rewrite_url(url: str) -> str { url.clone() }
+    fn thread_url(chat_region: str, thread_id: str) -> str { "$HOST/threads/$thread_id" }
+    fn create_one_to_one(chat_region: str, members: Vec<str>) -> str fails { teams.calling.Error } { "19:demo@unq.gbl.spaces" }
+}
+
+/// What the app of one side saw.
+struct Seen { connected: bool = false, ended: bool = false, person: u64 = 0, screen: u64 = 0, own_camera: u64 = 0, moving: u64 = 0, width: u32 = 0u32, voice: u64 = 0, steps: str = "" }
+
+fn look(mut seen: Seen, mut last: Vec<u8>, other: str) needs { MediaWork, teams.calling.CallPipe } {
+    while teams.calling.CallPipe.try_recv_update() is .Some(update) {
+        match update {
+            .State(state) => {
+                if state is .Connected { .. } { seen.connected = true }
+                if state is .Ended { .. } { seen.ended = true }
+            }
+            .Levels { remote, .. } => { if remote > 0.01f32 { seen.voice += 1 } }
+            _ => ()
+        }
+    }
+    for (key, picture) in MediaWork.drain_pictures() {
+        match key {
+            .Person { mri } => {
+                if mri != other { continue }
+                seen.person += 1
+                seen.width = picture.width
+                if last.len() > 0 && last != picture.rgba { seen.moving += 1 }
+                last = picture.rgba.clone()
+            }
+            .Screen => seen.screen += 1
+            .LocalCamera => seen.own_camera += 1
+            .LocalScreen => ()
+        }
+    }
+}
+
+/// The app of one side. The caller shares its screen once the camera of the other side is there,
+/// and hangs up when both directions worked or the time is over: before the 30 seconds of a test are. The call needs 10 of them,
+/// because both sides wait for a relay that does not answer.
+fn use_app(calls: bool, other: str, both: std.sync.Channel<()>) -> Seen needs { MediaWork, teams.calling.CallPipe, std.sys.Clock } {
+    let seen = Seen {}
+    let last: Vec<u8> = []
+    let until = std.sys.Clock.now() + 22_000_000_000
+    let shared = false
+    let told = false
+    while !seen.ended && std.sys.Clock.now() < until {
+        look(mut seen, mut last, other)
+        // connected / picture / moving / voice / shared screen / enough of it / ended, each with its time in milliseconds
+        let mark = "${seen.connected}/${seen.person > 0}/${seen.moving >= 5}/${seen.voice >= 2}/${seen.screen > 0}/${seen.screen >= 5}/${seen.ended}"
+        if !seen.steps.ends_with("$mark ") { seen.steps = "${seen.steps}${(std.sys.Clock.now() + 22_000_000_000 - until) / 1000000}:$mark " }
+        let heard = seen.connected && seen.moving >= 5 && seen.voice >= 2
+        if calls && heard && !shared {
+            shared = true
+            teams.calling.CallPipe.send_command(.StartShare(teams.calling.ShareSource { id: 1, kind: .Screen, title: "Test screen" }))
+        }
+        if !calls && heard && seen.screen >= 5 && !told {
+            told = true
+            let _ = both.send(())
+        }
+        if calls && shared && both.try_recv() is .Ok(_) { teams.calling.CallPipe.send_command(.Hangup) }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    if !seen.ended { teams.calling.CallPipe.send_command(.Hangup) }
+    seen
+}
+
+struct Side { seen: Seen, failure: str, left: bool, inbound: u64, outbound: u64 }
+
+bundle Around = { teams.media.host.MediaHost, Natives, Server, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks }
+bundle Natives = {
+    teams.media.webrtc.Native, teams.media.mic_chain.Native, teams.media.sound_capture.Native, teams.media.devices.Native, teams.media.device_watch.Native, teams.media.mic_warm.Native, teams.media.awake.Native,
+    teams.media.win_timer.Native, teams.media.camera_capture.Native, teams.media.screen.Native, teams.media.background.Native, teams.media.segmentation.Models
+}
+
+fn identity(name: str) -> teams.calling.CallIdentity { teams.calling.CallIdentity { object_id: name.clone(), display_name: name.clone(), endpoint_id: "$name-endpoint" } }
+fn wanted(tone_hz: f32) -> teams.calling.CallOptions { teams.calling.CallOptions { audio: .Tone, tone_hz, relay_host: "127.0.0.1", start_camera: true } }
+
+/// Waits for the offer and builds what the ring would have given.
+fn incoming() -> teams.calling.CallPlan needs { Server, std.sys.Clock } {
+    let (offer, acceptance) = ("", "")
+    for _ in 0..1500 {
+        if Server.ring() is .Some((sdp, link)) {
+            offer = sdp.clone()
+            acceptance = link.clone()
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    .Incoming(teams.calling.IncomingCall {
+        changes_seen: 0, accept: .Video
+        notification: teams.calling.CallNotification {
+            call_id: CALLEE.clone(), participant_id: "part-1", caller: teams.calling.Caller { mri: "8:orgid:$CALLER", display_name: "Caller" }, links: teams.calling.StrMap.new<str>(), offer_sdp: .None
+            controller_name: .None, conversation_controller: .None, is_multi_party: false, subject: .None, thread_id: .None, video: true
+        }
+        attached: teams.calling.Attached {
+            offer_sdp: .Some(offer), from_mixer: false, modalities: [], links: teams.calling.StrMap.from_pairs<str>([("acceptance", acceptance), ("callLeg", "$HOST/leg/$CALLER")])
+            conversation: .Some(teams.calling.Conversation { controller: "$HOST/join", links: teams.calling.StrMap.from_pairs<str>([("leave", "$HOST/do/leave")]), chat_thread: .None, roster: .None, meeting_state: .None })
+        }
+        links: teams.calling.CallbackLinks.new(HOST, CALLEE)
+        participant: identity(CALLEE).participant("part-1")
+    })
+}
+
+fn side(calls: bool, both: std.sync.Channel<()>) -> Side needs { Around } {
+    let own = if calls { CALLER } else { CALLEE }
+    let other = "8:orgid:${if calls { CALLEE } else { CALLER }}"
+    provide {
+        teams.calling.Timeline.Live(0), MediaEngine.Live(MediaOptions { video: .Pattern }), teams.calling.CallPipe.Live(), teams.calling.CallJobs.Live(), CallRoutes.Between(own), ChatDirectory.Empty(), SessionWire.Between()
+        teams.calling.RelayProbe.Unavailable, teams.calling.RelayCache.Live(.None, []), teams.calling.CallGate.Live()
+    } {
+        let plan: teams.calling.CallPlan = if calls { .Outgoing(.People { callees: [teams.calling.Callee { mri: other.clone(), display_name: "Callee" }], thread_id: "" }) } else { incoming() }
+        let options = wanted(if calls { 440.0f32 } else { 660.0f32 })
+        let signaling = teams.calling.Signaling.new(teams.calling.TenantRouting.default())
+        scope {
+            let app = fork { use_app(calls, other, both) }
+            let outcome = with_media({ => teams.calling.run_call(identity(own), options, plan, signaling) })
+            let seen = std.tasks.Task.join_ok(move app)
+            Side {
+                seen, failure: if outcome.failure is .Some(e) { e.text() } else { "" }, left: outcome.report.left_cleanly, inbound: outcome.report.inbound_packets, outbound: outcome.report.outbound_packets
+            }
+        }
+    }
+}
+
+test "two calls hear and see each other over their live engines and hang up cleanly" {
+    provide {
+        teams.media.webrtc.Native, teams.media.noise_stage.Native, teams.media.gain_stage.Native, teams.media.sound_capture.Native, teams.media.devices.Native, teams.media.device_watch.Native, teams.media.mic_warm.Native, teams.media.awake.Native
+        teams.media.win_timer.Native, teams.media.camera_capture.Native, teams.media.screen.Native, teams.media.background.Native, teams.media.segmentation.Models.Fake(0), teams.media.host.MediaHost.Live(""), Server.Between()
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, std.tasks.PoolTasks
+    } {
+        let _ = teams.media.host.MediaHost.factory()?
+        let before = teams.media.webrtc.live_objects()
+        let both: std.sync.Channel<()> = std.sync.Channel.unbounded<()>()
+        let (caller, callee) = all { side(true, both), side(false, both) }
+        let _ = std.sync.Channel.into_vec(move both)
+        // A call that got stuck says where: the runner would only say that the time is over.
+        if !(caller.seen.ended && callee.seen.ended && callee.seen.screen >= 5) { assert "${caller.seen.steps}| ${callee.seen.steps}" == "" }
+        assert caller.failure == "" && callee.failure == ""
+        assert caller.seen.connected && callee.seen.connected
+        assert caller.seen.moving >= 5 && callee.seen.moving >= 5
+        assert caller.seen.voice >= 2 && callee.seen.voice >= 2
+        assert callee.seen.screen >= 5
+        assert caller.seen.ended && callee.seen.ended
+        assert caller.seen.own_camera > 0 && callee.seen.own_camera > 0
+        assert caller.seen.width == 640u32 || caller.seen.width == 1280u32
+        assert caller.inbound > 100 && callee.inbound > 100 && caller.outbound > 100 && callee.outbound > 100
+        assert caller.left && callee.left
+        // Both let everything go.
+        assert teams.media.webrtc.live_objects() == before
+    }
+}

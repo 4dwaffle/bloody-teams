@@ -1,0 +1,985 @@
+/// Where agents and the app meet: drafts that wait for the user's review, time windows for writing without one,
+/// the results the agents have to hear, and the events they wait for.
+namespace teams.mcp
+
+priv const EVENT_CAPACITY: u64 = 1000
+priv const CAPTION_CAPACITY: u64 = 2000
+priv const PENDING_STATE: str = "pending"
+priv const PROPOSAL_PERMITS: u64 = 4
+priv const MAX_PENDING_MEETINGS: u64 = 5
+pub const MIN_WAKEUP_DELAY: std.time.Duration = std.time.Duration { ns: 60_000_000_000 }
+pub const MAX_WAKEUP_DELAY: std.time.Duration = std.time.Duration { ns: 86_400_000_000_000 }
+priv const NOT_AN_APP_SESSION: str = "schedule_wakeup only works in a session bloody-teams started (Answer, Build this or a send to a session); in your own session use your client's scheduling"
+
+/// A credential of a run the app started.
+priv struct SessionToken { token: str, session_id: str }
+
+priv struct Caption { call_id: u64, line: CaptionLine }
+
+struct HubData {
+    policy: AgentPolicy
+    /// Per conversation.
+    pending: Map<str, Proposal> = Map.new<str, Proposal>()
+    /// At most one per message.
+    pending_reactions: Vec<ReactionProposal> = []
+    executing_reactions: Set<str> = Set.new<str>()
+    events: Vec<Event> = []
+    last_seq: u64 = 0
+    captions: Map<str, Vec<Caption>> = Map.new<str, Vec<Caption>>()
+    free_writing: Map<str, FreeWriting> = Map.new<str, FreeWriting>()
+    pending_meetings: Vec<MeetingProposal> = []
+    /// Session id to the agent bloody-teams launched in it.
+    app_sessions: Map<str, Option<str>> = Map.new<str, Option<str>>()
+    session_tokens: Vec<SessionToken> = []
+    revisions: Map<str, Revision> = Map.new<str, Revision>()
+    outcomes: Outcomes = Outcomes {}
+    /// How many drafts are being checked right now.
+    permits_taken: u64 = 0
+    /// What the app has not read yet.
+    ui: Vec<UiEvent> = []
+}
+
+/// What the MCP connections of a hub remember; see `tools.blood`.
+pub struct HubsData {
+    next_id: u64 = 1
+    changed: bool = false
+    hubs: Map<u64, HubData> = Map.new<u64, HubData>()
+    connections: Map<str, Connection> = Map.new<str, Connection>()
+}
+
+/// Everything hubs share between tasks.
+pub shareable service Hubs {
+    /// Runs `body` alone on the shared data. It must not wait or call `Hubs` again.
+    fn with(body: |mut HubsData| -> ()) -> ()
+    /// Counts the changes so far, for `wait`.
+    fn generation() -> u64
+    /// Waits until something changed after `seen`, the scope is cancelled or the time is up.
+    fn wait(seen: u64, timeout_ns: u64) -> ()
+}
+
+priv linear struct SharedHubs { data: HubsData, generation: u64, flag: std.sync.Shared<std.sync.WaitFlag> }
+
+priv fn new_flag() -> std.sync.Shared<std.sync.WaitFlag> { std.sync.Shared.new(std.sync.WaitFlag.new()) }
+
+priv fn close_shared(move cell: std.sync.Shared<std.sync.Mutex<SharedHubs>>) {
+    std.sync.Shared.release_mutex_with(move cell) { move last =>
+        let SharedHubs { flag, .. } = move last
+        std.sync.Shared.release(move flag)
+    }
+}
+
+pub layer Hubs.Live(): Hubs {
+    let cell: std.sync.Shared<std.sync.Mutex<SharedHubs>> = std.sync.Shared.new_mutex(SharedHubs { data: HubsData {}, generation: 0, flag: new_flag() })
+    defer close_shared(move cell)
+
+    fn with(body: |mut HubsData| -> ()) -> () {
+        std.sync.Shared.with_mutex(cell) { mut s =>
+            body(mut s.data)
+            if s.data.changed {
+                s.data.changed = false
+                s.generation += 1
+                let old = std.mem.replace(mut s.flag, new_flag())
+                std.sync.Shared.with(old, { flag => flag.notify_all() })
+                std.sync.Shared.release(move old)
+            }
+        }
+    }
+
+    fn generation() -> u64 { std.sync.Shared.with_mutex(cell, { mut s => s.generation }) }
+
+    fn wait(seen: u64, timeout_ns: u64) -> () {
+        let flag: Option<std.sync.Shared<std.sync.WaitFlag>> = std.sync.Shared.with_mutex(cell, { mut s => if s.generation == seen { .Some(s.flag.share()) } else { .None } })
+        if move flag is .Some(held) {
+            std.sync.Shared.with(held, { flag => flag.wait_cancel(.Some(timeout_ns)) })
+            std.sync.Shared.release(move held)
+        }
+    }
+}
+
+/// Everything a hub may use.
+pub bundle HubIo = { Hubs, teams.store.Native, CryptoSys, std.sys.Clock, std.Log }
+
+/// Every copy names the one hub. Its store must stay open while it is used.
+@derive(Copy, Eq)
+pub struct AgentHub { priv id: u64, priv store: teams.store.Store }
+
+/// The app reads what it has to show with `next_ui_event`.
+pub fn AgentHub.new(store: teams.store.Store, policy: AgentPolicy) -> AgentHub needs { Hubs } {
+    let id: u64 = 0
+    Hubs.with { mut d =>
+        id = d.next_id
+        d.next_id += 1
+        d.hubs.insert(id, HubData { policy: policy.clone() })
+    }
+    AgentHub { id, store }
+}
+
+/// Forgets the hub. What waits for the user stays in the store.
+pub fn AgentHub.release(h: AgentHub) needs { Hubs } {
+    Hubs.with { mut d =>
+        let _ = d.hubs.remove(h.id)
+        d.changed = true
+    }
+}
+
+fn AgentHub.change(h: AgentHub, change: |mut HubData| -> ()) needs { Hubs } {
+    Hubs.with { mut d =>
+        let _ = d.hubs.modify(h.id, change)
+        d.changed = true
+    }
+}
+
+fn AgentHub.look(h: AgentHub, look: |HubData| -> ()) needs { Hubs } { Hubs.with { mut d => if d.hubs.get_view(h.id) is .Some(s) { look(s) } } }
+
+/// The oldest thing the app has not shown yet.
+pub fn AgentHub.next_ui_event(h: AgentHub) -> Option<UiEvent> needs { Hubs } {
+    let next: Option<UiEvent> = .None
+    Hubs.with { mut d => let _ = d.hubs.modify(h.id, { mut s => next = s.ui.try_remove(0) }) }
+    next
+}
+
+/// Waits up to `timeout` for the next thing to show.
+pub fn AgentHub.wait_ui_event(h: AgentHub, timeout: std.time.Duration) -> Option<UiEvent> needs { Hubs, std.sys.Clock, std.tasks.Tasks } {
+    let deadline = std.sys.Clock.now() + timeout.ns.to_u64()
+    loop {
+        let seen = Hubs.generation()
+        let next = h.next_ui_event()
+        let now = std.sys.Clock.now()
+        if next.is_some() || now >= deadline || teams.net.cancelled() { return next }
+        Hubs.wait(seen, deadline - now)
+    }
+}
+
+/// Waits until fewer than `PROPOSAL_PERMITS` drafts are being checked, then counts as one until `give_back_permit`.
+/// False when the scope was cancelled first.
+fn AgentHub.take_permit(h: AgentHub) -> bool needs { Hubs, std.tasks.Tasks } {
+    loop {
+        let seen = Hubs.generation()
+        let taken = false
+        Hubs.with { mut d =>
+            let _ = d.hubs.modify(h.id, { mut s =>
+                if s.permits_taken < PROPOSAL_PERMITS {
+                    s.permits_taken += 1
+                    taken = true
+                }
+            })
+        }
+        if taken { return true }
+        if teams.net.cancelled() { return false }
+        Hubs.wait(seen, 1_000_000_000)
+    }
+}
+
+fn AgentHub.give_back_permit(h: AgentHub) needs { Hubs } { h.change { mut s => s.permits_taken -= 1 } }
+
+/// The credential a run the app starts presents instead of the global token; it proves its session.
+pub fn AgentHub.session_token(h: AgentHub, session_id: str) -> str needs { Hubs, CryptoSys } {
+    let fresh = random_token()
+    let token = ""
+    h.change { mut s =>
+        for known in s.session_tokens { if token.is_empty() && known.session_id == session_id { token = known.token.clone() } }
+        if token.is_empty() {
+            token = fresh.clone()
+            s.session_tokens.push(SessionToken { token: fresh.clone(), session_id: session_id.clone() })
+        }
+    }
+    token
+}
+
+/// A CLI that names its session itself keeps its credential under the new id.
+pub fn AgentHub.rename_session_tokens(h: AgentHub, old: str, new: str) needs { Hubs } {
+    h.change { mut s => for i in 0..s.session_tokens.len() { if s.session_tokens[i].session_id == old { s.session_tokens[i].session_id = new.clone() } } }
+}
+
+pub fn AgentHub.revoke_session_token(h: AgentHub, session_id: str) needs { Hubs } { h.change { mut s => drop_tokens(mut s, session_id) } }
+
+priv fn drop_tokens(mut s: HubData, session_id: str) { s.session_tokens.retain { known => known.session_id != session_id } }
+
+pub fn AgentHub.clear_session_tokens(h: AgentHub) needs { Hubs } { h.change { mut s => s.session_tokens.clear() } }
+
+/// The session a presented credential belongs to, compared in constant time.
+fn AgentHub.authenticate_session(h: AgentHub, presented: str) -> Option<str> needs { Hubs, CryptoSys } {
+    let found: Option<str> = .None
+    h.look { s => for known in s.session_tokens { if found.is_none() && tokens_equal(presented, known.token) { found = .Some(known.session_id.clone()) } } }
+    found
+}
+
+/// The identity a granted window is bound to: a session bloody-teams started, else this connection.
+pub fn AgentHub.writer_identity(h: AgentHub, session_id: Option<str>, connection_id: str) -> str needs { Hubs } {
+    let identity = "connection:$connection_id"
+    h.look { s => if session_id is .Some(id) && s.app_sessions.contains(id) { identity = "session:$id" } }
+    identity
+}
+
+/// Session id to the agent bloody-teams launched in it (claude, codex, copilot), if known.
+pub fn AgentHub.set_app_sessions(h: AgentHub, sessions: Map<str, Option<str>>) needs { Hubs } { h.change { mut s => s.app_sessions = sessions.clone() } }
+
+/// Who a window granted on this draft belongs to; a draft restored after a restart keeps only its app session.
+pub fn AgentHub.grant_holder(h: AgentHub, proposal: Proposal) -> Option<str> needs { Hubs } {
+    let holder: Option<str> = .None
+    h.look { s => holder = scoped_writer(s, proposal.writer, proposal.session_id) }
+    holder
+}
+
+pub fn AgentHub.app_session_agent(h: AgentHub, session_id: str) -> Option<str> needs { Hubs } {
+    let agent: Option<str> = .None
+    h.look { s => if s.app_sessions.get_view(session_id) is .Some(known) { agent = known.to_owned() } }
+    agent
+}
+
+pub fn AgentHub.schedule_wakeup(h: AgentHub, session_id: str, delay: std.time.Duration, prompt: str, reason: str) -> Wakeup needs { Hubs, std.sys.Clock } fails { Refused } {
+    let known = false
+    h.look { s => known = s.app_sessions.contains(session_id) }
+    if !known { fail Refused { message: NOT_AN_APP_SESSION } }
+    let wait_ns = std.num.min(std.num.max(delay.ns, MIN_WAKEUP_DELAY.ns), MAX_WAKEUP_DELAY.ns)
+    let wakeup = Wakeup {
+        session_id: session_id.clone()
+        due_at: std.time.Timestamp { ns: std.sys.Clock.wall().ns + wait_ns }
+        prompt: prompt.clone()
+        reason: reason.clone()
+    }
+    h.change { mut s => s.ui.push(.WakeupScheduled(wakeup.clone())) }
+    wakeup
+}
+
+pub fn AgentHub.set_policy(h: AgentHub, policy: AgentPolicy) needs { Hubs } {
+    h.change { mut s =>
+        s.policy = policy.clone()
+        s.policy.granted.clear()
+    }
+}
+
+/// What the user set in Settings > MCP, without write windows; the one to show and to save.
+pub fn AgentHub.saved_policy(h: AgentHub) -> AgentPolicy needs { Hubs } {
+    let policy = AgentPolicy {}
+    h.look { s => policy = s.policy.clone() }
+    policy
+}
+
+/// The saved policy plus the conversations with a running write window.
+pub fn AgentHub.policy(h: AgentHub) -> AgentPolicy needs { Hubs, std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let policy = AgentPolicy {}
+    h.look { s => policy = effective_policy(s, now) }
+    policy
+}
+
+/// A window with the conversation it opens.
+pub struct Grant { pub conversation_id: str, pub window: FreeWriting }
+
+pub fn AgentHub.free_writing_grants(h: AgentHub) -> Vec<Grant> needs { Hubs, std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let grants: Vec<Grant> = []
+    h.look { s =>
+        for id in s.free_writing.keys() {
+            if s.free_writing.get_view(id) is .Some(window) && window.until > now { grants.push(Grant { conversation_id: id.clone(), window: window.to_owned() }) }
+        }
+    }
+    grants
+}
+
+/// Until when one of these writers may write in the conversation without review.
+pub fn AgentHub.free_until_for(h: AgentHub, conversation_id: str, writers: Vec<str>) -> Option<std.time.Timestamp> needs { Hubs, std.sys.Clock } {
+    let .Some(window) = h.free_writing(conversation_id) else { return .None }
+    if window.holder is .Some(holder) && !writers.contains(holder) { return .None }
+    .Some(window.until)
+}
+
+pub fn AgentHub.free_writing(h: AgentHub, conversation_id: str) -> Option<FreeWriting> needs { Hubs, std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let found: Option<FreeWriting> = .None
+    h.look { s => if s.free_writing.get_view(conversation_id) is .Some(window) && window.until > now { found = .Some(window.to_owned()) } }
+    found
+}
+
+pub fn AgentHub.grant_free_writing(h: AgentHub, conversation_id: str, window: FreeWriting) needs { HubIo } {
+    h.change { mut s =>
+        s.free_writing.insert(conversation_id.clone(), window.clone())
+        save_free_writing(s, h.store)
+        push_event(mut s, .FreeWritingChanged { conversation_id: conversation_id.clone(), until: .Some(window.until), closes_access: false })
+    }
+}
+
+pub fn AgentHub.stop_free_writing(h: AgentHub, conversation_id: str) needs { HubIo } {
+    h.change { mut s =>
+        if s.free_writing.remove(conversation_id) is .Some(removed) {
+            save_free_writing(s, h.store)
+            let closes_access = removed.from_user && !s.policy.can_read_any_kind(conversation_id)
+            push_event(mut s, .FreeWritingChanged { conversation_id: conversation_id.clone(), until: .None, closes_access })
+        }
+    }
+}
+
+pub fn AgentHub.needs_review(h: AgentHub, conversation_id: str, writer: Option<str>) -> bool needs { Hubs, std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    // A hub that is gone lets nothing out.
+    let review = true
+    h.look { s => review = waits_for_review(s, conversation_id, writer, now) }
+    review
+}
+
+pub fn AgentHub.pending_proposal(h: AgentHub, conversation_id: str) -> Option<Proposal> needs { Hubs } {
+    let found: Option<Proposal> = .None
+    h.look { s => if s.pending.get_view(conversation_id) is .Some(proposal) { found = .Some(proposal.to_owned()) } }
+    found
+}
+
+pub fn AgentHub.pending_reactions(h: AgentHub, conversation_id: str) -> Vec<ReactionProposal> needs { Hubs } {
+    let found: Vec<ReactionProposal> = []
+    h.look { s => for reaction in s.pending_reactions { if reaction.conversation_id == conversation_id { found.push(reaction.clone()) } } }
+    found
+}
+
+/// In order, each once.
+pub fn AgentHub.conversations_with_pending_reactions(h: AgentHub) -> Vec<str> needs { Hubs } {
+    let found: Vec<str> = []
+    h.look { s => for reaction in s.pending_reactions { if !found.contains(reaction.conversation_id) { found.push(reaction.conversation_id.clone()) } } }
+    found.sort()
+    found
+}
+
+/// Reads what an earlier run of the app left waiting.
+pub fn AgentHub.restore_pending(h: AgentHub) needs { HubIo } fails { teams.store.Error } {
+    let _ = h.store.sweep_agent_proposal_images()?
+    let proposals = h.store.pending_agent_proposals()?
+    let reactions = h.store.pending_agent_reactions()?
+    let meetings = h.store.agent_meetings()?
+    let now = std.sys.Clock.wall()
+    let windows = (try free_writing_from_text(saved_meta(h.store, FREE_WRITING_KEY))).ok() ?? Map.new<str, FreeWriting>()
+    let revisions = (try revisions_from_text(saved_meta(h.store, REVISIONS_KEY))).ok() ?? Map.new<str, Revision>()
+    let unseen: Vec<UnseenOutcome> = (try std.json.decode<Vec<UnseenOutcome>>(saved_meta(h.store, OUTCOMES_KEY))).ok() ?? []
+    h.change { mut s =>
+        s.free_writing = running_windows(windows, now)
+        s.revisions = revisions.clone()
+        for id in revisions.keys() { if revisions.get_view(id) is .Some(revision) && !revision.delivered { s.ui.push(.RevisionRequested(revision.to_owned())) } }
+        s.outcomes.restore(unseen.clone())
+        s.pending_meetings.clear()
+        for record in meetings { s.pending_meetings.push(meeting_from_record(record)) }
+        if !s.pending_meetings.is_empty() { s.ui.push(.MeetingProposalsChanged) }
+        for record in proposals {
+            let proposal = proposal_from_record(record)
+            s.ui.push(.ProposalChanged(proposal.clone()))
+            s.pending.insert(proposal.conversation_id.clone(), proposal.clone())
+        }
+        for record in reactions {
+            let reaction = reaction_from_record(record)
+            s.ui.push(.ReactionProposalChanged(reaction.clone()))
+            let _ = put_reaction(mut s, reaction)
+        }
+    }
+}
+
+/// The windows that go on after a restart.
+priv fn running_windows(windows: Map<str, FreeWriting>, now: std.time.Timestamp) -> Map<str, FreeWriting> {
+    let kept: Map<str, FreeWriting> = Map.new<str, FreeWriting>()
+    for id in windows.keys() { if windows.get_view(id) is .Some(window) && window.until > now && restorable(window) { kept.insert(id.clone(), window.to_owned()) } }
+    kept
+}
+
+/// Sets the pending change of a message and gives the one it replaces.
+priv fn put_reaction(mut s: HubData, reaction: ReactionProposal) -> Option<ReactionProposal> {
+    let previous: Option<ReactionProposal> = .None
+    if reaction_at(s, reaction.conversation_id, reaction.message_id) is .Some(at) { previous = s.pending_reactions.try_remove(at) }
+    s.pending_reactions.push(reaction.clone())
+    previous
+}
+
+priv fn reaction_at(s: HubData, conversation_id: str, message_id: str) -> Option<u64> {
+    s.pending_reactions.find_index { known => known.conversation_id == conversation_id && known.message_id == message_id }
+}
+
+priv fn reaction_with_id(s: HubData, id: str) -> Option<u64> { s.pending_reactions.find_index { known => known.id == id } }
+
+pub fn AgentHub.add_proposal(h: AgentHub, draft: NewProposal) -> Proposal needs { HubIo } fails { teams.store.Error } {
+    let direct = draft.direct && !h.needs_review(draft.conversation_id, draft.writer)
+    let proposal = Proposal {
+        id: new_uuid()
+        conversation_id: draft.conversation_id.clone()
+        reply_to_message_id: draft.reply_to_message_id.clone()
+        subject: draft.subject.clone()
+        text: draft.text.clone()
+        mentions: draft.mentions.clone()
+        images: draft.images.clone()
+        free_writing_ask: draft.free_writing_ask.clone()
+        agent: draft.agent.clone()
+        writer: draft.writer.clone()
+        session_id: draft.session_id.clone()
+        created_at: now_millis()
+        direct
+    }
+    h.store.insert_agent_proposal(proposal_record(proposal))?
+    h.change { mut s => take_proposal(mut s, h.store, proposal) }
+    proposal
+}
+
+priv fn take_proposal(mut s: HubData, store: teams.store.Store, proposal: Proposal) needs { HubIo } {
+    let conversation = proposal.conversation_id.clone()
+    let new_writer = scoped_writer(s, proposal.writer, proposal.session_id)
+    // Feedback for another writer is superseded, and that writer hears it.
+    let replaced: Option<Revision> = .None
+    let old_writer: Option<str> = .None
+    if s.revisions.get_view(conversation) is .Some(revision) {
+        old_writer = scoped_writer(s, revision.writer, revision.session_id)
+        if old_writer.is_some() && old_writer != new_writer { replaced = .Some(revision.to_owned()) }
+    }
+    withdraw_revision(mut s, store, conversation)
+    if replaced is .Some(revision) {
+        push_event(mut s, .ProposalResolved { proposal_id: revision.proposal_id.clone(), conversation_id: revision.conversation_id.clone(), outcome: .Superseded, feedback: .None })
+        s.outcomes.record(UnseenOutcome {
+            seq: s.last_seq
+            proposal_id: revision.proposal_id.clone()
+            conversation_id: revision.conversation_id.clone()
+            kind: .Message
+            outcome: Outcome.Superseded.state()
+            writer: old_writer
+            agent: revision.agent.clone()
+            session_id: revision.session_id.clone()
+        })
+        save_outcomes(s, store)
+    }
+    let previous = s.pending.remove(conversation)
+    s.pending.insert(conversation, proposal.clone())
+    if previous is .Some(old) {
+        let same_writer = scoped_writer(s, old.writer, old.session_id) == new_writer
+        finish(mut s, store, old, .Superseded, .None, same_writer)
+    }
+    s.ui.push(.ProposalChanged(proposal.clone()))
+}
+
+pub fn AgentHub.resolve(h: AgentHub, proposal_id: str, outcome: Outcome) -> bool needs { HubIo } {
+    let done = false
+    h.change { mut s =>
+        if take_pending(mut s, proposal_id) is .Some(proposal) {
+            finish(mut s, h.store, proposal, outcome, .None, false)
+            s.ui.push(.ProposalRemoved(proposal.conversation_id.clone()))
+            done = true
+        }
+    }
+    done
+}
+
+/// Takes the pending draft with this id out.
+priv fn take_pending(mut s: HubData, proposal_id: str) -> Option<Proposal> {
+    let conversation: Option<str> = .None
+    for id in s.pending.keys() { if s.pending.get_view(id) is .Some(proposal) && proposal.id == proposal_id { conversation = .Some(id.clone()) } }
+    let .Some(found) = conversation else { return .None }
+    s.pending.remove(found)
+}
+
+/// Ends the pending draft and hands `feedback` to the agent that wrote it.
+pub fn AgentHub.request_revision(h: AgentHub, proposal_id: str, feedback: str) -> Option<Revision> needs { HubIo } {
+    let wanted = feedback.trim()
+    if wanted.is_empty() { return .None }
+    let asked_at = now_millis()
+    let made: Option<Revision> = .None
+    h.change { mut s =>
+        if take_pending(mut s, proposal_id) is .Some(proposal) {
+            finish(mut s, h.store, proposal, .RevisionRequested, .Some(wanted.clone()), false)
+            let revision = Revision {
+                proposal_id: proposal.id.clone()
+                conversation_id: proposal.conversation_id.clone()
+                original_text: proposal.text.clone()
+                mentions: proposal.mentions.clone()
+                feedback: wanted.clone()
+                agent: proposal.agent.clone()
+                session_id: proposal.session_id.clone()
+                writer: scoped_writer(s, proposal.writer, proposal.session_id)
+                reply_to_message_id: proposal.reply_to_message_id.clone()
+                subject: proposal.subject.clone()
+                asked_at
+            }
+            s.revisions.insert(revision.conversation_id.clone(), revision.clone())
+            save_revisions(s, h.store)
+            s.ui.push(.ProposalRemoved(revision.conversation_id.clone()))
+            s.ui.push(.RevisionRequested(revision.clone()))
+            made = .Some(revision)
+        }
+    }
+    made
+}
+
+pub fn AgentHub.last_seq(h: AgentHub) -> u64 needs { Hubs } {
+    let seq: u64 = 0
+    h.look { s => seq = s.last_seq }
+    seq
+}
+
+pub fn AgentHub.revision(h: AgentHub, conversation_id: str) -> Option<Revision> needs { Hubs } {
+    let found: Option<Revision> = .None
+    h.look { s => if s.revisions.get_view(conversation_id) is .Some(revision) { found = .Some(revision.to_owned()) } }
+    found
+}
+
+/// The user discards the old draft while waiting; held feedback is then not sent either.
+pub fn AgentHub.dismiss_revision(h: AgentHub, conversation_id: str) needs { HubIo } { h.change { mut s => withdraw_revision(mut s, h.store, conversation_id) } }
+
+priv fn withdraw_revision(mut s: HubData, store: teams.store.Store, conversation_id: str) needs { HubIo } {
+    let .Some(revision) = s.revisions.remove(conversation_id) else { return }
+    s.events.retain { event => !(event.kind is .ProposalResolved { proposal_id, outcome, .. } && outcome == .RevisionRequested && proposal_id == revision.proposal_id) }
+    save_revisions(s, store)
+    if s.outcomes.forget([revision.proposal_id.clone()]) { save_outcomes(s, store) }
+    let forgotten: Result<(), teams.store.Error> = try store.forget_agent_proposal_images(revision.proposal_id)
+    if forgotten is .Err(error) { std.Log.warn("mcp: could not remove revision images: ${error.to_string()}") }
+}
+
+pub fn AgentHub.mark_revision_delivered(h: AgentHub, conversation_id: str, proposal_id: str) needs { HubIo } {
+    h.change { mut s =>
+        let marked = false
+        let _ = s.revisions.modify(conversation_id, { mut revision =>
+            if revision.proposal_id == proposal_id {
+                revision.delivered = true
+                marked = true
+            }
+        })
+        if marked {
+            save_revisions(s, h.store)
+            if s.outcomes.forget([proposal_id.clone()]) { save_outcomes(s, h.store) }
+            s.ui.push(.AgentListening(conversation_id.clone()))
+        }
+    }
+}
+
+/// Whether the agent that wrote this draft will hear the feedback: a session bloody-teams resumes, or a connection that called in just now.
+pub fn AgentHub.revision_reaches_agent(h: AgentHub, revision: Revision) -> bool needs { Hubs, std.sys.Clock } { revision.delivered || h.revision_deadline(revision).is_some() }
+
+/// Until when, on the monotonic clock, the agent still counts as calling in.
+pub fn AgentHub.revision_deadline(h: AgentHub, revision: Revision) -> Option<u64> needs { Hubs, std.sys.Clock } {
+    if revision.delivered { return .None }
+    let now = std.sys.Clock.now()
+    let deadline: Option<u64> = .None
+    h.look { s => if scoped_writer(s, revision.writer, revision.session_id) is .Some(writer) { deadline = s.outcomes.deadline(writer) } }
+    if deadline is .Some(at) && at > now { deadline } else { .None }
+}
+
+/// The writer a revision belongs to, also for one saved before writers were stored.
+pub fn AgentHub.revision_writer(h: AgentHub, revision: Revision) -> Option<str> needs { Hubs } {
+    let writer: Option<str> = .None
+    h.look { s => writer = scoped_writer(s, revision.writer, revision.session_id) }
+    writer
+}
+
+/// Notes that these writers called in, and hands them what became of their earlier writes.
+pub fn AgentHub.take_outcomes(h: AgentHub, writers: Vec<str>) -> Vec<UnseenOutcome> needs { HubIo } { h.take_readable_outcomes(writers, { _id => true }) }
+
+/// As `take_outcomes`, but only for conversations `readable` still allows by their actual kind.
+/// `readable` must not call the hub.
+pub fn AgentHub.take_readable_outcomes(h: AgentHub, writers: Vec<str>, readable: |str| -> bool) -> Vec<UnseenOutcome> needs { HubIo } {
+    let now = std.sys.Clock.now()
+    let wall = std.sys.Clock.wall()
+    // Asked before the hub is locked: the answer needs the store.
+    let ids: Vec<str> = []
+    h.look { s => ids = conversations_of(s, writers) }
+    let allowed = ids.filter(readable)
+    let visible: Vec<UnseenOutcome> = []
+    h.change { mut s => visible = hand_out(mut s, h.store, writers, allowed, now, wall) }
+    visible
+}
+
+/// The conversations these writers have results of, each once.
+priv fn conversations_of(s: HubData, writers: Vec<str>) -> Vec<str> {
+    let ids: Vec<str> = []
+    for outcome in s.outcomes.unseen {
+        if outcome.belongs_to(writers) && !ids.contains(outcome.conversation_id) { ids.push(outcome.conversation_id.clone()) }
+    }
+    ids
+}
+
+priv fn hand_out(mut s: HubData, store: teams.store.Store, writers: Vec<str>, allowed: Vec<str>, now: u64, wall: std.time.Timestamp) -> Vec<UnseenOutcome> needs { HubIo } {
+    let woke: Vec<str> = []
+    for id in s.revisions.keys() {
+        if s.revisions.get_view(id) is .Some(revision) && revision.writer is .Some(writer) && writers.contains(writer) && !s.outcomes.listening(writer, now) { woke.push(id.clone()) }
+    }
+    s.outcomes.touch(writers, now)
+    let policy = effective_policy(s, wall)
+    let visible = s.outcomes.take(writers, { outcome => policy.enabled && policy.can_read_any_kind(outcome.conversation_id) && allowed.contains(outcome.conversation_id) })
+    if !visible.is_empty() { save_outcomes(s, store) }
+    let delivered = false
+    for outcome in visible {
+        let _ = s.revisions.modify(outcome.conversation_id, { mut revision =>
+            if revision.proposal_id == outcome.proposal_id && !revision.delivered {
+                revision.delivered = true
+                delivered = true
+                woke.push(outcome.conversation_id.clone())
+            }
+        })
+    }
+    if delivered { save_revisions(s, store) }
+    for id in woke { s.ui.push(.AgentListening(id.clone())) }
+    visible
+}
+
+/// Drops unseen outcomes without marking a waiting revision delivered. Used when a
+/// resumed app session already received the feedback in its prompt.
+pub fn AgentHub.forget_unseen_outcomes(h: AgentHub, proposal_ids: Vec<str>, writers: Vec<str>) needs { HubIo } {
+    h.change { mut s => if s.outcomes.forget_seen(proposal_ids, writers) { save_outcomes(s, h.store) } }
+}
+
+/// Outcomes the agent already read as events need not reach it again.
+pub fn AgentHub.forget_outcomes(h: AgentHub, proposal_ids: Vec<str>, writers: Vec<str>) needs { HubIo } {
+    h.change { mut s =>
+        if s.outcomes.forget_seen(proposal_ids, writers) { save_outcomes(s, h.store) }
+        let delivered: Vec<str> = []
+        s.revisions.for_each_mut { id, mut revision =>
+            if !revision.delivered && proposal_ids.contains(revision.proposal_id) && revision.writer is .Some(writer) && writers.contains(writer) {
+                revision.delivered = true
+                delivered.push(id.clone())
+            }
+        }
+        if !delivered.is_empty() { save_revisions(s, h.store) }
+        for id in delivered { s.ui.push(.AgentListening(id.clone())) }
+    }
+}
+
+pub fn AgentHub.add_reaction_proposal(h: AgentHub, change: NewReactionProposal) -> ReactionProposal needs { HubIo } fails { Refused } {
+    let direct = change.direct && !h.needs_review(change.conversation_id, change.writer)
+    let reaction = ReactionProposal {
+        id: new_uuid()
+        conversation_id: change.conversation_id.clone()
+        message_id: change.message_id.clone()
+        action: change.action.clone()
+        agent: change.agent.clone()
+        writer: change.writer.clone()
+        session_id: change.session_id.clone()
+        created_at: now_millis()
+        direct
+    }
+    let refusal: Option<str> = .None
+    h.change { mut s => refusal = take_reaction(mut s, h.store, reaction) }
+    if refusal is .Some(message) { fail Refused { message: message.clone() } }
+    reaction
+}
+
+/// Stores a change to a message and replaces the one that waited; or why that is not possible.
+priv fn take_reaction(mut s: HubData, store: teams.store.Store, reaction: ReactionProposal) -> Option<str> needs { HubIo } {
+    let replaced: Option<str> = .None
+    if reaction_at(s, reaction.conversation_id, reaction.message_id) is .Some(at) { replaced = .Some(s.pending_reactions[at].id.clone()) }
+    if replaced is .Some(id) && s.executing_reactions.contains(id) { return .Some("a message change is already in progress; wait for its result") }
+    let stored: Result<(), teams.store.Error> = try store.replace_agent_reaction(reaction_record(reaction), replaced)
+    if stored is .Err(error) { return .Some(error.to_string()) }
+    if put_reaction(mut s, reaction) is .Some(previous) {
+        let same_writer = scoped_writer(s, previous.writer, previous.session_id) == scoped_writer(s, reaction.writer, reaction.session_id)
+        finish_reaction(mut s, store, previous, .Superseded, same_writer)
+    }
+    s.ui.push(.ReactionProposalChanged(reaction.clone()))
+    .None
+}
+
+pub fn AgentHub.begin_reaction_execution(h: AgentHub, reaction_id: str) -> bool needs { Hubs } {
+    let begun = false
+    h.change { mut s => begun = reaction_with_id(s, reaction_id).is_some() && s.executing_reactions.insert(reaction_id.clone()) }
+    begun
+}
+
+/// Begins a change that goes out without review, when that still holds. Else it waits for the user.
+pub fn AgentHub.begin_direct_reaction_execution(h: AgentHub, reaction_id: str) -> bool needs { HubIo } {
+    let now = std.sys.Clock.wall()
+    let begun = false
+    h.change { mut s => begun = begin_direct(mut s, h.store, reaction_id, now) }
+    begun
+}
+
+priv fn begin_direct(mut s: HubData, store: teams.store.Store, reaction_id: str, now: std.time.Timestamp) -> bool needs { teams.store.Native } {
+    let .Some(at) = reaction_with_id(s, reaction_id) else { return false }
+    let reaction = s.pending_reactions[at].clone()
+    if !reaction.direct || s.executing_reactions.contains(reaction_id) { return false }
+    let kind = (try conversation_kind(store, reaction.conversation_id)).ok() ?? Option<ConversationKind>.None
+    let can_write = kind is .Some(known) && effective_policy(s, now).can_write(known, reaction.conversation_id)
+    if !can_write || waits_for_review(s, reaction.conversation_id, reaction.writer, now) {
+        back_to_review(mut s, at)
+        return false
+    }
+    s.executing_reactions.insert(reaction_id.clone())
+}
+
+priv fn back_to_review(mut s: HubData, at: u64) {
+    s.pending_reactions[at].direct = false
+    s.ui.push(.ReactionProposalChanged(s.pending_reactions[at].clone()))
+}
+
+pub fn AgentHub.release_reaction_execution(h: AgentHub, reaction_id: str) needs { Hubs } { h.change { mut s => let _ = s.executing_reactions.remove(reaction_id) } }
+
+pub fn AgentHub.reaction_is_executing(h: AgentHub, reaction_id: str) -> bool needs { Hubs } {
+    let executing = false
+    h.look { s => executing = s.executing_reactions.contains(reaction_id) }
+    executing
+}
+
+pub fn AgentHub.resolve_reaction(h: AgentHub, reaction_id: str, outcome: ReactionOutcome) -> bool needs { HubIo } {
+    let done = false
+    h.change { mut s => done = end_reaction(mut s, h.store, reaction_id, outcome) }
+    done
+}
+
+priv fn end_reaction(mut s: HubData, store: teams.store.Store, reaction_id: str, outcome: ReactionOutcome) -> bool needs { HubIo } {
+    let .Some(at) = reaction_with_id(s, reaction_id) else { return false }
+    if s.executing_reactions.contains(reaction_id) && outcome != .Accepted { return false }
+    let stored = (try store.set_agent_reaction_state(reaction_id, outcome.state(), .Some(now_millis()))).ok() ?? false
+    let _ = s.executing_reactions.remove(reaction_id)
+    if !stored {
+        back_to_review(mut s, at)
+        return false
+    }
+    let .Some(reaction) = s.pending_reactions.try_remove(at) else { return false }
+    finish_reaction(mut s, store, reaction, outcome, false)
+    s.ui.push(.ReactionProposalRemoved { conversation_id: reaction.conversation_id.clone(), message_id: reaction.message_id.clone() })
+    true
+}
+
+pub fn AgentHub.reaction_changed(h: AgentHub, conversation_id: str, message_id: str, reactions: Vec<ReactionInfo>) needs { Hubs } {
+    h.push(.ReactionChanged { conversation_id: conversation_id.clone(), message_id: message_id.clone(), reactions: reactions.clone() })
+}
+
+pub fn AgentHub.push_caption(h: AgentHub, conversation_id: str, caption_id: str, speaker: str, text: str) needs { Hubs, std.sys.Clock } {
+    h.push_call_caption(conversation_id, 0, caption_id, speaker, text)
+}
+
+pub fn AgentHub.push_call_caption(h: AgentHub, conversation_id: str, call_id: u64, caption_id: str, speaker: str, text: str) needs { Hubs, std.sys.Clock } {
+    let line = CaptionLine { caption_id: caption_id.clone(), speaker: speaker.clone(), text: text.clone(), at: now_millis() }
+    h.change { mut s =>
+        if !s.captions.contains(conversation_id) { s.captions.insert(conversation_id.clone(), []) }
+        let _ = s.captions.modify(conversation_id, { mut lines => add_caption(mut lines, Caption { call_id, line: line.clone() }) })
+    }
+}
+
+/// A later text of the newest caption replaces it.
+priv fn add_caption(mut lines: Vec<Caption>, caption: Caption) {
+    let count = lines.len()
+    if count > 0 && lines[count - 1].call_id == caption.call_id && lines[count - 1].line.caption_id == caption.line.caption_id {
+        lines[count - 1] = caption.clone()
+        return
+    }
+    lines.push(caption.clone())
+    if lines.len() > CAPTION_CAPACITY { let _ = lines.try_remove(0) }
+}
+
+pub fn AgentHub.live_captions(h: AgentHub, conversation_id: str) -> Vec<CaptionLine> needs { Hubs } {
+    let found: Vec<CaptionLine> = []
+    h.look { s => if s.captions.get_view(conversation_id) is .Some(lines) { for i in 0..lines.len() { found.push(lines[i].line.clone()) } } }
+    found
+}
+
+pub fn AgentHub.clear_call_captions(h: AgentHub, conversation_id: str, call_id: u64) needs { Hubs } {
+    h.change { mut s =>
+        let over = false
+        let _ = s.captions.modify(conversation_id, { mut lines =>
+            drop_call(mut lines, call_id)
+            over = lines.is_empty()
+        })
+        if over { let _ = s.captions.remove(conversation_id) }
+    }
+}
+
+priv fn drop_call(mut lines: Vec<Caption>, call_id: u64) { lines.retain { caption => caption.call_id != call_id } }
+
+pub fn AgentHub.clear_captions(h: AgentHub, conversation_id: str) needs { Hubs } { h.change { mut s => let _ = s.captions.remove(conversation_id) } }
+
+pub fn AgentHub.user_typing(h: AgentHub, conversation_id: str) needs { Hubs } { h.push(.UserTyping(conversation_id.clone())) }
+
+pub fn AgentHub.user_sent(h: AgentHub, conversation_id: str) needs { HubIo } {
+    h.push(.UserSent(conversation_id.clone()))
+    h.stale_pending(conversation_id)
+}
+
+/// A message that arrived in a conversation.
+pub struct ArrivedMessage {
+    pub conversation_id: str
+    pub message_id: str
+    pub sender_is_me: bool
+    pub created_at: std.time.Timestamp
+    pub sender: Option<str> = .None
+    pub preview: str
+}
+
+pub fn AgentHub.message_arrived(h: AgentHub, message: ArrivedMessage) needs { HubIo } {
+    if !message.sender_is_me {
+        return h.push(.NewMessage { conversation_id: message.conversation_id.clone(), message_id: message.message_id.clone(), sender: message.sender.clone(), preview: message.preview.clone() })
+    }
+    // The user wrote after the draft, so the draft no longer fits.
+    if h.pending_proposal(message.conversation_id) is .Some(proposal) && message.created_at >= proposal.created_at { h.stale_pending(message.conversation_id) }
+}
+
+/// Events after `since`, waiting for one up to `timeout`, and the cursor for the next call.
+pub struct EventPage { pub events: Vec<Event>, pub next: u64 }
+
+pub fn AgentHub.wait_events(h: AgentHub, since: Option<u64>, timeout: std.time.Duration) -> EventPage needs { Hubs, std.sys.Clock, std.tasks.Tasks } { h.wait_events_scoped(since, timeout, .None) }
+
+/// `wait_events` with the feedback only these writers may hear.
+pub fn AgentHub.wait_events_for(h: AgentHub, since: Option<u64>, timeout: std.time.Duration, writers: Vec<str>) -> EventPage needs { Hubs, std.sys.Clock, std.tasks.Tasks } {
+    h.wait_events_scoped(since, timeout, .Some(writers.clone()))
+}
+
+fn AgentHub.wait_events_scoped(h: AgentHub, since: Option<u64>, timeout: std.time.Duration, writers: Option<Vec<str>>) -> EventPage needs { Hubs, std.sys.Clock, std.tasks.Tasks } {
+    let deadline = std.sys.Clock.now() + timeout.ns.to_u64()
+    let last_seq = h.last_seq()
+    // A cursor from before a restart starts over.
+    let cursor = if since is .Some(given) { if given <= last_seq { given } else { 0 } } else { last_seq }
+    loop {
+        let seen = Hubs.generation()
+        let page = h.events_after(cursor, writers)
+        cursor = page.next
+        let now = std.sys.Clock.now()
+        if !page.events.is_empty() || now >= deadline || teams.net.cancelled() { return page }
+        Hubs.wait(seen, deadline - now)
+    }
+}
+
+pub fn AgentHub.propose_meeting(h: AgentHub, draft: MeetingDraft, agent: Option<str>, session_id: Option<str>) -> MeetingProposal needs { HubIo } fails { Refused } {
+    let proposal = MeetingProposal { id: new_uuid(), draft: draft.clone(), agent: agent.clone(), session_id: session_id.clone(), created_at: std.sys.Clock.wall() }
+    let refusal: Option<str> = .None
+    h.change { mut s =>
+        if s.pending_meetings.len() >= MAX_PENDING_MEETINGS {
+            refusal = .Some("$MAX_PENDING_MEETINGS meetings already wait for the user's review; wait for meeting_resolved")
+        } else {
+            let stored: Result<(), teams.store.Error> = try h.store.insert_agent_meeting(meeting_record(proposal))
+            if stored is .Err(error) { refusal = .Some(error.to_string()) } else {
+                s.pending_meetings.push(proposal.clone())
+                s.ui.push(.MeetingProposalsChanged)
+            }
+        }
+    }
+    if refusal is .Some(message) { fail Refused { message: message.clone() } }
+    proposal
+}
+
+pub fn AgentHub.pending_meetings(h: AgentHub) -> Vec<MeetingProposal> needs { Hubs } {
+    let found: Vec<MeetingProposal> = []
+    h.look { s => found = s.pending_meetings.clone() }
+    found
+}
+
+pub fn AgentHub.take_meeting(h: AgentHub, proposal_id: str) -> Option<MeetingProposal> needs { Hubs } {
+    let taken: Option<MeetingProposal> = .None
+    h.change { mut s => taken = remove_meeting(mut s, proposal_id) }
+    taken
+}
+
+priv fn remove_meeting(mut s: HubData, proposal_id: str) -> Option<MeetingProposal> {
+    let .Some(at) = s.pending_meetings.find_index({ meeting => meeting.id == proposal_id }) else { return .None }
+    s.pending_meetings.try_remove(at)
+}
+
+pub fn AgentHub.resolve_meeting(h: AgentHub, proposal_id: str, outcome: MeetingOutcome, join_url: Option<str>) needs { HubIo } {
+    h.change { mut s =>
+        let _ = remove_meeting(mut s, proposal_id)
+        let _ = (try h.store.delete_agent_meeting(proposal_id)).ok()
+        push_event(mut s, .MeetingResolved { proposal_id: proposal_id.clone(), outcome, join_url: join_url.clone() })
+        s.ui.push(.MeetingProposalsChanged)
+    }
+}
+
+fn AgentHub.events_after(h: AgentHub, cursor: u64, writers: Option<Vec<str>>) -> EventPage needs { Hubs, std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let page = EventPage { events: [], next: cursor }
+    h.look { s =>
+        let policy = effective_policy(s, now)
+        for event in s.events { if event.seq > cursor && event.kind.visible(policy) && may_hear(s, event.kind, writers) { page.events.push(event.clone()) } }
+        page.next = std.num.max(s.last_seq, cursor)
+    }
+    page
+}
+
+/// Feedback is for the writer of the draft only.
+priv fn may_hear(s: HubData, kind: EventKind, writers: Option<Vec<str>>) -> bool {
+    let .Some(asking) = writers else { return true }
+    if !(kind is .ProposalResolved { outcome, .. } && outcome == .RevisionRequested) { return true }
+    let .Some(revision) = s.revisions.get_view(kind.conversation_id()) else { return false }
+    kind.proposal_id() == Option<str>.Some(revision.proposal_id.clone()) && revision.writer is .Some(writer) && asking.contains(writer)
+}
+
+fn AgentHub.stale_pending(h: AgentHub, conversation_id: str) needs { HubIo } {
+    h.change { mut s =>
+        if s.pending.remove(conversation_id) is .Some(proposal) {
+            finish(mut s, h.store, proposal, .Stale, .None, false)
+            s.ui.push(.ProposalStale(proposal.clone()))
+        }
+    }
+}
+
+priv fn finish_reaction(mut s: HubData, store: teams.store.Store, reaction: ReactionProposal, outcome: ReactionOutcome, suppress_outcome: bool) needs { HubIo } {
+    let action = reaction.action.name()
+    let is_reaction = reaction.action is .React(_)
+    let event: EventKind = if is_reaction {
+        .ReactionResolved { proposal_id: reaction.id.clone(), conversation_id: reaction.conversation_id.clone(), message_id: reaction.message_id.clone(), outcome }
+    } else {
+        .MessageChangeResolved { proposal_id: reaction.id.clone(), conversation_id: reaction.conversation_id.clone(), message_id: reaction.message_id.clone(), action: action.clone(), outcome }
+    }
+    push_event(mut s, event)
+    let writer = scoped_writer(s, reaction.writer, reaction.session_id)
+    if reaction.direct || suppress_outcome || writer.is_none() { return }
+    s.outcomes.record(UnseenOutcome {
+        seq: s.last_seq
+        proposal_id: reaction.id.clone()
+        conversation_id: reaction.conversation_id.clone()
+        kind: if is_reaction { .Reaction(reaction.message_id.clone()) } else { .MessageChange { message_id: reaction.message_id.clone(), action } }
+        outcome: outcome.state()
+        writer
+        agent: reaction.agent.clone()
+        session_id: reaction.session_id.clone()
+    })
+    save_outcomes(s, store)
+}
+
+priv fn finish(mut s: HubData, store: teams.store.Store, proposal: Proposal, outcome: Outcome, feedback: Option<str>, suppress_outcome: bool) needs { HubIo } {
+    let stored: Result<bool, teams.store.Error> = try store.set_agent_proposal_state(proposal.id, outcome.state(), .Some(now_millis()))
+    if stored is .Err(error) { std.Log.warn("mcp: could not store proposal state: ${error.to_string()}") }
+    push_event(mut s, .ProposalResolved { proposal_id: proposal.id.clone(), conversation_id: proposal.conversation_id.clone(), outcome, feedback: feedback.clone() })
+    let writer = scoped_writer(s, proposal.writer, proposal.session_id)
+    if proposal.direct || suppress_outcome || writer.is_none() { return }
+    s.outcomes.record(UnseenOutcome {
+        seq: s.last_seq
+        proposal_id: proposal.id.clone()
+        conversation_id: proposal.conversation_id.clone()
+        kind: .Message
+        outcome: outcome.state()
+        feedback: feedback.clone()
+        writer
+        agent: proposal.agent.clone()
+        session_id: proposal.session_id.clone()
+    })
+    save_outcomes(s, store)
+}
+
+fn AgentHub.push(h: AgentHub, kind: EventKind) needs { Hubs } { h.change { mut s => push_event(mut s, kind) } }
+
+priv fn save_free_writing(s: HubData, store: teams.store.Store) needs { teams.store.Native, std.Log } { save_meta(store, FREE_WRITING_KEY, free_writing_text(s.free_writing), "write windows") }
+
+priv fn save_revisions(s: HubData, store: teams.store.Store) needs { teams.store.Native, std.Log } { save_meta(store, REVISIONS_KEY, revisions_text(s.revisions), "requested changes") }
+
+priv fn save_outcomes(s: HubData, store: teams.store.Store) needs { teams.store.Native, std.Log } { save_meta(store, OUTCOMES_KEY, std.json.encode(s.outcomes.unseen()), "unseen outcomes") }
+
+/// A draft from before writers were stored still belongs to its session when bloody-teams registered it.
+priv fn scoped_writer(s: HubData, writer: Option<str>, session_id: Option<str>) -> Option<str> {
+    if writer.is_some() { return writer.clone() }
+    if session_id is .Some(id) && s.app_sessions.contains(id) { .Some("session:$id") } else { .None }
+}
+
+/// The user's settings with the running windows. With agents turned off, a window the user opened opens that one
+/// conversation and nothing else.
+priv fn effective_policy(s: HubData, now: std.time.Timestamp) -> AgentPolicy {
+    let granted: Set<str> = Set.new<str>()
+    for id in s.free_writing.keys() { if s.free_writing.get_view(id) is .Some(window) && window.from_user && window.until > now { let _ = granted.insert(id.clone()) } }
+    if !s.policy.enabled && !granted.is_empty() { return AgentPolicy { enabled: true, port: s.policy.port, review: s.policy.review, granted } }
+    AgentPolicy { granted, ..s.policy.clone() }
+}
+
+priv fn now_millis() -> std.time.Timestamp needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    std.time.Timestamp { ns: whole_millis(now) * MILLISECOND_NS }
+}
+
+priv fn push_event(mut s: HubData, kind: EventKind) {
+    s.last_seq += 1
+    if s.events.len() == EVENT_CAPACITY { let _ = s.events.try_remove(0) }
+    s.events.push(Event { seq: s.last_seq, kind: kind.clone() })
+}
+
+/// Whether a write of `writer` waits for the user: always while review is on, except in a running window that
+/// belongs to this writer or to everyone.
+priv fn waits_for_review(s: HubData, conversation_id: str, writer: Option<str>, now: std.time.Timestamp) -> bool {
+    if !s.policy.review { return false }
+    let .Some(window) = s.free_writing.get_view(conversation_id) else { return true }
+    window.until <= now || (window.holder.is_some() && window.holder != writer)
+}
+
+/// Connection ids die with the app, and a window an agent asked for always has a holder.
+priv fn restorable(window: FreeWriting) -> bool { if window.holder is .Some(holder) { !holder.starts_with("connection:") } else { window.from_user } }

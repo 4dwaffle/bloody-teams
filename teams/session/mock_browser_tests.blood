@@ -1,0 +1,434 @@
+/// `CdpTransport` against a small browser on 127.0.0.1. Nothing here may compare how much fits into a time:
+/// the tests that do run on the virtual clock, in `token_wait_tests.blood`.
+namespace teams.session
+
+const TEAMS_TAB: str = "https://teams.cloud.microsoft/v2/"
+const PERSONAL_TAB: str = "https://teams.live.com/v2/"
+const SIGN_IN_TAB: str = "https://login.microsoftonline.com/common/oauth2/authorize"
+
+/// Answers `/json/list` with `tabs` and speaks the protocol on every other connection, until its scope
+/// is cancelled. Serves six connections at once.
+fn run_browser(listener: std.os.Fd, tabs: Vec<str>) needs { Script, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let (_, _, _, _, _, _) = all {
+        serve_connections(listener, tabs), serve_connections(listener, tabs), serve_connections(listener, tabs),
+        serve_connections(listener, tabs), serve_connections(listener, tabs), serve_connections(listener, tabs),
+    }
+}
+
+priv fn serve_connections(listener: std.os.Fd, tabs: Vec<str>) needs { Script, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    while !teams.net.cancelled() { let _ended: Result<(), std.sys.IoError> = try serve_one(listener, tabs) }
+}
+
+priv fn serve_one(listener: std.os.Fd, tabs: Vec<str>) needs { Script, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let peer = teams.net.loopback.accept(listener)?
+    defer peer.close()
+    let request = peer.read_request()?
+    if request.starts_with("GET /json") {
+        let port = std.sys.Net.local_port(listener)?
+        let targets: Vec<std.json.Value> = []
+        for tab in tabs {
+            targets.push(object([("type", text("page")), ("url", text(tab)), ("webSocketDebuggerUrl", text("ws://127.0.0.1:$port/devtools/page/${targets.len()}"))]))
+        }
+        peer.reply("200 OK", "", list(targets).encode())?
+        return
+    }
+    peer.upgrade(request)?
+    while peer.recv_frame()? is .Some(frame) {
+        let .Text { text: raw } = frame else { return }
+        let call = json(raw)
+        let method = text_at(call, "method") ?? ""
+        let params = at(call, "params")
+        let answer: std.json.Value = object([])
+        Script.with { mut s =>
+            s.calls.push((method.clone(), params.clone()))
+            if method == "Runtime.evaluate" {
+                s.expressions.push(text_at(params, "expression") ?? "")
+                let value = s.answers.try_remove(0) ?? s.always.clone() ?? .Null
+                answer = object([("result", object([("type", text("object")), ("value", value)]))])
+            }
+        }
+        if method == "Page.addScriptToEvaluateOnNewDocument" { answer = json(r#"{"identifier": "7"}"#) }
+        let outcome = if method == "Runtime.disable" { ("error", json(r#"{"message": "nope"}"#)) } else { ("result", answer) }
+        peer.send_frame(.Text { text: object([("id", at(call, "id")), outcome]).encode() })?
+        if method == "Runtime.addBinding" {
+            for payload in ["first", "second"] {
+                let event = object([("name", at(params, "name")), ("payload", text(payload)), ("executionContextId", std.json.Value.from_u64(1))])
+                peer.send_frame(.Text { text: object([("method", text("Runtime.bindingCalled")), ("params", event)]).encode() })?
+            }
+            peer.send_frame(.Text { text: r#"{"method":"Page.frameNavigated","params":{"frame":{"url":"https://teams.cloud.microsoft/"}}}"# })?
+        }
+    }
+}
+
+priv fn fast_config() -> SessionConfig {
+    SessionConfig {
+        token_wait: std.time.millis(100), token_poll: std.time.millis(20), default_retry_wait: std.time.millis(10), unauthorized_reload_wait: std.time.millis(10),
+    }
+}
+
+priv fn repeating(answer: str) -> ScriptData { ScriptData { always: .Some(json(answer)) } }
+
+priv fn get_me(session: Session) -> Result<ApiResponse, Error> needs { Io } {
+    try session.request(.Get, "https://graph.microsoft.com/v1.0/me", Scope.graph("User.Read"), .None)
+}
+
+fn calls() -> Vec<(str, std.json.Value)> needs { Script } {
+    let seen: Vec<(str, std.json.Value)> = []
+    Script.with { mut s => seen = s.calls.clone() }
+    seen
+}
+
+test "browser: request returns body" {
+    provide { Script.Live(script_of([r#"{"results": [{"status": 200, "body": {"id": "u1"}}]}"#])), Loopback } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoint = teams.net.loopback.base(listener)?
+        provide { CdpTransport(endpoint) } {
+            scope {
+                let server = fork { run_browser(listener, [TEAMS_TAB]) }
+                defer std.tasks.Task.cancel(move server)
+                let response = get_me(Session.connect_with(fast_config())?)?
+                assert text_at(response.body, "id") == .Some("u1")
+                assert expressions()[0].contains("\"scope\":\"User.Read\"") && expressions()[0].contains("\"forceRefresh\":false")
+            }
+        }
+    }
+}
+
+test "browser: throttled request is retried after retry after" {
+    provide { Script.Live(script_of([r#"{"results": [{"status": 429, "retryAfter": "0", "body": "slow down"}]}"#, r#"{"results": [{"status": 200, "body": {"ok": true}}]}"#])), Loopback } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoint = teams.net.loopback.base(listener)?
+        provide { CdpTransport(endpoint) } {
+            scope {
+                let server = fork { run_browser(listener, [TEAMS_TAB]) }
+                defer std.tasks.Task.cancel(move server)
+                let response = get_me(Session.connect_with(fast_config())?)?
+                assert at(response.body, "ok").as_bool() == .Some(true) && expressions().len() == 2
+            }
+        }
+    }
+}
+
+test "browser: batch retries only throttled requests" {
+    provide { Script.Live(script_of([r#"{"results": [{"status": 200, "body": "a"}, {"status": 429, "retryAfter": "0", "body": null}]}"#, r#"{"results": [{"status": 200, "body": "b"}]}"#])), Loopback } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoint = teams.net.loopback.base(listener)?
+        provide { CdpTransport(endpoint) } {
+            scope {
+                let server = fork { run_browser(listener, [TEAMS_TAB]) }
+                defer std.tasks.Task.cancel(move server)
+                let requests: Vec<Request> = [Request.get("https://graph.microsoft.com/v1.0/a"), Request.get("https://graph.microsoft.com/v1.0/b")]
+                let responses = Session.connect_with(fast_config())?.batch(requests, Scope.graph("ChannelMessage.Read.All"))?
+                assert responses[0].body == text("a") && responses[1].body == text("b")
+            }
+        }
+    }
+}
+
+test "browser: api error is typed" {
+    provide { Script.Live(script_of([r#"{"results": [{"status": 404, "body": {"error": {"message": "gone"}}}]}"#])), Loopback } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoint = teams.net.loopback.base(listener)?
+        provide { CdpTransport(endpoint) } {
+            scope {
+                let server = fork { run_browser(listener, [TEAMS_TAB]) }
+                defer std.tasks.Task.cancel(move server)
+                assert failure(get_me(Session.connect_with(fast_config())?)) is .Api { status, message, .. } && status == 404 && message == "gone"
+            }
+        }
+    }
+}
+
+test "browser: ungranted scope is login required" {
+    provide { Script.Live(script_of([r#"{"noToken": true, "refreshError": "the app is not granted ChannelMessage.Read.All"}"#])), Loopback } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoint = teams.net.loopback.base(listener)?
+        provide { CdpTransport(endpoint) } {
+            scope {
+                let server = fork { run_browser(listener, [TEAMS_TAB]) }
+                defer std.tasks.Task.cancel(move server)
+                assert failure(get_me(Session.connect_with(fast_config())?)) is .LoginRequired { .. }
+            }
+        }
+    }
+}
+
+test "browser: missing token without login tab is no fresh token" {
+    provide { Script.Live(repeating(r#"{"noToken": true, "refreshError": "invalid_grant"}"#)), Loopback } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoint = teams.net.loopback.base(listener)?
+        provide { CdpTransport(endpoint) } {
+            scope {
+                let server = fork { run_browser(listener, [TEAMS_TAB]) }
+                defer std.tasks.Task.cancel(move server)
+                assert failure(get_me(Session.connect_with(fast_config())?)) is .NoFreshToken { .. }
+            }
+        }
+    }
+}
+
+test "browser: missing token with login tab is login required" {
+    provide { Script.Live(repeating(r#"{"noToken": true, "refreshError": "invalid_grant"}"#)), Loopback } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoint = teams.net.loopback.base(listener)?
+        provide { CdpTransport(endpoint) } {
+            scope {
+                let server = fork { run_browser(listener, [TEAMS_TAB, SIGN_IN_TAB]) }
+                defer std.tasks.Task.cancel(move server)
+                assert failure(get_me(Session.connect_with(fast_config())?)) is .LoginRequired { .. }
+            }
+        }
+    }
+}
+
+test "browser: run page script skips the token acquire gate" {
+    provide { Script.Live(script_of([r#"{"status": 200, "body": {"ok": true}}"#])), Loopback } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoint = teams.net.loopback.base(listener)?
+        provide { CdpTransport(endpoint) } {
+            scope {
+                let server = fork { run_browser(listener, [PERSONAL_TAB]) }
+                defer std.tasks.Task.cancel(move server)
+                let session = Session.connect_with(SessionConfig { apps: [App.Personal], ..fast_config() })?
+                let outcome = session.run_page_script(.Personal, "return args;", json(r#"{"ok": true}"#), false)?
+                assert at(at(outcome, "body"), "ok").as_bool() == .Some(true)
+                assert expressions().len() == 1 && !expressions()[0].contains("acquire") && expressions()[0].contains("\"ok\":true")
+            }
+        }
+    }
+}
+
+test "browser: binding calls arrive as events in order" {
+    provide { Script.Live(ScriptData {}), Loopback } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoint = teams.net.loopback.base(listener)?
+        provide { CdpTransport(endpoint) } {
+            scope {
+                let server = fork { run_browser(listener, [TEAMS_TAB]) }
+                defer std.tasks.Task.cancel(move server)
+                let (control, events) = Session.connect()?.subscribe(.Teams)?
+                control.enable_events()?
+                control.add_binding("sink")?
+                assert events.recv() is .Some(first) && first.binding_payload("sink") == .Some("first")
+                assert events.recv() is .Some(second) && second.binding_payload("sink") == .Some("second")
+                assert events.recv() is .Some(third) && third.method == "Page.frameNavigated"
+                assert [method.clone() for (method, _) in calls()] == ["Runtime.enable", "Page.enable", "Runtime.addBinding"]
+            }
+        }
+    }
+}
+
+test "browser: inject script registers for new documents and runs now" {
+    provide { Script.Live(repeating("\"done\"")), Loopback } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoint = teams.net.loopback.base(listener)?
+        provide { CdpTransport(endpoint) } {
+            scope {
+                let server = fork { run_browser(listener, [TEAMS_TAB]) }
+                defer std.tasks.Task.cancel(move server)
+                let (control, _) = Session.connect()?.subscribe(.Teams)?
+                assert control.inject_script("window.__x = 1")? == "7"
+                assert calls() == [
+                    ("Page.addScriptToEvaluateOnNewDocument", json(r#"{"source":"window.__x = 1"}"#)),
+                    ("Runtime.evaluate", json(r#"{"expression":"window.__x = 1","awaitPromise":true,"returnByValue":true}"#)),
+                ]
+            }
+        }
+    }
+}
+
+test "browser: concurrent calls get their own answers and errors are typed" {
+    provide { Script.Live(ScriptData {}), Loopback } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoint = teams.net.loopback.base(listener)?
+        provide { CdpTransport(endpoint) } {
+            scope {
+                let server = fork { run_browser(listener, [TEAMS_TAB]) }
+                defer std.tasks.Task.cancel(move server)
+                let (control, _) = Session.connect()?.subscribe(.Teams)?
+                let (identifier, refused) = all {
+                    try control.call("Page.addScriptToEvaluateOnNewDocument", json(r#"{"source": ""}"#)),
+                    try control.call("Runtime.disable", object([])),
+                }
+                assert identifier is .Ok(added) && text_at(added, "identifier") == .Some("7")
+                assert failure(refused) == Error.Cdp { reason: "nope" }
+            }
+        }
+    }
+}
+
+test "browser: events survive closing the control" {
+    provide { Script.Live(ScriptData {}), Loopback } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoint = teams.net.loopback.base(listener)?
+        provide { CdpTransport(endpoint) } {
+            scope {
+                let server = fork { run_browser(listener, [TEAMS_TAB]) }
+                defer std.tasks.Task.cancel(move server)
+                let (control, events) = Session.connect()?.subscribe(.Teams)?
+                control.add_binding("sink")?
+                control.close()
+                for _ in 0..3 { assert events.recv() is .Some(_) }
+                events.close()
+                let left: u64 = 9
+                State.with { mut d => left = d.links.len() + d.tabs.len() }
+                // With both ends closed the connection is gone.
+                assert left == 0
+            }
+        }
+    }
+}
+
+test "browser: run with token splices body after the token lookup" {
+    provide { Script.Live(repeating(r#"{"ok": true}"#)), Loopback } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoint = teams.net.loopback.base(listener)?
+        provide { CdpTransport(endpoint) } {
+            scope {
+                let server = fork { run_browser(listener, [TEAMS_TAB]) }
+                defer std.tasks.Task.cancel(move server)
+                let answer = Session.connect()?.run_with_token(.Teams, ic3(), "return {ok: !!token};", json(r#"{"host": "h"}"#), true, false)?
+                assert at(answer, "ok").as_bool() == .Some(true)
+                let expression = expressions()[0].clone()
+                assert expression.find("if (!token) return {noToken")? < expression.find("return {ok: !!token};")?
+                for part in [r#"const args = {"host":"h"};"#, r#""forceRefresh":true"#, r#""scope":"Teams.AccessAsUser.All""#] { assert expression.contains(part) }
+            }
+        }
+    }
+}
+
+test "browser: run with token maps missing token to typed errors" {
+    provide { Script.Live(script_of([r#"{"noToken": true, "refreshError": "invalid_grant"}"#, r#"{"noToken": true, "refreshError": "the app is not granted x"}"#])), Loopback } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoint = teams.net.loopback.base(listener)?
+        provide { CdpTransport(endpoint) } {
+            scope {
+                let server = fork { run_browser(listener, [TEAMS_TAB]) }
+                defer std.tasks.Task.cancel(move server)
+                let session = Session.connect()?
+                assert failure(try session.run_with_token(.Teams, ic3(), "return 1;", object([]), false, false)) is .NoFreshToken { .. }
+                assert failure(try session.run_with_token(.Teams, ic3(), "return 1;", object([]), false, false)) is .LoginRequired { .. }
+            }
+        }
+    }
+}
+
+test "browser: a parked tab is woken by navigating to the start url" {
+    provide { Script.Live(script_of([r#"{"noToken": true, "refreshError": "invalid_grant"}"#, r#"{"results": [{"status": 200, "body": {"ok": true}}]}"#])), Loopback } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoint = teams.net.loopback.base(listener)?
+        provide { CdpTransport(endpoint) } {
+            scope {
+                let server = fork { run_browser(listener, ["https://teams.cloud.microsoft/robots.txt"]) }
+                defer std.tasks.Task.cancel(move server)
+                let _ = get_me(Session.connect_with(SessionConfig { token_wait: std.time.seconds(2), ..fast_config() })?)?
+                let wakes = [(method.clone(), params.clone()) for (method, params) in calls() if method == "Page.navigate" || method == "Page.reload"]
+                assert wakes == [("Page.navigate", json(r#"{"url":"https://teams.cloud.microsoft/"}"#))]
+            }
+        }
+    }
+}
+
+test "browser: a live app tab is reloaded" {
+    provide { Script.Live(script_of([r#"{"noToken": true, "refreshError": "invalid_grant"}"#, r#"{"results": [{"status": 200, "body": {"ok": true}}]}"#])), Loopback } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoint = teams.net.loopback.base(listener)?
+        provide { CdpTransport(endpoint) } {
+            scope {
+                let server = fork { run_browser(listener, [TEAMS_TAB]) }
+                defer std.tasks.Task.cancel(move server)
+                let _ = get_me(Session.connect_with(SessionConfig { token_wait: std.time.seconds(2), ..fast_config() })?)?
+                let wakes = [(method.clone(), params.clone()) for (method, params) in calls() if method == "Page.navigate" || method == "Page.reload"]
+                assert wakes == [("Page.reload", json(r#"{"ignoreCache":false}"#))]
+            }
+        }
+    }
+}
+
+test "browser: diagnose recognizes personal tab" {
+    provide { Script.Live(ScriptData {}), Loopback } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoint = teams.net.loopback.base(listener)?
+        provide { CdpTransport(endpoint) } {
+            scope {
+                let server = fork { run_browser(listener, [PERSONAL_TAB]) }
+                defer std.tasks.Task.cancel(move server)
+                assert Transport.diagnose([App.Personal])? == Diagnosis { login_pending: false, app_tab_open: true }
+                assert Transport.diagnose([App.Teams])? == Diagnosis {}
+            }
+        }
+    }
+}
+
+test "browser: an answer larger than sixteen megabytes arrives" {
+    provide { Script.Live(repeating("\"${"A".repeat(27 * 1024 * 1024)}\"")), Loopback } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoint = teams.net.loopback.base(listener)?
+        provide { CdpTransport(endpoint) } {
+            scope {
+                let server = fork { run_browser(listener, [TEAMS_TAB]) }
+                defer std.tasks.Task.cancel(move server)
+                let picture = Session.connect()?.run_page_script(.Teams, "", object([]), false)?
+                assert picture is .Str { value } && value.len() == 27 * 1024 * 1024
+            }
+        }
+    }
+}
+
+test "browser: the personal account is read from its tab" {
+    provide { Script.Live(repeating(r#"{"ready": true, "account": " ada@example.test "}"#)), Loopback } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoint = teams.net.loopback.base(listener)?
+        provide { CdpTransport(endpoint) } {
+            scope {
+                let server = fork { run_browser(listener, [PERSONAL_TAB]) }
+                defer std.tasks.Task.cancel(move server)
+                assert personal_account() == .Some("ada@example.test")
+                assert Session.connect_with(SessionConfig.for_personal())?.personal_sign_in()? == PersonalSignIn { ready: true, account: .Some("ada@example.test") }
+            }
+        }
+    }
+}
+
+test "browser: the msal key gets its expiry" {
+    provide { Script.Live(ScriptData {}), Loopback } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoint = teams.net.loopback.base(listener)?
+        provide { CdpTransport(endpoint) } {
+            scope {
+                let server = fork { run_browser(listener, [TEAMS_TAB]) }
+                defer std.tasks.Task.cancel(move server)
+                // This browser holds no key, so nothing is set.
+                assert !Session.connect()?.persist_msal_key()?
+                assert [method.clone() for (method, _) in calls()] == ["Storage.getCookies"]
+            }
+        }
+    }
+}
+
+test "browser: no browser is typed" {
+    provide { Loopback } {
+        let endpoint = teams.net.loopback.closed_port()?
+        provide { CdpTransport(endpoint) } { assert failure(try Session.connect()) is .NoBrowser { .. } }
+    }
+}

@@ -1,0 +1,148 @@
+namespace teams.calling
+
+priv fn callback(path: str, body: str, gzip: bool) -> TrouterCallback {
+    if !gzip { return TrouterCallback { request_id: 1, path: path.clone(), content_encoding: .None, body: body.clone() } }
+    TrouterCallback { request_id: 1, path: path.clone(), content_encoding: .Some("gzip"), body: std.enc.base64_str(std.compress.gzip.compress(std.bytes.of_str(body)), .Standard) }
+}
+
+priv fn event_of(event: str, body: str) -> CallEvent fails { Error } {
+    let (_, found) = classify("callAgent/abc/1/$event/", jp(body))?
+    found
+}
+
+test "gzip base64 bodies decode to json" {
+    let body = r#"{"callEnd":{"code":0,"subCode":0,"phrase":"CallEndReasonLocalUserInitiated"}}"#
+    let decoded = decode_body(callback("callAgent/c/1/call/end/", body, true))?
+    assert json_text(decoded, "callEnd/phrase") == "CallEndReasonLocalUserInitiated"
+    assert decode_body(callback("callAgent/c/1/call/end/", body, false))? == decoded
+}
+
+test "classifies acceptance with sdp and links" {
+    let (call_id, event) = classify("callAgent/abc/dbea1786/call/acceptance/", jp(r#"{"callAcceptance": {"mediaContent": {"blob": "v=0\r\n", "fromMixer": true}, "links": {"acknowledgement": "https://cc/ack", "callLeg": "https://cc/leg"}}}"#))?
+    assert call_id == "abc"
+    let .Acceptance(acceptance) = event else { assert false; return }
+    assert acceptance.sdp == "v=0\r\n" && acceptance.from_mixer
+    assert holds(acceptance.links.get_cloned("callLeg"), "https://cc/leg")
+}
+
+test "classifies the events of the last features" {
+    assert event_of("conversation/localParticipantUpdate", r#"{"breakoutDetails": {}}"#)? is .LocalParticipantUpdate(_)
+    let admit = event_of("conversation/admitParticipantFailure", "{}")?
+    assert admit is .AdmitFailure(_)
+    assert admit.name() == "conversation/admitParticipantFailure"
+    assert event_of("call/replacement", r#"{"callNotification": {}}"#)?.name() == "call/replacement"
+    assert event_of("conversation/contentSharingUpdate", r#"{"sessionState": {}}"#)? is .ContentShareUpdate(_)
+    assert event_of("conversation/contentSharingEnd", "null")? is .ContentShareEnd(_)
+    assert event_of("call/controlVideoStreaming", r#"{"controlVideoStreaming": {}}"#)?.name() == "call/controlVideoStreaming"
+    assert event_of("call/transferAcceptance", "null")? == .Transfer(.Accepted)
+    let .Transfer(completed) = event_of("call/transferCompletion", r#"{"transferCompletion": {"code": 0}}"#)? else { assert false; return }
+    assert completed.succeeded()
+}
+
+test "classifies end and unknown events" {
+    assert event_of("call/end", r#"{"callEnd": {"code": 0, "subCode": 5, "phrase": "x"}}"#)? == .End(CallEnd { code: 0, sub_code: 5, phrase: "x", accepted_elsewhere_by: .None })
+    let (_, other) = classify("callAgent/abc/1/call/updateMediaDescriptions", jnull())?
+    assert other.name() == "call/updateMediaDescriptions"
+    assert (try classify("unifiedPresenceService", jnull())).is_err()
+}
+
+test "links live under the socket url" {
+    provide { std.sys.Random.Fixed } {
+        let links = CallbackLinks.new("https://pub-ent-euwe-02-f.trouter.teams.microsoft.com:3443/v4/f/abc", "call-1")
+        let link = links.call("acceptance")
+        assert link.starts_with("https://pub-ent-euwe-02-f.trouter.teams.microsoft.com:3443/v4/f/abc/callAgent/call-1/")
+        assert link.ends_with("/call/acceptance/")
+        assert json_text(acceptance_acknowledgement(links), "callAcceptanceAcknowledgement/links/mediaRenegotiation").ends_with("/call/mediaRenegotiation/")
+    }
+}
+
+test "progress reports ringing and forwarding" {
+    assert event_of("call/progress", r#"{"callProgress": {"sender": "x", "status": "ringing", "phrase": "ringing"}}"#)? == .Progress(.Ringing)
+    assert event_of("call/progress", r#"{"callProgress": {"status": "forwarded"}}"#)? == .Progress(.Forwarded)
+    assert event_of("call/progress", "{}")? == .Progress(.Other(""))
+}
+
+test "provisional answers carry sdp and links" {
+    let .MediaAnswer(answer) = event_of("call/mediaAnswer", r#"{"mediaAnswer": {"sender": "x", "mediaContent": {"blob": "v=0\r\n"}, "links": {"mediaAcknowledgement": "https://cc/ack"}}}"#)? else { assert false; return }
+    assert answer.sdp == "v=0\r\n"
+    assert holds(answer.links.get_cloned("mediaAcknowledgement"), "https://cc/ack")
+    assert (try event_of("call/mediaAnswer", "{}")).is_err()
+}
+
+test "renegotiation finds its offer under any key" {
+    let .MediaRenegotiation(nested) = event_of("call/mediaRenegotiation", r#"{"mediaNegotiation": {"mediaContent": {"blob": "v=0\r\n", "newOffer": true, "escalationOccurring": true}, "links": {"mediaAnswer": "https://cc/answer"}}}"#)? else { assert false; return }
+    assert nested.new_offer && nested.escalation
+    assert holds(nested.links.get_cloned("mediaAnswer"), "https://cc/answer")
+    let .MediaRenegotiation(flat) = event_of("call/mediaRenegotiation", r#"{"mediaContent": {"blob": "v=0\r\n", "isTwoPartyToMultiPartyEscalation": true}}"#)? else { assert false; return }
+    assert !flat.new_offer && flat.escalation
+    assert (try event_of("call/mediaRenegotiation", r#"{"x": 1}"#)).is_err()
+}
+
+test "renegotiation keeps leg links that sit beside the offer" {
+    let .MediaRenegotiation(found) = event_of("call/mediaRenegotiation", r#"{"mediaRenegotiation": {"mediaContent": {"blob": "v=0\r\n", "newOffer": true, "escalationOccurring": true},
+        "links": {"mediaAnswer": "https://cc/answer", "rejection": "https://cc/reject"}},
+        "links": {"updateMediaDescriptions": {"href": "https://cc/new/update"}, "applyChannelParameters": "https://cc/new/apply", "callLeg": "https://cc/new/leg"}}"#)? else { assert false; return }
+    assert holds(found.links.get_cloned("mediaAnswer"), "https://cc/answer")
+    assert holds(found.links.get_cloned("updateMediaDescriptions"), "https://cc/new/update")
+    assert holds(found.links.get_cloned("applyChannelParameters"), "https://cc/new/apply")
+    assert holds(found.links.get_cloned("callLeg"), "https://cc/new/leg")
+}
+
+test "media acknowledgement harvests new mixer leg links" {
+    let .MediaAcknowledgement(ack) = event_of("call/mediaAcknowledgement", r#"{"mediaAcknowledgement": {"links": {"updateMediaDescriptions": "https://cc/leg2/update", "applyChannelParameters": "https://cc/leg2/apply", "callLeg": "https://cc/leg2"}}}"#)? else { assert false; return }
+    assert holds(ack.links.get_cloned("updateMediaDescriptions"), "https://cc/leg2/update")
+    assert holds(ack.links.get_cloned("applyChannelParameters"), "https://cc/leg2/apply")
+    assert holds(ack.links.get_cloned("callLeg"), "https://cc/leg2")
+}
+
+test "speaker sources come from known list keys" {
+    assert speaker_sources(jp(r#"{"csrcInfo": {"csrcs": [201, 205, 201]}}"#)) == [201, 205]
+    assert speaker_sources(jp(r#"{"dominantSpeakers": [{"sourceId": 7}]}"#)) == [7]
+    assert speaker_sources(jp(r#"{"other": [1, 2]}"#)).is_empty()
+    assert event_of("call/csrcInfo", r#"{"sources": [3]}"#)? == .Speakers([3])
+}
+
+test "end names who answered elsewhere" {
+    let .End(end) = event_of("call/end", r#"{"callEnd": {"code": 450, "subCode": 0, "phrase": "x", "acceptedElsewhereBy": {"id": "8:orgid:1", "displayName": "Damian"}}}"#)? else { assert false; return }
+    assert end.kind() == .AnsweredElsewhere
+    assert holds(end.accepted_elsewhere_by, "Damian")
+}
+
+test "a direct acceptance names who took the call" {
+    let .Acceptance(acceptance) = event_of("call/acceptance", r#"{"callAcceptance": {"acceptedBy": {"id": "8:orgid:bea", "displayName": "Bea", "endpointId": "e"}, "mediaContent": {"blob": "v=0\r\n", "fromMixer": false}}}"#)? else { assert false; return }
+    assert acceptance.accepted_by == .Some(AcceptedBy { mri: "8:orgid:bea", display_name: "Bea" })
+}
+
+test "acceptance in the lobby is flagged" {
+    let .Acceptance(acceptance) = event_of("call/acceptance", r#"{"callAcceptance": {"controllerName": "lobby", "callKeepAliveInterval": 2700, "mediaContent": {"blob": "v=0\r\n"}}}"#)? else { assert false; return }
+    assert acceptance.in_lobby()
+    assert acceptance.keep_alive_seconds == .Some(2700)
+}
+
+test "call ids come from the path alone" {
+    assert holds(callback_call_id("callAgent/abc/1/call/end/"), "abc")
+    assert callback_call_id("unifiedPresenceService") == .None
+    assert callback_call_id("") == .None
+}
+
+test "the tag names the offer an answer belongs to" {
+    provide { std.sys.Random.Fixed } {
+        let tag = callback_tag(CallbackLinks.new("https://trouter.example/", "abc").call("mediaAnswer")) ?? ""
+        assert tag.len() == 8
+        assert holds(callback_tag("callAgent/abc/$tag/call/mediaAnswer/"), tag)
+        assert callback_tag("unifiedPresenceService") == .None
+    }
+}
+
+test "a media answer says whether the mixer sent it" {
+    let .MediaAnswer(answer) = event_of("call/mediaAnswer", r#"{"mediaAnswer": {"mediaContent": {"blob": "v=0\r\n", "fromMixer": true}, "links": {}}}"#)? else { assert false; return }
+    assert answer.from_mixer
+    assert event_of("call/retargetCompletion", r#"{"retargetCompleted": {"code": 0}}"#)? is .RetargetCompletion(_)
+}
+
+test "only the acceptance callback gets the acknowledgement" {
+    assert is_acceptance_callback("callAgent/abc/1/call/acceptance/")
+    assert !is_acceptance_callback("callAgent/abc/1/call/mediaAnswer/")
+    assert !is_acceptance_callback("callAgent/abc/1/conversation/rosterUpdate/")
+    assert !is_acceptance_callback("unifiedPresenceService")
+}

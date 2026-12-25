@@ -1,0 +1,247 @@
+/// How the messages and changes of agents go out: at once inside a time window the user gave, otherwise only after the user
+/// accepted them.
+namespace teams.agents_shell
+
+/// A draft that goes back into the message box, to be edited there.
+@derive(Eq)
+pub struct LoadedDraft {
+    pub conversation_id: str
+    /// The draft or, for a revision the agent does not hear about, the draft before it.
+    pub proposal_id: str
+    pub text: str
+    pub mentions: Vec<teams.core.MentionInput> = []
+    pub pictures: Vec<(str, Vec<u8>)> = []
+    pub reply_to: Option<str> = .None
+    pub subject: Option<str> = .None
+    pub revision: bool = false
+}
+
+/// A request to Teams whose answer is still to come.
+enum Sending {
+    Message { id: teams.state.RequestId, record: teams.store.OutboxRecord }
+    Change { id: teams.state.RequestId, change: teams.mcp.ReactionProposal, direct: bool }
+}
+
+fn Sending.id(s: Sending) -> teams.state.RequestId { match s { .Message { id, .. } | .Change { id, .. } => id } }
+
+/// Whether something can go to Teams now.
+fn can_send(app: teams.state.AppState) -> bool { app.engine.is_some() && !app.mode.read_only && !app.mode.demo }
+
+fn destination_of(store: teams.store.Store, conversation_id: str) -> teams.composer.Destination needs { teams.store.Native } {
+    if (try store.channel(conversation_id)).ok() is .Some(found) && found.is_some() { .Channel } else { .Chat }
+}
+
+/// The pictures that go inside the message, and whether some are too large for that.
+fn inline_pictures(pictures: Vec<teams.agents_state.ProposalPicture>, destination: teams.composer.Destination) -> (Vec<teams.state.OutgoingImage>, bool) {
+    let images: Vec<teams.state.OutgoingImage> = []
+    let used: u64 = 0
+    let left = false
+    for picture in pictures {
+        if teams.composer.classify(picture.name, picture.bytes.view_of(), used, destination) is .Inline { mime } {
+            used = used + picture.bytes.len()
+            let size: Option<teams.state.ImageSize> = if teams.image.dimensions(picture.bytes.view_of()) is .Some((width, height)) { .Some(teams.state.ImageSize { width, height }) } else { .None }
+            images.push(.Inline { image: teams.state.InlineImage { name: picture.name.clone(), content_type: mime.clone(), bytes: picture.bytes.clone(), dimensions: size } })
+        } else { left = true }
+    }
+    (images, left)
+}
+
+fn mention_inputs(mentions: Vec<teams.mcp.ProposalMention>) -> Vec<teams.core.MentionInput> { mentions.map { mention => teams.core.MentionInput.user(mention.user_id, mention.name) } }
+
+/// Where a message goes and what it quotes.
+@derive(Eq)
+priv struct Route { target: teams.store.OutboxTarget, thread_root_id: Option<str>, quoted: Option<teams.store.MessageRecord> }
+
+fn route(in_channel: bool, target: Option<teams.store.MessageRecord>) -> Route {
+    if !in_channel { return Route { target: .Flat, thread_root_id: .None, quoted: target.clone() } }
+    let .Some(record) = target else { return Route { target: .Post, thread_root_id: .None, quoted: .None } }
+    Route { target: .Thread, thread_root_id: .Some(record.reply_to_id.clone() ?? record.message_id.clone()), quoted: if record.reply_to_id.is_some() { .Some(record.clone()) } else { .None } }
+}
+
+fn outgoing_for(entry: teams.agents_state.ProposalEntry, images: Vec<teams.state.OutgoingImage>, reply: Option<teams.state.ReplyPreview>) -> teams.state.Outgoing {
+    let markdown: str = "${entry.proposal.text.trim()}"
+    for _ in images { markdown.push("\n\n${teams.core.OBJECT_MARK}") }
+    teams.state.Outgoing {
+        draft: teams.core.Draft.from_markdown(markdown), subject: entry.proposal.subject.clone(), mentions: mention_inputs(entry.proposal.mentions), reply: reply.clone(), images: images.clone()
+    }
+}
+
+fn live_message(app: teams.state.AppState, conversation_id: str, message_id: Option<str>) -> Option<teams.store.MessageRecord> needs { teams.state.Ui } {
+    let record = app.message_record(conversation_id, message_id?)?
+    if record.deleted { .None } else { .Some(record.clone()) }
+}
+
+/// Hands one draft to Teams and keeps it in the outbox until it is there. False when it was not handed over.
+fn State.send_entry(mut s: State, mut app: teams.state.AppState, entry: teams.agents_state.ProposalEntry, images: Vec<teams.state.OutgoingImage>, in_channel: bool, mut cx: teams.state.Cx) -> bool needs { ShellUi } {
+    let conversation_id = entry.proposal.conversation_id.clone()
+    let way = route(in_channel, live_message(app, conversation_id, entry.proposal.reply_to_message_id))
+    let reply: Option<teams.state.ReplyPreview> = .None
+    if way.quoted is .Some(record) { reply = .Some(teams.state.ReplyPreview { message_id: record.message_id.clone(), author: record.sender_name.clone() ?? teams.base.ui_locale.tr("common.unknown"), excerpt: teams.state.reply_excerpt(record, app.emoticons) }) }
+    let outgoing = outgoing_for(entry, images, reply)
+    let .Some(outbox_id) = (try teams.state.new_outbox_id()).ok() else { return false }
+    let record = teams.state.outbox_record(outbox_id, conversation_id, way.target, way.thread_root_id, outgoing, teams.state.now_utc())
+    let to = teams.state.SendTarget { conversation_id: conversation_id.clone(), target: way.target, thread_root_id: way.thread_root_id.clone() }
+    let .Some(request) = app.request(teams.state.delivery_call(to, outgoing, outgoing.html(app.emoticons)), mut cx) else { return false }
+    let _ = try app.store.put_outbox(record)
+    app.begin_outbox_compose(outbox_id)
+    s.sending.push(.Message { id: request, record })
+    if s.is_there() { s.agents[0].api.resolve_proposal(conversation_id, .Sent, mut s.cx) }
+    app.outbox_changed(conversation_id, mut cx)
+    true
+}
+
+/// Sends what may go out without review. What cannot goes to the user instead.
+fn State.send_direct(mut s: State, mut app: teams.state.AppState, mut cx: teams.state.Cx) needs { ShellUi } {
+    let messages: Vec<teams.agents_state.ProposalEntry> = []
+    let changes: Vec<teams.mcp.ReactionProposal> = []
+    if s.is_there() {
+        messages = s.agents[0].api.direct_messages()
+        changes = s.agents[0].api.direct_reactions()
+    }
+    for entry in messages {
+        let destination = destination_of(app.store, entry.proposal.conversation_id)
+        let (images, too_large) = inline_pictures(entry.images, destination)
+        if can_send(app) && !too_large && s.send_entry(mut app, entry, images, destination == .Channel, mut cx) { continue }
+        if s.is_there() { s.agents[0].api.hold_for_review(entry.proposal.conversation_id, mut s.cx) }
+    }
+    for change in changes {
+        if s.sending.any({ one => one is .Change { change: known, .. } && known.id == change.id }) { continue }
+        s.apply_change(mut app, change, true, mut cx)
+    }
+}
+
+/// The user accepted the draft of this conversation.
+fn State.send_accepted(mut s: State, mut app: teams.state.AppState, conversation_id: str, mut cx: teams.state.Cx, mut left: Vec<Request>) needs { ShellUi } {
+    let waiting: Option<teams.agents_state.ProposalEntry> = .None
+    if s.is_there() { waiting = s.agents[0].api.proposal(conversation_id) }
+    let .Some(entry) = waiting else { return }
+    if !can_send(app) {
+        let key = if app.mode.read_only || app.mode.demo { "proposal.read_only" } else { "proposal.not_connected" }
+        if s.is_there() { s.agents[0].api.fail_proposal(conversation_id, teams.base.ui_locale.tr(key), mut s.cx) }
+        return
+    }
+    let destination = destination_of(app.store, conversation_id)
+    let (images, too_large) = inline_pictures(entry.images, destination)
+    if too_large {
+        app.raise_notice(teams.base.ui_locale.tr("conversation.notice.large_images"), .None, mut cx)
+        left.push(.LoadDraft { draft: draft_of(entry) })
+        return
+    }
+    let _ = s.send_entry(mut app, entry, images, destination == .Channel, mut cx)
+}
+
+fn draft_of(entry: teams.agents_state.ProposalEntry) -> LoadedDraft {
+    LoadedDraft {
+        conversation_id: entry.proposal.conversation_id.clone(), proposal_id: entry.proposal.id.clone(), text: entry.proposal.text.clone(), mentions: mention_inputs(entry.proposal.mentions)
+        pictures: entry.images.map({ picture => (picture.name.clone(), picture.bytes.clone()) }), reply_to: entry.proposal.reply_to_message_id.clone(), subject: entry.proposal.subject.clone()
+    }
+}
+
+/// The message box holds the draft now: the agent hears that the user goes on with it.
+pub fn State.draft_loaded(mut s: State, draft: LoadedDraft) needs { ShellUi } {
+    if !s.is_there() { return }
+    if draft.revision { s.agents[0].api.dismiss_revision(draft.conversation_id, mut s.cx) }
+    else if s.agents[0].api.proposal(draft.conversation_id) is .Some(entry) && entry.proposal.id == draft.proposal_id { s.agents[0].api.resolve_proposal(draft.conversation_id, .Edited, mut s.cx) }
+}
+
+/// The draft before the user's feedback, for a user who writes the rest alone.
+fn State.revision_draft(s: State, app: teams.state.AppState, conversation_id: str) -> Option<LoadedDraft> needs { ShellUi } {
+    if !s.is_there() { return .None }
+    let .Some(revision) = s.agents[0].api.hub().revision(conversation_id) else { return .None }
+    let images = (try app.store.agent_proposal_images(revision.proposal_id)).ok()?
+    .Some(LoadedDraft {
+        conversation_id: conversation_id.clone(), proposal_id: revision.proposal_id.clone(), text: revision.original_text.clone(), mentions: mention_inputs(revision.mentions)
+        pictures: images.map({ image => (image.name.clone(), image.bytes.clone()) }), reply_to: revision.reply_to_message_id.clone(), subject: revision.subject.clone(), revision: true
+    })
+}
+
+// Reactions, edits and deletes.
+
+fn State.resolve_change(mut s: State, change: teams.mcp.ReactionProposal, outcome: teams.mcp.ReactionOutcome) needs { ShellUi } {
+    if s.is_there() { s.agents[0].api.resolve_reaction_proposal(change.conversation_id, change.message_id, change.id, outcome, mut s.cx) }
+}
+
+/// A change that may not or could not go out alone waits for the user.
+fn State.hold_change(mut s: State, change: teams.mcp.ReactionProposal) { if s.is_there() { s.agents[0].api.hold_reaction_for_review(change.conversation_id, change.message_id, mut s.cx) } }
+
+fn edit_call(change: teams.mcp.ReactionProposal, text: str, mentions: Vec<teams.mcp.ProposalMention>, app: teams.state.AppState) -> teams.state.EngineCall {
+    let people = mention_inputs(mentions)
+    let html = teams.state.Outgoing { draft: teams.core.Draft.from_markdown(text), mentions: people.clone() }.html(app.emoticons)
+    .EditPostConfirmed { conversation_id: change.conversation_id.clone(), message_id: change.message_id.clone(), html, mentions: people, subject: .None }
+}
+
+/// Does one change. `direct` is one without review; for the others the user pressed "Accept".
+fn State.apply_change(mut s: State, mut app: teams.state.AppState, change: teams.mcp.ReactionProposal, direct: bool, mut cx: teams.state.Cx) needs { ShellUi } {
+    let (conversation_id, message_id) = (change.conversation_id.clone(), change.message_id.clone())
+    if !can_send(app) {
+        if direct { return s.hold_change(change) }
+        return app.raise_notice(teams.base.ui_locale.tr(if app.engine.is_none() && !app.mode.demo { "conversation.notice.not_connected" } else { "proposal.read_only" }), .None, mut cx)
+    }
+    let is_delete = change.action is .Delete
+    let .Some(record) = app.message_record(conversation_id, message_id) else { return s.resolve_change(change, .Stale) }
+    if record.deleted { return s.resolve_change(change, if is_delete { .Accepted } else { .Stale }) }
+    let me = teams.agents_state.my_user_id(app.store)
+    let reactions = teams.core.reactions(record)
+    let call: teams.state.EngineCall = match change.action {
+        .React { emoji } => {
+            // The user may have reacted by hand meanwhile.
+            if !direct && teams.state.has_own_reaction(reactions, emoji, me) { return s.resolve_change(change, .Stale) }
+            .SetReaction { conversation_id, message_id, reaction_type: teams.state.api_reaction(teams.state.reaction_glyph(emoji)) }
+        }
+        .Unreact { emoji } => {
+            if me.is_none() { return if direct { s.hold_change(change) } }
+            let .Some(glyph) = teams.state.own_reaction_glyph(reactions, emoji, me) else { return s.resolve_change(change, .Accepted) }
+            .UnsetReaction { conversation_id, message_id, reaction_type: teams.state.api_reaction(glyph) }
+        }
+        .Edit { text, mentions } => {
+            if !direct && (me.is_none() || record.sender_id != me) { return s.resolve_change(change, .Stale) }
+            edit_call(change, text, mentions, app)
+        }
+        .Delete => {
+            if !direct && (me.is_none() || record.sender_id != me) { return s.resolve_change(change, .Stale) }
+            .SoftDelete { conversation_id, message_id }
+        }
+    }
+    let begun = false
+    if s.is_there() { begun = if direct { s.agents[0].api.hub().begin_direct_reaction_execution(change.id) } else { s.agents[0].api.hub().begin_reaction_execution(change.id) } }
+    if !begun { return }
+    if is_delete && !app.restorable_deletes.begin(change.conversation_id, change.message_id) { return s.change_failed(change, direct) }
+    let .Some(id) = app.request(move call, mut cx) else {
+        if is_delete { app.restorable_deletes.finish(change.conversation_id, change.message_id, false) }
+        return s.change_failed(change, direct)
+    }
+    s.sending.push(.Change { id, change: change.clone(), direct })
+}
+
+fn State.change_failed(mut s: State, change: teams.mcp.ReactionProposal, direct: bool) needs { ShellUi } {
+    if s.is_there() { s.agents[0].api.hub().release_reaction_execution(change.id) }
+    if direct { s.hold_change(change) }
+}
+
+/// Takes the answers of Teams. The window calls it with `Cx.take_answers` after every change of the app state; the answers of
+/// other screens are left alone.
+pub fn State.answered(mut s: State, mut app: teams.state.AppState, answers: Vec<teams.state.ScreenAnswer>, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) -> Vec<Request> needs { ShellUi } {
+    let left: Vec<Request> = []
+    for one in answers {
+        let .Some(at) = s.sending.find_index({ known => known.id() == one.id }) else { continue }
+        let .Some(sent) = s.sending.try_remove(at) else { continue }
+        match sent {
+            .Message { record, .. } => {
+                let conversation_id = teams.state.settle_resend(app.store, record, one.answer.failure())
+                app.end_outbox_compose(record.id, false, mut cx)
+                app.outbox_changed(conversation_id, mut cx)
+            }
+            .Change { change, direct, .. } => {
+                let done = !one.answer.is_failure()
+                if change.action is .Delete { app.restorable_deletes.finish(change.conversation_id, change.message_id, done) }
+                if done { s.resolve_change(change, .Accepted) }
+                else {
+                    s.change_failed(change, direct)
+                    if !direct && one.answer.failure() is .Some(reason) { app.raise_notice(reason, .None, mut cx) }
+                }
+            }
+        }
+    }
+    s.settle(mut app, mut cx, mut fx, mut left)
+    left
+}

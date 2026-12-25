@@ -1,0 +1,171 @@
+namespace teams.call_model
+
+/// What the live preview needs. No test runs its camera.
+bundle PreviewBench = {
+    teams.media.camera_capture.Native, teams.media.background.Native, teams.media.webrtc.Native, teams.media.noise_stage.Native, teams.media.segmentation.Native,
+    teams.media.segmentation.Models.Onnx, std.sys.Clock.Live, std.tasks.PoolTasks,
+}
+
+const PREVIEW_START: std.time.Instant = std.time.Instant { ns: 1000000000u64 }
+
+test "live camera handoff stops capture before returning" {
+    provide { PreviewBench, PreviewCamera.Live([]) } {
+        let preview = CameraPreview.new(PREVIEW_START)
+        let capture = preview.start(PREVIEW_START)
+        assert PreviewCamera.capturing()
+        PreviewCamera.stop()
+        assert !PreviewCamera.capturing()
+        // The old number runs no camera any more, so this returns at once.
+        assert PreviewCamera.begin() != capture
+        assert PreviewCamera.run(capture, .Exact("no-such-camera"), .Auto) == .None
+        preview.stop()
+        assert preview.camera() is .None
+    }
+}
+
+test "a saved background downloads even with a complete thumbnail catalog" {
+    provide { PreviewBench, PreviewCamera.Live([]), std.sys.SystemFs, std.sys.SystemEnv } {
+        let folder = std.r#test.TempDir.with_prefix("rt-preview")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        std.sys.Fs.write("${folder.path()}/config.json", std.bytes.of_str(OFFICE_CATALOG))?
+        let library = BackgroundLibrary.new(folder.path())
+        let image = library.images[0].clone()
+        put_file(library.cache.thumbnail_path(image), std.bytes.of_str("thumbnail"))?
+        assert !library.needs_refresh()
+        let pick = BackgroundPick.from_meta("default:office")
+        let preview = CameraPreview.new(PREVIEW_START)
+        let load: Option<BackgroundLoad> = .None
+        assert preview.sync_background(library, pick, mut load)
+        assert load is .None && PreviewCamera.covered()
+        assert library.begin_download(pick) == .Some(image.clone())
+        // Already downloading.
+        assert library.begin_download(pick) == .None
+        library.finish_download(image.id)
+        // A retry.
+        assert library.begin_download(pick) == .Some(image.clone())
+        put_file(library.cache.image_path(image), teams.demo.encode_png(2u32, 2u32, std.Vec.filled(12u64, 9u8)))?
+        library.finish_download(image.id)
+        assert library.begin_download(pick) == .None
+        assert preview.sync_background(library, pick, mut load)
+        let .Some(work) = load else {
+            assert false
+            return
+        }
+        preview.background_loaded(work, load_preview_background(work))
+        assert preview.status == .Applied
+    }
+}
+
+test "a failed preview background stays covered and retries only on reselection" {
+    provide { PreviewBench, PreviewCamera.Live([]), std.sys.SystemFs, std.sys.SystemEnv } {
+        let folder = std.r#test.TempDir.with_prefix("rt-preview")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let library = BackgroundLibrary.new(folder.path())
+        let path = "${folder.path()}/office.png"
+        std.sys.Fs.write(path, std.bytes.of_str("not a picture"))?
+        let pick: BackgroundPick = .Custom(path.clone())
+        let preview = CameraPreview.new(PREVIEW_START)
+        let load: Option<BackgroundLoad> = .None
+        assert preview.sync_background(library, pick, mut load)
+        let first = load.clone() ?? BackgroundLoad { request: 0u64, path: "", revision: 0u64 }
+        preview.background_loaded(first, load_preview_background(first))
+        assert preview.background_failed()
+        assert PreviewCamera.covered()
+        std.sys.Fs.write(path, teams.demo.encode_png(2u32, 2u32, std.Vec.filled(12u64, 9u8)))?
+        assert !preview.sync_background(library, pick, mut load)
+        assert preview.background_failed()
+        library.selection_revision += 1u64
+        load = .None
+        assert preview.sync_background(library, pick, mut load)
+        let second = load.clone() ?? first.clone()
+        // An answer to the first choice comes too late.
+        preview.background_loaded(first, .None)
+        assert preview.status == .Loading
+        preview.background_loaded(second, load_preview_background(second))
+        assert preview.status == .Applied
+        assert !preview.background_failed()
+        assert PreviewCamera.covered()
+        assert !preview.sync_background(library, pick, mut load)
+    }
+}
+
+test "a missing catalog entry reports failure until a retry recovers the preview" {
+    provide { PreviewBench, PreviewCamera.Live([]), std.sys.MemFs } {
+        let library = BackgroundLibrary.new("/cache")
+        let pick = BackgroundPick.from_meta("default:office")
+        let preview = CameraPreview.new(PREVIEW_START)
+        let load: Option<BackgroundLoad> = .None
+        assert preview.sync_background(library, pick, mut load)
+        assert !preview.background_failed()
+        assert library.begin_refresh(pick)
+        let _ = library.finish_refresh(pick, .None)
+        assert preview.sync_background(library, pick, mut load)
+        assert preview.background_failed()
+        assert PreviewCamera.covered()
+        assert !preview.sync_background(library, pick, mut load)
+        assert library.begin_refresh(pick)
+        let _ = library.finish_refresh(pick, .Some(teams.media.background.parse_catalog(OFFICE_CATALOG)))
+        assert preview.sync_background(library, pick, mut load)
+        assert !preview.background_failed()
+        assert PreviewCamera.covered()
+        let .Some(image) = library.begin_download(pick) else {
+            assert false
+            return
+        }
+        assert library.begin_refresh(pick)
+        let _ = library.finish_refresh(pick, .Some([]))
+        put_file(library.cache.image_path(image), teams.demo.encode_png(2u32, 2u32, std.Vec.filled(12u64, 9u8)))?
+        library.finish_download(image.id)
+        assert preview.sync_background(library, pick, mut load)
+        let work = load ?? BackgroundLoad { request: 0u64, path: "", revision: 0u64 }
+        preview.background_loaded(work, load_preview_background(work))
+        assert preview.status == .Applied
+    }
+}
+
+test "a missing preview background keeps the camera covered until none is chosen" {
+    provide { PreviewBench, PreviewCamera.Live([]), std.sys.MemFs } {
+        let library = BackgroundLibrary.new("/cache")
+        let preview = CameraPreview.new(PREVIEW_START)
+        let load: Option<BackgroundLoad> = .None
+        let pick = offered("office")
+        assert library.begin_refresh(pick)
+        let _ = library.finish_refresh(pick, .None)
+        assert preview.sync_background(library, pick, mut load)
+        assert preview.background_failed()
+        assert PreviewCamera.covered()
+        assert !preview.sync_background(library, pick, mut load)
+        library.selection_revision += 1u64
+        assert !library.selection_missing()
+        assert preview.sync_background(library, .None, mut load)
+        assert !preview.background_failed()
+        assert !PreviewCamera.covered()
+    }
+}
+
+test "frames per second divides by elapsed time" {
+    assert frames_per_second(30u64, std.time.seconds(1i64)) == 30.0
+    assert frames_per_second(15u64, std.time.millis(500i64)) == 30.0
+    assert frames_per_second(10u64, std.time.Duration { ns: 0i64 }) == 0.0
+}
+
+test "a preview without a camera reports no frames, and the demo draws its own" {
+    provide { PreviewBench, PreviewCamera.Live([]) } {
+        let preview = CameraPreview.new(PREVIEW_START)
+        preview.take_frames(PREVIEW_START)
+        preview.tick(seconds_after(PREVIEW_START, 2u64))
+        assert preview.fps() == .None
+        assert preview.image(PREVIEW_START) is .None
+        preview.publish_demo_frame(4u32, PREVIEW_START)
+        let .Some(picture) = preview.image(PREVIEW_START) else {
+            assert false
+            return
+        }
+        assert picture.width == 640u32 && picture.height == 360u32
+        preview.ended(7u64, .Some("unplugged"))
+        assert preview.failure() == .None
+        let capture = preview.start(PREVIEW_START)
+        preview.ended(capture, .Some("unplugged"))
+        assert preview.failure() == .Some("unplugged")
+    }
+}

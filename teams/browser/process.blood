@@ -1,0 +1,411 @@
+/// Finds the process behind a debugging port or a profile, and stops it only when it is a browser.
+namespace teams.browser
+
+priv const EXIT_WAIT: std.time.Duration = std.time.Duration { ns: 10_000_000_000 }
+priv const EXIT_POLL_MS: i64 = 100
+
+priv fn parse_pid(text: str) -> Option<u32> {
+    let .Some(pid) = (try std.num.parse_u64(text)).ok() else { return .None }
+    if pid <= 4_294_967_295 { .Some(pid.to_u32()) } else { .None }
+}
+
+/// How many bytes of `text` from `from` on are digits.
+priv fn digits_len(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && std.text.is_ascii_digit(text.byte(at)) { at += 1 }
+    at - from
+}
+
+priv fn parse_ss_pid(output: str) -> Option<u32> {
+    let .Some(at) = (try output.find("pid=")).ok() else { return .None }
+    parse_pid(output[at + 4..at + 4 + digits_len(output, at + 4)])
+}
+
+priv fn parse_netstat_pid(output: str, port: u16) -> Option<u32> {
+    for line in output.lines() {
+        let columns = std.text.split_whitespace(line)
+        if columns.len() < 2 || !columns[1].ends_with(":$port") { continue }
+        if !columns.any({ column => std.text.eq_ignore_ascii_case(column, "LISTENING") }) { continue }
+        if parse_pid(columns[columns.len() - 1]) is .Some(pid) { return .Some(pid) }
+    }
+    .None
+}
+
+/// First LISTEN row's PID column from `lsof -nP -iTCP:<port> -sTCP:LISTEN`.
+priv fn parse_lsof_pid(output: str) -> Option<u32> {
+    let lines = output.lines()
+    for i in 1..std.num.max(lines.len(), 1) {
+        let columns = std.text.split_whitespace(lines[i])
+        if columns.len() > 1 && parse_pid(columns[1]) is .Some(pid) { return .Some(pid) }
+    }
+    .None
+}
+
+priv fn listener_pid(platform: Platform, port: u16) -> u32 needs { std.sys.Process } fails { BrowserError } {
+    let pid = match platform {
+        .Linux => parse_ss_pid(run_program("ss", ["-ltnpH", "sport = :$port"])?),
+        .Macos => parse_lsof_pid(run_program("lsof", ["-nP", "-iTCP:$port", "-sTCP:LISTEN"])?),
+        .Windows => parse_netstat_pid(run_program("netstat", ["-ano", "-p", "TCP"])?, port),
+        .Wsl => parse_netstat_pid(run_program("netstat.exe", ["-ano", "-p", "TCP"])?, port),
+    }
+    let .Some(found) = pid else { fail .Cdp("no process listens on port $port") }
+    found
+}
+
+@derive(Copy, Eq, Show)
+priv enum Listener {
+    Nobody
+    /// `ss` and `lsof` show no PID for a socket of another user.
+    Hidden
+    Pid { pid: u32 }
+}
+
+/// The `ss -ltnpH` row that takes the app's connections to `127.0.0.1:<port>`.
+priv fn parse_ss_listener(output: str, port: u16) -> Listener {
+    for line in output.lines() {
+        let columns = std.text.split_whitespace(line)
+        if columns.len() < 4 { continue }
+        let local = columns[3].clone()
+        if local != "127.0.0.1:$port" && local != "0.0.0.0:$port" && local != "*:$port" && local != "[::]:$port" { continue }
+        if parse_ss_pid(line) is .Some(pid) { return .Pid(pid) }
+        return .Hidden
+    }
+    .Nobody
+}
+
+/// `lsof` hides other users' sockets: an answering port with no listed PID is not ours.
+priv fn parse_lsof_listener(output: str, port: u16) -> Listener needs { std.sys.Net } {
+    if parse_lsof_pid(output) is .Some(pid) { return .Pid(pid) }
+    if listening(port) { .Hidden } else { .Nobody }
+}
+
+/// Like `run_program`, but a failed command is an error. `nothing_found` is the exit code that only means
+/// no match.
+priv fn run_listing(program: str, arguments: Vec<str>, nothing_found: Option<u8>) -> str needs { std.sys.Process } fails { BrowserError } {
+    let output = output_of(program, arguments)?
+    if succeeded(output) { return output.stdout.clone() }
+    if output.status is .Code(code) && nothing_found == .Some(code) { return "" }
+    fail .Cdp("$program failed")
+}
+
+priv fn localhost_listener(platform: Platform, port: u16) -> Listener needs { std.sys.Net, std.sys.Process } fails { BrowserError } {
+    match platform {
+        .Linux => parse_ss_listener(run_listing("ss", ["-ltnpH", "sport = :$port"], .None)?, port),
+        .Macos => parse_lsof_listener(run_listing("lsof", ["-nP", "-iTCP@127.0.0.1:$port", "-sTCP:LISTEN"], .Some(1))?, port),
+        .Windows | .Wsl => fail .Cdp("the owner of a port is not read here"),
+    }
+}
+
+/// The number a lock link's target ends with, after the last of `separators`.
+priv fn lock_pid(link: str, separators: str) -> Option<u32> needs { std.sys.Fs } {
+    let .Some(target) = (try std.sys.Fs.read_link(link)).ok() else { return .None }
+    let at = target.len()
+    while at > 0 && !separators.contains(std.text.from_scalar(target.byte(at - 1).to_u32())) { at -= 1 }
+    parse_pid(target[at..])
+}
+
+/// PID of the Chromium that holds `profile`: its `SingletonLock` links to `<host>-<pid>`.
+priv fn profile_lock_pid(profile: str) -> Option<u32> needs { std.sys.Fs } { lock_pid("$profile/SingletonLock", "-") }
+
+/// PID of the Firefox that holds `profile`: its `lock` symlink is `<ip>:+<pid>` (or `<ip>:<pid>`).
+priv fn firefox_lock_pid(profile: str) -> Option<u32> needs { std.sys.Fs } { lock_pid("$profile/lock", "+:") }
+
+/// The PID of a running Chromium that holds `profile`: its profile lock names it, it runs as
+/// this user, and its command line runs that profile, so a PID reused by another program never
+/// counts. `None` when no browser holds the profile.
+priv fn profile_holder(platform: Platform, profile: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let pid = profile_lock_pid(profile)?
+    if alive(pid) && chromium_runs_profile(platform, pid, profile) { return .Some("$pid") }
+    // A Flatpak browser writes its sandbox PID into the lock, which the host cannot use.
+    main_browser_of_profile(process_listing(platform)?, profile)
+}
+
+/// The PID of a running Firefox-family browser that holds `profile` for this app: the lock
+/// names it, it runs as this user, and its command line has `--profile <profile>` and a
+/// `--remote-debugging-port`. The port may differ from the one this start chose: after the
+/// leftover closes its port, the next start can pick another candidate or fallback.
+/// A reused PID or the user's own Firefox never counts. `None` when no such browser holds
+/// the profile.
+priv fn firefox_profile_holder(platform: Platform, profile: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if !platform.uses_unix_paths() { return .None }
+    if firefox_lock_pid(profile) is .Some(pid) && alive(pid) {
+        if process_command_line(platform, "$pid") is .Some(command) && command_runs_managed_firefox(command, profile) {
+            return .Some("$pid")
+        }
+    }
+    // The lock is missing or names a reused PID.
+    main_firefox_of_profile(process_listing(platform)?, profile)
+}
+
+/// Every process of this user as `<pid> <command line>`.
+priv fn process_listing(platform: Platform) -> Option<str> needs { std.sys.Process } {
+    if !platform.uses_unix_paths() { return .None }
+    (try run_program("ps", ["-x", "-ww", "-o", "pid=,command="])).ok()
+}
+
+/// The debugging port on `pid`'s command line, when that line is readable.
+priv fn firefox_debug_port(platform: Platform, pid: str) -> Option<u16> needs { std.sys.Process } {
+    command_debug_port(process_command_line(platform, pid)?)
+}
+
+/// Whether `pid` is the process listening on `port`. `Some(false)` when another process
+/// holds the port. `None` when that cannot be told: Windows, WSL, `ss`/`lsof` failed, or
+/// the socket belongs to another user.
+priv fn pid_listens_on(platform: Platform, pid: str, port: u16) -> Option<bool> needs { std.sys.Net, std.sys.Process } {
+    let .Some(listener) = (try localhost_listener(platform, port)).ok() else { return .None }
+    match listener {
+        .Nobody => .Some(false),
+        .Hidden => .None,
+        .Pid(found) => .Some("$found" == pid),
+    }
+}
+
+priv struct ListedProcess { pid: str, command: str }
+
+/// The rows of `process_listing`.
+priv fn listed_processes(listing: str) -> Vec<ListedProcess> {
+    let rows: Vec<ListedProcess> = []
+    for line in listing.lines() {
+        let text = std.text.trim_start(line)
+        let end = digits_len(text, 0)
+        if end == 0 || end >= text.len() || !std.text.is_ascii_space(text.byte(end)) { continue }
+        let pid: str = text[..end].clone()
+        if parse_pid(pid).is_some() { rows.push(ListedProcess { pid, command: text[end + 1..].clone() }) }
+    }
+    rows
+}
+
+priv fn main_firefox_of_profile(listing: str, profile: str) -> Option<str> {
+    for row in listed_processes(listing) {
+        if command_runs_managed_firefox(row.command, profile) { return .Some(row.pid.clone()) }
+    }
+    .None
+}
+
+/// The app starts Firefox with `--profile <profile>` and `--remote-debugging-port=<port>`.
+/// Wrappers such as Zen may reorder those arguments. Content processes (`-contentproc`) never
+/// carry them. The port number is not required to match this start: a leftover keeps the port
+/// it was launched with.
+priv fn command_runs_managed_firefox(command: str, profile: str) -> bool {
+    command_runs_firefox_profile(command, profile)
+        && command_debug_port(command).is_some()
+        && !std.text.split_whitespace(command).contains("-contentproc")
+}
+
+/// `ps` joins the arguments with spaces, so the port argument must end at a space or the end.
+priv fn command_debug_port(command: str) -> Option<u16> {
+    let prefix = "--remote-debugging-port="
+    for argument in command.split(" ") {
+        if !argument.starts_with(prefix) { continue }
+        let .Some(port) = parse_pid(argument[prefix.len()..]) else { continue }
+        if port <= 65_535 { return .Some(port.to_u16()) }
+    }
+    .None
+}
+
+/// Whether a Chromium command line is one of its child processes.
+priv fn is_child_command(command: str) -> bool { command.split(" ").any({ argument => argument.starts_with("--type=") }) }
+
+/// The main process of a Chromium of this user started with `--user-data-dir=<profile>`.
+priv fn main_browser_of_profile(listing: str, profile: str) -> Option<str> {
+    for row in listed_processes(listing) {
+        if command_runs_chromium_profile(row.command, profile) && !is_child_command(row.command) { return .Some(row.pid.clone()) }
+    }
+    .None
+}
+
+/// PIDs whose command line runs `profile`, Chromium or Firefox.
+priv fn pids_holding_profile(listing: str, profile: str) -> Vec<str> {
+    let pids: Vec<str> = []
+    for row in listed_processes(listing) {
+        let holds = command_runs_firefox_profile(row.command, profile)
+            || (command_runs_chromium_profile(row.command, profile) && !is_child_command(row.command))
+        if holds && command_is_known_browser(row.command) { pids.push(row.pid.clone()) }
+    }
+    pids
+}
+
+/// Stops every browser of this user that still holds `profile`. Sign-out deletes profiles the
+/// current browser selection no longer names, so a leftover holder has to be stopped first.
+pub fn stop_browsers_holding(platform: Platform, profile: str) needs { std.sys.Clock, std.sys.Process } fails { BrowserError } {
+    if !platform.uses_unix_paths() { return }
+    let listing = run_listing("ps", ["-x", "-ww", "-o", "pid=,command="], .None)?
+    let errors: Vec<str> = []
+    for pid in pids_holding_profile(listing, profile) {
+        let now = std.sys.Clock.now()
+        if (try stop_pid(platform, pid, now, now + EXIT_WAIT.ns.to_u64())).err() is .Some(error) { errors.push("$error") }
+    }
+    if !errors.is_empty() { fail .Cdp(std.text.join(errors, "; ")) }
+}
+
+/// Whether the browser listening on `port` runs `profile`. `None` when nothing listens or that
+/// cannot be told: Windows, WSL, `ss`/`lsof` failed or saw no socket (another network
+/// namespace), or a Firefox whose command line cannot be read. Chromium is told by the pid in
+/// its profile lock or its `--user-data-dir` argument, Firefox by its `--profile` argument.
+priv fn listener_runs_profile(platform: Platform, port: u16, engine: Engine, profile: str) -> Option<Owner> needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let .Some(listener) = (try localhost_listener(platform, port)).ok() else { return .None }
+    let pid = match listener {
+        .Nobody => return .None,
+        .Hidden => return .Some(.Other),
+        .Pid(found) => found,
+    }
+    let own = match engine {
+        .Chromium => profile_lock_pid(profile) == .Some(pid) || chromium_runs_profile(platform, pid, profile),
+        .Firefox => firefox_runs_profile(platform, pid, profile)?,
+    }
+    if own { .Some(.This(pid)) } else { .Some(.Other) }
+}
+
+/// Whether `pid` runs as this user: the signal 0 fails for another user's process, so a PID
+/// taken over by another user never passes. Windows is not told here.
+priv fn alive(pid: u32) -> bool needs { std.sys.Process } {
+    !std.os.windows() && pid > 0 && (try std.sys.Process.kill(pid.to_u64(), 0)).is_ok()
+}
+
+/// A Firefox runs `profile` when its command line has `--profile <profile>`, the way the app
+/// starts it. Without a readable command line a Chromium (the user's Chrome with remote
+/// debugging on) is still known not to; anything else cannot be told.
+priv fn firefox_runs_profile(platform: Platform, pid: u32, profile: str) -> Option<bool> needs { std.sys.Fs, std.sys.Process } {
+    if process_command_line(platform, "$pid") is .Some(command) { return .Some(command_runs_firefox_profile(command, profile)) }
+    let .Some(image) = (try process_image_name(platform, "$pid")).ok() else { return .None }
+    if is_chrome_image(image) { .Some(false) } else { .None }
+}
+
+priv fn process_command_line(platform: Platform, pid: str) -> Option<str> needs { std.sys.Process } {
+    if !platform.uses_unix_paths() { return .None }
+    let .Some(output) = (try run_program("ps", ["-ww", "-p", pid.clone(), "-o", "command="])).ok() else { return .None }
+    let command = output.trim()
+    if command.is_empty() { .None } else { .Some(command) }
+}
+
+/// The process image, not an unrelated command that happens to name `--profile`.
+priv fn command_is_known_browser(command: str) -> bool {
+    let words = std.text.split_whitespace(command)
+    if words.is_empty() { return false }
+    // A path with spaces, as on macOS, reaches up to the first flag.
+    let up_to_flag = command.split(" --")[0].clone()
+    is_firefox_image(words[0]) || is_chrome_image(words[0]) || is_firefox_image(up_to_flag) || is_chrome_image(up_to_flag)
+}
+
+priv fn command_runs_firefox_profile(command: str, profile: str) -> bool {
+    // `ps` joins arguments with spaces and drops quotes. Match the full profile path, including
+    // spaces, and reject both a longer glued token (`P` in `P-work`) and a following path word
+    // (`P` in `P backup`).
+    for prefix in ["--profile ", "--profile="] {
+        let needle = "$prefix$profile"
+        let .Some(at) = (try command.find(needle)).ok() else { continue }
+        let before_ok = at == 0 || std.text.is_ascii_space(command.byte(at - 1))
+        if before_ok && firefox_profile_argument_ends(command[at + needle.len()..]) { return true }
+    }
+    false
+}
+
+priv fn firefox_profile_argument_ends(rest: str) -> bool {
+    if rest.is_empty() { return true }
+    if !std.text.is_ascii_space(rest.byte(0)) { return false }
+    let next = std.text.trim_start(rest)
+    next.is_empty() || next.starts_with("-")
+}
+
+/// Whether `pid` was started with `--user-data-dir=<profile>`. A Flatpak browser writes the PID
+/// of its own namespace into `SingletonLock`, the same small number in every sandbox, so only
+/// its command line tells it apart from another sandboxed browser.
+priv fn chromium_runs_profile(platform: Platform, pid: u32, profile: str) -> bool needs { std.sys.Process } {
+    process_command_line(platform, "$pid") is .Some(command) && command_runs_chromium_profile(command, profile)
+}
+
+/// `ps` joins the arguments with spaces, so the argument must end at a space or the end.
+priv fn command_runs_chromium_profile(command: str, profile: str) -> bool {
+    " $command ".contains(" --user-data-dir=$profile ")
+}
+
+/// Lowercased basename: macOS `ps -o comm=` may return a full path.
+priv fn image_base(image_name: str) -> str {
+    let trimmed = std.text.trim_matches(image_name.trim(), "\"")
+    let name = base_name(trimmed)
+    std.text.ascii_lower_str(name.trim())
+}
+
+priv fn image_starts_with(image_name: str, names: Vec<str>) -> bool {
+    let image = image_base(image_name)
+    names.any({ name => image.starts_with(name) })
+}
+
+priv fn is_chrome_image(image_name: str) -> bool {
+    image_starts_with(
+        image_name,
+        ["chrome", "google chrome", "chromium", "microsoft edge", "microsoft-edge", "msedge", "brave", "helium", "vivaldi"],
+    )
+}
+
+priv fn is_firefox_image(image_name: str) -> bool { image_starts_with(image_name, ["firefox", "zen", "librewolf", "floorp"]) }
+
+priv fn process_image_name(platform: Platform, pid: str) -> str needs { std.sys.Fs, std.sys.Process } fails { BrowserError } {
+    let filter: Vec<str> = ["/FI", "PID eq $pid", "/FO", "CSV", "/NH"]
+    let output = match platform {
+        .Linux => {
+            let .Some(text) = (try std.sys.Fs.read_text("/proc/$pid/comm")).ok() else { fail .Launch("process $pid is gone") }
+            text
+        }
+        .Macos => run_program("ps", ["-p", pid.clone(), "-o", "comm="])?,
+        .Windows => run_program("tasklist", filter)?,
+        .Wsl => run_program("tasklist.exe", filter)?,
+    }
+    output.split(",")[0].clone()
+}
+
+/// Asks the browser holding `port` to quit with SIGTERM and waits until the process is gone, so
+/// its profile is free again.
+priv fn terminate_listener(platform: Platform, port: u16) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrowserError } {
+    let pid = browser_listener_pid(platform, port)?
+    let now = std.sys.Clock.now()
+    stop_pid(platform, pid, now, now + EXIT_WAIT.ns.to_u64())?
+}
+
+/// The PID of the browser listening on `port`; `None` when nothing listens or it is no browser.
+priv fn browser_pid(platform: Platform, port: u16) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    (try browser_listener_pid(platform, port)).ok()
+}
+
+/// Gives `pid` until `term_at` to exit by itself, then sends SIGTERM and waits until `give_up`; both are
+/// readings of the monotonic clock. Firefox on macOS keeps running after WebDriver BiDi `browser.close`,
+/// so the signal still follows.
+priv fn stop_pid(platform: Platform, pid: str, term_at: u64, give_up: u64) needs { std.sys.Clock, std.sys.Process } fails { BrowserError } {
+    if !platform.uses_unix_paths() { return kill_pid(platform, pid)? }
+    if exited_by(pid, term_at)? { return }
+    let _ = output_of("kill", ["-TERM", pid.clone()])?
+    if !exited_by(pid, give_up)? { fail .Cdp("pid $pid did not exit after SIGTERM") }
+}
+
+priv fn exited_by(pid: str, deadline: u64) -> bool needs { std.sys.Clock, std.sys.Process } fails { BrowserError } {
+    while succeeded(output_of("kill", ["-0", pid.clone()])?) {
+        if std.sys.Clock.now() >= deadline { return false }
+        std.sys.Clock.sleep(std.time.millis(EXIT_POLL_MS))
+    }
+    true
+}
+
+priv fn kill_listener(platform: Platform, port: u16) needs { std.sys.Fs, std.sys.Process } fails { BrowserError } {
+    let pid = browser_listener_pid(platform, port)?
+    kill_pid(platform, pid)?
+}
+
+/// The PID listening on `port`, only when it is a browser: never signal anything else.
+priv fn browser_listener_pid(platform: Platform, port: u16) -> str needs { std.sys.Fs, std.sys.Process } fails { BrowserError } {
+    let pid = "${listener_pid(platform, port)?}"
+    let image_name = process_image_name(platform, pid)?
+    if !is_chrome_image(image_name) && !is_firefox_image(image_name) {
+        fail .Cdp("port $port is held by a process that is no known browser, not killing it")
+    }
+    pid
+}
+
+priv fn kill_pid(platform: Platform, pid: str) needs { std.sys.Process } fails { BrowserError } {
+    let program = match platform {
+        .Linux | .Macos => "kill",
+        .Windows => "taskkill",
+        .Wsl => "taskkill.exe",
+    }
+    let arguments: Vec<str> = if platform.uses_unix_paths() { ["-KILL", pid.clone()] } else { ["/PID", pid.clone(), "/T", "/F"] }
+    if !succeeded(output_of(program, arguments)?) { fail .Cdp("$program failed for pid $pid") }
+}

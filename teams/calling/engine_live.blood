@@ -1,0 +1,261 @@
+namespace teams.calling
+
+// The Trouter socket of the calling engine over `teams.chatsvc`: its start and stop, the routes of the callbacks
+// and the replies to them. A program does this, in this order:
+//
+//   1. `start_calling_socket(config)`, then run `realtime.run()` in a task of its own.
+//   2. `await_endpoint(realtime)`, then `engine_identity(endpoint)`. Both stop the socket when they fail.
+//   3. Provide `CallRoutes.Live(realtime, endpoint)` for as long as calls may run.
+//   4. Run `pump_calling_socket(realtime, ringable)` in a task of its own, and `ring_task` for each `Rings.next_ring()`.
+//   5. At the end `stop_calling_socket(realtime)`. Both tasks return then. Calls and rings release their own routes.
+
+const ENDPOINT_WAIT: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
+/// The proof wait (4 s) plus an immediate reconnect: token, socket, handshake and registrar.
+/// Past it the call joins anyway.
+const CALLBACK_SOCKET_WAIT: std.time.Duration = std.time.Duration { ns: 12_000_000_000 }
+/// The new address reaches the engine through the event pump, just after the proof.
+const ENDPOINT_SWITCH_WAIT: std.time.Duration = std.time.Duration { ns: 2_000_000_000 }
+const SOCKET_POLL: std.time.Duration = std.time.Duration { ns: 10_000_000 }
+const MAX_NOTES: u64 = 64
+
+pub fn calling_instance_names() -> teams.chatsvc.InstanceNames {
+    teams.chatsvc.InstanceNames { global: "__callingTrouter", binding: "__callingRealtime", endpoint_storage_key: "__callingEpid" }
+}
+
+/// Page globals of the Trouter client are in `instance`; a second engine in the same tab needs its own.
+pub fn calling_realtime_config(ringable: bool, instance: teams.chatsvc.InstanceNames) -> teams.chatsvc.RealtimeConfig {
+    teams.chatsvc.RealtimeConfig { instance: instance.clone(), forward_callbacks: true, ringable, ..teams.chatsvc.RealtimeConfig.default() }
+}
+
+/// Opens the client. Nothing arrives before the caller runs `realtime.run()`.
+pub fn start_calling_socket(config: teams.chatsvc.RealtimeConfig) -> teams.chatsvc.Realtime needs { teams.chatsvc.RealtimeNeeds } fails { Error } {
+    let endpoints = teams.chatsvc.endpoints_resolve()
+    std.Log.info("calling: trouter host ${endpoints.trouter_host ?? teams.chatsvc.DEFAULT_TROUTER_HOST}, registrar host ${teams.chatsvc.registrar_host(endpoints.registrar)}, conversation ${endpoints.conversation_service_url}")
+    let started = try teams.chatsvc.Realtime.start_with(config)
+    match started {
+        .Ok(realtime) => realtime.clone(),
+        .Err(error) => fail .Wire(chat_wire_error(error)),
+    }
+}
+
+/// Waits until the running socket announced where it is reached.
+pub fn await_endpoint(realtime: teams.chatsvc.Realtime) -> teams.chatsvc.TrouterEndpoint needs { teams.chatsvc.RealtimeHub, std.sys.Clock } fails { Error } {
+    let started = clock_now()
+    let seen = "no status"
+    loop {
+        match realtime.poll_next() {
+            .Some(event) => match event {
+                .Endpoint { value } => return value.clone(),
+                .Status { value } => { seen = "last status: ${bare(value.kind)} ${value.detail}" },
+                _ => (),
+            },
+            .None => {
+                if teams.chatsvc.RealtimeHub.finished(realtime.client) || elapsed(started, clock_now()) >= ENDPOINT_WAIT { break }
+                std.sys.Clock.sleep(SOCKET_POLL)
+            },
+        }
+    }
+    realtime.stop()
+    fail .Callback("Trouter socket never announced its endpoint ($seen; host ${realtime.host()}; registrar ${teams.chatsvc.registrar_host(realtime.registrar())})")
+}
+
+/// Who the user is, for the participants of a call.
+pub fn engine_identity(realtime: teams.chatsvc.Realtime, endpoint: teams.chatsvc.TrouterEndpoint) -> CallIdentity needs { SessionWire, teams.chatsvc.RealtimeHub, std.sys.Clock } fails { Error } {
+    let found = try fetch_self()
+    match found {
+        .Ok(own) => CallIdentity { object_id: own.object_id.clone(), display_name: own.display_name.clone(), endpoint_id: endpoint.endpoint_id.clone() },
+        .Err(error) => {
+            realtime.stop()
+            fail error.clone()
+        },
+    }
+}
+
+/// The engine's side of `CallRoutes.Live`, which the pump writes to.
+pub shareable service CallSocket {
+    /// Each connected socket announces its endpoint, even if the URL was reused.
+    fn announce(endpoint: teams.chatsvc.TrouterEndpoint) -> ()
+    /// Repairs subscriptions, but does not release a check waiting for a new socket.
+    fn message_loss() -> ()
+    /// The present endpoint; its id can change with the socket.
+    fn endpoint() -> teams.chatsvc.TrouterEndpoint
+    /// How many sockets announced themselves; only this releases a check that waits for a new one.
+    fn announcements() -> u64
+    /// Hands the callback to its call and gives the reply Teams gets. Callbacks nobody waits for get an empty one.
+    fn deliver(callback: TrouterCallback) -> str
+    /// The next fixed text of `CallRoutes.note_recovery`, for the diagnostics log.
+    fn next_note() -> Option<str>
+    fn close() -> ()
+    fn is_closed() -> bool
+}
+
+priv struct CallRoute { call_id: str, acceptance_reply: str, callbacks: Vec<TrouterCallback> }
+
+priv struct SocketState {
+    endpoint: Option<teams.chatsvc.TrouterEndpoint> = .None
+    announcements: u64 = 0
+    changes: u64 = 0
+    routes: Vec<CallRoute> = []
+    notes: Vec<str> = []
+    closed: bool = false
+}
+
+priv fn route_place(state: SocketState, call_id: str) -> Option<u64> { state.routes.find_index { route => route.call_id == call_id } }
+
+priv fn socket_links(shared: std.sync.Mutex<SocketState>, first: teams.chatsvc.TrouterEndpoint, call_id: str) -> CallbackLinks {
+    let uri = shared.with { mut state => (match state.endpoint { .Some(now) => now.trouter_uri.clone(), .None => first.trouter_uri.clone() }) }
+    CallbackLinks.new(callback_base(uri), call_id)
+}
+
+priv fn acceptance_text(links: CallbackLinks) -> str needs { std.sys.Random } { std.json.encode<std.json.Value>(acceptance_acknowledgement(links)) }
+
+priv fn add_route(shared: std.sync.Mutex<SocketState>, call_id: str, reply: str) { shared.with { mut state => state.routes.push(CallRoute { call_id: call_id.clone(), acceptance_reply: reply.clone(), callbacks: [] }) } }
+
+priv fn renew_route(shared: std.sync.Mutex<SocketState>, call_id: str, reply: str) {
+    shared.with { mut state =>
+        if route_place(state, call_id) is .Some(at) { state.routes[at].acceptance_reply = reply.clone() }
+    }
+}
+
+priv fn take_callback(shared: std.sync.Mutex<SocketState>, call_id: str) -> Option<TrouterCallback> {
+    shared.with { mut state =>
+        let .Some(at) = route_place(state, call_id) else { return .None }
+        state.routes[at].callbacks.try_remove(0)
+    }
+}
+
+priv fn deliver_to(shared: std.sync.Mutex<SocketState>, callback: TrouterCallback) -> str {
+    let .Some(call_id) = callback_call_id(callback.path) else { return "" }
+    shared.with { mut state =>
+        let .Some(at) = route_place(state, call_id) else { return "" }
+        state.routes[at].callbacks.push(callback.clone())
+        if is_acceptance_callback(callback.path) { state.routes[at].acceptance_reply.clone() } else { "" }
+    }
+}
+
+priv fn socket_announcements(shared: std.sync.Mutex<SocketState>) -> u64 { shared.with { mut state => state.announcements } }
+
+/// `probe_callback_socket`: a half-open socket would swallow the media answer, both on join and on ICE restart.
+priv fn check_live_socket(shared: std.sync.Mutex<SocketState>, realtime: teams.chatsvc.Realtime) -> Confirmed needs { teams.chatsvc.RealtimeHub, std.sys.Clock } {
+    let before = socket_announcements(shared)
+    match realtime.liveness().confirm(CALLBACK_SOCKET_WAIT) {
+        .Alive => .Alive,
+        .Unconfirmed => .Unconfirmed,
+        .Unsupported => .Unsupported,
+        .Reconnected => {
+            // The socket proves itself just before the event pump installs its new URL.
+            let deadline = after(clock_now(), ENDPOINT_SWITCH_WAIT)
+            while socket_announcements(shared) == before && clock_now() < deadline { std.sys.Clock.sleep(SOCKET_POLL) }
+            .Reconnected
+        },
+    }
+}
+
+/// The routes of the engine. `first` is the endpoint `await_endpoint` gave; the pump installs later ones.
+pub layer CallRoutes.Live(realtime: teams.chatsvc.Realtime, first: teams.chatsvc.TrouterEndpoint): CallRoutes, CallSocket needs { teams.chatsvc.RealtimeHub, std.sys.Random, std.sys.Clock } {
+    let shared: std.sync.Mutex<SocketState> = std.sync.Mutex.new(SocketState {})
+
+    fn register() -> CallbackLinks {
+        let links = socket_links(shared, first, new_uuid())
+        add_route(shared, links.call_id(), acceptance_text(links))
+        links
+    }
+    fn refresh(call_id: str) -> CallbackLinks {
+        let links = socket_links(shared, first, call_id)
+        renew_route(shared, call_id, acceptance_text(links))
+        links
+    }
+    fn unregister(call_id: str) -> () { shared.with { mut state => state.routes.retain { route => route.call_id != call_id } } }
+    fn next_callback(call_id: str) -> Option<TrouterCallback> { take_callback(shared, call_id) }
+    fn changes() -> u64 { shared.with { mut state => state.changes } }
+    fn confirm() -> Confirmed { check_live_socket(shared, realtime) }
+    fn note_recovery(detail: str) -> () {
+        shared.with { mut state =>
+            if state.notes.len() >= MAX_NOTES { state.notes.try_remove(0) }
+            state.notes.push(detail.clone())
+        }
+    }
+
+    fn announce(endpoint: teams.chatsvc.TrouterEndpoint) -> () {
+        shared.with { mut state =>
+            state.endpoint = .Some(endpoint.clone())
+            state.announcements += 1
+            state.changes += 1
+        }
+    }
+    fn message_loss() -> () { shared.with { mut state => { state.changes += 1 } } }
+    fn endpoint() -> teams.chatsvc.TrouterEndpoint { shared.with { mut state => (match state.endpoint { .Some(now) => now.clone(), .None => first.clone() }) } }
+    fn announcements() -> u64 { socket_announcements(shared) }
+    fn deliver(callback: TrouterCallback) -> str { deliver_to(shared, callback) }
+    fn next_note() -> Option<str> { shared.with { mut state => state.notes.try_remove(0) } }
+    fn close() -> () { shared.with { mut state => { state.closed = true } } }
+    fn is_closed() -> bool { shared.with { mut state => state.closed } }
+}
+
+pub bundle SocketIo = { CallSocket, Rings, teams.chatsvc.RealtimeHub, std.sys.Clock }
+
+/// Takes at most one event and one callback of the socket. False when there was nothing.
+/// `last` is the status told before, so the app hears of each change once.
+pub fn pump_socket_turn(realtime: teams.chatsvc.Realtime, ringable: bool, mut last: Option<teams.chatsvc.StatusEvent>) -> bool needs { SocketIo } {
+    let busy = false
+    if realtime.poll_next() is .Some(event) {
+        busy = true
+        match event {
+            .Endpoint { value } => CallSocket.announce(value),
+            .Status { value } => {
+                if value.kind == .MessageLoss { CallSocket.message_loss() }
+                let told = if last is .Some(known) { known == value } else { false }
+                if !told {
+                    Rings.emit(.CallbackSocket(value.clone()))
+                    last = .Some(value.clone())
+                }
+            },
+            _ => (),
+        }
+    }
+    if realtime.next_callback() is .Some(found) {
+        busy = true
+        let callback = TrouterCallback { request_id: found.request_id, path: found.path.clone(), content_encoding: found.content_encoding.clone(), body: found.body.clone() }
+        if callback.path.is_empty() {
+            realtime.callback_replier().reply(callback.request_id, 200, "")
+            if ring_from_push(ringable, callback.body) is .Some(ring) { Rings.hand_out(ring.0, ring.1) }
+        } else { realtime.callback_replier().reply(callback.request_id, 200, CallSocket.deliver(callback)) }
+    }
+    busy
+}
+
+/// `pump_realtime` and `route_callbacks`: runs until the engine or the socket ends.
+pub fn pump_calling_socket(realtime: teams.chatsvc.Realtime, ringable: bool) needs { SocketIo } {
+    let last: Option<teams.chatsvc.StatusEvent> = .None
+    while !CallSocket.is_closed() {
+        if pump_socket_turn(realtime, ringable, mut last) { continue }
+        if teams.chatsvc.RealtimeHub.finished(realtime.client) { return }
+        std.sys.Clock.sleep(SOCKET_POLL)
+    }
+}
+
+/// Stops the realtime transport. Call and ring tasks release their own routes.
+pub fn stop_calling_socket(realtime: teams.chatsvc.Realtime) needs { CallSocket, teams.chatsvc.RealtimeHub, std.sys.Clock } {
+    CallSocket.close()
+    realtime.stop()
+}
+
+/// Asks for the relay grant and the relay host before a call needs them, at the start and while it rings.
+pub fn prefetch_relay(configured: str) needs { RelayCache, Timeline } {
+    let _ = RelayCache.resolve_host(configured)
+    let granted = try RelayCache.grant()
+    if granted is .Err(error) { Timeline.record("relay prefetch failed", error.text()) }
+}
+
+/// `ChatDirectory` over `teams.chatsvc`. `MessageTransport` is `SessionMessageTransport(messages_scope())` there.
+pub layer ChatDirectory.Live: ChatDirectory needs { teams.chatsvc.SessionApi, teams.chatsvc.SessionCache, teams.chatsvc.MessageTransport, std.sys.Clock } {
+    fn rewrite_url(url: str) -> str { teams.chatsvc.endpoints_resolve().rewrite_url(url) }
+    fn thread_url(chat_region: str, thread_id: str) -> str { teams.chatsvc.conversations_thread_url(chat_region, thread_id) }
+    fn create_one_to_one(chat_region: str, members: Vec<str>) -> str fails { Error } {
+        let created = try teams.chatsvc.ThreadMembers.with_region(chat_region).create_one_to_one(members)
+        match created {
+            .Ok(thread_id) => thread_id.clone(),
+            .Err(error) => fail .Wire(chat_wire_error(error)),
+        }
+    }
+}

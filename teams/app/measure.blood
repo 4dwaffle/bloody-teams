@@ -1,0 +1,254 @@
+/// `TEAMS_DEMO_MEASURE=<file>` with `--demo`: fills the demo with as many chats, teams and channels as a real account has, does what a user and
+/// a sync do, and writes how long the turns of the loop took: median, 95th percentile and maximum, for `docs/performance.md`.
+/// `TEAMS_DEMO_LARGE=1` only fills it, to look at.
+///
+/// A turn is timed from the end of the one before, so it has everything in it: messages, layout, drawing and what the graphics card is told. While it
+/// plays the loop never waits for something to do. "Work" is what the thread of the window had the processor for, which other programs do not
+/// change; "clock" has all of the time.
+namespace teams.app
+
+priv const MANY_CHATS: u64 = 200
+priv const MANY_TEAMS: u64 = 15
+priv const MANY_CHANNELS: u64 = 70
+priv const LONG_CHAT: u64 = 400
+/// The chats of one page of the first sync.
+priv const PAGE: u64 = 40
+
+fn large_chat(ix: u64) -> str { "19:large-$ix@thread.v2" }
+
+priv fn large_person(ix: u64) -> teams.store.MemberRecord { teams.store.MemberRecord { user_id: .Some("large-person-${ix % 90}"), display_name: "Person ${ix % 90} Example" } }
+
+priv fn large_chats(from: u64, to: u64, turn: u64) -> Vec<teams.store.ChatRecord> needs { std.sys.Clock } {
+    let now = teams.state.now_utc()
+    let out: Vec<teams.store.ChatRecord> = []
+    for ix in from..to {
+        let members: Vec<teams.store.MemberRecord> = []
+        for n in 0..(if ix % 3 == 0 { 1u64 } else { 3 + ix % 6 }) { members.push(large_person(ix * 7 + n)) }
+        out.push(teams.store.ChatRecord {
+            id: large_chat(ix), kind: if ix % 3 == 0 { "oneOnOne" } else if ix % 5 == 0 { "meeting" } else { "group" }, title: if ix % 3 == 0 { "" } else { "Project $ix planning" }
+            member_summary: "Person ${ix % 90} Example", last_message_at: .Some(std.time.Timestamp { ns: now.ns - ((ix + 1) * 420).to_i64() * 1_000_000_000 }), unread: ix % 7 == 1, muted: ix % 40 == 39
+            members, last_message_preview: .Some("Message $turn of chat $ix, with a little more text than fits into one line")
+            last_message_sender_id: .Some("large-person-${ix % 90}"), last_message_sender_name: .Some("Person ${ix % 90} Example")
+        })
+    }
+    out
+}
+
+priv fn large_teams(store: teams.store.Store) needs { teams.store.Native, std.sys.Clock } fails { teams.store.Error } {
+    let now = teams.state.now_utc()
+    let groups: Vec<teams.store.TeamRecord> = [teams.store.TeamRecord { id: "large-team-$ix", name: "Department $ix" } for ix in 0..MANY_TEAMS]
+    store.upsert_teams(groups.view_of())?
+    let channels: Vec<teams.store.ChannelRecord> = []
+    for ix in 0..MANY_CHANNELS {
+        channels.push(teams.store.ChannelRecord {
+            id: "19:large-channel-$ix@thread.tacv2", team_id: "large-team-${ix % MANY_TEAMS}", name: if ix < MANY_TEAMS { "General" } else { "Topic $ix" }, membership_type: .None
+            last_message_at: .Some(std.time.Timestamp { ns: now.ns - ix.to_i64() * 3_600_000_000_000 }), unread: ix % 9 == 0
+        })
+    }
+    store.upsert_channels(channels.view_of())?
+}
+
+priv fn large_messages(store: teams.store.Store) needs { teams.store.Native, std.sys.Clock } fails { teams.store.Error } {
+    let now = teams.state.now_utc()
+    let out: Vec<teams.store.MessageRecord> = []
+    for chat in 0..30u64 {
+        for ix in 0..(if chat == 0 { LONG_CHAT } else { 40u64 }) {
+            let who = (ix / 3) % 6
+            out.push(teams.store.MessageRecord {
+                conversation_id: large_chat(chat), message_id: "large-$chat-$ix", sender_id: .Some("large-person-$who"), sender_name: .Some("Person $who Example")
+                created_at: std.time.Timestamp { ns: now.ns - ((LONG_CHAT - ix) * 900 + chat * 420).to_i64() * 1_000_000_000 }
+                body_html: "<p>Message $ix: the <b>build</b> of today is ready, see <a href=\"https://example.com/$ix\">the notes</a>. ${if ix % 4 == 0 { "It takes a few more words to fill a second and a third line of the bubble, as real messages do." } else { "" }}</p>"
+                attachments_json: "[]", reactions_json: "[]", mentions_json: "[]", links_json: "[]"
+            })
+        }
+    }
+    store.upsert_messages(out.view_of())?
+}
+
+/// Everything but the chats, which come in pages while it is measured.
+fn fill_large(store: teams.store.Store, chats: u64) needs { teams.store.Native, std.sys.Clock } fails { teams.store.Error } {
+    large_teams(store)?
+    large_messages(store)?
+    if chats > 0 { store.upsert_chats(large_chats(0, chats, 0).view_of())? }
+}
+
+/// One thing the user or a sync does, so many times.
+priv enum Move { Rest, SyncPage, SyncAgain, Core { event: teams.core.CoreEvent }, Synced, Online, OpenLong, Type, Wheel, ChatWheel, Hover, ChatMenu, MoreMenu, Tab, Org, Resize, Filter, Switcher, OpenChats, Photos, ManyChats, ManyAnswers }
+
+priv struct Step { label: str, deed: Move, times: u64, quiet: u64 = 6 }
+
+@derive(Copy)
+priv struct Taken { step: u64, work: u64, total: u64, times: TurnTimes }
+
+struct Measure {
+    steps: Vec<Step>
+    at: u64 = 0
+    done: u64 = 0
+    /// Turns until the next deed: the answers of the workers come in them.
+    quiet: u64 = 0
+    since: u64 = 0
+    worked: u64 = 0
+    begun: u64 = 0
+    taken: Vec<Taken> = []
+    file: str
+    /// The quiet time at the end: its turns, and how many of them drew.
+    idle_since: u64 = 0
+    idle_turns: u64 = 0
+    idle_drawn: u64 = 0
+    idle_main: u64 = 0
+    /// Which messages woke it, and the cards of notifications on screen.
+    idle_kinds: Map<str, u64> = Map.new()
+    idle_cards: u64 = 0
+}
+
+priv const IDLE_NS: u64 = 20_000_000_000
+
+fn Measure.new(file: str) -> Measure {
+    Measure {
+        file: file.clone(), steps: [
+            Step { label: "start", deed: .Rest, times: 60, quiet: 1 }
+            Step { label: "first sync: a page of 40 chats", deed: .SyncPage, times: 5, quiet: 40 }
+            Step { label: "teams and chats once more", deed: .SyncAgain, times: 12, quiet: 25 }
+            Step { label: "messages of another chat", deed: .Core { event: .MessagesChanged { conversation_id: large_chat(3) } }, times: 30 }
+            Step { label: "receipts of another chat", deed: .Core { event: .ReceiptsChanged { conversation_id: large_chat(3) } }, times: 30 }
+            Step { label: "activity", deed: .Core { event: .ActivityChanged }, times: 30 }
+            Step { label: "presence", deed: .Core { event: .PresenceChanged }, times: 30 }
+            Step { label: "folders", deed: .Core { event: .FoldersChanged }, times: 30 }
+            Step { label: "200 chats change at once", deed: .ManyChats, times: 8, quiet: 30 }
+            Step { label: "100 answers of workers at once", deed: .ManyAnswers, times: 8, quiet: 10 }
+            Step { label: "photos of people", deed: .Photos, times: 20 }
+            Step { label: "synced", deed: .Synced, times: 30 }
+            Step { label: "connection", deed: .Online, times: 30 }
+            Step { label: "scroll the chat list", deed: .Wheel, times: 80, quiet: 1 }
+            Step { label: "hover the chat list", deed: .Hover, times: 60, quiet: 1 }
+            Step { label: "menu of a chat", deed: .ChatMenu, times: 30, quiet: 2 }
+            Step { label: "settings and more", deed: .MoreMenu, times: 30, quiet: 2 }
+            Step { label: "filter the list", deed: .Filter, times: 24, quiet: 2 }
+            Step { label: "search", deed: .Switcher, times: 12, quiet: 4 }
+            Step { label: "open a long chat", deed: .OpenLong, times: 1, quiet: 60 }
+            Step { label: "scroll a long chat", deed: .ChatWheel, times: 80, quiet: 1 }
+            Step { label: "typing", deed: .Type, times: 60, quiet: 1 }
+            Step { label: "messages of the open chat", deed: .Core { event: .MessagesChanged { conversation_id: large_chat(0) } }, times: 20 }
+            Step { label: "resize", deed: .Resize, times: 60, quiet: 1 }
+            Step { label: "switch tabs", deed: .Tab, times: 24, quiet: 5 }
+            Step { label: "switch organizations", deed: .Org, times: 8, quiet: 20 }
+            Step { label: "open chats", deed: .OpenChats, times: 20, quiet: 10 }
+            Step { label: "nothing changes", deed: .Rest, times: 60, quiet: 1 }
+        ]
+    }
+}
+
+/// The turn is over: keeps its time and gives the messages of the next one. True once everything is measured.
+fn Measure.turn(mut m: Measure, s: State, mut posts: Vec<Msg>) -> bool needs { teams.store.Native, teams.state.Backends, std.sys.Clock, std.sys.Fs, Desktop } {
+    let now = clock_ns()
+    let worked = Desktop.thread_work_ns()
+    // The first turns open the window.
+    if m.begun == 0 { m.begun = now }
+    if now - m.begun < 4_000_000_000 { m.since = now; m.worked = worked; posts.push(.Finished); return false }
+    if m.at < m.steps.len() {
+        m.taken.push(Taken { step: m.at, work: worked - m.worked, total: now - m.since, times: s.turn })
+        if m.quiet > 0 { m.quiet -= 1 } else if m.done == m.steps[m.at].times { m.at += 1; m.done = 0 }
+        else {
+            m.done += 1
+            m.quiet = m.steps[m.at].quiet
+            for msg in move messages_of(m.steps[m.at].deed, m.done - 1, s) { posts.push(move msg) }
+        }
+    }
+    if m.at == m.steps.len() {
+        // The cards of the demo stay until somebody closes them.
+        if m.idle_since == 0 { m.idle_since = now; posts.push(.Notes { msg: .Card { msg: .HideAll } }); return false }
+        if now - m.idle_since < IDLE_NS {
+            m.idle_turns += 1
+            if s.turn.drawn > 0 { m.idle_drawn += 1 }
+            if s.turn.main > 0 { m.idle_main += 1 }
+            if s.turn.messages > 0 { m.idle_kinds.insert("${s.turn.kind}", (m.idle_kinds.lookup("${s.turn.kind}") ?? 0) + 1) }
+            m.idle_cards = s.notes.cards.len()
+            return false
+        }
+        let _ = try std.sys.Fs.write(m.file, std.bytes.of_str(m.report()))
+        return true
+    }
+    // Every turn has a message, or the loop would wait.
+    if posts.is_empty() { posts.push(.Focus { at: s.focus }) }
+    m.worked = Desktop.thread_work_ns()
+    m.since = clock_ns()
+    false
+}
+
+priv fn core(s: State, event: teams.core.CoreEvent) -> Msg { .State { state: s.shown, body: .Backend { event: .Core { event: event.clone() } } } }
+
+priv fn chosen_org(ix: u64) -> Msg { .Status { msg: .Choose { depth: 0, ix } } }
+
+priv fn messages_of(deed: Move, n: u64, s: State) -> Vec<Msg> needs { teams.store.Native, teams.state.Backends, std.sys.Clock } {
+    match deed {
+        .Rest => []
+        .SyncPage => {
+            let _ = try s.app.store.upsert_chats(large_chats(n * PAGE, (n + 1) * PAGE, 0).view_of())
+            [core(s, .SidebarChanged)]
+        }
+        .SyncAgain => {
+            let _ = try s.app.store.upsert_chats(large_chats(n * 3, n * 3 + 2, n + 1).view_of())
+            [core(s, .SidebarChanged), core(s, .FoldersChanged), core(s, .PresenceChanged)]
+        }
+        .Core { event } => [core(s, event)]
+        .Photos => [core(s, .AvatarsChanged { user_ids: ["large-person-$n"] })]
+        .ManyChats => {
+            // The way a sync tells it: many events wait when the loop looks.
+            if s.loaded.backend_of(s.shown) is .Some(id) {
+                for ix in 0..MANY_CHATS {
+                    id.send(.Core { event: .MessagesChanged { conversation_id: large_chat(ix) } })
+                    if ix % 10 == 0 { id.send(.Core { event: .PresenceChanged }); id.send(.Core { event: .FoldersChanged }) }
+                }
+            }
+            []
+        }
+        .ManyAnswers => [Msg.Loaded { key: "nobody-$ix", image: .None } for ix in 0..100u64]
+        .Synced => [.State { state: s.shown, body: .Backend { event: .Synced { at: teams.state.now_utc(), full: n % 4 == 0 } } }]
+        .Online => [.State { state: s.shown, body: .Backend { event: .Connection { state: s.app.connection.clone() } } }]
+        .OpenLong => if s.side.chat_row(large_chat(0)) is .Some(key) { [.Sidebar { msg: .Open { key } }] } else { [] }
+        .OpenChats => if s.side.chat_row(large_chat(n % 12 + 1)) is .Some(key) { [.Sidebar { msg: .Open { key } }] } else { [] }
+        .Type => [.Pane { msg: .Composer { msg: .Text { ev: teams.composer.box.BoxEvent { scroll: 0.0, msg: .Insert { text: if n % 6 == 5 { " " } else { "a" } } } } } }]
+        .Wheel => [.Sidebar { msg: .List { msg: .Wheel { dy: if n % 40 < 20 { 100.0 } else { -100.0 }, at_ns: clock_ns() } } }]
+        .ChatWheel => [.Pane { msg: .Chat { msg: .List { msg: .Wheel { dy: if n % 80 < 40 { -300.0 } else { 300.0 }, at_ns: clock_ns() } } } }]
+        .Hover => if s.side.chat_row(large_chat(n % 12)) is .Some(key) { [.Sidebar { msg: .Hover { key } }] } else { [] }
+        .ChatMenu => {
+            if n % 2 == 1 { return [.Sidebar { msg: .Menu { msg: .Dismiss } }] }
+            if s.side.chat_row(large_chat(n % 10)) is .Some(key) { [.Sidebar { msg: .RowMenu { key, x: 200.0, y: 300.0 } }] } else { [] }
+        }
+        .MoreMenu => if n % 2 == 1 { [.Menu { msg: .Dismiss }] } else { [.More { x: 1000.0, y: 8.0, w: 32.0, h: 32.0 }] }
+        .Filter => {
+            let words = ["p", "pr", "pro", "proj", "project", "project 1", "project 12", ""]
+            [.Sidebar { msg: .FilterText { text: words[n % 8].clone() } }]
+        }
+        .Switcher => [.Shortcut { action: .OpenSwitcher }]
+        .Tab => [.Rail { tab: [Tab.Activity, Tab.Channels, Tab.Calendar, Tab.Calls, Tab.Agents, Tab.Chats][n % 6] }]
+        .Org => if n % 2 == 0 { [.Status { msg: .Open { at: ui.Rect.new(0.0, 0.0, 10.0, 10.0) } }, chosen_org(1)] } else { [.Status { msg: .Open { at: ui.Rect.new(0.0, 0.0, 10.0, 10.0) } }, chosen_org(0)] }
+        .Resize => if n == 59 { [.ListDrop, .ListReset] } else { [.ListDrag { x: 320.0 + (if n % 40 < 20 { n % 20 } else { 20 - n % 20 }).to_f32() * 6.0 }] }
+    }
+}
+
+priv fn of_sorted(sorted: Vec<u64>, percent: u64) -> str {
+    if sorted.is_empty() { return "-" }
+    let ns = sorted[std.num.min<u64>(sorted.len() * percent / 100, sorted.len() - 1)]
+    "${ns / 1_000_000}.${ns / 100_000 % 10}"
+}
+
+priv fn column(values: Vec<u64>) -> str {
+    let sorted = values.clone()
+    sorted.sort()
+    "${of_sorted(sorted, 50)} | ${of_sorted(sorted, 95)} | ${of_sorted(sorted, 100)}"
+}
+
+/// Only the turns that did something count, else the many empty ones between them would hide the others.
+priv fn Measure.report(m: Measure) -> str {
+    let out = "| What | turns | work ms: median | 95 % | max | clock: median | 95 % | max | on: median | 95 % | max | settle: median | 95 % | max | list: median | 95 % | max | draw: median | 95 % | max | rounds | reads |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n"
+    for ix in 0..m.steps.len() {
+        let own = m.taken.filter({ t => t.step == ix && (t.times.messages > 1 || t.times.kind != MsgKind.Other || t.times.drawn > 0 || t.total > 4_000_000) })
+        let rounds: u64 = 0
+        let reads: u64 = 0
+        for t in own { rounds = std.num.max<u64>(rounds, t.times.rounds); reads = std.num.max<u64>(reads, t.times.rereads) }
+        out = "$out| ${m.steps[ix].label} | ${own.len()} | ${column([t.work for t in own])} | ${column([t.total for t in own])} | ${column([t.times.handled for t in own])} | ${column([t.times.settle for t in own])} | ${column([t.times.reread for t in own])} | ${column([t.times.drawn for t in own])} | $rounds | $reads |\n"
+    }
+    let kinds = ["$kind ${m.idle_kinds.lookup(kind) ?? 0}" for kind in m.idle_kinds.keys()]
+    "$out\nNobody does anything for 20 s: ${m.idle_turns} turns, ${m.idle_drawn} of them drew, ${m.idle_main} the main window. Messages: ${std.text.join(kinds, ", ")}. Cards: ${m.idle_cards}.\n"
+}

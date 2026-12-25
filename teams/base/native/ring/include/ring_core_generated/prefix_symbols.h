@@ -1,0 +1,17 @@
+// Gives the curve code of ring the prefix of this package, so another copy of it can be linked beside it.
+#pragma once
+#define k25519Precomp rt_base_k25519Precomp
+#define x25519_fe_invert rt_base_x25519_fe_invert
+#define x25519_fe_isnegative rt_base_x25519_fe_isnegative
+#define x25519_fe_mul_ttt rt_base_x25519_fe_mul_ttt
+#define x25519_fe_neg rt_base_x25519_fe_neg
+#define x25519_fe_tobytes rt_base_x25519_fe_tobytes
+#define x25519_ge_double_scalarmult_vartime rt_base_x25519_ge_double_scalarmult_vartime
+#define x25519_ge_frombytes_vartime rt_base_x25519_ge_frombytes_vartime
+#define x25519_ge_scalarmult_base rt_base_x25519_ge_scalarmult_base
+#define x25519_public_from_private_generic_masked rt_base_x25519_public_from_private_generic_masked
+#define x25519_sc_mask rt_base_x25519_sc_mask
+#define x25519_sc_muladd rt_base_x25519_sc_muladd
+#define x25519_sc_reduce rt_base_x25519_sc_reduce
+#define x25519_scalar_mult_generic_masked rt_base_x25519_scalar_mult_generic_masked
+#define CRYPTO_memcmp rt_base_CRYPTO_memcmp

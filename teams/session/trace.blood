@@ -1,0 +1,253 @@
+/// Timing lines for one labelled request, so a slow or stuck exchange leaves a trace.
+/// Lines name call setup hosts and durations only, never paths, IDs, tokens or tenant hosts.
+namespace teams.session
+
+/// Hosts a trace line may name. Call setup goes through flightproxy under teams.microsoft.com;
+/// tenant hosts such as `<tenant>-my.sharepoint.com` would reveal the organisation.
+priv fn trace_hosts() -> Vec<trusted_url.HostRule> { [trusted_url.HostRule.Domain { name: "teams.microsoft.com" }] }
+
+/// When a running attempt writes its first "pending" line. The gap then doubles up to
+/// `PENDING_MAX_GAP_NS`: lines at 2, 4, 8, 16, 32, 48 s, so a stuck page path stays readable.
+const PENDING_EVERY_NS: u64 = 2_000_000_000
+const PENDING_MAX_GAP_NS: u64 = 16_000_000_000
+
+/// One line of a trace, with the monotonic time it was written.
+@derive(Eq, Show)
+pub struct TraceLine { pub at_ns: u64, pub detail: str }
+
+/// One trace follows one batch at a time. Its lines collect in
+/// `State`, and the owner of the trace takes them with `take_lines`, also while the batch runs.
+@derive(Eq)
+pub struct RequestTrace { label: str, id: u64 }
+
+/// What the current attempt is doing, for its "pending" and "cancelled" lines.
+@derive(Copy, Eq)
+enum Phase {
+    Token,
+    Connecting,
+    Answer,
+    Page,
+    /// Queued behind another request's reload and wait for the same token.
+    TokenQueue,
+    /// Reloading the app pages and polling them for a token.
+    TokenReload,
+    RetryWait,
+}
+
+fn Phase.describe(phase: Phase) -> str {
+    match phase {
+        .Token => "getting token",
+        .Connecting => "connecting",
+        .Answer => "waiting for answer",
+        .Page => "in page",
+        .TokenQueue => "queued behind another token wait",
+        .TokenReload => "reloading pages for a token",
+        .RetryWait => "waiting to retry",
+    }
+}
+
+struct Attempt {
+    number: u64 = 0
+    started: Option<u64> = .None
+    /// Set by its result line; a connect that ends later writes its own line.
+    ended: bool = false
+    phase: Phase = .Token
+    token: Option<str> = .None
+    connections: Vec<str> = []
+    /// Connects this attempt started that have not ended yet.
+    connecting: u64 = 0
+    lines: Vec<TraceLine> = []
+}
+
+/// ", token cached, new connection to … in 812 ms (dns 9 ms)" for what is known so far.
+/// A native try that handed over to the page keeps its notes before the page note.
+priv fn Attempt.notes(attempt: Attempt, in_page: bool) -> str {
+    let notes = ""
+    if attempt.token is .Some(token) { notes.push(", $token") }
+    for connection in attempt.connections { notes.push(", $connection") }
+    if in_page { notes.push(", token and request in page") }
+    notes
+}
+
+priv fn Attempt.elapsed(attempt: Attempt, now: u64) -> u64 { if attempt.started is .Some(since) { (now - since) / 1_000_000 } else { 0 } }
+
+/// "attempt 1 pending 2000 ms, connecting, token cached".
+priv fn Attempt.state_line(attempt: Attempt, how: str, now: u64) -> str {
+    "attempt ${attempt.number} $how ${attempt.elapsed(now)} ms, ${attempt.phase.describe()}${attempt.notes(false)}"
+}
+
+pub fn RequestTrace.new(label: str) -> RequestTrace needs { State } {
+    let id: u64 = 0
+    State.with { mut d => id = d.id(); d.traces.insert(id, Attempt {}) }
+    RequestTrace { label: label.clone(), id }
+}
+
+pub fn RequestTrace.label(trace: RequestTrace) -> str { trace.label.clone() }
+
+priv fn RequestTrace.change(trace: RequestTrace, change: |mut Attempt| -> ()) needs { State } {
+    State.with { mut d => let _ = d.traces.modify(trace.id, change) }
+}
+
+pub fn RequestTrace.record(trace: RequestTrace, detail: str) needs { State, std.sys.Clock } {
+    let at_ns = std.sys.Clock.now()
+    trace.change { mut attempt => attempt.lines.push(TraceLine { at_ns, detail: detail.clone() }) }
+}
+
+/// The lines since the last call.
+pub fn RequestTrace.take_lines(trace: RequestTrace) -> Vec<TraceLine> needs { State } {
+    let lines: Vec<TraceLine> = []
+    trace.change { mut attempt => lines = std.mem.replace(mut attempt.lines, []) }
+    lines
+}
+
+/// Ends the trace and gives its last lines.
+pub fn RequestTrace.close(trace: RequestTrace) -> Vec<TraceLine> needs { State } {
+    let lines = trace.take_lines()
+    State.with { mut d => let _ = d.traces.remove(trace.id) }
+    lines
+}
+
+fn RequestTrace.begin(trace: RequestTrace, number: u64) needs { State, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    trace.change { mut attempt =>
+        let lines = std.mem.replace(mut attempt.lines, [])
+        attempt = Attempt { number, started: .Some(now), lines }
+    }
+}
+
+fn RequestTrace.set_phase(trace: RequestTrace, phase: Phase) needs { State } { trace.change { mut attempt => attempt.phase = phase } }
+
+fn RequestTrace.token(trace: RequestTrace, source: str) needs { State } { trace.change { mut attempt => attempt.token = .Some(source.clone()) } }
+
+fn set_phase(trace: Option<RequestTrace>, phase: Phase) needs { State } { if trace is .Some(kept) { kept.set_phase(phase) } }
+
+fn trace_token(trace: Option<RequestTrace>, line: str) needs { State } { if trace is .Some(kept) { kept.token(line) } }
+
+/// A connect starts in the current attempt; returns that attempt's number.
+fn RequestTrace.connect_started(trace: RequestTrace) -> u64 needs { State } {
+    let number: u64 = 0
+    trace.change { mut attempt =>
+        attempt.connecting += 1
+        attempt.phase = .Connecting
+        number = attempt.number
+    }
+    number
+}
+
+/// The host one connect resolves and how long that took.
+@derive(Eq)
+struct Lookup { host: Option<str> = .None, took: Option<u64> = .None }
+
+priv fn Lookup.to(lookup: Lookup) -> str { if lookup.host is .Some(host) { " to ${shown_host(host)}" } else { "" } }
+
+priv fn Lookup.dns(lookup: Lookup) -> str {
+    if lookup.took is .Some(took) { " (dns $took ms)" } else if lookup.host is .Some(_) { " (dns still running)" } else { "" }
+}
+
+/// Notes the connect on the attempt that started it, or writes its own line once that attempt has ended.
+fn RequestTrace.connect_ended(trace: RequestTrace, started_in: u64, end: teams.net.ConnectEnd, took: u64, lookup: Lookup) needs { State, std.sys.Clock } {
+    let to = lookup.to()
+    let dns = lookup.dns()
+    let own_line: Option<str> = .None
+    trace.change { mut attempt =>
+        if attempt.number != started_in || attempt.ended {
+            own_line = .Some(match end {
+                .Connected => "background connect$to from attempt $started_in done in $took ms$dns",
+                .Failed => "background connect$to from attempt $started_in failed after $took ms$dns",
+                .Abandoned => "connect$to from attempt $started_in abandoned after $took ms$dns",
+            })
+        } else {
+            if attempt.connecting > 0 { attempt.connecting -= 1 }
+            attempt.connections.push(match end {
+                .Connected => "new connection$to in $took ms$dns",
+                .Failed => "connect$to failed after $took ms$dns",
+                .Abandoned => "connect$to abandoned after $took ms$dns",
+            })
+            if !(end is .Abandoned) { attempt.phase = .Answer }
+        }
+    }
+    if own_line is .Some(line) { trace.record(line) }
+}
+
+/// "attempt 1 HTTP 201 in 812 ms, token cached, reused connection".
+fn RequestTrace.finish(trace: RequestTrace, statuses: Vec<u32>, in_page: bool) needs { State, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let answered = false
+    let shown: Vec<str> = []
+    for status in statuses {
+        if status != 0 { answered = true }
+        shown.push(if status == 0 { "no answer" } else { "HTTP $status" })
+    }
+    let line = ""
+    trace.change { mut attempt =>
+        attempt.ended = true
+        let notes = attempt.notes(in_page)
+        if !in_page && attempt.connections.is_empty() {
+            // Only an answer without any connect of its own proves a pooled connection.
+            notes.push(match (answered, attempt.connecting > 0) {
+                (true, false) => ", reused connection",
+                (true, true) => ", reused connection, new connect still running",
+                (false, true) => ", still connecting",
+                (false, false) => ", no new connection",
+            })
+        }
+        line = "attempt ${attempt.number} ${std.text.join(shown, " / ")} in ${attempt.elapsed(now)} ms$notes"
+    }
+    trace.record(line)
+}
+
+/// "attempt 1 failed after 40 ms, getting token" for an attempt that ended in an error.
+fn RequestTrace.stopped(trace: RequestTrace, how: str) needs { State, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let line = ""
+    trace.change { mut attempt =>
+        attempt.ended = true
+        line = attempt.state_line("$how after", now)
+    }
+    trace.record(line)
+}
+
+/// Writes a "pending" line after `PENDING_EVERY_NS` and then at doubling gaps, until its scope is
+/// cancelled. Runs as a task next to the attempt.
+fn RequestTrace.report_pending(trace: RequestTrace) needs { State, std.sys.Clock, std.tasks.Tasks } {
+    let gap = PENDING_EVERY_NS
+    let next = std.sys.Clock.now() + gap
+    loop {
+        let now = std.sys.Clock.now()
+        if next > now && !pause(std.time.nanos(next - now)) { return }
+        let at = std.sys.Clock.now()
+        let line = ""
+        trace.change { mut attempt => line = attempt.state_line("pending", at) }
+        trace.record(line)
+        next += gap
+        gap = std.num.min(gap * 2, PENDING_MAX_GAP_NS)
+    }
+}
+
+/// Sleeps. False when the scope was cancelled before the time was up.
+fn pause(d: std.time.Duration) -> bool needs { std.tasks.Tasks } {
+    try { std.tasks.sleep(d)?; true } catch { std.tasks.Cancelled {} => false }
+}
+
+/// "5" or "1.5": whole seconds without a fraction.
+fn seconds(d: std.time.Duration) -> str {
+    let tenths = (d.ns + 50_000_000) / 100_000_000
+    if tenths % 10 == 0 { "${tenths / 10}" } else { "${tenths / 10}.${tenths % 10}" }
+}
+
+/// Call setup host names are fine in a report; any other host is masked.
+fn shown_host(host: str) -> str { if trusted_url.is_trusted_https_url("https://$host/", trace_hosts()) { host.clone() } else { "other host" } }
+
+/// Follows the connections of one request for its trace.
+struct ConnectWatch { started_in: u64 = 0, lookup: Lookup = Lookup {} }
+
+fn ConnectWatch.note(mut watch: ConnectWatch, trace: RequestTrace, event: teams.net.ConnectEvent) needs { State, std.sys.Clock } {
+    match event {
+        .Started { host } => {
+            watch.started_in = trace.connect_started()
+            watch.lookup = Lookup { host: .Some(host.clone()) }
+        }
+        .Resolved { ms } => watch.lookup.took = .Some(ms),
+        .Ended { how, ms } => trace.connect_ended(watch.started_in, how, ms, watch.lookup),
+    }
+}

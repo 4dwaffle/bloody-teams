@@ -1,0 +1,297 @@
+namespace teams.browser
+
+/// An in-memory pipe: what each side wrote and the other has not read yet.
+priv struct Wire { to_app: std.bytes.Bytes, to_browser: std.bytes.Bytes, closed: bool }
+
+priv fn new_wire() -> std.sync.Shared<std.sync.Mutex<Wire>> {
+    std.sync.Shared.new_mutex(Wire { to_app: std.bytes.Bytes.new(), to_browser: std.bytes.Bytes.new(), closed: false })
+}
+
+priv fn read_wire(wire: std.sync.Shared<std.sync.Mutex<Wire>>, from_browser: bool) -> Option<Vec<u8>> {
+    std.sync.Shared.with_mutex(wire) { mut w =>
+        let bytes: Vec<u8> = if from_browser { w.to_app.view_of().to_vec() } else { w.to_browser.view_of().to_vec() }
+        if from_browser { w.to_app.clear() } else { w.to_browser.clear() }
+        if bytes.is_empty() && w.closed { Option<Vec<u8>>.None } else { Option.Some(bytes) }
+    }
+}
+
+layer PipeIo.Memory(move wire: std.sync.Shared<std.sync.Mutex<Wire>>): PipeIo needs { std.sys.Clock } {
+    fn read(_pipe: u64, wait_ms: u64) -> Option<Vec<u8>> {
+        for _ in 0..wait_ms {
+            let bytes = read_wire(wire, true)
+            if bytes is .None { return .None }
+            if bytes is .Some(some) && !some.is_empty() { return .Some(some.clone()) }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        read_wire(wire, true)
+    }
+    fn write(_pipe: u64, bytes: Vec<u8>) -> bool {
+        std.sync.Shared.with_mutex(wire) { mut w =>
+            w.to_browser.push_bytes(bytes)
+            !w.closed
+        }
+    }
+    fn close(_pipe: u64) -> () { hang_up(wire) }
+}
+
+priv fn hang_up(wire: std.sync.Shared<std.sync.Mutex<Wire>>) { std.sync.Shared.with_mutex(wire, { mut w => w.closed = true }) }
+
+priv fn send_raw(wire: std.sync.Shared<std.sync.Mutex<Wire>>, bytes: [u8]) { std.sync.Shared.with_mutex(wire, { mut w => w.to_app.push_bytes(bytes) }) }
+
+/// One message of the browser.
+priv fn send_frame(wire: std.sync.Shared<std.sync.Mutex<Wire>>, frame: str) { send_raw(wire, "$frame\0") }
+
+/// The commands the app has sent, waiting until there are `count`; `Null` rows when they do not come.
+priv fn commands_of(wire: std.sync.Shared<std.sync.Mutex<Wire>>, count: u64) -> Vec<std.json.Value> needs { std.sys.Clock } {
+    let buffer = std.bytes.Bytes.new()
+    let frames: Vec<std.json.Value> = []
+    for _ in 0..5000u64 {
+        if read_wire(wire, false) is .Some(bytes) { buffer.push_bytes(bytes) }
+        frames.append_move(take_frames(mut buffer))
+        if frames.len() >= count { return frames }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    while frames.len() < count { frames.push(.Null) }
+    frames
+}
+
+priv const SOON: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+
+priv fn call_soon(pipe: PipeConnection, method: str, session: Option<str>) -> std.json.Value needs { PipeCalls } fails { BrowserError } {
+    pipe.call(method, json_value("{}"), session, SOON)?
+}
+
+priv fn event_method(received: Received) -> str {
+    match received {
+        .Event(event) => json_text(event, "method"),
+        .Idle => "idle",
+        .Closed => "closed",
+    }
+}
+
+priv fn texts_of(frames: Vec<std.json.Value>) -> str { std.text.join(frames.map { frame => frame.encode() }, " ") }
+
+test "frames split on nul and keep a partial rest" {
+    let buffer = std.bytes.Bytes.new()
+    buffer.push_str("{\"id\":1}\0{\"id\":2}\0{\"id\"")
+    assert texts_of(take_frames(mut buffer)) == r#"{"id":1} {"id":2}"#
+    assert buffer.to_str()? == "{\"id\""
+    buffer.push_str(":3}\0")
+    assert texts_of(take_frames(mut buffer)) == r#"{"id":3}"#
+    assert buffer.is_empty()
+}
+
+test "an unreadable frame is dropped and the next one still parses" {
+    let buffer = std.bytes.Bytes.new()
+    buffer.push_str("not json\0{\"id\":4}\0")
+    assert texts_of(take_frames(mut buffer)) == r#"{"id":4}"#
+}
+
+test "a call gets the answer with its id" {
+    let wire = new_wire()
+    defer std.sync.Shared.release_mutex(move wire)
+    provide { std.sys.Host, std.tasks.PoolTasks, State.Live(), PipeIo.Memory(wire.share()) } {
+        let pipe = PipeConnection.new(1)
+        scope {
+            let call = fork { call_soon(pipe, "Browser.getVersion", .None)? }
+            let command = commands_of(wire, 1)[0].clone()
+            assert json_text(command, "method") == "Browser.getVersion"
+            assert member(command, "sessionId").is_null()
+            send_frame(wire, "{\"id\":${member(command, "id").encode()},\"result\":{\"product\":\"Chrome/150\"}}")
+            assert std.tasks.Task.join(move call) is .Ok(result) && json_text(result, "product") == "Chrome/150"
+        }
+    }
+}
+
+test "answers out of order reach their own callers" {
+    let wire = new_wire()
+    defer std.sync.Shared.release_mutex(move wire)
+    provide { std.sys.Host, std.tasks.PoolTasks, State.Live(), PipeIo.Memory(wire.share()) } {
+        let pipe = PipeConnection.new(1)
+        scope {
+            let first = fork { call_soon(pipe, "A", .None)? }
+            let a = commands_of(wire, 1)[0].clone()
+            let second = fork { call_soon(pipe, "B", .Some("s1"))? }
+            let b = commands_of(wire, 1)[0].clone()
+            let session = json_text(b, "sessionId")
+            send_frame(wire, "{\"id\":${member(b, "id").encode()},\"result\":{\"name\":\"b\"}}")
+            send_frame(wire, "{\"id\":${member(a, "id").encode()},\"result\":{\"name\":\"a\"}}")
+            let first_answer = std.tasks.Task.join(move first)
+            let second_answer = std.tasks.Task.join(move second)
+            assert session == "s1"
+            assert first_answer is .Ok(result) && json_text(result, "name") == "a"
+            assert second_answer is .Ok(result) && json_text(result, "name") == "b"
+        }
+    }
+}
+
+test "an error answer becomes a devtools error" {
+    let wire = new_wire()
+    defer std.sync.Shared.release_mutex(move wire)
+    provide { std.sys.Host, std.tasks.PoolTasks, State.Live(), PipeIo.Memory(wire.share()) } {
+        send_frame(wire, r#"{"id":1,"error":{"code":-32601,"message":"'Nope' wasn't found"}}"#)
+        assert (try call_soon(PipeConnection.new(1), "Nope", .None)).err() == .Some(BrowserError.Cdp("'Nope' wasn't found"))
+    }
+}
+
+test "a frame split across writes is read whole" {
+    let wire = new_wire()
+    defer std.sync.Shared.release_mutex(move wire)
+    provide { std.sys.Host, std.tasks.PoolTasks, State.Live(), PipeIo.Memory(wire.share()) } {
+        let pipe = PipeConnection.new(1)
+        scope {
+            let call = fork { call_soon(pipe, "A", .None)? }
+            let _ = commands_of(wire, 1)
+            let text = "{\"id\":1,\"result\":{\"value\":\"${std.text.repeat("x", 200_000)}\"}}"
+            send_raw(wire, text[..70_000])
+            std.sys.Clock.sleep(std.time.millis(20))
+            send_raw(wire, text[70_000..])
+            std.sys.Clock.sleep(std.time.millis(20))
+            send_raw(wire, "\0")
+            assert std.tasks.Task.join(move call) is .Ok(result) && json_text(result, "value").len() == 200_000
+        }
+    }
+}
+
+test "session events go to their subscriber and others to the broadcast" {
+    let wire = new_wire()
+    defer std.sync.Shared.release_mutex(move wire)
+    provide { std.sys.Host, std.tasks.PoolTasks, State.Live(), PipeIo.Memory(wire.share()) } {
+        let pipe = PipeConnection.new(1)
+        let tab = pipe.subscribe_session("s1")
+        let rest = pipe.events()
+        send_frame(wire, r#"{"method":"Runtime.bindingCalled","params":{"name":"x"},"sessionId":"s1"}"#)
+        send_frame(wire, r#"{"method":"Target.targetCreated","params":{"targetInfo":{}}}"#)
+        send_frame(wire, r#"{"method":"Page.loadEventFired","params":{},"sessionId":"unknown"}"#)
+        assert tab.recv(SOON) is .Event(event) && event.encode() == r#"{"method":"Runtime.bindingCalled","params":{"name":"x"}}"#
+        assert event_method(rest.recv(SOON)) == "Target.targetCreated"
+        // The unsubscribed session's event reaches nobody: the next broadcast is the marker.
+        send_frame(wire, r#"{"method":"Target.targetInfoChanged","params":{}}"#)
+        assert event_method(rest.recv(SOON)) == "Target.targetInfoChanged"
+        assert rest.recv(std.time.millis(5)) is .Idle
+    }
+}
+
+test "a detach ends the session subscription even past a full broadcast" {
+    let wire = new_wire()
+    defer std.sync.Shared.release_mutex(move wire)
+    provide { std.sys.Host, std.tasks.PoolTasks, State.Live(), PipeIo.Memory(wire.share()) } {
+        let pipe = PipeConnection.new(1)
+        let tab = pipe.subscribe_session("s1")
+        let unread = pipe.events()
+        for index in 0..EVENT_BUFFER + 10 { send_frame(wire, "{\"method\":\"Target.targetInfoChanged\",\"params\":{\"n\":$index}}") }
+        send_frame(wire, r#"{"method":"Target.detachedFromTarget","params":{"sessionId":"s1"}}"#)
+        assert tab.recv(SOON) is .Closed
+        // The oldest of the unread events are the ones that went.
+        assert unread.recv(SOON) is .Event(event) && member(member(event, "params"), "n").as_u64() == .Some(11)
+    }
+}
+
+test "a detach before the subscription ends it at once" {
+    let wire = new_wire()
+    defer std.sync.Shared.release_mutex(move wire)
+    provide { std.sys.Host, std.tasks.PoolTasks, State.Live(), PipeIo.Memory(wire.share()) } {
+        let pipe = PipeConnection.new(1)
+        let probe = pipe.subscribe_browser()
+        send_frame(wire, r#"{"method":"Target.detachedFromTarget","params":{"sessionId":"s1"}}"#)
+        assert event_method(probe.recv(SOON)) == "Target.detachedFromTarget"
+        assert pipe.subscribe_session("s1").recv(SOON) is .Closed
+    }
+}
+
+test "the browser subscriber gets every browser event whole" {
+    let wire = new_wire()
+    defer std.sync.Shared.release_mutex(move wire)
+    provide { std.sys.Host, std.tasks.PoolTasks, State.Live(), PipeIo.Memory(wire.share()) } {
+        let pipe = PipeConnection.new(1)
+        let paused = pipe.subscribe_browser()
+        for index in 0..3u64 { send_frame(wire, "{\"method\":\"Fetch.requestPaused\",\"params\":{\"requestId\":$index}}") }
+        send_frame(wire, r#"{"method":"Page.loadEventFired","params":{},"sessionId":"s1"}"#)
+        for index in 0..3u64 {
+            assert paused.recv(SOON) is .Event(event) && event.encode() == "{\"method\":\"Fetch.requestPaused\",\"params\":{\"requestId\":$index}}"
+        }
+        paused.forget()
+        assert paused.recv(SOON) is .Closed
+    }
+}
+
+test "a forgotten session stops getting events" {
+    let wire = new_wire()
+    defer std.sync.Shared.release_mutex(move wire)
+    provide { std.sys.Host, std.tasks.PoolTasks, State.Live(), PipeIo.Memory(wire.share()) } {
+        let tab = PipeConnection.new(1).subscribe_session("s1")
+        tab.forget()
+        send_frame(wire, r#"{"method":"Page.loadEventFired","params":{},"sessionId":"s1"}"#)
+        assert tab.recv(SOON) is .Closed
+    }
+}
+
+test "shutdown closes the app end so the browser reads its end" {
+    let wire = new_wire()
+    defer std.sync.Shared.release_mutex(move wire)
+    provide { std.sys.Host, std.tasks.PoolTasks, State.Live(), PipeIo.Memory(wire.share()) } {
+        let pipe = PipeConnection.new(1)
+        assert !pipe.is_closed()
+        pipe.shutdown()
+        assert pipe.is_closed()
+        assert read_wire(wire, false) == .None
+    }
+}
+
+test "a closed pipe fails waiting and later calls and ends subscriptions" {
+    let wire = new_wire()
+    defer std.sync.Shared.release_mutex(move wire)
+    provide { std.sys.Host, std.tasks.PoolTasks, State.Live(), PipeIo.Memory(wire.share()) } {
+        let pipe = PipeConnection.new(1)
+        let tab = pipe.subscribe_session("s1")
+        scope {
+            let waiting = fork { call_soon(pipe, "A", .None)? }
+            let _ = commands_of(wire, 1)
+            hang_up(wire)
+            assert std.tasks.Task.join(move waiting) is .Err(.Cdp(message)) && message == CLOSED
+        }
+        assert pipe.is_closed()
+        assert tab.recv(SOON) is .Closed
+        assert (try call_soon(pipe, "B", .None)).err() == .Some(BrowserError.Cdp(CLOSED))
+        assert pipe.subscribe_session("s2").recv(SOON) is .Closed
+    }
+}
+
+test "get targets reads like json list" {
+    let answer = json_value(r#"{"targetInfos":[{"targetId":"A","type":"page","url":"https://teams.cloud.microsoft/v2/","title":"Teams","attached":true},{"targetId":"B","type":"service_worker","url":"https://teams.cloud.microsoft/sw.js"}]}"#)
+    assert as_json_list(answer).encode()
+        == r#"[{"id":"A","type":"page","url":"https://teams.cloud.microsoft/v2/","title":"Teams"},{"id":"B","type":"service_worker","url":"https://teams.cloud.microsoft/sw.js","title":null}]"#
+    assert as_json_list(json_value("{}")).encode() == "[]"
+}
+
+test "pipe errors name their method once" {
+    assert "${prefixed("Runtime.evaluate", .Cdp("boom"))}" == "devtools: Runtime.evaluate: boom"
+    assert "${prefixed("Runtime.evaluate", .Cdp("Runtime.evaluate timed out"))}" == "devtools: Runtime.evaluate timed out"
+}
+
+/// A browser that answers everything at once except `Runtime.evaluate`; gives the commands it got until the detach.
+priv fn serve_slow_evaluate(wire: std.sync.Shared<std.sync.Mutex<Wire>>) -> Vec<std.json.Value> needs { std.sys.Clock } {
+    let seen: Vec<std.json.Value> = []
+    for _ in 0..3u64 {
+        let frame = commands_of(wire, 1)[0].clone()
+        seen.push(frame.clone())
+        if json_text(frame, "method") != "Runtime.evaluate" { send_frame(wire, "{\"id\":${member(frame, "id").encode()},\"result\":{\"sessionId\":\"S1\"}}") }
+    }
+    seen
+}
+
+test "a page call that times out still detaches its session" {
+    let wire = new_wire()
+    defer std.sync.Shared.release_mutex(move wire)
+    provide { std.sys.Host, std.tasks.PoolTasks, State.Live(), PipeIo.Memory(wire.share()), DebugPort.Live, FakeWs([]) } {
+        let devtools = Devtools.Pipe(PipeConnection.new(1))
+        scope {
+            let browser = fork { serve_slow_evaluate(wire) }
+            let outcome = try devtools.page_call("TAB", "Runtime.evaluate", json_value(r#"{"expression":"1"}"#), std.time.millis(200))
+            let seen = std.tasks.Task.join_ok(move browser)
+            assert outcome is .Err(.Cdp(message)) && message == "Runtime.evaluate timed out"
+            assert json_text(seen[2], "method") == "Target.detachFromTarget"
+            assert json_text(member(seen[2], "params"), "sessionId") == "S1"
+        }
+    }
+}

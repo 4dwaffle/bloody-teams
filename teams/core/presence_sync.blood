@@ -1,0 +1,132 @@
+/// Presence: who is available, the own status, and the live subscription.
+namespace teams.core
+
+priv const SUBSCRIBING_LOCK: str = "presence subscription"
+
+pub fn SyncEngine.presence(e: SyncEngine, user_id: str) -> Option<Presence> needs { EngineState } {
+    let known: Option<Presence> = .None
+    EngineState.with(e.id) { mut s => known = s.presences.get_cloned(user_id) }
+    known
+}
+
+pub fn SyncEngine.refresh_presence(e: SyncEngine, user_ids: Vec<str>) needs { EngineIo } fails { Error } {
+    let unique: std.BTreeSet<str> = std.BTreeSet.new()
+    for id in user_ids { let _ = unique.insert(id.clone()) }
+    let changed = false
+    for part in in_parts(unique.to_vec_cloned(), teams.chatsvc.MAX_PRESENCE_IDS) {
+        let found = Remote.presences(e.connection, part)?
+        if e.record_presences(found.map({ entry => teams.chatsvc.PresenceUpdate { user_id: entry.user_id.clone(), availability: entry.availability.clone(), activity: entry.activity.clone() } })) { changed = true }
+    }
+    if changed { e.emit(.PresenceChanged) }
+}
+
+pub fn SyncEngine.apply_presence(e: SyncEngine, updates: Vec<teams.chatsvc.PresenceUpdate>) needs { EngineState } {
+    if e.record_presences(updates) { e.emit(.PresenceChanged) }
+}
+
+pub fn SyncEngine.concerns_me(e: SyncEngine, updates: Vec<teams.chatsvc.PresenceUpdate>) -> bool needs { teams.store.Native } {
+    let .Some(my_user_id) = e.known_meta(META_USER_ID) else { return false }
+    updates.any { update => update.user_id == my_user_id }
+}
+
+pub fn SyncEngine.refresh_own_status(e: SyncEngine) -> teams.chatsvc.PresenceStatus needs { EngineIo } fails { Error } {
+    let _ = try e.ensure_display_name()
+    let my_user_id = e.my_user_id()?
+    let status = Remote.own_status(e.connection, my_user_id)?
+    let changed = e.record_presences([teams.chatsvc.PresenceUpdate { user_id: my_user_id, availability: status.availability.clone(), activity: status.activity.clone() }])
+    e.emit(.PresenceStatusChanged { status: status.clone() })
+    if changed { e.emit(.PresenceChanged) }
+    status
+}
+
+pub fn SyncEngine.set_own_availability(e: SyncEngine, forced: Option<teams.chatsvc.ForcedAvailability>) needs { EngineIo } fails { Error } {
+    Remote.set_availability(e.connection, forced)?
+    let _ = try e.refresh_own_status()
+}
+
+pub fn SyncEngine.set_own_status_note(e: SyncEngine, note: Option<teams.chatsvc.StatusNote>) needs { EngineIo } fails { Error } {
+    Remote.set_status_note(e.connection, note)?
+    let _ = try e.refresh_own_status()
+}
+
+pub fn SyncEngine.set_own_work_location(e: SyncEngine, location: Option<(teams.chatsvc.WorkLocationKind, std.time.Timestamp)>) needs { EngineIo } fails { Error } {
+    Remote.set_work_location(e.connection, location)?
+    let _ = try e.refresh_own_status()
+}
+
+priv fn SyncEngine.known_endpoint(e: SyncEngine) -> Option<teams.chatsvc.TrouterEndpoint> needs { EngineState } {
+    let known: Option<teams.chatsvc.TrouterEndpoint> = .None
+    EngineState.with(e.id) { mut s => known = s.presence_endpoint.clone() }
+    known
+}
+
+pub fn SyncEngine.watch_presence(e: SyncEngine, user_ids: Vec<str>) needs { EngineIo } fails { Error } {
+    e.enter(SUBSCRIBING_LOCK)
+    defer e.leave(SUBSCRIBING_LOCK)
+    let added: std.BTreeSet<str> = std.BTreeSet.new()
+    EngineState.with(e.id) { mut s =>
+        for user_id in user_ids {
+            if s.watched_presence.insert(user_id.clone()) { let _ = added.insert(user_id.clone()) }
+        }
+    }
+    let .Some(endpoint) = e.known_endpoint() else { return () }
+    if added.is_empty() { return () }
+    let outcome = try Remote.subscribe_presence(e.connection, endpoint.endpoint_id, endpoint.trouter_uri, added.to_vec_cloned(), false)
+    if outcome is .Err(_) {
+        EngineState.with(e.id) { mut s =>
+            for user_id in added.to_vec_cloned() { let _ = s.watched_presence.remove(user_id) }
+        }
+    }
+    outcome?
+}
+
+/// No-op for the endpoint already subscribed; a failed subscribe forgets it so the next announcement retries.
+pub fn SyncEngine.presence_endpoint(e: SyncEngine, endpoint: teams.chatsvc.TrouterEndpoint) needs { EngineIo } fails { Error } {
+    e.enter(SUBSCRIBING_LOCK)
+    defer e.leave(SUBSCRIBING_LOCK)
+    if e.known_endpoint() == .Some(endpoint.clone()) { return () }
+    let outcome = try e.subscribe_watched(endpoint)
+    let kept: Option<teams.chatsvc.TrouterEndpoint> = if outcome is .Ok(_) { .Some(endpoint.clone()) } else { .None }
+    EngineState.with(e.id) { mut s => s.presence_endpoint = kept.clone() }
+    outcome?
+}
+
+pub fn SyncEngine.resubscribe_presence(e: SyncEngine) needs { EngineIo } fails { Error } {
+    e.enter(SUBSCRIBING_LOCK)
+    defer e.leave(SUBSCRIBING_LOCK)
+    if e.known_endpoint() is .Some(endpoint) { e.subscribe_watched(endpoint)? }
+}
+
+/// Live link came back. Changes pushed while it was down are lost and the server can have
+/// dropped the subscription, so subscribe again and read every watched person once.
+pub fn SyncEngine.presence_reconnected(e: SyncEngine) needs { EngineIo } fails { Error } {
+    let watched = e.watched()
+    let subscribed = try e.resubscribe_presence()
+    e.refresh_presence(watched)?
+    subscribed?
+}
+
+priv fn SyncEngine.watched(e: SyncEngine) -> Vec<str> needs { EngineState } {
+    let watched: Vec<str> = []
+    EngineState.with(e.id) { mut s => watched = s.watched_presence.to_vec_cloned() }
+    watched
+}
+
+priv fn SyncEngine.subscribe_watched(e: SyncEngine, endpoint: teams.chatsvc.TrouterEndpoint) needs { EngineIo } fails { Error } {
+    let watched = e.watched()
+    if !watched.is_empty() { Remote.subscribe_presence(e.connection, endpoint.endpoint_id, endpoint.trouter_uri, watched, true)? }
+}
+
+/// Whether anybody's presence changed.
+priv fn SyncEngine.record_presences(e: SyncEngine, found: Vec<teams.chatsvc.PresenceUpdate>) -> bool needs { EngineState } {
+    let changed = false
+    EngineState.with(e.id) { mut s =>
+        for entry in found {
+            let presence = Presence { availability: Availability.from_service(entry.availability), activity: .None }
+            if entry.activity is .Some(name) { presence.activity = Activity.from_service(name) }
+            if s.presences.get_cloned(entry.user_id) != .Some(presence) { changed = true }
+            s.presences.insert(entry.user_id.clone(), presence)
+        }
+    }
+    changed
+}

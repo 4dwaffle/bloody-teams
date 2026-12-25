@@ -1,0 +1,357 @@
+namespace teams.chatsvc
+
+/// A websocket without a network. It gives `incoming` in turn and then stays silent; every silent
+/// look moves the clock and after `looks` of them client 0 is told to stop.
+struct WsScript { incoming: Vec<str>, sent: Vec<str>, broken: bool, acks: bool, looks: u64 }
+
+shareable service WsLog { fn sent() -> Vec<str> }
+
+fn ws_script(move incoming: Vec<str>, broken: bool, acks: bool, looks: u64) -> std.sync.Shared<std.sync.Mutex<WsScript>> {
+    std.sync.Shared.new_mutex<WsScript>(WsScript { incoming, sent: [], broken, acks, looks })
+}
+
+fn ws_take(mut st: WsScript, text: str) -> bool {
+    if st.broken { return false }
+    st.sent.push(text.clone())
+    if st.acks && text.contains("user.activity") {
+        let id = first((strip_prefix(text, "5:") ?? "").split("+")) ?? ""
+        st.incoming.push("6:::${id}+[]")
+    }
+    true
+}
+
+/// The next scripted frame, or `.None`; the flag says that the script is over.
+fn ws_next(mut st: WsScript) -> (Option<str>, bool) {
+    if st.incoming.len() > 0 { return (st.incoming.try_remove(0), false) }
+    if st.looks > 0 { st.looks -= 1 }
+    (.None, st.looks == 0)
+}
+
+layer FakeWs(move incoming: Vec<str>, broken: bool, acks: bool, looks: u64): teams.net.Ws, WsLog needs { RealtimeHub, std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<WsScript>> = ws_script(move incoming, broken, acks, looks)
+    fn open(url: str, headers: Vec<teams.net.Header>) -> u64 { 1 }
+    fn send(id: u64, frame: teams.net.Frame) -> () fails { teams.net.Error } {
+        let text = if frame is .Text { text } { text.clone() } else { "" }
+        if !std.sync.Shared.with_mutex<WsScript, bool>(state, { (mut st: WsScript) -> bool => ws_take(mut st, text) }) { fail .Closed }
+    }
+    fn recv(id: u64, wait_ms: u64) -> teams.net.Frame {
+        let (text, over) = std.sync.Shared.with_mutex<WsScript, (Option<str>, bool)>(state, { (mut st: WsScript) -> (Option<str>, bool) => ws_next(mut st) })
+        if text is .Some(text) { return .Text { text: text.clone() } }
+        std.time.sleep(std.time.millis(wait_ms.to_i64()))
+        if over { RealtimeHub.stop(0) }
+        .Idle
+    }
+    fn close(id: u64) -> () { () }
+    fn sent() -> Vec<str> { std.sync.Shared.with_mutex<WsScript, Vec<str>>(state, { (mut st: WsScript) -> Vec<str> => st.sent.clone() }) }
+}
+
+/// A tab nobody uses.
+layer NoTab: RealtimeTab {
+    fn attach(app: teams.session.App, binding: str, worker: str) -> AttachedTab { AttachedTab { tab: 0, script: "" } }
+    fn next(tab: u64, wait_ms: u64) -> TabMessage { .Idle }
+    fn evaluate(tab: u64, expression: str) -> () { () }
+    fn remove_script(tab: u64, script: str) -> () { () }
+    fn close(tab: u64) -> () { () }
+}
+
+fn test_realtime(config: RealtimeConfig) -> Realtime needs { RealtimeHub } {
+    let client = RealtimeHub.open(true, true)
+    Realtime { client, host: "h", registrar: ServiceEndpoints.default().registrar, native: true, config: config.clone(), tab: .None }
+}
+
+/// A ready connection whose last frame came `quiet` ago.
+fn ready_connection(quiet: std.time.Duration) -> Connection needs { std.sys.Clock } {
+    let connection = Connection.new(1, "")
+    let now = instant_now().ns
+    connection.ready = true
+    connection.last_frame = std.time.Instant { ns: now - quiet.ns.to_u64() }
+    connection.sent_activity = .Some(true)
+    connection
+}
+
+/// On the virtual clock of these tests nobody waits.
+fn pass_time(d: std.time.Duration) needs { std.sys.Clock } { std.time.sleep(d) }
+
+/// The clock starts late enough to look back.
+fn start_clock() needs { std.sys.Clock } { std.time.sleep(std.time.seconds(3600)) }
+
+test "notification is forwarded after failed acknowledgment" {
+    provide { CannedSession([]), SessionCache.Memory, RealtimeHub.Memory, NoTab, std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed, std.Log.Null, FakeWs([], true, false, 1) } {
+        start_clock()
+        let trouter = NativeTrouter.new(test_realtime(RealtimeConfig.default()))?
+        let connection = ready_connection(std.time.seconds(0))
+        let body = sj(r#"
+            {
+                "resourceType": "NewMessage",
+                "resource": {
+                    "messagetype": "RichText/Html",
+                    "id": "177",
+                    "conversationLink": "https://example.test/conversations/19%3Aabc%40thread.v2"
+                }
+            }
+        "#)
+        let frame = "3:::${sorted_object([("id", json_int(1)), ("url", json_text("messaging")), ("body", body)]).encode()}"
+        assert (try trouter.on_frame(mut connection, frame)).is_err()
+        let event = must(RealtimeHub.next_event(0))
+        assert (event is .Message { value } && value.conversation_id == .Some("19:abc@thread.v2"))
+    }
+}
+
+test "message loss is reported after a failed acknowledgment" {
+    provide { CannedSession([]), SessionCache.Memory, RealtimeHub.Memory, NoTab, std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed, std.Log.Null, FakeWs([], true, false, 1) } {
+        start_clock()
+        let trouter = NativeTrouter.new(test_realtime(RealtimeConfig.default()))?
+        let connection = ready_connection(std.time.seconds(0))
+        let loss = r#"5:::{"name": "trouter.message_loss", "args": [{"droppedIndicators": [{"tag": "messaging"}]}]}"#
+        assert (try trouter.on_frame(mut connection, loss)).is_err()
+        assert RealtimeHub.next_event(0) == .Some(.Status(StatusEvent { kind: .MessageLoss, detail: "messaging" }))
+    }
+}
+
+test "a socket that answers the probe is kept" {
+    provide { CannedSession([]), SessionCache.Memory, RealtimeHub.Memory, NoTab, std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed, std.Log.Null, FakeWs([], false, true, 200) } {
+        start_clock()
+        let trouter = NativeTrouter.new(test_realtime(RealtimeConfig.default()))?
+        let connection = ready_connection(std.time.seconds(20))
+        RealtimeHub.ask(0, .Probe)
+        // The probe is the activity state, sent with an ack id; the server acknowledges it.
+        assert trouter.drive(mut connection) == .Stopped
+        assert WsLog.sent()[0].contains("user.activity")
+        assert RealtimeHub.proof(0) == .Some(Proof { count: 1, reconnects: 0 })
+    }
+}
+
+test "a recent frame proves the socket without a probe" {
+    provide { CannedSession([]), SessionCache.Memory, RealtimeHub.Memory, NoTab, std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed, std.Log.Null, FakeWs([], false, false, 2) } {
+        start_clock()
+        let trouter = NativeTrouter.new(test_realtime(RealtimeConfig.default()))?
+        let connection = ready_connection(std.time.seconds(0))
+        RealtimeHub.ask(0, .Probe)
+        assert trouter.drive(mut connection) == .Stopped
+        assert WsLog.sent().is_empty()
+        assert RealtimeHub.proof(0) == .Some(Proof { count: 1, reconnects: 0 })
+    }
+}
+
+test "a socket that stays silent is dropped for a reconnect" {
+    provide { CannedSession([]), SessionCache.Memory, RealtimeHub.Memory, NoTab, std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed, std.Log.Null, FakeWs([], false, false, 1000) } {
+        start_clock()
+        let trouter = NativeTrouter.new(test_realtime(RealtimeConfig.default()))?
+        let connection = ready_connection(std.time.seconds(20))
+        let started = instant_now()
+        RealtimeHub.ask(0, .Probe)
+        assert trouter.drive(mut connection) == .Lost { was_ready: true, reason: "no_answer_to_probe" }
+        assert elapsed(started).ns >= PROOF_WAIT.ns
+        assert RealtimeHub.proof(0) == .Some(Proof { count: 0, reconnects: 0 })
+    }
+}
+
+test "a client stopped before it connects exits cleanly" {
+    provide { CannedSession([]), SessionCache.Memory, RealtimeHub.Memory, NoTab, std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed, std.Log.Null, FakeWs([], false, false, 1) } {
+        start_clock()
+        let realtime = test_realtime(RealtimeConfig.default())
+        RealtimeHub.stop(0)
+        realtime.run()
+        assert RealtimeHub.finished(0)
+        assert SessionLog.requests().is_empty()
+    }
+}
+
+test "a registration without an answer keeps its cleanup obligation" {
+    provide { CannedSession([]), SessionCache.Memory, RealtimeHub.Memory, NoTab, std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed, std.Log.Null, FakeWs([], false, false, 1) } {
+        start_clock()
+        let trouter = NativeTrouter.new(test_realtime(RealtimeConfig.default()))?
+        assert (try trouter.register("https://example.test/")).is_err()
+        assert trouter.registration_may_exist
+        assert trouter.registered_at.is_none()
+    }
+}
+
+test "a stopped receiver prevents an activity send" {
+    provide { CannedSession([]), SessionCache.Memory, RealtimeHub.Memory, NoTab, std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed, std.Log.Null, FakeWs([], false, false, 1) } {
+        start_clock()
+        let trouter = NativeTrouter.new(test_realtime(RealtimeConfig.default()))?
+        let connection = ready_connection(std.time.seconds(0))
+        RealtimeHub.stop(0)
+        assert (try trouter.transmit_activity(mut connection, false)).error()? == Loss { reason: "stopped" }
+    }
+}
+
+test "drive returns lost when websocket send fails" {
+    provide { CannedSession([]), SessionCache.Memory, RealtimeHub.Memory, NoTab, std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed, std.Log.Null, FakeWs([], true, false, 100) } {
+        start_clock()
+        let trouter = NativeTrouter.new(test_realtime(RealtimeConfig.default()))?
+        let connection = ready_connection(std.time.seconds(0))
+        RealtimeHub.ask(0, .Resend)
+        assert trouter.drive(mut connection) == .Lost { was_ready: true, reason: "send_failed" }
+    }
+}
+
+test "failed registration renewal reconnects a ready socket" {
+    let refusing = SessionRule { url: "registrar", bearer: "", status: 500, body: .Null }
+    provide { CannedSession([refusing]), SessionCache.Memory, RealtimeHub.Memory, NoTab, std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed, std.Log.Null, FakeWs([], false, true, 2000) } {
+        start_clock()
+        let trouter = NativeTrouter.new(test_realtime(RealtimeConfig.default()))?
+        trouter.registered_at = .Some(instant_now())
+        pass_time(REREGISTER_AFTER)
+        let connection = ready_connection(std.time.seconds(0))
+        // The registrar refuses when the next ping renews the registration.
+        assert trouter.drive(mut connection) == .Lost { was_ready: true, reason: "reregister_failed" }
+        assert RealtimeHub.next_event(0) == .Some(.Status(StatusEvent { kind: .Error, detail: "registrar_http_500" }))
+        assert RealtimeHub.next_event(0) is .None
+    }
+}
+
+test "a new socket registers, reports its address and connects" {
+    let taking = SessionRule { url: "registrar", bearer: "", status: 200, body: .Null }
+    let connected = r#"5:1::{"name": "trouter.connected", "args": [{"surl": "https://go-eu.trouter.teams.microsoft.com/v4/f/abc/"}]}"#
+    provide { CannedSession([taking]), SessionCache.Memory, RealtimeHub.Memory, NoTab, std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed, std.Log.Null, FakeWs(["1::", connected], false, true, 3) } {
+        start_clock()
+        test_realtime(RealtimeConfig.default()).run()
+        assert WsLog.sent()[0].starts_with(r#"5:::{"name":"user.authenticate","args":[{"headers":{"X-Ms-Test-User":"False","Authorization":"Bearer old","X-MS-Migration":"True"}}]}"#)
+        assert (RealtimeHub.next_event(0) is .Some(.Endpoint { value }) && value.trouter_uri.ends_with("//unifiedPresenceService"))
+        assert RealtimeHub.next_event(0) == .Some(.Status(StatusEvent { kind: .Connected, detail: "" }))
+        assert RealtimeHub.proof(0) == .Some(Proof { count: 1, reconnects: 1 })
+        let requests = SessionLog.requests()
+        assert requests[0].method == .Post
+        // Stopping takes the registration back.
+        assert requests[1].method == .Delete
+    }
+}
+
+test "frames split into type and data" {
+    assert parse_frame("1::") == .Some(Frame { kind: '1', data: "" })
+    assert parse_frame(r#"5:3+::{"a":1}"#) == .Some(Frame { kind: '5', data: r#"{"a":1}"# })
+    assert parse_frame(r#"3:::{"x":"a:b"}"#) == .Some(Frame { kind: '3', data: r#"{"x":"a:b"}"# })
+    assert parse_frame("garbage") is .None
+    assert parse_frame("12::") is .None
+}
+
+test "the socket url carries the endpoint and encoded client info" {
+    let url = socket_url("go-eu.trouter.teams.microsoft.com", "ep-1", "cor-1", 42)
+    assert url.starts_with("wss://go-eu.trouter.teams.microsoft.com/v4/c?tc=%7B%22cv%22")
+    assert url.ends_with("&timeout=40&epid=ep-1&ccid=&cor_id=cor-1&con_num=42_0")
+}
+
+test "ringable registration uses the calling app" {
+    let calling = registration_body(true, "ep", "https://surl/")
+    assert text_at(calling, "clientDescription/appId") == .Some("SkypeSpacesWeb")
+    assert text_at(calling, "clientDescription/productContext") == .Some("")
+    let worker = registration_body(false, "ep", "https://surl/")
+    assert text_at(worker, "clientDescription/templateKey") == .Some("TeamsCDLWebWorker_2.6")
+    assert at(worker, "clientDescription/productContext").is_none()
+    assert text_at(worker, "transports/TROUTER/0/path") == .Some("https://surl/")
+}
+
+test "callback replies echo chain request and correlation" {
+    let echoed = echoed_headers(
+        sj(r#"{"x-microsoft-skype-chain-id": "c", "Trouter-Request": "r", "ms-cv": "abc", "Other": "o"}"#),
+    )
+    assert json_sorted(echoed) == sj(r#"{"X-Microsoft-Skype-Chain-ID": "c", "trouter-request": "r", "MS-CV": "abc.0"}"#)
+}
+
+test "request paths drop the forwarding prefix" {
+    assert request_path("/v4/f/abc123/messaging") == "messaging"
+    assert request_path("/v4/f/abc/callAgent/x/y") == "callAgent/x/y"
+    assert request_path("messaging") == "messaging"
+}
+
+test "a message notification becomes the page event" {
+    let body = sj(r#"
+        {
+            "resourceType": "NewMessage",
+            "resource": {
+                "messagetype": "RichText/Html",
+                "id": "177",
+                "conversationLink": "https://emea.ng.msg.teams.microsoft.com/v1/users/ME/conversations/19%3Aabc%40thread.v2"
+            }
+        }
+    "#)
+    let payload = notification_payload("messaging", body, 5).get()?
+    assert text_at(payload, "eventKind") == .Some("new_message")
+    assert text_at(payload, "conversationId") == .Some("19:abc@thread.v2")
+    assert text_at(payload, "messageId") == .Some("177")
+    assert (try decode_payload(payload.encode())) is .Ok(.Message(_))
+}
+
+test "typing names the sender" {
+    let body = sj(r#"
+        {
+            "resourceType": "NewMessage",
+            "resource": {
+                "messagetype": "Control/Typing",
+                "imdisplayname": "Ada",
+                "from": "https://x/v1/users/ME/contacts/8:orgid:0a1b2c3d-0000-0000-0000-000000000000",
+                "conversationLink": "conversations/19:t@thread.v2"
+            }
+        }
+    "#)
+    let payload = notification_payload("messaging", body, 5).get()?
+    assert text_at(payload, "eventKind") == .Some("typing")
+    assert text_at(payload, "typing") == .Some("start")
+    assert text_at(payload, "senderId") == .Some("0a1b2c3d-0000-0000-0000-000000000000")
+    assert text_at(payload, "senderName") == .Some("Ada")
+    assert null_at(payload, "messageId")
+}
+
+test "presence keeps entries with an availability" {
+    let body = sj(r#"
+        {
+            "presence": [
+                {"mri": "8:orgid:a", "presence": {"availability": "Available", "activity": "Available"}},
+                {"mri": "8:orgid:b"}
+            ]
+        }
+    "#)
+    let payload = notification_payload("unifiedPresenceService", body, 5).get()?
+    assert items_at(payload, "entries").len() == 1
+    assert notification_payload("unifiedPresenceService", sj(r#"{"presence": []}"#), 5).is_none()
+}
+
+
+/// A session whose calls hang until they are cancelled.
+layer StuckSession: SessionApi needs { std.sys.Clock, std.tasks.Tasks } {
+    fn batch(requests: Vec<teams.session.Request>, scope_: teams.session.Scope) -> Vec<teams.session.ApiResponse> fails { Error } { fail hang() }
+    fn access_token(app: teams.session.App, scope_: teams.session.Scope, force_refresh: bool) -> str fails { Error } { fail hang() }
+    fn run_with_token(app: teams.session.App, scope_: teams.session.Scope, body: str, args: std.json.Value, force_refresh: bool, write: bool) -> std.json.Value fails { Error } { fail hang() }
+    fn run_with_token_allowing(app: teams.session.App, scope_: teams.session.Scope, body: str, args: std.json.Value, allowance: std.time.Duration, write: bool) -> std.json.Value fails { Error } { fail hang() }
+    fn run_page_script(app: teams.session.App, body: str, args: std.json.Value, allowance: std.time.Duration, write: bool) -> std.json.Value fails { Error } { fail hang() }
+    fn tenant() -> Option<str> { .None }
+    fn is_native() -> bool { true }
+    fn cache_key() -> (u64, u64) { (1, 0) }
+}
+
+fn hang() -> Error needs { std.sys.Clock, std.tasks.Tasks } {
+    while !teams.net.cancelled() { std.time.sleep(std.time.millis(50)) }
+    Error.Session { error: .Cdp { reason: "cancelled" } }
+}
+
+test "a timed out registration keeps its cleanup obligation" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed, std.Log.Null } {
+        provide { StuckSession, SessionCache.Memory, RealtimeHub.Memory, NoTab, FakeWs([], false, false, 1) } {
+            let trouter = NativeTrouter.new(test_realtime(RealtimeConfig.default()))?
+            let started = instant_now()
+            assert ((try trouter.register("https://example.test/")) is .Err(loss) && loss.reason == "registrar_timed_out")
+            assert elapsed(started).ns >= REGISTER_TIMEOUT.ns && elapsed(started).ns < REGISTER_TIMEOUT.ns + 1000000000
+            assert trouter.registration_may_exist
+            assert trouter.registered_at.is_none()
+        }
+    }
+}
+
+test "stopping during connect exits cleanly" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed, std.Log.Null } {
+        provide { StuckSession, SessionCache.Memory, RealtimeHub.Memory, NoTab, FakeWs([], false, false, 1) } {
+            let realtime = test_realtime(RealtimeConfig.default())
+            let started = instant_now()
+            scope {
+                let run = fork { realtime.run() }
+                pass_time(std.time.seconds(5))
+                RealtimeHub.stop(0)
+                std.tasks.Task.join_ok(move run)
+            }
+            assert RealtimeHub.finished(0) && WsLog.sent().is_empty()
+            assert elapsed(started).ns < 7000000000
+        }
+    }
+}

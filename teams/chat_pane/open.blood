@@ -1,0 +1,460 @@
+/// Which messages are loaded and how they become rows.
+namespace teams.chat_pane
+
+const CHAT_OPEN_LIMIT: u64 = 60
+const CHANNEL_OPEN_LIMIT: u64 = 300
+const GROWTH_HEADROOM: u64 = 20
+const OLDER_CACHED_ROWS: u64 = 50
+const JUMP_SCAN_LIMIT: u64 = 5000
+const JUMP_CONTEXT_MESSAGES: u64 = 12
+
+/// What one call to `on` works with.
+pub struct Turn { pub lib: view Library, pub now_ms: i64, pub language: str }
+
+fn open_limit(selection: teams.state.Selection) -> u64 { match selection { .Chat { .. } => CHAT_OPEN_LIMIT, .Channel { .. } => CHANNEL_OPEN_LIMIT } }
+
+/// Somebody can send: the engine of a work account, or the session of a personal one.
+fn sender(app: teams.state.AppState) -> Option<teams.state.EngineId> { if app.engine.is_some() { app.engine } else { app.personal } }
+
+fn my_user_id(app: teams.state.AppState) -> Option<str> needs { teams.store.Native } {
+    if app.directory.me is .Some(me) { return .Some(me.user_id.clone()) }
+    app.store.meta("me_user_id") ?? .None
+}
+
+/// The first unread message of a chat, known once there is a session.
+fn first_unread_id(app: teams.state.AppState, selection: teams.state.Selection) -> Option<str> needs { teams.store.Native } {
+    let .Chat { id } = selection else { return .None }
+    if app.mode.demo { return teams.state.demo_first_unread(id) }
+    if app.engine.is_none() { return .None }
+    let chat = app.chat_record(id)?
+    if !chat.unread { return .None }
+    app.store.first_message_after_from_others(id, chat.last_read_at, my_user_id(app) ?? "") ?? .None
+}
+
+fn channel_read_until(app: teams.state.AppState, selection: teams.state.Selection) -> Option<std.time.Timestamp> needs { std.sys.Clock, teams.store.Native } {
+    let .Channel { id } = selection else { return .None }
+    if app.mode.demo { return teams.state.demo_channel_read_until(id) }
+    if app.engine.is_none() { return .None }
+    app.store.channel_read_until(id) ?? .None
+}
+
+/// Forgets what belongs to the open conversation, before `next` opens.
+priv fn State.leave_conversation(mut s: State, mut app: teams.state.AppState, turn: Turn, next: str, mut cx: teams.state.Cx) needs { teams.state.Ui } {
+    s.stop_typing(mut app, mut cx)
+    s.leave_box(app, turn, next)
+    s.close_new_post()
+    s.reply_root = .None
+    s.reply_drafts = []
+    s.notice = ""
+    s.pending_reactions = teams.state.PendingReactions.new()
+    s.sync_generation = s.sync_generation + 1
+    s.loading_post = ""
+    s.older_failed_notice = ""
+    s.feed_stash = .None
+    s.scheduled_failure = .None
+    s.preparing = .No
+    s.senders_of = .None
+}
+
+/// Shows no conversation.
+fn State.close_conversation(mut s: State, mut app: teams.state.AppState, turn: Turn, mut cx: teams.state.Cx) needs { teams.state.Ui } {
+    s.leave_conversation(mut app, turn, "", mut cx)
+    s.current = .None
+    s.pending = []
+    s.chat.start_other("", .Chat, turn.language)
+}
+
+/// Shows what the app state has selected, or nothing.
+pub fn State.open(mut s: State, mut app: teams.state.AppState, selection: Option<teams.state.Selection>, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    let .Some(open) = selection else {
+        s.close_conversation(mut app, turn, mut cx)
+        return
+    }
+    let next_id = open.conversation_id()
+    s.leave_conversation(mut app, turn, next_id, mut cx)
+    let channel = open is .Channel { .. }
+    if app.spellcheck.enabled && app.spellcheck.speller.is_none() { app.ensure_speller(mut cx) }
+    let newest_first = channel && s.pinned_thread.is_none() && app.channel_post_order is .NewestFirst
+    s.feed_newest_first = app.channel_post_order is .NewestFirst
+    s.opened_offline = app.engine.is_none() && !app.mode.demo
+    s.current = .Some(Current {
+        selection: open.clone(), title: teams.state.selection_title(app.sidebar, open)
+        mode: if !channel { .Flat } else if s.pinned_thread is .Some(root) { .Thread { root: root.clone() } } else { .ThreadList }, loaded_limit: open_limit(open), opened_at: teams.state.now_utc()
+        first_unread: first_unread_id(app, open), posts_new_after: channel_read_until(app, open)
+    })
+    s.chat.start_other(next_id, if channel { .Channel } else { .Chat }, turn.language, newest_first)
+    s.chat.cards = (try teams.cards.State.new()).ok()
+    s.card_runs = []
+    s.adding = .None
+    s.reset_recap(mut app, turn, mut cx)
+    s.reload_pending(app)
+    app.refresh_scheduled(mut cx)
+    app.refresh_pins(next_id, mut cx)
+    if !s.opens_later(app, mut fx) { s.continue_open(mut app, turn, mut cx, mut fx) }
+}
+
+/// The second half of `open`: the rows can be built at once.
+fn State.continue_open(mut s: State, mut app: teams.state.AppState, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    let .Some(c) = s.current else { return }
+    let next_id = c.selection.conversation_id()
+    let channel = c.selection is .Channel { .. }
+    // An empty chat shows the skeleton at once when a load follows.
+    let fetches = s.fetch_follows(app)
+    if fetches { s.change { mut c => c.sync.messages = true } }
+    s.reset(mut app, turn, mut cx, mut fx)
+    // The badge clears on the click. A load that follows counts as `Incoming`, so the divider goes once it has placed
+    // the view.
+    s.mark_read(mut app, if fetches { .Incoming } else { .Open }, mut cx)
+    s.composer.set_conversation(next_id, composer_app(app, turn, s.facts.clone(), s.chat.skin_tone))
+    s.finish_boxes(mut app, turn, mut cx, mut fx)
+    if !channel && s.draft.is_none() { s.focus_box(mut app, turn, mut cx, mut fx) }
+    s.start_fetch(mut app, turn, mut cx, mut fx)
+    // A meeting panel must not consume a jump meant for the main window.
+    if s.pinned_thread.is_none() { s.apply_pending_jump(mut app, turn, mut cx, mut fx) }
+}
+
+/// What the store has of the conversation, as the rows need it.
+struct Loaded { records: Vec<teams.store.MessageRecord>, has_older: bool, more_cached: bool }
+
+fn load_records(app: teams.state.AppState, c: Current, limit: u64) -> Loaded needs { teams.store.Native } {
+    let store = app.store
+    let id = c.selection.conversation_id()
+    if c.mode is .Thread { root } { return Loaded { records: store.thread_messages(id, root) ?? [], has_older: false, more_cached: false } }
+    if c.detached is .Some(d) { return Loaded { records: store.messages_between(id, d.oldest, d.newest) ?? [], has_older: d.older_cursor.is_some(), more_cached: false } }
+    let sync = store.sync_state(id) ?? .None
+    let records = store.messages(id, .None, limit) ?? []
+    if c.selection is .Chat { .. } { records = teams.core.without_islands(records, if sync is .Some(state) { state.oldest_loaded } else { .None }) }
+    let full = records.len() >= limit
+    // A missing 1:1 has no history, but only a real sync may confirm it in the store.
+    let more = if sync is .Some(state) { state.has_more } else { !c.missing_thread || !records.is_empty() }
+    Loaded { records, has_older: full || (more && app.engine.is_some()), more_cached: full }
+}
+
+/// The names behind the ids in `records`: from the list of chats, the store and the messages themselves.
+fn names_for(app: teams.state.AppState, records: Vec<teams.store.MessageRecord>) -> std.BTreeMap<str, str> needs { teams.store.Native } {
+    let names = teams.state.local_names(app)
+    let unnamed: Vec<str> = []
+    for r in records {
+        for reaction in teams.core.reactions(r) { if reaction.user_name is .None && reaction.user_id is .Some(id) && !names.contains(id) { unnamed.push(id.clone()) } }
+    }
+    for id in teams.state.forward_sender_ids(records) { if !names.contains(id) { unnamed.push(id.clone()) } }
+    // `names` already holds every name the sidebar knows, so only the cache is left.
+    for found in teams.state.stored_names(app.store, unnamed) { if !names.contains(found.0) { names.insert(found.0.clone(), found.1.clone()) } }
+    for r in records { if r.sender_id is .Some(id) && r.sender_name is .Some(name) && !names.contains(id) { names.insert(id.clone(), name.clone()) } }
+    names
+}
+
+fn State.row_context(s: State, app: teams.state.AppState, records: Vec<teams.store.MessageRecord>) -> teams.state.RowContext needs { teams.state.Ui } {
+    let id = s.conversation_id() ?? ""
+    let meeting = teams.state.MeetingInfo.empty()
+    if s.current is .Some(c) { meeting.title = .Some(c.title.clone()) }
+    for event in app.calendar_events { if event.thread_id == .Some(id.clone()) { meeting.slots.push(teams.state.MeetingSlot { start: event.start, end: event.end }) } }
+    meeting.expiry_days = s.expiry.clone()
+    let zone: teams.base.format.Zone = .Local
+    teams.state.RowContext {
+        offset: zone, today: zone.at(teams.state.now_utc()).date, my_user_id: my_user_id(app), names: names_for(app, records)
+        pending_reactions: copy(s.pending_reactions), card_overrides: app.cards.overrides_for(id), translation: app.translation.context_for(id)
+        skin_tone: teams.core.skin_tone(app.store), meeting
+    }
+}
+
+fn copy(p: teams.state.PendingReactions) -> teams.state.PendingReactions { teams.state.PendingReactions { by_message: p.by_message.clone() } }
+
+/// Who the chat is with, above its first message. A meeting has no such beginning.
+fn State.start_info(s: State, app: teams.state.AppState) -> Option<teams.state.StartInfo> {
+    let c = s.current?
+    let user_id: Option<str> = .None
+    let name = c.title.clone()
+    let notes = false
+    if c.selection is .Chat { id } {
+        notes = teams.core.is_notes_chat(id)
+        if app.chat_record(id) is .Some(chat) {
+            if std.text.eq_ignore_ascii_case(chat.kind, "meeting") { return .None }
+            if teams.state.is_one_on_one(chat) {
+                let faces = teams.state.others(chat, app.directory.me)
+                if !faces.is_empty() {
+                    user_id = faces[0].user_id.clone()
+                    if !faces[0].name.is_empty() { name = faces[0].name.clone() }
+                }
+            }
+        }
+    }
+    .Some(teams.state.StartInfo { title: c.title.clone(), user_id, avatar_name: name, notes })
+}
+
+/// Builds the rows again from the store and changes those that differ on screen.
+pub fn State.rebuild(mut s: State, mut app: teams.state.AppState, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } { s.build(mut app, false, turn, mut cx, mut fx) }
+
+/// The same for another list: it starts at the "New" line or at its newest message.
+fn State.reset(mut s: State, mut app: teams.state.AppState, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    // Whoever asks for this shows a message of the list next, so nothing is left to a worker.
+    s.preparing = .No
+    s.build(mut app, true, turn, mut cx, mut fx)
+}
+
+priv fn State.build(mut s: State, mut app: teams.state.AppState, reset: bool, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    s.stale = false
+    s.chat.now_ms = turn.now_ms
+    if s.is_opening() { return s.furnish(app) }
+    let .Some(c) = s.current else {
+        s.furnish(app)
+        if s.draft.is_some() { s.show_draft_rows(app, turn, mut fx) }
+        return
+    }
+    s.furnish_around(app)
+    // An older page shows as soon as it is stored, so there must be room for all of it.
+    let limit = if reset { c.loaded_limit } else { std.num.max<u64>(c.loaded_limit, c.loaded_count + (if c.loading_older { OLDER_CACHED_ROWS } else { GROWTH_HEADROOM })) }
+    let loaded = load_records(app, c, limit)
+    let in_thread = c.mode is .Thread { .. }
+    if !reset && !in_thread && s.refreshes_later(app, loaded.records, mut fx) { return }
+    let empty = loaded.records.is_empty() && ((in_thread && s.open_thread_root() == .Some(s.loading_post.clone())) || (c.sync.messages && (!in_thread || s.pinned_thread.is_some())))
+    let context = s.row_context(app, loaded.records)
+    let order = app.channel_post_order
+    let rows: Vec<teams.state.Row> = if empty { [teams.state.Row.Skeleton { skeleton: one.clone() } for one in teams.state.skeleton_placeholders()] } else { match c.mode {
+        .Flat => {
+            let flat = teams.state.flat_rows_kept(loaded.records, context, app.emoticons, loaded.has_older, mut s.memo)
+            if c.detached is .Some(d) { if d.newer_cursor.is_some() { flat.push(.LoadNewer) } }
+            else if !loaded.has_older && s.start_info(app) is .Some(start) { insert_first(mut flat, .Start { info: start.clone() }) }
+            flat
+        }
+        .ThreadList => teams.state.thread_list_rows_kept(loaded.records, context, app.emoticons, loaded.has_older, order, mut s.memo)
+        .Thread { root } => teams.state.thread_rows_kept(loaded.records, root, context, app.emoticons, mut s.memo)
+    } }
+    let feed = c.mode is .ThreadList
+    let local: Vec<teams.state.MessageRow> = []
+    if c.detached.is_none() {
+        for p in s.pending { local.push(p.row.clone()) }
+        for one in s.scheduled_rows(app, context.my_user_id) { local.push(one.clone()) }
+    }
+    if feed { teams.state.place_local_rows(mut rows, move local, order) } else { for one in move local { rows.push(.Message { row: one }) } }
+    let receipts = s.receipts(app, loaded.records)
+    let first_unread = c.first_unread.clone()
+    let new_after = c.posts_new_after
+    let saving = s.saving_edits.clone()
+    let marked: Vec<teams.state.Row> = []
+    for one in move rows {
+        let next = match move one {
+            .Message { row } => {
+                if row.own {
+                    if saving.contains(row.key) && row.delivery is .Delivered { row.delivery = .Sending }
+                    for one in s.sent_previews { if one.0 == row.key { row.sent_previews = one.1.clone() } }
+                    for r in receipts { if r.key == row.key { row.receipt = r.receipt; row.receipt_label = r.label.clone() } }
+                }
+                if first_unread == .Some(row.key.clone()) { row.new_marker = true }
+                teams.state.Row.Message { row }
+            }
+            .Post { post } => {
+                if feed && new_after is .Some(at) { post.mark_new_after(at) }
+                teams.state.Row.Post { post }
+            }
+            other => other
+        }
+        marked.push(move next)
+    }
+    teams.state.assign_series(mut marked)
+    let live = !empty && !feed && c.detached.is_none() && !c.sync.running()
+    let count = loaded.records.len()
+    s.change { mut now =>
+        now.loaded_limit = limit
+        if !in_thread { now.loaded_count = count }
+        now.has_older = loaded.has_older && !empty
+        now.more_cached = loaded.more_cached
+    }
+    let shown: Vec<teams.conversation.ShownRow> = []
+    let facts = s.facts_for(app, loaded.records)
+    for one in move marked { shown.push(teams.conversation.ShownRow.of(move one, { key => s.extras(app, facts, key) })) }
+    s.ask_for_people(mut app, shown, mut cx)
+    s.ask_for_bots(mut app, shown, mut cx)
+    s.ready_cards(mut app, shown, mut cx)
+    s.furnish_around(app)
+    fx.scope({ move m => Msg.Chat { msg: m } }, { move _j => Job.Nothing }) { mut inner =>
+        if reset { s.chat.reset_rows(move shown, mut inner) } else { s.chat.update_rows(move shown, live, mut inner) }
+    }
+    // The faces of the rows that are there now, not of those before.
+    s.chat.people = s.people(app)
+}
+
+fn insert_first(mut rows: Vec<teams.state.Row>, move first: teams.state.Row) {
+    let rest = std.mem.replace(mut rows, [move first])
+    for one in move rest { rows.push(move one) }
+}
+
+/// Whether the other side has read a message, and the words for it.
+struct ShownReceipt { key: str, receipt: teams.state.Receipt, label: Option<str> }
+
+fn State.receipts(_s: State, app: teams.state.AppState, records: Vec<teams.store.MessageRecord>) -> Vec<ShownReceipt> needs { teams.state.Engines, teams.base.Locale } {
+    let settings = app.account_chat_settings()
+    let out: Vec<ShownReceipt> = []
+    if app.mode.demo {
+        let read = teams.state.demo_read_message_ids(records)
+        for r in records {
+            let seen = read.contains(r.message_id)
+            let receipt = teams.state.shown_receipt(settings, if seen { .Read } else { .Sent })
+            out.push(ShownReceipt { key: r.message_id.clone(), receipt, label: if receipt is .Hidden { .None } else { .Some(teams.base.ui_locale.tr(if seen { "conversation.notice.seen" } else { "conversation.notice.sent" })) } })
+        }
+        return out
+    }
+    let .Some(engine) = app.engine else { return out }
+    for r in records {
+        // Someone else's message has no receipt row, so those records are skipped.
+        if app.directory.me is .Some(me) && !(r.sender_id is .Some(sender) && std.text.eq_ignore_ascii_case(sender, me.user_id)) { continue }
+        let state = teams.state.Engines.receipt_state_for(engine, r)
+        let receipt = teams.state.shown_receipt(settings, match state { .Read { .. } => .Read, .Sent => .Sent, .Unknown => .Hidden })
+        out.push(ShownReceipt { key: r.message_id.clone(), receipt, label: if receipt is .Hidden { .None } else { teams.state.receipt_label(state) } })
+    }
+    out
+}
+
+/// The message as the store has it, also when it is deleted: `AppState.message_record` leaves those out.
+fn stored_record(app: teams.state.AppState, id: str, message_id: str) -> Option<teams.store.MessageRecord> needs { teams.store.Native } {
+    let found = try app.store.messages_by_id(id, [message_id.clone()])
+    if found is .Ok(messages) { messages.get_cloned(message_id) } else { .None }
+}
+
+/// What `extras` needs for all messages of a list, looked up once.
+struct ListFacts { id: str, channel: bool, joinable: bool, me: Option<str>, pinned: Vec<str>, records: std.BTreeMap<str, teams.store.MessageRecord> }
+
+fn State.facts_for(s: State, app: teams.state.AppState, records: Vec<teams.store.MessageRecord>) -> ListFacts needs { teams.state.Ui } {
+    let id = s.conversation_id() ?? ""
+    let f = ListFacts { channel: s.current is .Some(c) && c.selection is .Channel { .. }, joinable: app.running_meeting(id).is_some(), me: my_user_id(app), pinned: [pin.message_id.clone() for pin in app.pinned_messages(id)], records: std.BTreeMap.new(), id }
+    for r in records { f.records.insert(r.message_id.clone(), r.clone()) }
+    f
+}
+
+/// What the app knows about a message beyond its row.
+fn State.extras(s: State, app: teams.state.AppState, facts: ListFacts, key: str) -> teams.conversation.MessageExtras needs { teams.state.Ui } {
+    let x: teams.conversation.MessageExtras = std.Default.default()
+    let id = facts.id
+    x.saved = app.is_saved(id, key)
+    x.pinned = facts.pinned.contains(key)
+    x.proposal = s.proposed(id, key)
+    x.joinable = facts.joinable
+    if facts.records.get_view(key) is .Some(record) { s.add_extras(app, facts, record, mut x) } else if stored_record(app, id, key) is .Some(record) { s.add_extras(app, facts, record, mut x) }
+    x
+}
+
+priv fn State.add_extras(_s: State, app: teams.state.AppState, facts: ListFacts, record: teams.store.MessageRecord, mut x: teams.conversation.MessageExtras) needs { teams.state.Ui } {
+    let id = facts.id
+    let key = record.message_id
+    if record.sender_application_id is .Some(bot) { x.bot = app.bot_identity(id, bot) }
+    let own = record.sender_id.is_some() && record.sender_id == facts.me
+    x.can_undo_delete = app.restorable_deletes.can_undo(id, key, own, record.deleted)
+    if facts.channel && record.reply_to_id.is_none() && app.post_follow_state(id, key) is .Some(state) { x.followed = .Some(state.followed()) }
+    for file in teams.core.files(record) { x.downloads.push(app.downloads.list.state(teams.base.downloads.DownloadKey.new(id, key, file.open_url))) }
+}
+
+/// Asks for the apps of the chat when a row is of a bot whose name nobody knows yet.
+fn State.ask_for_bots(s: State, mut app: teams.state.AppState, rows: Vec<teams.conversation.ShownRow>, mut cx: teams.state.Cx) needs { teams.state.Ui } {
+    let .Some(c) = s.current else { return }
+    let id = c.selection.conversation_id()
+    let unknown = false
+    teams.conversation.each_message(rows) { m => { if !unknown && m.application_id is .Some(bot) { unknown = app.bot_identity(id, bot).is_none() } } }
+    if unknown { app.request_chat_apps(id, mut cx) }
+}
+
+/// Asks for the photos and the status of everyone the rows show.
+fn State.ask_for_people(s: State, mut app: teams.state.AppState, rows: Vec<teams.conversation.ShownRow>, mut cx: teams.state.Cx) needs { teams.state.Ui } {
+    // Those who reacted show their faces too.
+    let ids = people_of(rows)
+    for id in s.member_ids(app) { if !ids.contains(id) { ids.push(id.clone()) } }
+    app.request_avatars(ids, mut cx)
+    app.request_presence(ids, mut cx)
+    let images: Vec<teams.core.ImageRef> = []
+    teams.conversation.each_message(rows) { m => for i in m.images { images.push(i.clone()) } }
+    app.request_images(images, mut cx)
+}
+
+/// Marks the conversation read, when the user can see it.
+pub fn State.mark_read(mut s: State, mut app: teams.state.AppState, trigger: teams.conversation.ReadTrigger, mut cx: teams.state.Cx) needs { teams.state.Ui } {
+    // To look at one meeting does not read the whole channel.
+    if s.pinned_thread.is_some() || s.draft.is_some() { return }
+    let .Some(c) = s.current else { return }
+    let selection = c.selection.clone()
+    let connected = sender(app).is_some() || app.mode.demo
+    if !connected || app.mode.read_only { return }
+    let id = selection.conversation_id()
+    let unread = match selection {
+        .Chat { .. } => app.sidebar.chats.any({ chat => chat.id == id && chat.unread }) && !app.keeps_unread(id)
+        .Channel { .. } => teams.state.channel_unread(app.sidebar, id)
+    }
+    let .Some(plan) = teams.conversation.plan_read(s.window_active, s.covered, s.user_active, unread, trigger) else { return }
+    match selection {
+        .Chat { .. } => {
+            app.ack_urgent_messages(id, mut cx)
+            app.mark_chat_read(id, mut cx)
+        }
+        .Channel { .. } => app.mark_channel_read(id, mut cx)
+    }
+    if plan.clear_divider {
+        s.change { mut now => now.first_unread = .None }
+        s.chat.drop_divider()
+    }
+}
+
+// ---- jumping ----
+
+/// Goes to the message the app state was asked to show, when that is in this conversation.
+pub fn State.apply_pending_jump(mut s: State, mut app: teams.state.AppState, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { PaneUi } {
+    let .Some(c) = s.current else { return }
+    let .Some(jump) = app.pending_jump.clone() else { return }
+    if s.is_opening() { return }
+    if jump.selection != c.selection { return }
+    app.pending_jump = .None
+    if c.selection is .Channel { .. } && jump.root_message_id is .Some(root) && !root.is_empty() && root != jump.message_id { s.jump_to_post(mut app, root, .Some(jump.message_id.clone()), turn, mut cx, mut fx) }
+    else { s.jump_to_post(mut app, jump.message_id, .None, turn, mut cx, mut fx) }
+}
+
+/// Shows a message, loading as much as it takes. In a channel its thread opens.
+fn State.jump_to_post(mut s: State, mut app: teams.state.AppState, message_id: str, reply_id: Option<str>, turn: Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>, refresh_replies: bool = true) needs { PaneUi } {
+    if s.pinned_thread.is_some() { return s.reveal(message_id, turn, mut fx) }
+    let .Some(id) = s.conversation_id() else { return }
+    let record = app.message_record(id, message_id)
+    if record.is_none() && reply_id is .Some(reply) {
+        // A cached reply can open its thread offline even without the root post.
+        if app.message_record(id, reply) is .Some(found) && found.reply_to_id == .Some(message_id.clone()) { record = .Some(found.clone()) }
+    }
+    if s.chat_id().is_some() {
+        match s.jump_plan_for(app, if record is .Some(found) { .Some(found.created_at) } else { .None }) {
+            .LoadWindow => { if s.open_detached(mut app, message_id, mut cx) { return } }
+            .LeaveWindow => s.change { mut c => c.window_request = .None; c.detached = .None }
+            .InPlace => s.change { mut c => c.window_request = .None }
+        }
+    }
+    let .Some(found) = record else {
+        if s.chat_id().is_none() && app.engine.is_some() {
+            s.open_unloaded_post(mut app, message_id, turn, mut cx, mut fx)
+            if s.open_thread_root() == .Some(message_id.clone()) { s.change { mut c => c.pending_reply_jump = reply_id.clone() } }
+        } else { s.notice = teams.base.ui_locale.tr("conversation.notice.message_not_found") }
+        return s.furnish(app)
+    }
+    let row_key = found.reply_to_id.clone() ?? message_id.clone()
+    let all = app.store.messages(id, .None, JUMP_SCAN_LIMIT) ?? []
+    let from_target: u64 = 0
+    if all.find_index({ r => r.message_id == message_id }) is .Some(at) { from_target = all.len() - at }
+    s.change { mut c =>
+        c.loaded_limit = std.num.max<u64>(c.loaded_limit, from_target + JUMP_CONTEXT_MESSAGES)
+        c.first_unread = .None
+    }
+    if s.chat_id().is_none() {
+        // A post that was on its way must not move us back to the root when it comes.
+        s.loading_post = ""
+        s.enter_mode(app, .Thread { root: row_key.clone() })
+        s.reload_pending(app)
+        s.reset(mut app, turn, mut cx, mut fx)
+        if refresh_replies { s.refresh_thread(mut app, row_key, mut cx) }
+        let target = reply_id ?? message_id
+        if refresh_replies && reply_id is .Some(reply) && teams.conversation.find_message(s.chat.rows, reply).is_none() {
+            s.change { mut c => c.pending_reply_jump = .Some(reply.clone()) }
+            return
+        }
+        return s.reveal(target, turn, mut fx)
+    }
+    s.reload_pending(app)
+    s.reset(mut app, turn, mut cx, mut fx)
+    s.reveal(message_id, turn, mut fx)
+}
+
+fn State.reveal(mut s: State, key: str, turn: Turn, mut fx: teams.ui_kit.Fx<Msg, Job>) {
+    s.chat.now_ms = turn.now_ms
+    fx.scope({ move m => Msg.Chat { msg: m } }, { move _j => Job.Nothing }) { mut inner => { let _ = s.chat.jump_to(key, mut inner) } }
+}

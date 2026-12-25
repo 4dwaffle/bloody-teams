@@ -1,0 +1,140 @@
+/// Drafts that wait for the user to come back.
+namespace teams.composer
+
+const DRAFT_SAVE_MS: u64 = 500
+/// The program can end at any time, for one when the computer has no memory left: then no more than this is lost of a
+/// text that is typed without a pause.
+const DRAFT_SAVE_LATEST_MS: u64 = 1500
+const DRAFT_PREVIEW_CHARS: u64 = 200
+
+/// Saves after a pause in typing.
+fn State.schedule_draft_save(mut s: State) {
+    let g = s.next_generation()
+    s.draft_save = .Some(g)
+    s.out.timers.push((DRAFT_SAVE_MS, .SaveDue { generation: g }))
+    if s.draft_waits.is_none() {
+        s.draft_waits = .Some(g)
+        s.out.timers.push((DRAFT_SAVE_LATEST_MS, .SaveLatest { generation: g }))
+    }
+}
+
+/// The key the draft is stored under; none while something else than a new message is in the box.
+fn State.draft_key(s: State) -> Option<str> {
+    let id: str = s.conversation_id.clone()?
+    if id.is_empty() || s.editing.is_some() || s.inline || s.preserve_stored_draft == .Some(id.clone()) { return .None }
+    .Some(if s.draft_thread is .Some(root) { "$id;messageid=$root" } else { id.clone() })
+}
+
+/// Files stay out: their uploads belong to this run.
+fn State.storable_draft(s: State, app: App) -> Option<teams.state.Outgoing> {
+    let outgoing = s.compose(app)
+    outgoing.files = []
+    if outgoing.draft.is_blank() && outgoing.images.is_empty() && outgoing.subject.is_none() && outgoing.banner.is_none() { .None } else { .Some(outgoing) }
+}
+pub fn State.has_live_content(s: State, app: App) -> bool { s.storable_draft(app).is_some() || s.has_attachments() }
+
+/// The line the chat list shows for a draft, or the key of "picture".
+pub fn draft_preview(o: teams.state.Outgoing) -> str needs { teams.base.Locale } {
+    let words: Vec<str> = []
+    for line in o.text().lines() { for word in line.split(" ") { let w = teams.core.trimmed(word); if !w.is_empty() { words.push(w) } } }
+    let text: str = std.text.join(words, " ")
+    if text.is_empty() { text = o.subject.clone() ?? "" }
+    if text.is_empty() && o.banner is .Some(b) { text = b.title.clone() }
+    if text.is_empty() { return teams.base.ui_locale.tr("composer.draft.image") }
+    if std.text.char_count(text) <= DRAFT_PREVIEW_CHARS { return text.clone() }
+    let at: u64 = 0
+    for _ in 0..DRAFT_PREVIEW_CHARS - 1 { at += std.text.scalar_len(text.byte(at)) }
+    "${teams.core.trimmed_end(text[0..at])}…"
+}
+
+/// Tells one set of pictures from another, so that saving the text does not write them again.
+priv fn fingerprint(key: str, images: Vec<teams.state.OutgoingImage>) -> str {
+    let out = key.clone()
+    for i in images { if i is .Inline { image } { out.push("|${image.name}:${image.bytes.len()}") } }
+    out
+}
+
+pub fn State.save_draft_now(mut s: State, app: App) needs { teams.base.Locale } {
+    s.draft_save = .None
+    s.draft_waits = .None
+    let .Some(key) = s.draft_key() else { return }
+    let sequence = s.next_generation()
+    s.last_write = sequence
+    let .Some(outgoing) = s.storable_draft(app) else {
+        s.saved_images = .None
+        // An empty box does not mean that there is no draft while it is still read.
+        if s.loading_draft.is_none() { s.out.jobs.push(.DeleteDraft { key, sequence }) }
+        return
+    }
+    let print = fingerprint(key, outgoing.images)
+    let text_only = s.saved_images == .Some(print.clone())
+    s.saved_images = .Some(print)
+    let preview = draft_preview(outgoing)
+    s.out.jobs.push(.SaveDraft { key, outgoing, preview, sequence, text_only })
+}
+fn State.clear_stored_draft(mut s: State) {
+    s.draft_save = .None
+    s.saved_images = .None
+    s.loading_draft = .None
+    if s.draft_key() is .Some(key) { s.out.jobs.push(.DeleteDraft { key: key.clone(), sequence: s.next_generation() }) }
+}
+
+fn State.draft_stored(mut s: State, sequence: u64, saved: bool) {
+    // The next save writes the pictures again.
+    if !saved && s.last_write == sequence { s.saved_images = .None }
+    s.out.actions.push(.DraftsChanged)
+}
+
+/// Empties the box and asks for the draft of the conversation.
+fn State.load_stored_draft(mut s: State) {
+    s.preserve_stored_draft = .None
+    s.loading_draft = .None
+    s.mention_inputs = []
+    s.load_draft(teams.core.Draft.plain(""), [])
+    s.draft_save = .None
+    if s.draft_key() is .Some(key) {
+        s.loading_draft = .Some(key.clone())
+        s.out.jobs.push(.LoadDraft { key: key.clone() })
+    }
+}
+/// The answer. What the user typed in the short time before it stays.
+fn State.draft_loaded(mut s: State, key: str, found: Option<teams.state.Outgoing>) {
+    if s.loading_draft != .Some(key.clone()) { return }
+    s.loading_draft = .None
+    if !s.is_empty() {
+        s.schedule_draft_save()
+        return
+    }
+    if found is .Some(outgoing) {
+        s.restore(outgoing)
+        s.draft_save = .None
+    }
+}
+
+/// A new chat landed in one that has a saved draft: text typed since the send must not replace that draft when the box
+/// moves there.
+pub fn State.keep_target_draft(mut s: State, conversation_id: str) { s.kept_target_draft = .Some(conversation_id.clone()) }
+
+/// The conversation got another id, as a new chat does with its first message.
+pub fn State.rekey_conversation(mut s: State, old_id: str, new_id: str, kept_target_draft: bool, app: App) needs { teams.base.Locale } {
+    if s.scheduling_for == .Some(old_id.clone()) { s.scheduling_for = .Some(new_id.clone()) }
+    if old_id == new_id || s.conversation_id != .Some(old_id.clone()) { return }
+    let pending = s.draft_save.is_some()
+    s.draft_save = .None
+    s.saved_images = .None
+    let storable = s.storable_draft(app).is_some()
+    let content = storable || s.has_attachments() || s.editing.is_some()
+    s.out.jobs.push(.DeleteDraft { key: old_id.clone(), sequence: s.next_generation() })
+    if kept_target_draft {
+        if content {
+            s.conversation_id = .Some(new_id.clone())
+            s.preserve_stored_draft = .Some(new_id.clone())
+        }
+        return
+    }
+    s.preserve_stored_draft = .None
+    if content || pending {
+        s.conversation_id = .Some(new_id.clone())
+        if storable || pending { s.save_draft_now(app) }
+    }
+}

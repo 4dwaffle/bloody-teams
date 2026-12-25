@@ -1,0 +1,98 @@
+/// The first start of a large account: what the loops tell the window, and when.
+namespace teams.state.first_sync_tests
+
+bundle Io = { teams.state.request_rate_tests.Io }
+
+/// When something was on screen, in milliseconds after the start.
+struct Seen { chats: i64 = -1, teams: i64 = -1, listed: i64 = -1, named: i64 = -1, complete: i64 = -1, online: i64 = -1 }
+
+struct Ran { seen: Seen, cloud: teams.core.scripted.Cloud, table: str }
+
+fn since_ms(start: u64) -> i64 needs { std.sys.Clock } { ((std.sys.Clock.now() - start) / 1_000_000).to_i64() }
+
+/// Runs the loops of an account that starts for the first time until everything is read.
+fn run(crowd: teams.core.scripted.Crowd, pinned: Vec<u64>, file: str) -> Ran needs { Io } fails { std.sys.IoError, teams.store.Error } {
+    let ran = Ran { seen: Seen {}, cloud: teams.core.scripted.Cloud {}, table: "" }
+    provide { teams.core.scripted.CloudState.Scripted(teams.core.scripted.crowd_cloud(crowd, pinned)) } {
+        let listener = teams.net.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        scope {
+            let server = fork { let (_, _, _) = all { teams.core.scripted.run_cloud(listener), teams.core.scripted.run_cloud(listener), teams.core.scripted.run_cloud(listener) } }
+            defer std.tasks.Task.cancel(move server)
+            let store = if file.is_empty() { teams.store.Store.open_in_memory()? } else { teams.store.Store.open(file)? }
+            ran.seen = watch(teams.net.loopback.base(listener)?, crowd, store)
+            ran.cloud = teams.core.scripted.cloud()
+            store.close()
+        }
+    }
+    ran
+}
+
+fn watch(endpoint: str, crowd: teams.core.scripted.Crowd, store: teams.store.Store) -> Seen needs { Io, teams.core.scripted.CloudState } {
+    let seen = Seen {}
+    provide { teams.session.CdpTransport(endpoint.clone()) } { provide { teams.core.scripted.CloudWeb, teams.core.scripted.CloudSockets } { provide { teams.core.scripted.CrowdWeb(crowd) } {
+        provide { teams.chatsvc.SessionCache = teams.chatsvc.SessionCache.Memory, teams.chatsvc.RealtimeHub = teams.chatsvc.RealtimeHub.Memory, teams.chatsvc.KnownMris = teams.chatsvc.KnownMris.Memory, teams.core.EngineState = teams.core.EngineState.Live, teams.state.Backends = teams.state.Backends.Live } {
+            provide { teams.core.Remote.Live, teams.core.FolderSource.Live, teams.state.calendar_sync.FakeKeyring([]) } {
+                let id = teams.state.open_home(true)
+                let account = teams.store.account.Account.named("first-sync") ?? teams.store.account.Account.default()
+                let options = teams.state.BackendOptions { session: teams.session.SessionConfig { native_http: true }, native_live: true, read_only: true }
+                scope {
+                    let running = fork { teams.state.run_home(id, account, store, options) }
+                    look(id, crowd, store, mut seen)
+                    teams.state.stop_backend(id)
+                    std.tasks.Task.join_ok(move running)
+                }
+            }
+        }
+    } } }
+    seen
+}
+
+fn first(mut at: i64, now: i64, holds: bool) { if at < 0 && holds { at = now } }
+
+fn look(id: teams.state.BackendId, crowd: teams.core.scripted.Crowd, store: teams.store.Store, mut seen: Seen) needs { teams.state.Backends, teams.store.Native, std.sys.Clock, std.sys.Stdio } {
+    let start = std.sys.Clock.now()
+    let expected = [i for i in 0..crowd.chats if i % 25 != 13].len()
+    while seen.complete < 0 && since_ms(start) < 60_000 {
+        for event in teams.state.take_backend_events(id) {
+            if event is .Connection { state } && state is .Online { first(mut seen.online, since_ms(start), true) }
+            if event is .Synced { full: true, .. } { seen.complete = since_ms(start) }
+            if !(event is .Core { event: core } && core is .SidebarChanged) { continue }
+            let .Ok(sidebar) = (try store.sidebar()) else { continue }
+            let now = since_ms(start)
+            let nameless = sidebar.chats.filter({ chat => chat.title.is_empty() || chat.members.is_empty() }).len()
+            std.sys.Stdio.eprintln("$now ms: ${sidebar.chats.len()} chats, $nameless without a name or members, ${sidebar.teams.len()} teams")
+            first(mut seen.chats, now, sidebar.chats.len() > 1)
+            first(mut seen.teams, now, sidebar.teams.len() == crowd.teams)
+            first(mut seen.listed, now, sidebar.chats.len() >= expected)
+            first(mut seen.named, now, sidebar.chats.len() >= expected && nameless == 0)
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+/// `FIRST_SYNC=1` measures with the times of a real network and says what it found; `FIRST_SYNC_DB` keeps the database.
+test "a first start with two hundred chats" {
+    provide { teams.state.request_rate_tests.Machine, teams.media.segmentation.Models.Fake(0), teams.media.host.MediaHost.Live("") } {
+        if std.sys.Env.var("FIRST_SYNC").is_none() { return }
+        let ran = run(teams.core.scripted.Crowd {}, [1, 65], std.sys.Env.var("FIRST_SYNC_DB") ?? "")?
+        let seen = ran.seen
+        std.sys.Stdio.eprintln("first rows ${seen.chats} ms, teams ${seen.teams} ms, listed ${seen.listed} ms, named ${seen.named} ms, complete ${seen.complete} ms, online ${seen.online} ms")
+        std.sys.Stdio.eprintln("${ran.cloud.requests.len()} requests, at most ${ran.cloud.most_at_once("teams.cloud.microsoft")} at once to the chat service and ${ran.cloud.most_at_once("graph.microsoft.com")} to Graph")
+        let table: std.BTreeMap<str, u64> = std.BTreeMap.new()
+        for request in ran.cloud.requests {
+            let family = teams.core.scripted.request_family(request)
+            table.insert(family.clone(), (table.get_cloned(family) ?? 0) + 1)
+        }
+        for entry in table.entries_cloned() { std.sys.Stdio.eprintln("${entry.1} ${entry.0}") }
+        for one in ran.cloud.unknown { std.sys.Stdio.eprintln("no answer: $one") }
+    }
+}
+
+test "the window works with the first rows, long before the list is complete" {
+    provide { teams.state.request_rate_tests.Machine, teams.media.segmentation.Models.Fake(0), teams.media.host.MediaHost.Live("") } {
+        let seen = run(teams.core.scripted.Crowd { chats: 120, delay_ms: 40 }, [1, 65], "")?.seen
+        assert seen.online >= 0 && seen.chats >= 0 && seen.complete > 0
+        assert seen.online < seen.complete && seen.chats < seen.complete && seen.teams < seen.complete && seen.listed < seen.named
+    }
+}

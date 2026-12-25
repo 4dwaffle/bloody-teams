@@ -1,0 +1,162 @@
+/// Buttons, refreshes, dialogs and searches of cards, sent to the app that owns the card.
+namespace teams.core
+
+priv const TASK_SUBMIT_NAME: str = "task/submit"
+priv const DEFAULT_DIALOG_WIDTH: u32 = 520
+priv const DEFAULT_DIALOG_HEIGHT: u32 = 400
+priv const MAX_FAILURE_CHARS: u64 = 200
+
+@derive(Eq, Show) pub enum CardActionOutcome {
+    Sent
+    ReplaceCard(str)
+    Dialog(TaskDialog)
+    Message(str)
+    Failed(str)
+}
+
+@derive(Eq, Show) pub struct TaskDialog { pub title: Option<str>, pub width: u32, pub height: u32, pub kind: TaskDialogKind }
+
+@derive(Eq, Show) pub enum TaskDialogKind {
+    Url { url: str, fallback_url: str }
+    Card(str)
+}
+
+@derive(Eq, Show) pub struct DialogIdentity { pub user_id: str, pub display_name: str, pub tenant_id: str }
+
+/// The app and the bot of it that get a card's requests. A caller keeps the one from `card_app`, so it
+/// checks the answer against the app that got the request even when the chat's apps were read again meanwhile.
+@derive(Eq, Show) pub struct CardRecipient { pub app: teams.chatsvc.ChatApp, pub bot_id: str }
+
+/// Cached per conversation after the first successful lookup.
+pub fn SyncEngine.chat_apps(e: SyncEngine, conversation_id: str) -> Vec<teams.chatsvc.ChatApp> needs { EngineIo } fails { Error } {
+    let known: Option<Vec<teams.chatsvc.ChatApp>> = .None
+    EngineState.with(e.id) { mut s => known = s.chat_apps.get_cloned(conversation_id) }
+    if known is .Some(apps) { return apps.clone() }
+    let apps = Remote.chat_apps(e.connection, conversation_id)?
+    // The `@` picker may have stored a fuller list meanwhile, with the member bots it found.
+    EngineState.with(e.id) { mut s => if s.chat_apps.get_cloned(conversation_id) is .Some(fuller) { apps = fuller.clone() } else { s.chat_apps.insert(conversation_id.clone(), apps.clone()) } }
+    apps
+}
+
+/// The user's own apps, read once.
+pub fn SyncEngine.user_apps(e: SyncEngine) -> Vec<teams.chatsvc.ChatApp> needs { EngineIo } fails { Error } {
+    e.enter("user apps")
+    defer e.leave("user apps")
+    let known: Option<Vec<teams.chatsvc.ChatApp>> = .None
+    EngineState.with(e.id) { mut s => known = s.user_apps.clone() }
+    if known is .Some(apps) { return apps.clone() }
+    let apps = Remote.user_apps(e.connection)?
+    EngineState.with(e.id) { mut s => s.user_apps = .Some(apps.clone()) }
+    apps
+}
+
+pub fn SyncEngine.dialog_identity(e: SyncEngine) -> DialogIdentity needs { EngineIo } fails { Error } {
+    let user_id = e.my_user_id()?
+    let display_name = e.sender_name()?
+    DialogIdentity { user_id, display_name, tenant_id: e.my_tenant_id()? }
+}
+
+pub fn SyncEngine.card_action(e: SyncEngine, conversation_id: str, message_id: str, card_index: u64, action: CardAction) -> CardActionOutcome needs { EngineIo } fails { Error } {
+    e.card_action_to(e.card_app(conversation_id, message_id, card_index)?, conversation_id, message_id, action)?
+}
+
+pub fn SyncEngine.card_action_to(e: SyncEngine, recipient: CardRecipient, conversation_id: str, message_id: str, action: CardAction) -> CardActionOutcome needs { EngineIo } fails { Error } {
+    let payload = action.invoke_payload() ?? fail Error.Unsupported { what: "this card action" }
+    outcome_of(e.invoke_response_to(recipient, conversation_id, message_id, payload.name, payload.value)?)
+}
+
+pub fn SyncEngine.card_refresh(e: SyncEngine, conversation_id: str, message_id: str, card_index: u64, action: ExecuteAction, trigger: ExecuteTrigger) -> CardActionOutcome needs { EngineIo } fails { Error } {
+    if trigger == .Automatic {
+        let app = e.card_app(conversation_id, message_id, card_index)?.app
+        let sender: Option<str> = .None
+        if e.message(conversation_id, message_id)? is .Some(record) { sender = record.sender_application_id.clone() }
+        let verified = if sender is .Some(id) { app.has_bot(id) || same_ignoring_case(app.app_id, id) } else { false }
+        if !verified { fail .Unsupported { what: "automatic refresh from an unverified app" } }
+    }
+    let payload = action.payload_for(trigger)
+    outcome_of(e.invoke_response_to(e.card_app(conversation_id, message_id, card_index)?, conversation_id, message_id, payload.name, payload.value)?)
+}
+
+pub fn SyncEngine.task_submit(e: SyncEngine, conversation_id: str, message_id: str, card_index: u64, data: std.json.Value) -> CardActionOutcome needs { EngineIo } fails { Error } {
+    e.task_submit_to(e.card_app(conversation_id, message_id, card_index)?, conversation_id, message_id, data)?
+}
+
+/// A dialog's submit goes to the app and bot that opened it.
+pub fn SyncEngine.task_submit_to(e: SyncEngine, recipient: CardRecipient, conversation_id: str, message_id: str, data: std.json.Value) -> CardActionOutcome needs { EngineIo } fails { Error } {
+    outcome_of(e.invoke_response_to(recipient, conversation_id, message_id, .Some(TASK_SUBMIT_NAME), task_value(data))?)
+}
+
+pub fn SyncEngine.card_search(e: SyncEngine, conversation_id: str, message_id: str, card_index: u64, query: ChoiceQuery, query_text: str) -> Vec<InputChoice> needs { EngineIo } fails { Error } {
+    let recipient = e.card_app(conversation_id, message_id, card_index)?
+    match e.invoke_response_to(recipient, conversation_id, message_id, .Some(SEARCH_INVOKE_NAME), search_request_value(query, query_text))? {
+        .Search { value } => parse_search_results(value),
+        .Failed { .. } => fail .Unsupported { what: "a search the app rejected" },
+        _ => [],
+    }
+}
+
+priv fn SyncEngine.invoke_response_to(e: SyncEngine, recipient: CardRecipient, conversation_id: str, message_id: str, name: Option<str>, value: std.json.Value) -> teams.chatsvc.InvokeResponse needs { EngineIo } fails { Error } {
+    let display_name = e.sender_name()?
+    Remote.invoke_card(e.connection, teams.chatsvc.InvokeRequest {
+        bot_id: recipient.bot_id.clone(),
+        app_id: recipient.app.app_id.clone(),
+        name: name.clone(),
+        value: value.clone(),
+        display_name,
+        server_message_id: message_id.clone(),
+        client_message_id: .None,
+        conversation_id: conversation_id.clone(),
+    })?
+}
+
+priv fn sender_app(apps: Vec<teams.chatsvc.ChatApp>, sender: Option<str>) -> Option<teams.chatsvc.ChatApp> from {} {
+    let .Some(id) = sender else { return .None }
+    for app in apps {
+        if app.has_bot(id) || same_ignoring_case(app.app_id, id) { return .Some(app.clone()) }
+    }
+    .None
+}
+
+pub fn SyncEngine.card_app(e: SyncEngine, conversation_id: str, message_id: str, card_index: u64) -> CardRecipient needs { EngineIo } fails { Error } {
+    let record = e.message(conversation_id, message_id)? ?? fail Error.Unsupported { what: "a card from an unknown app" }
+    let sender = record.sender_application_id.clone()
+    let apps = e.chat_apps(conversation_id)?
+    let matched = sender_app(apps, sender)
+    if matched.is_none() && sender.is_some() { matched = sender_app(e.user_apps()?, sender) }
+    if matched.is_none() {
+        // A message extension posts as the user, but retains its app identity on the card.
+        let cards = adaptive_cards(record)
+        if card_index < cards.len() && cards[card_index].teams_app_id is .Some(id) {
+            for app in apps {
+                if matched.is_none() && same_ignoring_case(app.app_id, id) { matched = .Some(app.clone()) }
+            }
+        }
+    }
+    let app = matched ?? fail Error.Unsupported { what: "a card from an unknown app" }
+    if sender is .Some(id) && app.has_bot(id) { return CardRecipient { app, bot_id: id.clone() } }
+    let bot_id = first_of(app.bot_ids) ?? fail Error.Unsupported { what: "a card from an app without a bot" }
+    CardRecipient { app, bot_id }
+}
+
+priv fn outcome_of(response: teams.chatsvc.InvokeResponse) -> CardActionOutcome from {} {
+    match response {
+        .Empty => .Sent,
+        .Search { .. } => .Sent,
+        .Card { value } => .ReplaceCard(value.encode()),
+        .Message { value } => .Message(value.clone()),
+        .Task { value: .Message { value } } => .Message(value.clone()),
+        .Task { value: .Continue { value } } => .Dialog(dialog_of(value)),
+        .Failed { status_code, message } => {
+            let detail = text_of_chars(chars_of(message)[..std.num.min(chars_of(message).len(), MAX_FAILURE_CHARS)])
+            .Failed("The app answered $status_code: $detail")
+        }
+    }
+}
+
+priv fn dialog_of(task: teams.chatsvc.TaskContinue) -> TaskDialog from {} {
+    let kind: TaskDialogKind = match task.content {
+        .Url { url, fallback_url } => .Url { url: url.clone(), fallback_url: fallback_url.clone() ?? url.clone() },
+        .Card { value } => .Card(value.encode()),
+    }
+    TaskDialog { title: task.title.clone(), width: task.width ?? DEFAULT_DIALOG_WIDTH, height: task.height ?? DEFAULT_DIALOG_HEIGHT, kind }
+}

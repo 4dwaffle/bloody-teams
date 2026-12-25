@@ -1,0 +1,204 @@
+/// Teams as the MCP tools see it, over the store, the calendar service and the sync engine of the open org.
+namespace teams.agents_state
+
+/// What the tools need of the sync engine. `MessageEngine.Open` is the running one.
+pub shareable service MessageEngine {
+    fn is_connected() -> bool
+    /// The file behind an image of a message, from the cache or fetched, with a wait of at most ten seconds for one
+    /// that is loading already.
+    fn image(image: teams.core.ImageRef) -> Vec<u8> fails { EngineError }
+    /// Fetches what is new in a conversation.
+    fn fetch_newer(conversation_id: str) -> () fails { EngineError }
+    /// The display names of the people an address or name finds.
+    fn search_people(text: str) -> Vec<str> fails { EngineError }
+    /// The session of the open organization, for the calendar and transcripts.
+    fn session() -> Option<teams.session.Session>
+}
+
+@derive(Eq)
+pub enum EngineError { NotConnected, Failed { message: str } }
+
+/// No org is open: everything that needs one says so.
+pub layer MessageEngine.Off: MessageEngine {
+    fn is_connected() -> bool { false }
+    fn image(_image: teams.core.ImageRef) -> Vec<u8> fails { EngineError } { fail .NotConnected }
+    fn fetch_newer(_conversation_id: str) -> () fails { EngineError } { fail .NotConnected }
+    fn search_people(_text: str) -> Vec<str> fails { EngineError } { fail .NotConnected }
+    fn session() -> Option<teams.session.Session> { .None }
+}
+
+priv const GUEST_ORG_NO_CALENDAR: str = "the calendar is not available while a guest org is open"
+
+priv fn source_error(error: EngineError) -> teams.mcp.SourceError { match error { .NotConnected => .NotConnected, .Failed(message) => .Failed(message.clone()) } }
+
+/// The Outlook calendar of the open org. A guest has no mailbox there, so a guest org has none.
+priv fn calendar_api() -> teams.chatsvc.Calendar needs { teams.chatsvc.SessionApi } fails { teams.mcp.SourceError } {
+    if teams.chatsvc.SessionApi.tenant().is_some() { fail .Failed(GUEST_ORG_NO_CALENDAR) }
+    teams.chatsvc.Calendar.new()
+}
+
+/// The services of the app that the tools stand on.
+pub bundle SourceIo = { MessageEngine, PictureIo, teams.session.Io, teams.chatsvc.SessionCache, teams.core.LocalTime, teams.store.Native, std.Log }
+
+priv fn open_session() -> teams.session.Session needs { MessageEngine } fails { teams.mcp.SourceError } { MessageEngine.session() ?? fail .NotConnected }
+
+pub layer TeamsSource.App(source: teams.store.Store): teams.mcp.TeamsSource
+    needs { SourceIo } {
+    fn store() -> teams.store.Store fails { teams.mcp.SourceError } { source }
+    fn me_id() -> Option<str> { my_user_id(source) }
+    fn message_extras(message: teams.store.MessageRecord, my_user_id: Option<str>) -> teams.mcp.MessageExtras { named_extras(source, message, my_user_id) }
+    fn reaction_supported(emoji: str) -> bool { teams.chatsvc.emotion_key(emoji).is_some() }
+    fn image_dimensions(bytes: Vec<u8>) -> Option<(u32, u32)> { teams.base.inline_image.dimensions_of(bytes) }
+    fn rendered_text(markdown: str) -> str { teams.core.Draft.from_markdown(markdown).text().to_owned() }
+    fn plain_mention_spans(markdown: str, names: Vec<str>, ignore_case: bool) -> Vec<Vec<teams.mcp.Span>> { mention_places(markdown, names, ignore_case) }
+    fn image(message: teams.store.MessageRecord, image_id: str, max_edge: u32) -> teams.mcp.EncodedImage fails { teams.mcp.SourceError } { message_image(message, image_id, max_edge)? }
+    fn refresh_recent(conversation_ids: Vec<str>) -> () fails { teams.mcp.SourceError } {
+        if !MessageEngine.is_connected() { fail .NotConnected }
+        for id in conversation_ids { let _ = (try MessageEngine.fetch_newer(id)).ok() }
+    }
+    fn calendar(start: std.time.Timestamp, end: std.time.Timestamp) -> Vec<teams.mcp.Meeting> fails { teams.mcp.SourceError } {
+        let session = open_session()?
+        provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(session.clone(), session) } {
+            provide { teams.chatsvc.MessageTransport = teams.chatsvc.SessionMessageTransport(teams.chatsvc.messages_scope()), teams.chatsvc.CardTransport = teams.chatsvc.SessionCardTransport } { meetings_between(start, end)? }
+        }
+    }
+    fn availability(emails: Vec<str>, start: std.time.Timestamp, end: std.time.Timestamp) -> Vec<teams.mcp.PersonAvailability> fails { teams.mcp.SourceError } {
+        let session = open_session()?
+        provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(session.clone(), session) } {
+            provide { teams.chatsvc.MessageTransport = teams.chatsvc.SessionMessageTransport(teams.chatsvc.messages_scope()), teams.chatsvc.CardTransport = teams.chatsvc.SessionCardTransport } { busy_times(emails, start, end)? }
+        }
+    }
+    fn create_meeting(draft: teams.mcp.MeetingDraft) -> teams.mcp.CreatedMeeting fails { teams.mcp.SourceError } {
+        let session = open_session()?
+        provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(session.clone(), session) } {
+            provide { teams.chatsvc.MessageTransport = teams.chatsvc.SessionMessageTransport(teams.chatsvc.messages_scope()), teams.chatsvc.CardTransport = teams.chatsvc.SessionCardTransport } { created_meeting(draft)? }
+        }
+    }
+    fn transcript(meeting_chat_id: str) -> teams.mcp.Transcript fails { teams.mcp.SourceError } {
+        let session = open_session()?
+        provide { teams.chatsvc.SessionApi = teams.chatsvc.SessionApi.Of(session.clone(), session) } {
+            provide { teams.chatsvc.MessageTransport = teams.chatsvc.SessionMessageTransport(teams.chatsvc.messages_scope()), teams.chatsvc.CardTransport = teams.chatsvc.SessionCardTransport } { transcript_of(meeting_chat_id)? }
+        }
+    }
+}
+
+/// Who is signed in, as the store remembers it.
+pub fn my_user_id(store: teams.store.Store) -> Option<str> needs { teams.store.Native } {
+    stored_text(store, "me_user_id")
+}
+
+/// The extras with the names of forwarded senders the message leaves out.
+priv fn named_extras(store: teams.store.Store, message: teams.store.MessageRecord, my_user_id: Option<str>) -> teams.mcp.MessageExtras needs { teams.core.LocalTime, teams.store.Native } {
+    let extras = message_extras(message, my_user_id)
+    let unnamed: Vec<str> = []
+    for forward in extras.forwarded { if forward.sender.is_none() && forward.sender_id is .Some(id) { unnamed.push(id.clone()) } }
+    if unnamed.is_empty() { return extras }
+    let .Some(names) = (try store.display_names(unnamed)).ok() else { return extras }
+    for i in 0..extras.forwarded.len() {
+        if extras.forwarded[i].sender.is_none() && extras.forwarded[i].sender_id is .Some(id) { extras.forwarded[i].sender = names.get_cloned_str(id) }
+    }
+    extras
+}
+
+fn mention_places(markdown: str, names: Vec<str>, ignore_case: bool) -> Vec<Vec<teams.mcp.Span>> {
+    let draft = teams.core.Draft.from_markdown(markdown)
+    let places: Vec<Vec<teams.mcp.Span>> = []
+    for name in names { places.push(teams.core.plain_mention_spans(draft, name, ignore_case).map { range => teams.mcp.Span { start: range.start, end: range.end } }) }
+    places
+}
+
+priv fn message_image(message: teams.store.MessageRecord, image_id: str, max_edge: u32) -> teams.mcp.EncodedImage needs { MessageEngine, PictureIo } fails { teams.mcp.SourceError } {
+    if !MessageEngine.is_connected() { fail .NotConnected }
+    let images = teams.core.images(message)
+    let .Some(at) = images.find_index({ image => image.id == image_id }) else { fail .Failed("unknown image_id $image_id") }
+    let image = images[at].clone()
+    let bytes = try { MessageEngine.image(image)? } catch { error => fail source_error(error) }
+    let scaled = try { downscale(bytes, max_edge)? } catch { BadPicture { message } => fail .Failed(message.clone()) }
+    teams.mcp.EncodedImage { bytes: scaled.bytes.clone(), mime_type: scaled.mime_type.clone(), kind: image_kind(image.kind()), alt: image.alt.clone(), width: scaled.width, height: scaled.height }
+}
+
+priv bundle CalendarIo = { MessageEngine, teams.chatsvc.CardTransport, teams.chatsvc.MessageTransport, teams.chatsvc.SessionApi, teams.chatsvc.SessionCache, std.Log }
+
+priv fn meetings_between(start: std.time.Timestamp, end: std.time.Timestamp) -> Vec<teams.mcp.Meeting> needs { CalendarIo } fails { teams.mcp.SourceError } {
+    let calendar = calendar_api()?
+    let events = try { calendar.calendar_view(start, end)? } catch { error => fail .Failed("$error") }
+    let meetings: Vec<teams.mcp.Meeting> = []
+    for event in events {
+        if event.cancelled { continue }
+        meetings.push(teams.mcp.Meeting {
+            title: event.subject.clone()
+            start: event.start
+            end: event.end
+            all_day: event.all_day
+            organizer: event.organizer_name.clone()
+            join_url: event.join_url.clone()
+            meeting_chat_id: event.thread_id.clone()
+        })
+    }
+    meetings
+}
+
+priv fn busy_times(emails: Vec<str>, start: std.time.Timestamp, end: std.time.Timestamp) -> Vec<teams.mcp.PersonAvailability> needs { CalendarIo } fails { teams.mcp.SourceError } {
+    let calendar = calendar_api()?
+    let schedules = try { calendar.schedules(emails, start, end)? } catch { error => fail .Failed("$error") }
+    let people: Vec<teams.mcp.PersonAvailability> = []
+    for schedule in schedules {
+        let busy = schedule.busy.map { slot => teams.mcp.BusySlot { start: slot.start, end: slot.end, status: slot.status.clone() } }
+        people.push(teams.mcp.PersonAvailability { email: schedule.email.clone(), busy, error: schedule.error.clone() })
+    }
+    people
+}
+
+priv fn created_meeting(draft: teams.mcp.MeetingDraft) -> teams.mcp.CreatedMeeting needs { CalendarIo } fails { teams.mcp.SourceError } {
+    let calendar = calendar_api()?
+    let names: Vec<Option<str>> = []
+    for address in draft.attendees {
+        let found = (try MessageEngine.search_people(address)).ok() ?? []
+        names.push(if found.is_empty() { .None } else { .Some(found[0].clone()) })
+    }
+    let created = try { calendar.create_event(new_event(draft, names))? } catch { error => fail .Failed("$error") }
+    teams.mcp.CreatedMeeting { join_url: created.join_url.clone() }
+}
+
+/// The invitation; a person without a known name is invited by address.
+fn new_event(draft: teams.mcp.MeetingDraft, names: Vec<Option<str>>) -> teams.chatsvc.NewEvent {
+    let attendees: Vec<teams.chatsvc.Attendee> = []
+    for i in 0..draft.attendees.len() {
+        let name = if i < names.len() { names[i].clone() } else { Option<str>.None }
+        attendees.push(teams.chatsvc.Attendee { name: name ?? draft.attendees[i].clone(), address: draft.attendees[i].clone() })
+    }
+    teams.chatsvc.NewEvent {
+        subject: draft.subject.clone()
+        start: draft.start
+        end: draft.end
+        local_start: draft.start
+        local_end: draft.end
+        time_zone_name: .None
+        day_shift: 0
+        attendees
+        repeat: .Never
+        details: draft.description.clone()
+        show_as: .Busy
+        rooms: []
+        location: .None
+    }
+}
+
+priv fn transcript_of(meeting_chat_id: str) -> teams.mcp.Transcript needs { CalendarIo } fails { teams.mcp.SourceError } {
+    let found = try { teams.chatsvc.Transcripts.new().for_meeting_chat(meeting_chat_id)? } catch { error => fail .Failed(transcript_problem(error)) }
+    teams.mcp.Transcript {
+        recording_name: found.recording_name.clone()
+        created_at: found.created_at.clone()
+        turns: found.turns.map({ turn => teams.mcp.TranscriptTurn { speaker: turn.speaker.clone(), start_seconds: turn.start_seconds, end_seconds: turn.end_seconds, text: turn.text.clone() } })
+    }
+}
+
+/// What an agent reads when there is no transcript.
+priv fn transcript_problem(error: teams.chatsvc.TranscriptError) -> str {
+    match error {
+        .NoRecording => "no finished recording in this meeting chat",
+        .NoTranscript => "the recording has no transcript",
+        .AccessDenied => "no access to the recording or its transcript",
+        .Request(value) => "$value",
+    }
+}

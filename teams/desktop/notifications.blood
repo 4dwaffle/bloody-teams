@@ -1,0 +1,387 @@
+/// Notifications of the desktop: Windows toasts with buttons and a reply box.
+///
+/// The app publishes the notifications of its toast stack with `sync`; what left the stack
+/// stays in the desktop's history until its conversation is read.
+namespace teams.desktop
+
+@derive(Eq, Show)
+pub struct NotificationImage { pub width: u32, pub height: u32, pub rgba: Vec<u8> }
+
+@derive(Eq, Show) pub struct NotificationAction { pub id: str, pub label: str }
+
+@derive(Eq, Show)
+pub struct BusNotification {
+    pub logical_key: str
+    pub message_count: Option<u32>
+    pub replace_key: str
+    pub summary: str
+    pub body: str
+    pub actions: Vec<NotificationAction>
+    /// Milliseconds. 0 means the notification does not expire.
+    pub timeout_ms: i32
+    pub urgency: u8
+    pub category: str
+    pub image: Option<NotificationImage>
+}
+
+@derive(Eq, Show)
+pub enum NotificationEvent {
+    Action { logical_key: str, action_id: str }
+    Reply { logical_key: str, text: str }
+    Closed { logical_key: str, reason: u32 }
+}
+
+/// Desktops trim their own history long before this; the oldest ids are no use by then.
+priv const HISTORY_LIMIT: u64 = 200u64
+/// Reason of a closed notification: it expired. Windows sends it when the banner goes away but
+/// keeps the entry in the notification center, so the id must be kept.
+pub const CLOSED_EXPIRED: u32 = 1u32
+pub const CLOSED_BY_USER: u32 = 2u32
+pub const CLOSED_BY_APP: u32 = 3u32
+/// Windows refused to show it.
+pub const CLOSED_UNDEFINED: u32 = 4u32
+
+priv const REPLY_ACTION: str = "inline-reply"
+priv const REPLY_OPEN_ACTION: str = "reply-open"
+
+/// Notifications that left the app's toast stack but stay in the desktop's history, one per
+/// replace key. Remembered so a later notification for the same conversation replaces the old
+/// entry, and so the entry can be withdrawn once the conversation is read.
+struct History {
+    by_replace: Map<str, u32>
+    logical_keys: Map<u32, str>
+    /// Replace keys, oldest first, to drop the oldest beyond `HISTORY_LIMIT`.
+    order: Vec<str>
+}
+
+fn History.new() -> History { History { by_replace: Map.new(), logical_keys: Map.new(), order: [] } }
+
+/// Remembers an entry and gives the ids that are no longer needed.
+fn History.keep(mut h: History, replace_key: str, id: u32, logical_key: str) -> Vec<u32> {
+    // Only a conversation's entry can be withdrawn; `conversation:` alone is a status toast
+    // for someone without a 1:1 chat.
+    if !replace_key.starts_with("conversation:") || replace_key == "conversation:" { return [id] }
+    let dropped: Vec<u32> = []
+    h.order.retain({ kept => kept != replace_key })
+    h.order.push(replace_key.clone())
+    if h.by_replace.lookup(replace_key) is .Some(previous) {
+        let _ = h.logical_keys.remove(previous)
+        dropped.push(previous)
+    }
+    h.by_replace.insert(replace_key.clone(), id)
+    h.logical_keys.insert(id, logical_key.clone())
+    if h.order.len() > HISTORY_LIMIT {
+        let oldest = h.order.remove(0u64) ?? ""
+        if h.by_replace.remove(oldest) is .Some(old) {
+            let _ = h.logical_keys.remove(old)
+            dropped.push(old)
+        }
+    }
+    dropped
+}
+
+fn History.get(h: History, replace_key: str) -> Option<u32> { h.by_replace.lookup(replace_key) }
+
+fn History.logical_key(h: History, id: u32) -> Option<str> { h.logical_keys.lookup(id) }
+
+fn History.take(mut h: History, replace_key: str) -> Option<u32> {
+    h.order.retain({ kept => kept != replace_key })
+    let .Some(id) = h.by_replace.remove(replace_key) else { return .None }
+    let _ = h.logical_keys.remove(id)
+    .Some(id)
+}
+
+/// The desktop closed the notification itself (the user dismissed it, or cleared the list).
+fn History.forget(mut h: History, id: u32, reason: u32) {
+    if reason == CLOSED_EXPIRED { return }
+    let _ = h.logical_keys.remove(id)
+    let gone: Vec<str> = []
+    for key in h.order {
+        if h.by_replace.lookup(key) == .Some(id) { gone.push(key.clone()) }
+    }
+    for key in gone {
+        let _ = h.by_replace.remove(key)
+        h.order.retain({ kept => kept != key })
+    }
+}
+
+/// What must change for a notification to be shown again.
+priv fn fingerprint(note: BusNotification) -> str {
+    let out = ""
+    for part in [note.logical_key.clone(), note.replace_key.clone(), note.summary.clone(), note.body.clone(), note.category.clone()] { out.push("${part.len()}:$part") }
+    for a in note.actions { out.push("a${a.id.len()}:${a.id}${a.label.len()}:${a.label}") }
+    out.push("|${note.timeout_ms}|${note.urgency}|")
+    // A replacement shows as a fresh banner. Include a cached avatar on delivery, but do not
+    // resend a message just because it loaded.
+    if note.message_count is .Some(count) {
+        // Bundled messages can have identical text when previews are off.
+        out.push("n$count")
+    } else if note.image is .Some(i) {
+        out.push("i${i.width}x${i.height}:${i.rgba.len()}")
+    }
+    out
+}
+
+/// Shows and removes toasts. `tag` names the place a toast takes: a new one replaces the old.
+pub shareable service ToastHost {
+    fn show(id: u32, tag: str, xml: str) -> bool
+    fn remove(id: u32, tag: str) -> ()
+    /// The toast's events are no longer needed.
+    fn release(id: u32) -> ()
+    /// Stores the picture of a toast and gives its path.
+    fn image(tag: str, image: NotificationImage) -> Option<str>
+}
+
+/// The toasts of Windows. Pictures go to `image_directory`, which must exist.
+pub layer ToastHost.Live(move image_directory: str): ToastHost needs { Native } {
+    fn show(id: u32, tag: str, xml: str) -> bool { Native.toast_show(id, tag, xml) >= 0i32 }
+    fn remove(id: u32, tag: str) -> () { let _ = Native.toast_remove(id, tag) }
+    fn release(id: u32) -> () { Native.toast_release(id) }
+    fn image(tag: str, image: NotificationImage) -> Option<str> {
+        let path = std.path.join(image_directory, "$tag.png")
+        if Native.png_write(path, image.rgba, image.width, image.height) != 1i32 { return .None }
+        .Some(path)
+    }
+}
+
+/// Windows takes at most 64 characters for a tag, a replace key can be longer.
+priv fn toast_tag(replace_key: str) -> str {
+    let out: Vec<u8> = []
+    out.push_hex(std.hash.xxh64(replace_key, 0u64), 16u64, .Lower)
+    out.to_str() ?? ""
+}
+
+/// Text and attribute values, without the control characters XML has no form for.
+priv fn escape_markup(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    for c in text.chars() {
+        if c == '&' { out.push("&amp;") }
+        else if c == '<' { out.push("&lt;") }
+        else if c == '>' { out.push("&gt;") }
+        else if c == '"' { out.push("&quot;") }
+        else if c >= ' ' && c != 0xfffeu32 && c != 0xffffu32 { out.push_scalar(c) }
+        else if c == '\n' || c == '\t' { out.push_scalar(c) }
+    }
+    out
+}
+
+/// A local path as the `file` URL of a picture.
+priv fn file_url(path: str) -> str {
+    let out = "file:///"
+    for b in std.bytes.of_str(path) {
+        if b == '\\' { out.push("/") }
+        else if b < 128u8 && (std.text.is_ascii_alnum(b) || b == '/' || b == ':' || b == '.' || b == '-' || b == '_') { out.push_byte(b) }
+        else {
+            let hex: Vec<u8> = []
+            hex.push_hex(b.to_u64(), 2u64, .Upper)
+            out.push("%${hex.to_str() ?? ""}")
+        }
+    }
+    out
+}
+
+/// Windows shows a banner for about 5 seconds, or 25 with `duration="long"`.
+priv const LONG_TIMEOUT_MS: i32 = 7000i32
+/// Windows shows at most five buttons.
+priv const MAX_TOAST_ACTIONS: u64 = 5u64
+
+/// The toast of a notification in the form Windows takes.
+pub fn toast_xml(note: BusNotification, image_path: Option<str>) -> str {
+    let call = note.category == "x-teams.call.incoming"
+    let out = "<toast launch=\"default\""
+    // Without buttons Windows ignores the scenarios that keep a toast on screen.
+    if call { out.push(" scenario=\"incomingCall\" useButtonStyle=\"true\"") }
+    else if note.timeout_ms == 0i32 { out.push(" scenario=\"reminder\"") }
+    else if note.urgency >= 2u8 { out.push(" scenario=\"urgent\"") }
+    if note.timeout_ms > LONG_TIMEOUT_MS { out.push(" duration=\"long\"") }
+    out.push("><visual><binding template=\"ToastGeneric\"><text>${escape_markup(note.summary)}</text>")
+    if !note.body.is_empty() { out.push("<text>${escape_markup(note.body)}</text>") }
+    if image_path is .Some(path) {
+        out.push("<image placement=\"appLogoOverride\" hint-crop=\"circle\" src=\"${escape_markup(file_url(path))}\"/>")
+    }
+    out.push("</binding></visual>")
+    if !note.actions.is_empty() {
+        out.push("<actions>")
+        // Inputs come before every button.
+        for a in note.actions {
+            if a.id == REPLY_ACTION { out.push("<input id=\"reply\" type=\"text\" placeHolderContent=\"${escape_markup(a.label)}\"/>") }
+        }
+        for i in 0..std.num.min(note.actions.len(), MAX_TOAST_ACTIONS) {
+            let a = note.actions[i]
+            out.push("<action content=\"${escape_markup(a.label)}\" arguments=\"${escape_markup(a.id)}\"")
+            if a.id == REPLY_ACTION { out.push(" hint-inputId=\"reply\"") }
+            if call { out.push(if a.id == "decline" { " hint-buttonStyle=\"Critical\"" } else { " hint-buttonStyle=\"Success\"" }) }
+            out.push("/>")
+        }
+        out.push("</actions>")
+    }
+    // The app plays its own sounds.
+    out.push("<audio silent=\"true\"/></toast>")
+    out
+}
+
+priv struct Published { id: u32, logical_key: str, fingerprint: str }
+
+/// What the desktop shows and what it still remembers.
+pub struct NotificationTable {
+    priv by_replace: Map<str, Published>
+    priv by_id: Map<u32, str>
+    priv history: History
+    priv next_id: u32
+}
+
+pub fn NotificationTable.new() -> NotificationTable {
+    NotificationTable { by_replace: Map.new(), by_id: Map.new(), history: History.new(), next_id: 1u32 }
+}
+
+/// Publishes `visible`, closes the notifications with the logical keys in `close`, and
+/// withdraws from the desktop's history the notifications with the replace keys in `withdraw`.
+pub fn NotificationTable.sync(mut t: NotificationTable, visible: Vec<BusNotification>, close: Vec<str>, withdraw: Vec<str>) needs { ToastHost } {
+    for logical in close {
+        let found: Option<str> = .None
+        for key in t.by_replace.keys_view() {
+            if t.by_replace.get_view(key) is .Some(p) {
+                if p.logical_key == logical { found = .Some(key.clone()) }
+            }
+        }
+        if found is .Some(key) {
+            if t.by_replace.remove(key) is .Some(p) {
+                ToastHost.remove(p.id, toast_tag(key))
+                let _ = t.by_id.remove(p.id)
+            }
+        }
+    }
+    let left: Vec<str> = []
+    for key in t.by_replace.keys_view() {
+        if !visible.any({ note => note.replace_key == key }) { left.push(key.clone()) }
+    }
+    for key in left {
+        if t.by_replace.remove(key) is .Some(p) {
+            let _ = t.by_id.remove(p.id)
+            for id in t.history.keep(key, p.id, p.logical_key) { ToastHost.release(id) }
+        }
+    }
+    for key in withdraw {
+        if t.history.take(key) is .Some(id) { ToastHost.remove(id, toast_tag(key)) }
+    }
+    for note in visible { t.publish(note) }
+}
+
+priv fn NotificationTable.publish(mut t: NotificationTable, note: BusNotification) needs { ToastHost } {
+    let print = fingerprint(note)
+    let live: Option<u32> = .None
+    if t.by_replace.get_view(note.replace_key) is .Some(p) {
+        if p.fingerprint == print && p.logical_key == note.logical_key { return }
+        live = .Some(p.id)
+    }
+    let tag = toast_tag(note.replace_key)
+    let picture: Option<str> = if note.image is .Some(i) { ToastHost.image(tag, i) } else { .None }
+    let id = t.next_id
+    t.next_id = if id == std.u32.MAX { 1u32 } else { id + 1u32 }
+    if !ToastHost.show(id, tag, toast_xml(note, picture)) { return }
+    if live is .Some(old) {
+        let _ = t.by_id.remove(old)
+        ToastHost.release(old)
+    } else if t.history.take(note.replace_key) is .Some(old) {
+        ToastHost.release(old)
+    }
+    t.by_replace.insert(note.replace_key.clone(), Published { id, logical_key: note.logical_key.clone(), fingerprint: print })
+    t.by_id.insert(id, note.logical_key.clone())
+}
+
+/// What Windows reports about a toast.
+@derive(Eq, Show)
+pub enum ToastSignal {
+    Activated { arguments: str, reply: str }
+    Dismissed { reason: u32 }
+    Failed
+}
+
+priv fn NotificationTable.logical_key(t: NotificationTable, id: u32) -> Option<str> {
+    let shown = t.by_id.lookup(id)
+    if shown is .Some(_) { shown } else { t.history.logical_key(id) }
+}
+
+/// Turns a report of Windows into an event of the app. Reports about toasts nobody waits for
+/// any more give nothing.
+pub fn NotificationTable.event(mut t: NotificationTable, id: u32, signal: ToastSignal) -> Option<NotificationEvent> {
+    match signal {
+        .Activated { arguments, reply } => {
+            let .Some(logical_key) = t.logical_key(id) else { return .None }
+            if arguments == REPLY_ACTION {
+                // The button without a text opens the chat, as the desktops without a reply box do.
+                if reply.trim().is_empty() { return .Some(.Action { logical_key, action_id: REPLY_OPEN_ACTION }) }
+                return .Some(.Reply { logical_key, text: reply.clone() })
+            }
+            .Some(.Action { logical_key, action_id: if arguments.is_empty() { "default" } else { arguments.clone() } })
+        }
+        .Dismissed { reason } => t.closed(id, reason)
+        .Failed => t.closed(id, CLOSED_UNDEFINED)
+    }
+}
+
+priv fn NotificationTable.closed(mut t: NotificationTable, id: u32, reason: u32) -> Option<NotificationEvent> {
+    t.history.forget(id, reason)
+    let .Some(logical_key) = t.by_id.lookup(id) else { return .None }
+    .Some(.Closed { logical_key, reason })
+}
+
+/// The reasons of Windows: 0 the user, 1 the app, 2 the time ran out.
+priv fn close_reason(windows_reason: u32) -> u32 {
+    if windows_reason == 0u32 { CLOSED_BY_USER } else if windows_reason == 1u32 { CLOSED_BY_APP } else { CLOSED_EXPIRED }
+}
+
+/// Reads the next report. The arguments and the reply come with a NUL between them.
+priv fn next_signal() -> Option<(u32, ToastSignal)> needs { Native } {
+    let meta: [u32; 3] = [0, 0, 0]
+    let .Some(text) = read_native({ mut buf => Native.toast_next(mut meta, mut buf) }) else { return .None }
+    let split = text.find("\0") ?? text.len()
+    let signal: ToastSignal = if meta[1] == 0u32 {
+        .Activated { arguments: text[0..split].clone(), reply: if split < text.len() { text[split + 1u64..text.len()].clone() } else { "" } }
+    } else if meta[1] == 1u32 {
+        .Dismissed { reason: close_reason(meta[2]) }
+    } else {
+        .Failed
+    }
+    .Some((meta[0], signal))
+}
+
+/// The connection to the notifications of Windows for one app id.
+pub struct DesktopNotifications { pub table: NotificationTable, priv started: bool }
+
+/// Clicks, replies and closes wake `waker`'s loop, which then polls them. The app id must be
+/// registered, see `register_app_id`.
+pub fn DesktopNotifications.start(app_id: str, waker: Waker) -> DesktopNotifications needs { Native } {
+    DesktopNotifications { table: NotificationTable.new(), started: Native.toast_start(app_id, waker.id) >= 0i32 }
+}
+
+/// Without the notification platform the caller falls back to its own toast windows.
+pub fn DesktopNotifications.failed(d: DesktopNotifications) -> bool { !d.started }
+
+/// Whether a call or meeting can carry its buttons on the notification itself.
+pub fn DesktopNotifications.supports_actions(d: DesktopNotifications) -> bool { d.started }
+
+pub fn DesktopNotifications.sync(mut d: DesktopNotifications, visible: Vec<BusNotification>, close: Vec<str>, withdraw: Vec<str>) needs { ToastHost } {
+    d.table.sync(visible, close, withdraw)
+}
+
+pub fn DesktopNotifications.poll(mut d: DesktopNotifications) -> Vec<NotificationEvent> needs { Native } {
+    let events: Vec<NotificationEvent> = []
+    while next_signal() is .Some((id, signal)) {
+        if d.table.event(id, signal) is .Some(event) { events.push(event) }
+    }
+    events
+}
+
+pub fn DesktopNotifications.stop(move d: DesktopNotifications) needs { Native } {
+    let DesktopNotifications { .. } = move d
+    Native.toast_stop()
+}
+
+/// Makes the app known to Windows for this user, under the name and icon its toasts show.
+/// Windows shows no toast of a program without an installer package before that.
+pub fn register_app_id(app_id: str, display_name: str, icon_path: Option<str>) -> bool needs { Native } {
+    Native.app_id_register(app_id, display_name, icon_path ?? "") == 1i32
+}
+
+pub fn unregister_app_id(app_id: str) -> bool needs { Native } { Native.app_id_unregister(app_id) == 1i32 }

@@ -1,0 +1,267 @@
+/// Pictures for the UI: who they show, the newest one per person, and how often they are taken.
+namespace teams.media.video_frame
+
+pub const PERSON_FPS: u32 = 30u32
+pub const SCREEN_FPS: u32 = 15u32
+pub const PERSON_MAX_WIDTH: u32 = 640u32
+pub const SCREEN_MAX_WIDTH: u32 = 2560u32
+const GATE_SLACK: f64 = 0.8
+
+/// Whose pictures a video line carries.
+@derive(Eq, Show) pub enum VideoKey { Person { mri: str }, Screen, LocalCamera, LocalScreen }
+
+pub fn VideoKey.max_width(key: VideoKey) -> u32 { match key { .Screen | .LocalScreen => SCREEN_MAX_WIDTH, .Person { .. } | .LocalCamera => PERSON_MAX_WIDTH } }
+pub fn VideoKey.max_fps(key: VideoKey) -> u32 { match key { .Screen | .LocalScreen => SCREEN_FPS, .Person { .. } | .LocalCamera => PERSON_FPS } }
+
+/// BGRA, tightly packed, the byte order the GPU atlas of the UI expects.
+@derive(Eq) pub struct VideoPicture { pub width: u32, pub height: u32, pub bgra: Vec<u8> }
+
+pub fn VideoPicture.empty() -> VideoPicture { VideoPicture { width: 0u32, height: 0u32, bgra: [] } }
+
+pub fn VideoPicture.flip_horizontally(mut p: VideoPicture) {
+    let width = p.width.to_u64()
+    for row in 0..p.height.to_u64() {
+        for column in 0..width / 2 {
+            let a = (row * width + column) * 4
+            let b = (row * width + width - 1 - column) * 4
+            for i in 0..4u64 {
+                let kept = p.bgra[a + i]
+                p.bgra[a + i] = p.bgra[b + i]
+                p.bgra[b + i] = kept
+            }
+        }
+    }
+}
+
+pub fn VideoPicture.solid(width: u32, height: u32, blue: u8, green: u8, red: u8) -> VideoPicture {
+    let pixel = [blue, green, red, 255u8]
+    VideoPicture { width, height, bgra: Vec.from_fn(width.to_u64() * height.to_u64() * 4) { i => pixel[i % 4] } }
+}
+
+/// What the hub and the captures tell the call loop.
+@derive(Eq, Show) pub enum VideoUpdate {
+    /// New pictures are there to draw.
+    VideoReady
+    VideoStopped { key: VideoKey }
+    /// The list a capture saw, for the camera menu.
+    Cameras { cameras: Vec<teams.media.camera.CameraDevice> }
+    /// The newest capture ended by itself; the call switches the source off and says why.
+    CaptureStopped { source: teams.media.video_send.SendSource, reason: str }
+    /// A line for the call report.
+    Report { event: str, detail: str }
+}
+
+struct Route { mid: str, key: Option<VideoKey>, generation: u64 }
+
+pub struct HubState {
+    priv frames: Vec<(VideoKey, VideoPicture)> = []
+    priv pending: bool = false
+    priv routes: Vec<Route> = []
+    priv camera_binding: Option<str> = .None
+    priv camera_generation: u64 = 0
+    priv camera_key: Option<str> = .None
+    priv queued_picks: u64 = 0
+    /// The camera the running capture resolved to, once it listed the cameras.
+    priv camera_target: Option<teams.media.devices.DeviceChoice> = .None
+    /// The saved camera the call report already named as missing.
+    priv missing_camera: Option<teams.media.devices.DeviceChoice> = .None
+    priv camera_size: Option<(u32, u32)> = .None
+    priv screen_size: Option<(u32, u32)> = .None
+}
+
+/// The newest picture of everyone, and which line shows whom. Both sit
+/// behind one lock, so a frame taken before a route changed can't land after it.
+/// A forked task borrows the bare state and makes its own view with `over`.
+pub struct VideoHub { priv state: view std.sync.Shared<std.sync.Mutex<HubState>> }
+
+/// What `VideoHub` looks at. Its owner releases it.
+pub fn hub_state() -> std.sync.Shared<std.sync.Mutex<HubState>> { std.sync.Shared.new_mutex(HubState {}) }
+pub fn VideoHub.over(state: std.sync.Shared<std.sync.Mutex<HubState>>) -> VideoHub { VideoHub { state } }
+
+/// The device behind the self-view, independent of later default changes.
+pub fn VideoHub.camera_key(hub: VideoHub) -> Option<str> { hub.state.with_mutex() { mut s => s.camera_key.clone() } }
+/// The camera of the join preview: what a later open of the same camera asks for.
+pub fn VideoHub.camera_binding(hub: VideoHub) -> Option<str> { hub.state.with_mutex() { mut s => s.camera_binding.clone() } }
+
+/// Keep the separate preview suspended until the media loop processes
+/// every pick, including a pick that keeps the existing capture.
+pub fn VideoHub.queue_camera_pick(hub: VideoHub) { hub.state.with_mutex() { mut s => s.queued_picks += 1 } }
+pub fn VideoHub.finish_camera_pick(hub: VideoHub) { hub.state.with_mutex() { mut s => s.queued_picks = std.u64.saturating_sub(s.queued_picks, 1) } }
+pub fn VideoHub.camera_pick_pending(hub: VideoHub) -> bool { hub.state.with_mutex() { mut s => s.queued_picks != 0 } }
+
+/// Invalidate outstanding checks even if a stopped capture is still in its callback.
+pub fn VideoHub.reset_camera_key(hub: VideoHub, updates: std.sync.Channel<VideoUpdate>) {
+    hub.state.with_mutex() { mut s =>
+        s.camera_generation += 1
+        s.camera_key = .None
+        s.camera_binding = .None
+        s.camera_target = .None
+        drop_picture(mut s, .LocalCamera)
+    }
+    // The UI keeps a second copy after draining the hub.
+    let _ = updates.send(.VideoStopped { key: .LocalCamera })
+}
+pub fn VideoHub.camera_generation(hub: VideoHub) -> u64 { hub.state.with_mutex() { mut s => s.camera_generation } }
+
+pub fn VideoHub.camera_target(hub: VideoHub) -> Option<teams.media.devices.DeviceChoice> { hub.state.with_mutex() { mut s => s.camera_target.clone() } }
+
+/// The size of the newest frame that went to the encoder.
+pub fn VideoHub.note_camera_size(hub: VideoHub, size: (u32, u32)) { hub.state.with_mutex() { mut s => s.camera_size = .Some(size) } }
+pub fn VideoHub.note_screen_size(hub: VideoHub, size: (u32, u32)) { hub.state.with_mutex() { mut s => s.screen_size = .Some(size) } }
+pub fn VideoHub.camera_size(hub: VideoHub) -> Option<(u32, u32)> { hub.state.with_mutex() { mut s => s.camera_size } }
+pub fn VideoHub.screen_size(hub: VideoHub) -> Option<(u32, u32)> { hub.state.with_mutex() { mut s => s.screen_size } }
+
+/// What a capture does with the check before its open: note the camera
+/// it resolved to, and report a missing saved camera once
+/// per change. The camera list it saw goes to the camera menu, so the
+/// menu ticks the camera that runs: the default camera for a missing
+/// one, and a camera that is back once it is found again.
+/// False when another capture replaced it meanwhile: then nothing it found is reported. A menu
+/// pick that keeps the capture has no key and does not `opens` anything.
+pub fn VideoHub.publish_camera_check(hub: VideoHub, updates: std.sync.Channel<VideoUpdate>, generation: u64, choice: teams.media.devices.DeviceChoice, check: teams.media.camera.CameraCheck, opens: bool) -> bool {
+    let missing = false
+    let current = hub.state.with_mutex() { mut s =>
+        if s.camera_generation != generation {
+            false
+        } else {
+            if check.capture_key.is_some() {
+                s.camera_binding = check.capture_key.clone()
+                s.camera_key = check.capture_key.clone()
+            }
+            if opens { s.camera_target = .Some(if check.saved_missing { .SystemDefault } else { choice.clone() }) }
+            missing = teams.media.camera.missing_camera_changed(mut s.missing_camera, choice, check.saved_missing)
+            // Under the lock, so no replacement can report before this one.
+            if !check.cameras.is_empty() { let _ = updates.send(.Cameras { cameras: check.cameras.clone() }) }
+            true
+        }
+    }
+    if missing { let _ = updates.send(.Report { event: "camera device", detail: teams.media.camera.MISSING_CAMERA_DETAIL }) }
+    current
+}
+
+priv fn drop_picture(mut s: HubState, key: VideoKey) {
+    let kept: Vec<(VideoKey, VideoPicture)> = []
+    let old = std.mem.replace(mut s.frames, [])
+    while old.try_pop() is .Some((held, picture)) { if held != key { kept.push((held, move picture)) } }
+    s.frames = move kept
+}
+/// True when the UI has to hear about it: it was not told since it drained the hub.
+priv fn insert(mut s: HubState, key: VideoKey, mut picture: VideoPicture) -> bool {
+    let taken = VideoPicture.empty()
+    std.mem.swap(mut taken, mut picture)
+    let at = s.frames.len()
+    for i in 0..s.frames.len() { if s.frames[i].0 == key { at = i } }
+    if at < s.frames.len() { s.frames[at] = (key.clone(), move taken) } else { s.frames.push((key.clone(), move taken)) }
+    let first = !s.pending
+    s.pending = true
+    first
+}
+
+pub fn VideoHub.publish(hub: VideoHub, updates: std.sync.Channel<VideoUpdate>, key: VideoKey, move picture: VideoPicture) {
+    let given = move picture
+    let first = hub.state.with_mutex() { mut s => insert(mut s, key, mut given) }
+    if first { let _ = updates.send(.VideoReady) }
+}
+
+/// Publishes a self-view picture unless another camera capture replaced the one of `generation`.
+pub fn VideoHub.publish_camera(hub: VideoHub, updates: std.sync.Channel<VideoUpdate>, generation: u64, move picture: VideoPicture) -> bool {
+    let given = move picture
+    let current = true
+    let first = hub.state.with_mutex() { mut s =>
+        current = s.camera_generation == generation
+        current && insert(mut s, .LocalCamera, mut given)
+    }
+    if first { let _ = updates.send(.VideoReady) }
+    current
+}
+
+/// Publishes only if the line still shows whom it showed when the frame was taken, so a frame
+/// checked before a `forget` cannot land after it.
+pub fn VideoHub.publish_routed(hub: VideoHub, updates: std.sync.Channel<VideoUpdate>, mid: str, generation: u64, key: VideoKey, move picture: VideoPicture) -> bool {
+    let given = move picture
+    let current = true
+    let first = hub.state.with_mutex() { mut s =>
+        current = false
+        for r in s.routes { if r.mid == mid && r.key.is_some() && r.generation == generation { current = true } }
+        current && insert(mut s, key, mut given)
+    }
+    if first { let _ = updates.send(.VideoReady) }
+    current
+}
+
+pub fn VideoHub.drain(hub: VideoHub) -> Vec<(VideoKey, VideoPicture)> {
+    let out: Vec<(VideoKey, VideoPicture)> = []
+    hub.state.with_mutex() { mut s =>
+        s.pending = false
+        std.mem.swap(mut out, mut s.frames)
+    }
+    out
+}
+pub fn VideoHub.forget(hub: VideoHub, key: VideoKey) { hub.state.with_mutex() { mut s => drop_picture(mut s, key) } }
+
+/// Whose pictures the line shows from now on. The generation changes whenever the route does.
+pub fn VideoHub.route(hub: VideoHub, mid: str, key: Option<VideoKey>) {
+    hub.state.with_mutex() { mut s =>
+        let at = s.routes.len()
+        for i in 0..s.routes.len() { if s.routes[i].mid == mid { at = i } }
+        if at == s.routes.len() { s.routes.push(Route { mid: mid.clone(), key: .None, generation: 0 }) }
+        if s.routes[at].key != key {
+            s.routes[at].key = key.clone()
+            s.routes[at].generation += 1
+        }
+    }
+}
+/// The key and a generation that changes whenever the line's route changes.
+pub fn VideoHub.route_for(hub: VideoHub, mid: str) -> Option<(VideoKey, u64)> {
+    hub.state.with_mutex() { mut s =>
+        let found: Option<(VideoKey, u64)> = .None
+        for r in s.routes { if r.mid == mid && r.key is .Some(key) { found = .Some((key.clone(), r.generation)) } }
+        found
+    }
+}
+pub fn VideoHub.key_for(hub: VideoHub, mid: str) -> Option<VideoKey> { if hub.route_for(mid) is .Some((key, _)) { .Some(key.clone()) } else { .None } }
+pub fn VideoHub.is_current(hub: VideoHub, mid: str, generation: u64) -> bool { if hub.route_for(mid) is .Some((_, now)) { now == generation } else { false } }
+
+/// Lets through at most so many frames a second. Times are nanoseconds.
+@derive(Copy) pub struct FrameGate { priv interval: u64, priv last: Option<u64> }
+
+pub fn FrameGate.new(frames_per_second: u32) -> FrameGate {
+    FrameGate { interval: (1000000000.0 * GATE_SLACK).to_u64() / std.num.max(frames_per_second, 1u32).to_u64(), last: .None }
+}
+pub fn FrameGate.admit(mut gate: FrameGate, now: u64) -> bool {
+    let due = match gate.last { .None => true, .Some(last) => std.u64.saturating_sub(now, last) >= gate.interval }
+    if due { gate.last = .Some(now) }
+    due
+}
+
+pub fn fit_width(width: u32, height: u32, max_width: u32) -> (u32, u32) {
+    if width <= max_width || width == 0u32 { return (width / 2u32 * 2u32, height / 2u32 * 2u32) }
+    let scaled = (height.to_u64() * max_width.to_u64() / width.to_u64()).to_u32()
+    (max_width / 2u32 * 2u32, std.num.max(scaled, 2u32) / 2u32 * 2u32)
+}
+
+priv fn target_dimensions(width: u32, height: u32, max_width: u32) -> Option<(u32, u32)> {
+    if width < 2u32 || height < 2u32 { return .None }
+    let (to_width, to_height) = fit_width(width, height, max_width)
+    if to_width < 2u32 || to_height < 2u32 || to_width > 0x7fffffffu32 / 4u32 || to_height > 0x7fffffffu32 { return .None }
+    .Some((to_width, to_height))
+}
+
+/// Does not release the frame.
+pub fn picture_from_frame(frame: teams.media.webrtc.NativeFrame, max_width: u32) -> Option<VideoPicture> needs { teams.media.webrtc.Native } {
+    let .Some((width, height)) = target_dimensions(frame.width, frame.height, max_width) else { return .None }
+    try {
+        if (width, height) == (frame.width, frame.height) { return .Some(VideoPicture { width, height, bgra: frame.to_pixels(false)? }) }
+        let scaled = frame.scale(width, height)?
+        let bgra = scaled.to_pixels(false) ?? []
+        scaled.release()
+        if bgra.is_empty() { Option<VideoPicture>.None } else { Option<VideoPicture>.Some(VideoPicture { width, height, bgra: move bgra }) }
+    } catch { teams.media.webrtc.RtcError { .. } => Option<VideoPicture>.None }
+}
+
+pub fn picture_from_i420(buffer: teams.media.webrtc.I420Buffer, max_width: u32) -> Option<VideoPicture> {
+    let .Some((width, height)) = target_dimensions(buffer.width, buffer.height, max_width) else { return .None }
+    if (width, height) != (buffer.width, buffer.height) { return .Some(bgra_from_i420(teams.media.yuv.scale_i420(buffer, width, height))) }
+    .Some(bgra_from_i420(buffer))
+}
+pub fn bgra_from_i420(buffer: teams.media.webrtc.I420Buffer) -> VideoPicture { VideoPicture { width: buffer.width, height: buffer.height, bgra: teams.media.yuv.i420_to_argb(buffer) } }

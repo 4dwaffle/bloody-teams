@@ -1,0 +1,534 @@
+/// Which windows a call has and where they are: `CallWindows`.
+///
+/// `CallWindows.tick` runs ten times a second. It reads `AppState` and the native windows, decides, moves what is open and
+/// says in `is_wanted` and `spec` what the app shows; the runner of `ui.app` opens and closes the windows from that. Positions
+/// are physical pixels.
+namespace teams.call_shell
+
+const TICK: std.time.Duration = std.time.Duration { ns: 100_000_000i64 }
+const IDLE_TICK: std.time.Duration = std.time.Duration { ns: 250_000_000i64 }
+priv const SLOW_TICK_EVERY: u32 = 5u32
+priv const BORDER_SIDES: u8 = 4u8
+pub const POP_OUT_SIZE: (f32, f32) = (960.0, 600.0)
+/// How much of the display the window of shared content may take.
+priv const POP_OUT_SHARE: f64 = 0.9
+
+/// A window of the call. The app wraps it in the id of its own windows.
+@derive(Copy, Eq, Show)
+pub enum CallWindow {
+    /// The meeting window: like Teams, a call or meeting runs in its own window and the main window stays free for chats.
+    Stage
+    /// A second meeting's preview must leave the live call and its controls visible.
+    Preview
+    /// Shared content in a window of its own.
+    PopOut
+    Bar
+    Mini
+    Gallery
+    Border { side: u8 }
+}
+
+fn CallWindow.surface(w: CallWindow) -> Option<teams.call.Surface> {
+    match w { .Bar => .Some(.ShareBar), .Mini => .Some(.Mini), .Gallery => .Some(.Gallery), .Border { .. } => .Some(.Border), _ => .None }
+}
+
+/// What the controller does with native windows. A service, so tests can stand in for Windows.
+pub shareable service WindowSystem {
+    fn minimized(handle: i64) -> bool
+    fn rect(handle: i64) -> Option<teams.desktop.ScreenRect>
+    fn work_area(handle: i64) -> Option<teams.desktop.WorkArea>
+    fn work_area_at(x: i32, y: i32) -> Option<teams.desktop.WorkArea>
+    fn share_geometry(kind: teams.calling.ShareKind, id: u64) -> Option<teams.desktop.ShareGeometry>
+    /// Moves a window without activating it. `keep_stack`: it stays where it is between the others, else it goes on top.
+    fn place(handle: i64, rect: teams.desktop.ScreenRect, keep_stack: bool) -> ()
+    /// A new small window: not in the task bar, and what others must not see is kept out of captures.
+    fn prepare(handle: i64, excluded: bool, click_through: bool) -> ()
+    fn raise(handle: i64) -> ()
+    fn stack_above(shared: i64, group: Vec<i64>) -> ()
+    fn pointer_over(handle: i64) -> bool
+    /// Where the tones of calls play. Nothing is the default of Windows.
+    fn sound_output(key: Option<str>) -> ()
+}
+
+pub layer WindowSystem.Live: WindowSystem needs { teams.desktop.Native } {
+    fn minimized(handle: i64) -> bool { teams.desktop.window_minimized(handle) }
+    fn rect(handle: i64) -> Option<teams.desktop.ScreenRect> { teams.desktop.window_rect(handle) }
+    fn work_area(handle: i64) -> Option<teams.desktop.WorkArea> { teams.desktop.work_area(handle) }
+    fn work_area_at(x: i32, y: i32) -> Option<teams.desktop.WorkArea> { teams.desktop.work_area_at(x, y) }
+    fn share_geometry(kind: teams.calling.ShareKind, id: u64) -> Option<teams.desktop.ShareGeometry> { teams.desktop.share_geometry(kind, id) }
+    fn place(handle: i64, rect: teams.desktop.ScreenRect, keep_stack: bool) -> () {
+        if keep_stack { teams.desktop.place_rect(handle, rect.left, rect.top, rect.width(), rect.height()) }
+        else { teams.desktop.place(handle, rect.left, rect.top, rect.width(), rect.height()) }
+    }
+    fn prepare(handle: i64, excluded: bool, click_through: bool) -> () {
+        teams.desktop.prepare_toast_window(handle)
+        if excluded { teams.desktop.exclude_from_capture(handle) }
+        if click_through { teams.desktop.make_click_through(handle) }
+    }
+    fn raise(handle: i64) -> () { teams.desktop.restore_and_raise(handle) }
+    fn stack_above(shared: i64, group: Vec<i64>) -> () { teams.desktop.stack_group_above(shared, group.view_of()) }
+    fn pointer_over(handle: i64) -> bool { teams.desktop.pointer_over(handle) }
+    fn sound_output(key: Option<str>) -> () { teams.desktop.set_sound_output(key) }
+}
+
+/// The windows that are open now, with their handles.
+pub struct OpenWindows { pub main: i64 = 0i64, pub open: Vec<(CallWindow, i64)> = [] }
+
+pub fn OpenWindows.of(o: OpenWindows, window: CallWindow) -> Option<i64> {
+    for one in o.open { if one.0 == window && one.1 != 0i64 { return .Some(one.1) } }
+    .None
+}
+
+/// A small window. The app shows it once it is at its place.
+struct Placed {
+    window: CallWindow
+    /// Its size when it opened, in points. The system resizes it from then on.
+    size: ui.app.Size
+    prepared: bool = false
+    rect: Option<teams.desktop.ScreenRect> = .None
+    retry: Option<teams.desktop.ScreenRect> = .None
+    /// The shared window that its frame follows in the stack.
+    anchor: Option<i64> = .None
+    visible: bool = true
+}
+
+fn Placed.place(mut p: Placed, handle: Option<i64>, rect: teams.desktop.ScreenRect) needs { WindowSystem } {
+    if p.rect == .Some(rect) { return }
+    let .Some(native) = handle else { return }
+    WindowSystem.place(native, rect, p.anchor.is_some())
+    // A mixed-DPI monitor transition can resize the native window during SetWindowPos.
+    // Allow one correction per target, even if Windows permanently rounds its bounds.
+    let actual = WindowSystem.rect(native)
+    if p.retry != .Some(rect) && actual.is_some() && actual != .Some(rect) {
+        p.retry = .Some(rect)
+        p.rect = .None
+    } else {
+        p.retry = .None
+        p.rect = .Some(rect)
+    }
+}
+
+struct ShareSession {
+    started: std.time.Instant
+    source: Option<teams.calling.ShareSource> = .None
+    geometry: Option<teams.desktop.ShareGeometry> = .None
+    minimize_checked: bool = false
+}
+
+/// What only the runner can do.
+@derive(Copy, Eq, Show)
+pub enum WindowOrder { Minimize { window: CallWindow } }
+
+pub struct CallWindows {
+    stage: bool = false
+    /// The preview of a meeting beside the running one, by the id of its join.
+    preview: Option<u64> = .None
+    pop_out: Option<ui.app.Size> = .None
+    /// The window of the content opened before there was a picture: how large it may be when one comes.
+    pop_out_limit: Option<(f32, f32)> = .None
+    stage_closed_by_user: bool = false
+    stage_closed_call: Option<u64> = .None
+    seen_viewing: Option<bool> = .None
+    work_area: Option<teams.desktop.WorkArea> = .None
+    minimized: bool = false
+    small: Vec<Placed> = []
+    share: Option<ShareSession> = .None
+    pinned: bool = false
+    bar_idle_since: std.time.Instant
+    bar_collapsed: bool = false
+    mini_saved: Option<(i32, i32)> = .None
+    mini_seen: Option<(i32, i32)> = .None
+    gallery_saved: Option<(i32, i32)> = .None
+    gallery_seen: Option<(i32, i32)> = .None
+    gallery: teams.call.GalleryLayout
+    speaker_only: bool = false
+    minimized_for_share: bool = false
+    ticks: u32 = 0u32
+}
+
+pub bundle WindowNeeds = { WindowSystem, teams.state.Ui }
+
+fn saved_position(app: teams.state.AppState, key: str) -> Option<(i32, i32)> needs { teams.store.Native } {
+    if teams.state.stored_meta(app.store, key) is .Some(text) { teams.call.parse_position(text) } else { .None }
+}
+
+pub fn CallWindows.new(app: teams.state.AppState, now: std.time.Instant) -> CallWindows needs { teams.store.Native } {
+    CallWindows {
+        bar_idle_since: now, gallery: teams.call.gallery_layout(0, true, std.f32.MAX),
+        mini_saved: saved_position(app, teams.call.MINI_POSITION_KEY), gallery_saved: saved_position(app, teams.call.GALLERY_POSITION_KEY),
+    }
+}
+
+// ---- what the screens and the app ask ----
+
+pub fn CallWindows.sharing(w: CallWindows) -> bool { w.share.is_some() }
+pub fn CallWindows.toggle_speaker_only(mut w: CallWindows) { w.speaker_only = !w.speaker_only }
+
+/// "Sharing screen 01:05".
+pub fn CallWindows.share_text(w: CallWindows, now: std.time.Instant) -> str {
+    let .Some(session) = w.share else { return "" }
+    let what = if session.source is .Some(source) && source.kind == .Window { "window" } else { "screen" }
+    "Sharing $what ${teams.call_model.format_elapsed(std.time.since(session.started, now))}"
+}
+
+pub fn CallWindows.toggle_pin(mut w: CallWindows, now: std.time.Instant) {
+    w.pinned = !w.pinned
+    w.bar_idle_since = now
+}
+
+pub fn CallWindows.wake_bar(mut w: CallWindows, now: std.time.Instant) {
+    w.bar_idle_since = now
+    w.bar_collapsed = false
+}
+
+/// Every window that should be open now.
+pub fn CallWindows.wanted(w: CallWindows) -> Vec<CallWindow> {
+    let out: Vec<CallWindow> = []
+    if w.stage { out.push(.Stage) }
+    if w.preview.is_some() { out.push(.Preview) }
+    if w.pop_out.is_some() { out.push(.PopOut) }
+    for one in w.small { out.push(one.window) }
+    out
+}
+
+/// How `window` opens and whether it shows.
+pub fn CallWindows.kind(w: CallWindows, window: CallWindow) -> ui.app.WindowKind {
+    match window {
+        .Stage | .Preview => .Standard {
+            initial_size: ui.app.Size.new(teams.call.CALL_WINDOW_SIZE.0, teams.call.CALL_WINDOW_SIZE.1), min: .Some(ui.app.Size.new(teams.call.CALL_WINDOW_MIN_SIZE.0, teams.call.CALL_WINDOW_MIN_SIZE.1)), borderless: true,
+        }
+        .PopOut => .Standard { initial_size: w.pop_out ?? ui.app.Size.new(POP_OUT_SIZE.0, POP_OUT_SIZE.1) }
+        .Bar | .Mini | .Gallery | .Border { .. } => {
+            let at = w.small_at(window)
+            let (size, shown) = if at is .Some(n) { (w.small[n].size, w.small[n].visible && w.small[n].rect.is_some()) } else { (ui.app.Size.new(10.0, 10.0), false) }
+            // It opens hidden, goes to its place and shows then: no jump over the screen.
+            .FloatingPanel { size, focus: .NoKey, ignores_mouse: window is .Border { .. }, close: .Ask, visible: shown }
+        }
+    }
+}
+
+fn CallWindows.small_at(w: CallWindows, window: CallWindow) -> Option<u64> { w.small.find_index { one => one.window == window } }
+
+// ---- the stage ----
+
+pub fn CallWindows.stage_wanted(w: CallWindows, app: teams.state.AppState) -> bool {
+    app.call.is_some() || app.call_end.is_some() || (app.prejoin is .Some(pending) && !pending.separate_window)
+}
+
+fn call_id(app: teams.state.AppState) -> Option<u64> { if app.call is .Some(call) { .Some(call.id) } else { .None } }
+
+fn CallWindows.sync_stage(mut w: CallWindows, mut app: teams.state.AppState, mut cx: teams.state.Cx) {
+    let wanted = w.stage_wanted(app)
+    let current = call_id(app)
+    let another_call = current.is_some() && current != w.stage_closed_call
+    if w.stage_closed_by_user && !another_call {
+        if !wanted { w.stage_closed_by_user = false }
+        else if current.is_none() { app.dismiss_call_end(mut cx) }
+        return
+    }
+    w.stage_closed_by_user = false
+    if wanted { w.stage = true } else if w.stage { w.forget_stage() }
+}
+
+fn CallWindows.forget_stage(mut w: CallWindows) {
+    w.stage = false
+    w.minimized = false
+    w.minimized_for_share = false
+    w.seen_viewing = .None
+}
+
+/// Leaves what the window shows. True when the window may close.
+fn leave_or_dismiss(mut app: teams.state.AppState, pending: Option<u64>, mut cx: teams.state.Cx) -> bool needs { teams.state.Ui } {
+    if pending is .Some(id) { return app.cancel_pending_join(id, mut cx) }
+    if app.call.is_some() {
+        app.leave_call(mut cx)
+        // Keep the stage for the remaining meeting's Resume screen.
+        return !(app.held_call is .Some(held) && held.model.kind == .Meeting)
+    }
+    app.dismiss_call_end(mut cx)
+    true
+}
+
+/// The user closed `window`.
+pub fn CallWindows.close_asked(mut w: CallWindows, mut app: teams.state.AppState, window: CallWindow, mut cx: teams.state.Cx) needs { teams.state.Ui } {
+    match window {
+        .Stage => {
+            let pending: Option<u64> = if app.prejoin is .Some(own) && !own.separate_window { .Some(own.id) } else { .None }
+            let current = call_id(app)
+            if !leave_or_dismiss(mut app, pending, mut cx) { return }
+            w.forget_stage()
+            w.stage_closed_by_user = true
+            w.stage_closed_call = current
+        }
+        .Preview => { if w.preview is .Some(id) && leave_or_dismiss(mut app, .Some(id), mut cx) { w.preview = .None } }
+        .PopOut => {
+            w.pop_out = .None
+            app.return_stage_from_pop_out(mut cx)
+        }
+        // The small windows go with what they show.
+        .Bar | .Mini | .Gallery | .Border { .. } => ()
+    }
+}
+
+/// Whether the join with this id still waits in its own window.
+fn preview_pending(app: teams.state.AppState, id: u64) -> bool { app.prejoin is .Some(join) && join.separate_window && join.id == id }
+
+fn CallWindows.sync_preview(mut w: CallWindows, app: teams.state.AppState) {
+    if w.preview is .Some(id) && preview_pending(app, id) { return }
+    w.preview = if app.prejoin is .Some(pending) && pending.separate_window { .Some(pending.id) } else { .None }
+}
+
+fn CallWindows.refresh_stage_window(mut w: CallWindows, open: OpenWindows) needs { WindowSystem } {
+    let stage = open.of(.Stage)
+    let minimized = stage is .Some(handle) && WindowSystem.minimized(handle)
+    if w.minimized && !minimized { w.minimized_for_share = false }
+    w.minimized = minimized
+    if minimized { return }
+    let native = stage ?? open.main
+    if native != 0i64 && WindowSystem.work_area(native) is .Some(area) { w.work_area = .Some(area) }
+}
+
+/// Minimizing the window leaves the view of the call, and the other way round.
+fn CallWindows.sync_viewing(mut w: CallWindows, mut app: teams.state.AppState, open: OpenWindows, mut orders: Vec<WindowOrder>, mut cx: teams.state.Cx) needs { WindowSystem } {
+    let .Some(call) = app.call else { return }
+    let viewing = call.viewing
+    let .Some(stage) = open.of(.Stage) else { return }
+    if w.seen_viewing == .Some(viewing) {
+        if viewing == w.minimized {
+            w.seen_viewing = .Some(!viewing)
+            app.show_call(!viewing, mut cx)
+        }
+        return
+    }
+    w.seen_viewing = .Some(viewing)
+    if viewing && w.minimized { WindowSystem.raise(stage) }
+    else if !viewing && !w.minimized { orders.push(.Minimize { window: .Stage }) }
+}
+
+pub fn CallWindows.return_to_call(mut w: CallWindows, mut app: teams.state.AppState, open: OpenWindows, mut cx: teams.state.Cx) needs { WindowSystem } {
+    if open.of(.Stage) is .Some(stage) { WindowSystem.raise(stage) }
+    app.show_call(true, mut cx)
+}
+
+// ---- one turn ----
+
+/// Nothing of a call is there or was a moment ago.
+pub fn CallWindows.idle(w: CallWindows, app: teams.state.AppState) -> bool {
+    !w.stage_wanted(app) && app.prejoin.is_none() && w.preview.is_none() && !w.stage && !w.stage_closed_by_user && w.share.is_none() && w.small.is_empty() && w.pop_out.is_none()
+}
+
+/// Brings the windows in line with the call. Gives what the runner has to do and when the next turn is due.
+pub fn CallWindows.tick(mut w: CallWindows, mut app: teams.state.AppState, open: OpenWindows, screen: Option<(f32, f32)>, now: std.time.Instant, mut orders: Vec<WindowOrder>, mut cx: teams.state.Cx) -> std.time.Duration needs { WindowNeeds } {
+    if w.idle(app) { return IDLE_TICK }
+    w.ticks = w.ticks.wrapping_add(1u32)
+    let slow = w.ticks % SLOW_TICK_EVERY == 0u32
+    w.prepare_new(open)
+    w.sync_stage(mut app, mut cx)
+    w.sync_preview(app)
+    w.refresh_stage_window(open)
+    w.sync_viewing(mut app, open, mut orders, mut cx)
+    w.sync_share(mut app, slow, open, now, mut orders, mut cx)
+    w.sync_pop_out(app, screen)
+    w.sync_monitor(app, open)
+    if slow {
+        w.track_position(.Mini, app, open)
+        w.track_position(.Gallery, app, open)
+    }
+    TICK
+}
+
+fn CallWindows.prepare_new(mut w: CallWindows, open: OpenWindows) needs { WindowSystem } {
+    for one in mut w.small {
+        if one.prepared { continue }
+        let .Some(handle) = open.of(one.window) else { continue }
+        one.prepared = true
+        let excluded = one.window.surface() is .Some(surface) && teams.call.excluded_from_capture(surface)
+        WindowSystem.prepare(handle, excluded, one.window is .Border { .. })
+    }
+}
+
+// ---- the share ----
+
+fn shared_source(app: teams.state.AppState) -> Option<teams.calling.ShareSource> { if app.call is .Some(call) { call.model.local_share_source.clone() } else { .None } }
+
+/// Without a work area the share bar never opens. The main display has the point 0, 0.
+fn display_work_area() -> Option<teams.desktop.WorkArea> needs { WindowSystem } { WindowSystem.work_area_at(0i32, 0i32) }
+
+fn CallWindows.sync_share(mut w: CallWindows, mut app: teams.state.AppState, slow: bool, open: OpenWindows, now: std.time.Instant, mut orders: Vec<WindowOrder>, mut cx: teams.state.Cx) needs { WindowSystem } {
+    let .Some(source) = shared_source(app) else {
+        w.end_share(mut app, open, mut cx)
+        return
+    }
+    let refresh = slow
+    let session = std.mem.replace(mut w.share, .None) ?? {
+        w.bar_idle_since = now
+        refresh = true
+        ShareSession { started: now }
+    }
+    if !(session.source is .Some(known) && known == source) { refresh = true }
+    session.source = .Some(source.clone())
+    let shared_window: Option<i64> = if source.kind == .Window { .Some(source.id.to_i64()) } else { .None }
+    if refresh || shared_window.is_some() { session.geometry = WindowSystem.share_geometry(source.kind, source.id) }
+    let geometry = session.geometry
+    let check = !session.minimize_checked
+    session.minimize_checked = true
+    w.share = .Some(session)
+    if check { w.minimize_for_share(app, if geometry is .Some(g) { .Some(g.target) } else { .None }, open, mut orders) }
+    let area = if geometry is .Some(g) { Option<teams.desktop.WorkArea>.Some(g.work) } else if w.work_area.is_some() { w.work_area } else { display_work_area() }
+    let .Some(work) = area else { return }
+    let can_collapse = open.of(.Bar).is_some()
+    w.bar_collapsed = can_collapse && teams.call.bar_collapsed(w.pinned, std.time.since(w.bar_idle_since, now))
+    w.ensure(.Bar, teams.call.bar_rect(work, w.bar_collapsed), work.scale, true, open)
+    match teams.call.border_visibility(shared_window.is_some(), geometry.is_some()) {
+        .Show => {
+            let target = if geometry is .Some(g) { g.target } else { return }
+            let rects = teams.call.border_rects(target, teams.call.border_thickness(work.scale))
+            for side in 0u8..BORDER_SIDES {
+                if w.small_at(.Border { side }) is .Some(n) {
+                    w.small[n].anchor = shared_window
+                    w.small[n].visible = true
+                }
+                w.ensure(.Border { side }, rects[side.to_u64()], work.scale, true, open)
+            }
+            w.restack_borders(shared_window, open)
+        }
+        .Hide => for side in 0u8..BORDER_SIDES { if w.small_at(.Border { side }) is .Some(n) { w.small[n].visible = false } }
+        .Close => w.close_borders()
+    }
+}
+
+fn CallWindows.local_share(w: CallWindows) -> teams.call.LocalShare {
+    let kind: Option<teams.calling.ShareKind> = if w.share is .Some(session) && session.source is .Some(source) { .Some(source.kind) } else { .None }
+    teams.call.local_share(kind, w.share.is_some())
+}
+
+/// The call window goes out of the way when it lies on the shared screen.
+fn CallWindows.minimize_for_share(mut w: CallWindows, app: teams.state.AppState, shared: Option<teams.desktop.ScreenRect>, open: OpenWindows, mut orders: Vec<WindowOrder>) needs { WindowSystem } {
+    if w.minimized { return }
+    let .Some(stage) = open.of(.Stage) else { return }
+    let portal = app.call is .Some(call) && call.model.uses_portal_picker()
+    if !teams.call.minimize_on_share_start(w.local_share(), WindowSystem.rect(stage), shared, portal) { return }
+    w.minimized_for_share = true
+    orders.push(.Minimize { window: .Stage })
+}
+
+fn CallWindows.end_share(mut w: CallWindows, mut app: teams.state.AppState, open: OpenWindows, mut cx: teams.state.Cx) needs { WindowSystem } {
+    if w.share.is_none() { return }
+    w.share = .None
+    if w.minimized_for_share && w.minimized {
+        // Screen share auto-minimized the call window; restore it fully.
+        w.return_to_call(mut app, open, mut cx)
+    } else if open.of(.Stage) is .Some(stage) {
+        // Window share (or screen share with no overlap): window was never
+        // minimized, but still needs to come to the front.
+        WindowSystem.raise(stage)
+    }
+    w.minimized_for_share = false
+    w.bar_collapsed = false
+    w.close(.Bar)
+    w.close_borders()
+}
+
+fn CallWindows.close_borders(mut w: CallWindows) { for side in 0u8..BORDER_SIDES { w.close(.Border { side }) } }
+
+fn CallWindows.restack_borders(w: CallWindows, shared_window: Option<i64>, open: OpenWindows) needs { WindowSystem } {
+    let .Some(shared) = shared_window else { return }
+    let group: Vec<i64> = []
+    for side in 0u8..BORDER_SIDES { if open.of(.Border { side }) is .Some(handle) { group.push(handle) } }
+    WindowSystem.stack_above(shared, group)
+}
+
+// ---- the other windows ----
+
+/// `screen` is the size of the newest picture of the shared content.
+fn CallWindows.sync_pop_out(mut w: CallWindows, app: teams.state.AppState, screen: Option<(f32, f32)>) needs { WindowSystem } {
+    let wanted = app.call is .Some(call) && call.share_stage.popped && call.model.screen_sharer.is_some()
+    if !wanted {
+        w.pop_out = .None
+        return
+    }
+    if w.pop_out.is_some() { return }
+    let limit = POP_OUT_SIZE
+    if display_work_area() is .Some(work) {
+        limit = (
+            std.f32.min(POP_OUT_SIZE.0, ((work.right - work.left).to_f64() / work.scale * POP_OUT_SHARE).to_f32()),
+            std.f32.min(POP_OUT_SIZE.1, ((work.bottom - work.top).to_f64() / work.scale * POP_OUT_SHARE).to_f32()),
+        )
+    }
+    let size = teams.call_model.contain_size(limit, screen ?? (16.0, 9.0))
+    w.pop_out = .Some(ui.app.Size.new(size.0, size.1))
+    w.pop_out_limit = if screen.is_some() { .None } else { .Some(limit) }
+}
+
+/// The size for the first picture, once. Not after the user has changed the size.
+fn CallWindows.fit_pop_out(mut w: CallWindows, now: ui.Size, screen: Option<(f32, f32)>) -> Option<(f32, f32)> {
+    let .Some(limit) = w.pop_out_limit else { return .None }
+    let .Some(opened) = w.pop_out else { return .None }
+    let same = (opened.w - now.w).abs() < 1.0 && (opened.h - now.h).abs() < 1.0
+    if same && screen.is_none() { return .None }
+    w.pop_out_limit = .None
+    if !same { return .None }
+    let .Some(picture) = screen else { return .None }
+    .Some(teams.call_model.contain_size(limit, picture))
+}
+
+fn CallWindows.sync_monitor(mut w: CallWindows, app: teams.state.AppState, open: OpenWindows) needs { WindowSystem } {
+    let plan = teams.call.overlay_plan(app.call.is_some(), w.local_share(), w.minimized, w.speaker_only)
+    let area = if w.work_area.is_some() { w.work_area } else { display_work_area() }
+    if plan.monitor == .Mini && area is .Some(main) {
+        w.close(.Gallery)
+        let work = teams.call.mini_work_area(main, w.mini_saved, { x, y => WindowSystem.work_area_at(x, y) })
+        w.ensure(.Mini, teams.call.mini_rect(work, w.mini_saved), work.scale, false, open)
+    } else if plan.monitor == .Gallery && area is .Some(main) {
+        w.close(.Mini)
+        w.place_gallery(app, main, open)
+    } else {
+        w.close(.Mini)
+        w.close(.Gallery)
+    }
+}
+
+fn CallWindows.place_gallery(mut w: CallWindows, app: teams.state.AppState, main: teams.desktop.WorkArea, open: OpenWindows) needs { WindowSystem } {
+    let work = teams.call.mini_work_area(main, w.gallery_saved, { x, y => WindowSystem.work_area_at(x, y) })
+    let (others, self_tile) = if app.call is .Some(call) { (teams.call.gallery_candidates(call.model).len(), !call.model.view.hide_me) } else { (0u64, true) }
+    w.gallery = teams.call.gallery_layout(others, self_tile, teams.call.gallery_available_height(work))
+    let handle = open.of(.Gallery)
+    let origin = w.gallery_saved
+    if handle is .Some(own) && WindowSystem.rect(own) is .Some(rect) { origin = .Some((rect.left, rect.top)) }
+    let rect = teams.call.gallery_rect(work, w.gallery, origin)
+    let .Some(n) = w.small_at(.Gallery) else {
+        w.ensure(.Gallery, teams.call.gallery_rect(work, w.gallery, w.gallery_saved), work.scale, false, open)
+        return
+    }
+    // The user may have moved it: only another size changes it.
+    let known = w.small[n].rect
+    if known is .Some(old) {
+        if old.width() != rect.width() || old.height() != rect.height() { w.small[n].place(handle, rect) }
+    } else { w.small[n].place(handle, teams.call.gallery_rect(work, w.gallery, w.gallery_saved)) }
+}
+
+/// Saves where the user left a small window, once it has not moved for a while.
+fn CallWindows.track_position(mut w: CallWindows, window: CallWindow, app: teams.state.AppState, open: OpenWindows) needs { WindowSystem, teams.store.Native } {
+    let .Some(n) = w.small_at(window) else { return }
+    if w.small[n].rect.is_none() { return }
+    let .Some(handle) = open.of(window) else { return }
+    let .Some(rect) = WindowSystem.rect(handle) else { return }
+    let position = Option<(i32, i32)>.Some((rect.left, rect.top))
+    let mini = window == .Mini
+    let settled = (if mini { w.mini_seen } else { w.gallery_seen }) == position
+    if mini { w.mini_seen = position } else { w.gallery_seen = position }
+    if !settled || (if mini { w.mini_saved } else { w.gallery_saved }) == position { return }
+    if mini { w.mini_saved = position } else { w.gallery_saved = position }
+    teams.state.save_meta(app.store, if mini { teams.call.MINI_POSITION_KEY } else { teams.call.GALLERY_POSITION_KEY }, teams.call.format_position(rect.left, rect.top))
+}
+
+/// Opens the window, or moves it. One the user can move keeps its place unless `follow`.
+fn CallWindows.ensure(mut w: CallWindows, window: CallWindow, rect: teams.desktop.ScreenRect, scale: f64, follow: bool, open: OpenWindows) needs { WindowSystem } {
+    let .Some(n) = w.small_at(window) else {
+        w.small.push(Placed { window, size: ui.app.Size.new((rect.width().to_f64() / scale).to_f32(), (rect.height().to_f64() / scale).to_f32()) })
+        return
+    }
+    if w.small[n].rect.is_none() || (follow && w.small[n].rect != .Some(rect)) { w.small[n].place(open.of(window), rect) }
+}
+
+fn CallWindows.close(mut w: CallWindows, window: CallWindow) { w.small.retain { one => one.window != window } }

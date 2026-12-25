@@ -1,0 +1,186 @@
+/// The form for a new meeting. Making and forwarding meetings is here too.
+namespace teams.state
+
+const HALF_HOUR_NS: i64 = 1_800_000_000_000
+const DAY_NS: i64 = 86_400_000_000_000
+/// Length of a new meeting when nothing else sets it (Teams: 30 minutes).
+pub const DEFAULT_LENGTH_MINUTES: i64 = 30
+
+@derive(Eq, Show) pub struct Invitee { pub user_id: str, pub name: str, pub mail: Option<str> }
+
+/// The times that start with `local_` are what the clock shows, as if it showed UTC.
+@derive(Eq, Show)
+pub struct MeetingDraft {
+    pub subject: str
+    pub start: std.time.Timestamp
+    pub end: std.time.Timestamp
+    pub local_start: std.time.Timestamp
+    pub local_end: std.time.Timestamp
+    pub time_zone_name: Option<str>
+    /// Days the mailbox-zone date is ahead of the picked date, see `teams.chatsvc.NewEvent`.
+    pub day_shift: i64
+    pub repeat: teams.chatsvc.Repeat
+    pub details: str
+    pub show_as: teams.chatsvc.ShowAs
+    pub people: Vec<Invitee>
+    pub rooms: Vec<teams.graph.MeetingRoom>
+    /// Typed place that is not a room of the organization.
+    pub location: Option<str>
+}
+
+/// Why the form cannot be sent, ready to show.
+@derive(Eq, Show) pub struct FormError { pub message: str }
+
+fn zone_offset_ns(zone: teams.base.format.Zone, at: std.time.Timestamp) -> i64 needs { std.sys.Clock } {
+    let seconds = match zone { .Local => std.sys.Clock.zone_offset(at) ?? 0, .Fixed { seconds_east } => seconds_east }
+    seconds * 1_000_000_000
+}
+
+/// The start and end that the form offers, as the clock shows them.
+pub fn default_window(now: std.time.Timestamp, zone: teams.base.format.Zone) -> (std.time.Timestamp, std.time.Timestamp) needs { std.sys.Clock } {
+    let local = now.ns + zone_offset_ns(zone, now)
+    let start = (std.i64.div_floor(local, HALF_HOUR_NS) + 1) * HALF_HOUR_NS
+    (std.time.Timestamp { ns: start }, std.time.Timestamp { ns: start + DEFAULT_LENGTH_MINUTES * 60_000_000_000 })
+}
+
+fn wall_clock(date: teams.call_model.NaiveDate, time: teams.call_model.NaiveTime) -> std.time.Timestamp {
+    std.time.Timestamp { ns: date.days_since_epoch * DAY_NS + time.ns_of_day }
+}
+
+/// The first moment at which the clock shows `wall`. None in the hour that a change to summer time leaves out.
+fn utc_of(zone: teams.base.format.Zone, wall: std.time.Timestamp) -> Option<std.time.Timestamp> needs { std.sys.Clock } {
+    let before = zone_offset_ns(zone, std.time.Timestamp { ns: wall.ns - DAY_NS })
+    let after = zone_offset_ns(zone, std.time.Timestamp { ns: wall.ns + DAY_NS })
+    let found: Option<std.time.Timestamp> = .None
+    for offset in [before, after] {
+        let moment = std.time.Timestamp { ns: wall.ns - offset }
+        if zone_offset_ns(zone, moment) != offset { continue }
+        let earlier = if found is .Some(known) { moment.ns < known.ns } else { true }
+        if earlier { found = .Some(moment) }
+    }
+    found
+}
+
+pub struct FormValues {
+    pub subject: str
+    pub date: Option<teams.call_model.NaiveDate>
+    pub start: teams.call_model.NaiveTime
+    pub end: teams.call_model.NaiveTime
+    pub repeat: teams.chatsvc.Repeat
+    pub details: str
+    pub show_as: teams.chatsvc.ShowAs
+    pub people: Vec<Invitee>
+    pub rooms: Vec<teams.graph.MeetingRoom>
+    /// Typed place that is not a room of the organization.
+    pub location: Option<str>
+}
+
+/// The moment a date and wall-clock time of the form stand for.
+pub fn form_window(
+    date: teams.call_model.NaiveDate,
+    start: teams.call_model.NaiveTime,
+    end: teams.call_model.NaiveTime,
+    zone: teams.base.format.Zone,
+) -> Option<(std.time.Timestamp, std.time.Timestamp)> needs { std.sys.Clock } {
+    let .Some(first) = utc_of(zone, wall_clock(date, start)) else { return .None }
+    let .Some(last) = utc_of(zone, wall_clock(date, end)) else { return .None }
+    if last.ns > first.ns { .Some((first, last)) } else { .None }
+}
+
+/// What the clock of the mailbox shows at a moment. None for a zone that nobody knows.
+fn mailbox_clock(name: Option<str>, moment: std.time.Timestamp) -> Option<std.time.Timestamp> {
+    let .Some(zone) = name else { return .None }
+    if teams.core.local_time(zone, moment) is .Some(local) { return .Some(std.time.Timestamp { ns: moment.ns + local.1 * 1_000_000_000 }) }
+    // IANA names and Windows zones the table above does not list.
+    if teams.chatsvc.resolve_tzid(zone) is .Some(tz) { .Some(std.time.Timestamp { ns: moment.ns + tz.offset_at(std.i64.div_floor(moment.ns, 1_000_000_000)) * 1_000_000_000 }) } else { .None }
+}
+
+fn form_error(key: str) -> FormError needs { teams.base.Locale } { FormError { message: tr(key) } }
+
+pub fn draft_from_form(values: FormValues, zone: teams.base.format.Zone, time_zone_name: Option<str>) -> MeetingDraft needs { teams.base.Locale, std.sys.Clock } fails { FormError } {
+    let subject = values.subject.trim()
+    if subject.is_empty() { fail form_error("calls.meeting.err_title") }
+    let .Some(date) = values.date else { fail form_error("calls.meeting.err_date") }
+    let .Some(start) = utc_of(zone, wall_clock(date, values.start)) else { fail form_error("calls.meeting.err_start") }
+    let .Some(end) = utc_of(zone, wall_clock(date, values.end)) else { fail form_error("calls.meeting.err_end") }
+    if end.ns <= start.ns { fail form_error("calls.meeting.err_order") }
+    // The event goes out as wall-clock time in the mailbox zone. When the computer is in
+    // another zone, the typed time has to be moved into that zone first, or the meeting
+    // lands hours off.
+    let local_start = mailbox_clock(time_zone_name, start) ?? wall_clock(date, values.start)
+    let local_end = mailbox_clock(time_zone_name, end) ?? wall_clock(date, values.end)
+    let place = if values.location is .Some(typed) { typed.trim() } else { "" }
+    MeetingDraft {
+        subject, start, end, local_start, local_end, day_shift: std.i64.div_floor(local_start.ns, DAY_NS) - date.days_since_epoch,
+        time_zone_name: time_zone_name.clone(), repeat: values.repeat, details: values.details.trim(), show_as: values.show_as,
+        people: values.people.clone(), rooms: values.rooms.clone(), location: if place.is_empty() { .None } else { .Some(place) },
+    }
+}
+
+/// `looked_up` is the address the directory has for somebody whose own is not known.
+pub fn attendee_for(invitee: Invitee, looked_up: Option<str>) -> teams.chatsvc.Attendee needs { teams.base.Locale } fails { FormError } {
+    let address = if invitee.mail.is_some() { invitee.mail.clone() } else { looked_up.clone() }
+    let .Some(known) = address else { fail FormError { message: tr_with("calls.meeting.err_no_email", [("name", invitee.name.clone())]) } }
+    teams.chatsvc.Attendee { name: invitee.name.clone(), address: known }
+}
+
+pub fn response_for(reply: teams.chatsvc.Reply) -> teams.chatsvc.ResponseType { match reply { .Accept => .Accepted, .Tentative => .Tentative, .Decline => .Declined } }
+
+/// Teams offers Forward on meetings you were invited to; an organizer adds people instead.
+pub fn can_forward(event: teams.chatsvc.CalendarEvent) -> bool { event.source == .Outlook && event.response != .Organizer && !event.cancelled }
+
+/// The id to forward, and the iCal id of a single event.
+pub fn forward_target(event: teams.chatsvc.CalendarEvent, series: bool) -> (str, Option<str>) {
+    if series && event.series_master_id is .Some(master) { return (master.clone(), .None) }
+    (event.object_id.clone(), event.ical_uid.clone())
+}
+
+fn demo_event(draft: MeetingDraft, serial: u64) -> teams.chatsvc.CalendarEvent needs { teams.base.Locale } {
+    let places = [room.name.clone() for room in draft.rooms]
+    if draft.location is .Some(place) { places.push(place.clone()) }
+    let event: teams.chatsvc.CalendarEvent = std.Default.default()
+    event.object_id = "demo-new-$serial"
+    event.subject = draft.subject.clone()
+    event.start = draft.start
+    event.end = draft.end
+    event.online = true
+    event.join_url = .Some(teams.call_model.demo_join_url("demo-new"))
+    event.organizer_name = .Some(tr("common.you"))
+    event.show_as = draft.show_as
+    event.location = if places.is_empty() { .None } else { .Some(std.text.join(places, "; ")) }
+    event.response = .Organizer
+    event
+}
+
+pub fn AppState.load_own_time_zone(mut s: AppState, mut cx: Cx) {
+    if s.own_time_zone.is_some() || s.own_time_zone_requested || s.own_email.is_empty() || !s.calls_ready { return }
+    s.own_time_zone_requested = true
+    s.ask_calls(.TimeZoneName { mail: s.own_email.clone() }, .OwnTimeZone, mut cx)
+}
+
+/// Asks for a dialog. The answer comes under this id: see [[ScreenAnswer]].
+fn AppState.ask_for_dialog(mut s: AppState, ask: CallAsk, mut cx: Cx) -> RequestId {
+    s.request_count += 1
+    let id = RequestId { raw: s.request_count }
+    s.ask_calls(ask.clone(), .Dialog { id }, mut cx)
+    id
+}
+
+/// The same for an answer that is there at once.
+fn AppState.answer_dialog(mut s: AppState, move answer: Answer, mut cx: Cx) -> RequestId {
+    s.request_count += 1
+    let id = RequestId { raw: s.request_count }
+    cx.answers.push(ScreenAnswer { id, answer })
+    id
+}
+
+fn AppState.refuse_dialog(mut s: AppState, key: str, mut cx: Cx) -> RequestId needs { teams.base.Locale } { s.answer_dialog(.Failed { reason: tr(key) }, mut cx) }
+
+/// The answer is `Done` or a failure.
+pub fn AppState.forward_event(mut s: AppState, event: teams.chatsvc.CalendarEvent, series: bool, people: Vec<Invitee>, comment: str, mut cx: Cx) -> RequestId needs { teams.base.Locale } {
+    if s.mode.demo { return s.answer_dialog(.Done, mut cx) }
+    if s.mode.read_only { return s.refuse_dialog("calendar.forward.err_read_only", mut cx) }
+    if !s.calls_ready { return s.refuse_dialog("calls.notice.not_connected", mut cx) }
+    let (event_id, ical_uid) = forward_target(event, series)
+    s.ask_for_dialog(.ForwardEvent { event_id, ical_uid, people: people.clone(), comment: comment.clone() }, mut cx)
+}

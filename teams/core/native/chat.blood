@@ -1,0 +1,170 @@
+/// Chat service conversations and their members, in the shape Graph serves them.
+namespace teams.core.native
+
+priv const ONE_ON_ONE_SUFFIX: str = "@unq.gbl.spaces"
+priv const OWNER_ROLE: str = "admin"
+priv const PICTURE_PREFIX: str = "URL@"
+
+/// A chat member before its name is known.
+@derive(Eq, Show, std.Json) pub struct NativeMember { pub user_id: str, pub owner: bool, pub name: Option<str> }
+
+/// Graph lists chats, meetings and 1:1s; channels, teams and the service streams stay out.
+pub fn chat_type(conversation: std.json.Value) -> Option<str> {
+    let id = teams.core.text_field(conversation, "id")?
+    if id.ends_with(ONE_ON_ONE_SUFFIX) { return .Some("oneOnOne") }
+    let thread = teams.core.json_field(conversation, "threadProperties")
+    if teams.core.text_field(thread, "productThreadType") is .Some(product) {
+        if product == "OneToOneChat" { return .Some("oneOnOne") }
+        if product == "Meeting" { return .Some("meeting") }
+        return if product == "Chat" { .Some("group") } else { .None }
+    }
+    let kind = teams.core.text_field(thread, "threadType") ?? ""
+    if kind == "chat" && id.starts_with("19:") { return .Some("group") }
+    if kind == "meeting" { .Some("meeting") } else { .None }
+}
+
+/// The two user ids of a `19:{a}_{b}@unq.gbl.spaces` chat.
+pub fn one_on_one_ids(chat_id: str) -> Option<(str, str)> from {} {
+    let pair = teams.core.cut_suffix(teams.core.cut_prefix(chat_id, "19:")?, ONE_ON_ONE_SUFFIX)?
+    let (first, second) = teams.core.cut(pair, "_")?
+    if first.is_empty() || second.is_empty() || second.contains("_") || first.contains(":") || second.contains(":") { return .None }
+    .Some((first, second))
+}
+
+pub fn thread_members(thread: std.json.Value) -> Vec<NativeMember> from {} { roster_members(teams.core.list_field(thread, "members")) }
+
+priv fn is_owner_role(member: std.json.Value) -> bool { teams.core.same_ignoring_case(teams.core.text_field(member, "role") ?? "", OWNER_ROLE) }
+
+pub fn roster_members(rows: Vec<std.json.Value>) -> Vec<NativeMember> from {} {
+    let members: Vec<NativeMember> = []
+    for member in rows {
+        if teams.core.cut_prefix(teams.core.text_field(member, "id") ?? "", teams.core.ORGID_PREFIX) is .Some(user_id) {
+            members.push(NativeMember { user_id: user_id.clone(), owner: is_owner_role(member), name: .None })
+        }
+    }
+    members
+}
+
+pub fn graph_member(member: NativeMember, email: Option<str>) -> std.json.Value from {} {
+    let roles: Vec<std.json.Value> = []
+    if member.owner { roles.push(teams.core.json_str("owner")) }
+    teams.core.object_of([
+        ("id", teams.core.json_str(member.user_id)), ("userId", teams.core.json_str(member.user_id)),
+        ("displayName", teams.core.json_opt(member.name)), ("email", teams.core.json_opt(email)), ("roles", teams.core.json_list(roles)),
+    ])
+}
+
+/// The picture set on a group chat: thread property `picture` is `URL@` and an AMS view of the uploaded image.
+/// Only a trusted chat service image host is kept, since the url is fetched with the user's token.
+pub fn group_picture(kind: str, thread: std.json.Value) -> Option<str> from {} {
+    if kind != "group" { return .None }
+    let url = teams.core.cut_prefix(teams.core.text_field(thread, "picture")?, PICTURE_PREFIX)?
+    if teams.chatsvc.is_ams_object_url(url) { .Some(url) } else { .None }
+}
+
+/// One chat from the chat service aggregator (`teams/users/me/chats/{id}`), which also has the meeting link.
+/// The aggregator also answers for a channel (`topic`) or a team (`space`) thread.
+pub fn is_team_thread(aggregator_chat: std.json.Value) -> bool {
+    let kind = teams.core.text_field(aggregator_chat, "threadType") ?? ""
+    kind == "topic" || kind == "space"
+}
+
+pub fn aggregator_members(chat: std.json.Value) -> Vec<NativeMember> from {} {
+    let members: Vec<NativeMember> = []
+    for member in teams.core.list_field(chat, "members") {
+        // Work uses `8:orgid:…`; personal Teams Free uses `8:live:…`. Prefer the
+        // chatsvc MRI strip so ids match message `from` / `imdisplayname` rows.
+        let user_id = teams.chatsvc.user_id(teams.core.text_field(member, "mri") ?? "")
+        if user_id.is_empty() { continue }
+        // Personal CSA members often omit both; sync fills names from messages.
+        let name = teams.core.text_field(member, "friendlyName")
+        if name.is_none() { name = teams.core.text_field(member, "displayName") }
+        members.push(NativeMember { user_id, owner: is_owner_role(member), name: teams.core.filled(.Some(teams.core.trimmed(name ?? ""))) })
+    }
+    members
+}
+
+// The two address checks.
+
+pub fn user_has_address(mail: Option<str>, user_principal_name: Option<str>, query: str) -> bool {
+    let wanted = teams.core.trimmed(query)
+    if mail is .Some(address) && teams.core.same_ignoring_case(address, wanted) { return true }
+    if user_principal_name is .Some(address) { teams.core.same_ignoring_case(address, wanted) } else { false }
+}
+
+pub fn is_email_address(given: str) -> bool {
+    let query = teams.core.trimmed(given)
+    let .Some((local, domain)) = teams.core.cut(query, "@") else { return false }
+    !local.is_empty() && domain.contains(".") && !teams.core.any_char(query, { c => teams.core.is_white(c) })
+}
+
+/// A chat service conversation in the shape of a Graph chat with `members` and `lastMessagePreview`.
+pub fn graph_chat(conversation: std.json.Value, members: Vec<std.json.Value>) -> Option<teams.graph.Chat> from {} {
+    let id = teams.core.text_field(conversation, "id")?
+    let kind = chat_type(conversation)?
+    let thread = teams.core.json_field(conversation, "threadProperties")
+    let created = millis_text(teams.core.json_field(thread, "createdat"))
+    let read = teams.chatsvc.ReadHorizon.from_conversation(conversation)
+    let preview = preview_json(id, teams.core.json_field(conversation, "lastMessage"))
+    let last_updated = teams.core.text_field(preview, "createdDateTime")
+    if last_updated.is_none() { last_updated = created.clone() }
+    teams.core.graph_chat_of(teams.core.object_of([
+        ("id", teams.core.json_str(id)),
+        ("topic", teams.core.json_opt(shown_topic(thread, "topic"))),
+        ("chatType", teams.core.json_str(kind)),
+        ("createdDateTime", teams.core.json_opt(created)),
+        ("lastUpdatedDateTime", teams.core.json_opt(last_updated)),
+        ("members", teams.core.json_list(members)),
+        ("lastMessagePreview", preview),
+        ("viewpoint", teams.core.object_of([("lastMessageReadDateTime", teams.core.json_opt(millis_text(std.json.Value.from_i64(read.consumed_until_ms)))), ("isHidden", std.json.Value.Null)])),
+        ("pictureUrl", teams.core.json_opt(group_picture(kind, thread))),
+        ("pictureKnown", teams.core.json_bool(true)),
+    ]))
+}
+
+priv fn shown_topic(value: std.json.Value, name: str) -> Option<str> from {} {
+    let topic = teams.core.text_field(value, name)?
+    if teams.core.is_blank_str(topic) { .None } else { .Some(topic) }
+}
+
+/// `None` also for a team or channel thread.
+pub fn graph_chat_from_aggregator(chat: std.json.Value, members: Vec<std.json.Value>) -> Option<teams.graph.Chat> from {} {
+    if is_team_thread(chat) { return .None }
+    let id = teams.core.text_field(chat, "id")?
+    let kind = "group"
+    if teams.core.flag_field(chat, "isOneOnOne") == .Some(true) || id.ends_with(ONE_ON_ONE_SUFFIX) {
+        kind = "oneOnOne"
+    } else if teams.core.text_field(chat, "chatType") == .Some("meeting") {
+        kind = "meeting"
+    }
+    let preview = preview_json(id, teams.core.json_field(chat, "lastMessage"))
+    let created: Option<str> = .None
+    if teams.core.text_field(chat, "createdAt") is .Some(text) { created = utc_text(text) }
+    let read = teams.core.json_field(teams.core.json_field(chat, "consumptionHorizon"), "originalArrivalTime").as_i64() ?? 0
+    let meeting = teams.core.json_field(chat, "meetingInformation")
+    teams.core.graph_chat_of(teams.core.object_of([
+        ("id", teams.core.json_str(id)),
+        ("topic", teams.core.json_opt(if kind == "oneOnOne" { Option<str>.None } else { shown_topic(chat, "title") })),
+        ("chatType", teams.core.json_str(kind)),
+        ("createdDateTime", teams.core.json_opt(created)),
+        ("lastUpdatedDateTime", teams.core.json_opt(teams.core.text_field(preview, "createdDateTime"))),
+        ("members", teams.core.json_list(members)),
+        ("lastMessagePreview", preview),
+        ("viewpoint", teams.core.object_of([("lastMessageReadDateTime", teams.core.json_opt(millis_text(std.json.Value.from_i64(read)))), ("isHidden", std.json.Value.Null)])),
+        ("onlineMeetingInfo", teams.core.object_of([
+            ("joinWebUrl", teams.core.json_opt(teams.core.text_field(meeting, "meetingJoinUrl"))),
+            ("tenantId", teams.core.json_opt(teams.core.filled_field(meeting, "tenantId"))),
+            ("organizerId", teams.core.json_opt(teams.core.filled_field(meeting, "organizerId"))),
+        ])),
+    ]))
+}
+
+/// Graph previews every last message; one the record mapping skips still dates the chat.
+priv fn preview_json(conversation_id: str, last_message: std.json.Value) -> std.json.Value from {} {
+    let .Object { keys, .. } = last_message else { return .Null }
+    if keys.len() == 0 { return .Null }
+    if graph_message_json(conversation_id, last_message) is .Some(message) { return message.clone() }
+    let .Some(id) = teams.chatsvc.id_text(teams.core.json_field(last_message, "id")) else { return .Null }
+    let .Some(time) = arrival_text(last_message) else { return .Null }
+    teams.core.object_of([("id", teams.core.json_str(id)), ("messageType", teams.core.json_str("systemEventMessage")), ("createdDateTime", teams.core.json_str(time))])
+}

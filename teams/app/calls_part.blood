@@ -1,0 +1,328 @@
+/// The calls of the window's organizations: their windows (`teams.call_shell`), the calls page, and the chat beside a call.
+///
+/// Each loaded organization has an `OrgCalls`. The window's loop calls `State.gather_news` and `State.follow_calls`: pictures of a call come
+/// many times a second and pass by the messages, which draw every window again.
+namespace teams.app
+
+/// What one organization has of calls.
+struct OrgCalls {
+    state: teams.state.StateId
+    shell: teams.call_shell.CallShell
+    page: teams.call_shell.CallsPage
+    /// The chat beside the call, while its panel is open.
+    chat: Option<teams.chat_pane.State> = .None
+    /// The viewer over the window of the call, for the pictures and files of that chat, and what the chat wants of the window.
+    viewer: ViewerPlace = ViewerPlace {}
+    wants: Vec<teams.chat_pane.Request> = []
+    /// What the loop asked for between two messages.
+    left: teams.state.Cx = teams.state.Cx.new()
+}
+
+pub enum CallsMsg {
+    Window { msg: teams.call_shell.ShellMsg }
+    Page { msg: teams.call_shell.CallsPageMsg }
+    Chat { msg: teams.chat_pane.Msg }
+    ChatAnswers { msgs: Vec<teams.chat_pane.Msg> }
+    /// The user chose a picture for behind the camera.
+    Background { preview_id: Option<u64>, path: str }
+    /// A key was let go in the main window while the user talks by a key.
+    KeyUp { release: ui.KeyRelease }
+    /// The demo shows a call (`TEAMS_DEMO_CALL`), or someone calls in it (`TEAMS_DEMO_RING`).
+    DemoScene { scene: teams.call_model.DemoScene }
+    DemoRing { video: bool }
+}
+
+/// What the environment asks the demo to do with calls: `TEAMS_DEMO_CALL=<scene>`, `TEAMS_DEMO_RING=<seconds>` and
+/// `TEAMS_DEMO_RING_KIND=video`.
+@derive(Copy, Eq, std.Default)
+pub struct DemoCalls { scene: Option<teams.call_model.DemoScene>, ring_ms: Option<i64>, video: bool }
+
+fn DemoCalls.from_env() -> DemoCalls needs { std.sys.Env } {
+    let ring: Option<i64> = .None
+    if std.sys.Env.var("TEAMS_DEMO_RING") is .Some(text) && (try std.num.parse_f64(text.trim())) is .Ok(seconds) && seconds >= 0.0 && seconds < 86400.0 { ring = .Some((seconds * 1000.0).to_i64()) }
+    DemoCalls { scene: teams.call_model.DemoScene.from_name(std.sys.Env.var("TEAMS_DEMO_CALL") ?? ""), ring_ms: ring, video: std.text.eq_ignore_ascii_case((std.sys.Env.var("TEAMS_DEMO_RING_KIND") ?? "").trim(), "video") }
+}
+
+priv const DEMO_SCENE_DELAY_MS: i64 = 1500
+
+fn State.start_demo_calls(s: State, mut fx: teams.ui_kit.Fx<Msg, Job>) {
+    if !s.app.mode.demo { return }
+    if s.demo_calls.scene is .Some(scene) { fx.after(std.time.millis(DEMO_SCENE_DELAY_MS), Msg.Calls { org: s.shown, msg: .DemoScene { scene } }) }
+    if s.demo_calls.ring_ms is .Some(ms) { fx.after(std.time.millis(ms), Msg.Calls { org: s.shown, msg: .DemoRing { video: s.demo_calls.video } }) }
+}
+
+fn calls_page_id() -> ui.Id { root_id().child("all").child("content").child("islands").child("main").child("calls-page") }
+
+priv fn call_chat_id() -> ui.Id { ui.key("window").child("chat-place").child("chat") }
+priv fn call_chat_over_id() -> ui.Id { ui.key("window").child("chat-over") }
+
+fn OrgCalls.new(state: teams.state.StateId, app: teams.state.AppState) -> OrgCalls needs { teams.store.Native, std.sys.Clock } {
+    OrgCalls { state, shell: teams.call_shell.CallShell.new(app, std.time.Instant { ns: std.sys.Clock.now() }), page: teams.call_shell.CallsPage.new(calls_page_id()) }
+}
+
+fn State.calls_place(s: State, org: teams.state.StateId) -> Option<u64> { s.calls.find_index({ one => one.state == org }) }
+
+/// The state of a loaded organization, wherever it is now.
+fn State.app_of(s: State, org: teams.state.StateId) -> view teams.state.AppState { if org == s.shown { return s.app }; s.loaded.app_of(org) }
+
+/// The organization a quit or a sign-out asks about: the one that holds the call, else the shown one.
+fn State.call_org(s: State) -> teams.state.StateId { if s.app.call.is_some() { s.shown } else { s.loaded.call_holder() ?? s.shown } }
+
+/// That one's state.
+fn State.calling(s: State) -> view teams.state.AppState { s.app_of(s.call_org()) }
+
+/// A guest organization was opened or closed.
+fn State.open_calls(mut s: State, org: teams.state.StateId) needs { OnUi } { if s.calls_place(org).is_none() { s.calls.push(OrgCalls.new(org, s.app_of(org))) } }
+
+fn State.close_calls(mut s: State, org: teams.state.StateId) needs { OnUi } {
+    let .Some(at) = s.calls_place(org) else { return }
+    if move s.calls.try_remove(at) is .Some(gone) { gone.shell.stop() }
+}
+
+// ---- the loop of the window ----
+
+/// Takes what the syncs and the calls have told. Pictures go to the windows of the call; the rest waits in `news` for `Msg.Pump`.
+fn State.gather_news(mut s: State) needs { teams.state.Backends } {
+    for one in move gather(s.loaded, mut s.calls, mut s.images, s.now_ms) { s.news.push(move one) }
+}
+
+priv fn gather(loaded: teams.app_session.LoadedOrgs, mut calls: Vec<OrgCalls>, mut images: teams.ui_kit.image_memory.Images, now_ms: i64) -> Vec<(teams.state.StateId, teams.state.BackendEvent)> needs { teams.state.Backends } {
+    loaded.take_news { id, event =>
+        let kept = false
+        for one in mut calls { if one.state == id { kept = one.shell.take_event(event, mut images, now_ms) } }
+        kept
+    }
+}
+
+/// Brings the windows of every call up to date. `wait` is lowered to the time until the next turn.
+fn State.follow_calls(mut s: State, mut r: ui.app.Runner<Win, Msg>, mut wait: u64) needs { OnUi, ui.WindowHost } {
+    if !s.features.calls { return }
+    let theme: ui.tokens.Theme = if s.look.schemes.shade() is .Light { .Light } else { .Dark }
+    let asks = false
+    for n in 0..s.calls.len() {
+        let org = s.calls[n].state
+        let .Some(backend) = s.loaded.backend_of(org) else { continue }
+        let left = std.mem.replace(mut s.calls[n].left, teams.state.Cx.new())
+        s.calls[n].shell.theme = theme
+        if org == s.shown { s.calls[n].shell.follow(mut s.app, mut s.images, s.strings, mut r, Win.Main, { window => Win.Call { org, window } }, backend, s.now_ms, mut wait, mut left) }
+        else { follow_behind(mut s.loaded, mut s.calls[n], mut s.images, s.strings, mut r, backend, s.now_ms, mut wait, mut left) }
+        if !idle(left) { asks = true }
+        s.calls[n].left = move left
+    }
+    // Talking by a key ends with the key, also in the main window.
+    if r.find_slot(Win.Main) is .Some(slot) {
+        for release in r.slot_key_releases(slot) { if s.app.call is .Some(call) && call.push_to_talk.is_held() { r.post(Msg.Calls { org: s.shown, msg: .KeyUp { release } }) } }
+    }
+    // Its jobs, timers and events go out with a message.
+    if asks { r.post(Msg.CallsLeft) }
+}
+
+/// The same for an organization that is not on screen.
+priv fn follow_behind(
+    mut loaded: teams.app_session.LoadedOrgs, mut c: OrgCalls, mut images: teams.ui_kit.image_memory.Images, strings: teams.ui_kit.Strings, mut r: ui.app.Runner<Win, Msg>, backend: teams.state.BackendId, now_ms: i64, mut wait: u64
+    mut left: teams.state.Cx
+) needs { OnUi, ui.WindowHost } {
+    let org = c.state
+    let _ = loaded.touch(org) { mut app => c.shell.follow(mut app, mut images, strings, mut r, Win.Main, { window => Win.Call { org, window } }, backend, now_ms, mut wait, mut left) }
+}
+
+fn State.take_calls_left(mut s: State) -> Vec<(teams.state.StateId, teams.state.Cx)> {
+    let out: Vec<(teams.state.StateId, teams.state.Cx)> = []
+    for one in mut s.calls { if !idle(one.left) { out.push((one.state, std.mem.replace(mut one.left, teams.state.Cx.new()))) } }
+    out
+}
+
+// ---- messages ----
+
+fn on_calls(mut s: State, org: teams.state.StateId, move msg: CallsMsg, mut cx: teams.state.Cx, mut home: AtHome, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { OnUi } {
+    let .Some(n) = s.calls_place(org) else { return }
+    let e = look_of(s.look, s.strings, s.images, s.emoji, s.now_ms)
+    let turn = teams.chat_pane.Turn { lib: s.library, now_ms: s.now_ms, language: s.emoji_names.clone() }
+    if org == s.shown { on_org_calls(mut s.calls[n], mut s.app, move msg, e, turn, mut cx, mut fx) }
+    else {
+        let own = teams.state.Cx.new()
+        on_calls_behind(mut s.loaded, mut s.calls[n], move msg, e, turn, mut own, mut fx)
+        home = .Merge { left: [(org, move own)] }
+    }
+    for one in move std.mem.replace(mut s.calls[n].wants, []) {
+        if move one is .ViewText { key, card, source } { s.open_text(call_viewer(org), org, key, card, source, mut fx) }
+    }
+}
+
+/// The user came back to the machine, or left it: what comes into the chat beside a call is read only while they are there. `State.app` is
+/// at home.
+fn State.calls_follow_user(mut s: State, on: bool, mut out: teams.app_session.Outcome) needs { OnUi } {
+    for n in 0..s.calls.len() {
+        let org = s.calls[n].state
+        let taken = std.mem.replace(mut s.calls[n].chat, .None)
+        if move taken is .Some(pane) {
+            pane.user_active = on
+            if on && s.take_app(org) {
+                let cx = teams.state.Cx.new()
+                pane.mark_read(mut s.app, .Activation, mut cx)
+                s.return_app(org, move cx, mut out)
+            }
+            s.calls[n].chat = .Some(move pane)
+        }
+    }
+}
+
+priv fn on_calls_behind(mut loaded: teams.app_session.LoadedOrgs, mut c: OrgCalls, move msg: CallsMsg, e: teams.ui_kit.Env, turn: teams.chat_pane.Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { OnUi } {
+    let waits = Option<CallsMsg>.Some(move msg)
+    let org = c.state
+    let _ = loaded.touch(org) { mut app =>
+        let next = std.mem.replace(mut waits, .None)
+        if move next is .Some(now) { on_org_calls(mut c, mut app, move now, e, turn, mut cx, mut fx) }
+    }
+}
+
+priv fn on_org_calls(mut c: OrgCalls, mut app: teams.state.AppState, move msg: CallsMsg, e: teams.ui_kit.Env, turn: teams.chat_pane.Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { OnUi } {
+    let org = c.state
+    match move msg {
+        .Window { msg } => fx.scope({ move m => Msg.Calls { org, msg: .Window { msg: m } } }, { move j: Job => j }) { mut inner => c.shell.on(mut app, move msg, e, mut inner, mut cx) }
+        .Page { msg } => fx.scope({ move m => Msg.Calls { org, msg: .Page { msg: m } } }, { move j: Job => j }) { mut inner => c.page.on(mut app, move msg, e, mut inner, mut cx) }
+        .Chat { msg } => c.on_chat(mut app, move msg, turn, mut cx, mut fx)
+        .ChatAnswers { msgs } => { for one in move msgs { c.on_chat(mut app, move one, turn, mut cx, mut fx) } }
+        .Background { preview_id, path } => app.add_call_background_file(preview_id, path, mut cx)
+        .KeyUp { release } => teams.call_shell.key_released(mut app, release, mut cx)
+        .DemoScene { scene } => app.start_demo_scene(scene, mut cx)
+        .DemoRing { video } => { if video { app.demo_incoming_video_ring(mut cx) } else { app.demo_incoming_ring(mut cx) } }
+    }
+    cx.dirty = true
+}
+
+/// A call button of the main window or a shortcut there.
+fn State.call_key(mut s: State, action: teams.widgets.shortcuts.Action, mut cx: teams.state.Cx) needs { OnUi } {
+    match action {
+        .AcceptCall => s.app.accept_ringing_call(.Video, mut cx)
+        .AcceptAudioCall => s.app.accept_ringing_call(.Audio, mut cx)
+        .DeclineCall => s.app.decline_ringing_call(mut cx)
+        .JoinMeetingFromToast => s.app.join_latest_meeting_toast(mut cx)
+        .ToggleBackgroundBlur => s.app.toggle_call_background_blur(mut cx)
+        .ToggleLiveCaptions => s.app.toggle_call_captions(mut cx)
+        .StartAudioCall | .StartVideoCall => {
+            let .Some(.Chat { id }) = s.app.selection.clone() else { return }
+            if action is .StartVideoCall { s.app.start_chat_video_call(id, mut cx) } else { s.app.start_chat_call(id, mut cx) }
+        }
+        // Only the window of the call goes to full screen.
+        .ToggleCallFullscreen => ()
+        _ => { if s.calls_place(s.shown) is .Some(n) { s.calls[n].shell.key(mut s.app, action, mut cx) } }
+    }
+}
+
+// ---- after a change of the app state ----
+
+/// Tells the chat beside the call of `org` what changed, and opens or closes it.
+fn State.calls_hear(mut s: State, org: teams.state.StateId, events: Vec<teams.state.AppEvent>, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { OnUi } {
+    let .Some(n) = s.calls_place(org) else { return }
+    let turn = teams.chat_pane.Turn { lib: s.library, now_ms: s.now_ms, language: s.emoji_names.clone() }
+    if org == s.shown { s.calls[n].follow_chat(mut s.app, events, turn, s.features, s.user_active, mut cx, mut fx) } else { chat_behind(mut s.loaded, mut s.calls[n], events, turn, s.features, s.user_active, mut cx, mut fx) }
+    // The window goes with its call, and so does what is open in it.
+    if s.calls[n].viewer.open.is_some() && s.app_of(org).call.is_none() { s.close_viewer(call_viewer(org), mut fx) }
+}
+
+priv fn chat_behind(mut loaded: teams.app_session.LoadedOrgs, mut c: OrgCalls, events: Vec<teams.state.AppEvent>, turn: teams.chat_pane.Turn, features: Features, user_active: bool, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { OnUi } {
+    let org = c.state
+    let _ = loaded.touch(org) { mut app => c.follow_chat(mut app, events, turn, features, user_active, mut cx, mut fx) }
+}
+
+/// Hands the calls page of the organization on screen the answers it asked for.
+fn State.calls_page_answers(mut s: State, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { OnUi } {
+    let org = s.shown
+    let .Some(n) = s.calls_place(org) else { return }
+    fx.scope({ move m => Msg.Calls { org, msg: .Page { msg: m } } }, { move j: Job => j }) { mut inner => s.calls[n].page.answers(mut cx, mut inner) }
+}
+
+/// The calls page of the organization on screen has new rows while it shows.
+fn State.calls_page_follows(mut s: State, mut cx: teams.state.Cx) needs { OnUi } {
+    let .Some(n) = s.calls_place(s.shown) else { return }
+    if s.tab == .Some(.Calls) { s.calls[n].page.follow(mut s.app, mut cx) }
+}
+
+@inline
+priv fn OrgCalls.scoped(org: teams.state.StateId, mut fx: teams.ui_kit.Fx<Msg, Job>, body: |mut teams.ui_kit.Fx<teams.chat_pane.Msg, teams.chat_pane.Job>| -> ()) {
+    fx.scope({ move m => Msg.Calls { org, msg: .Chat { msg: m } } }, { move j => Job.CallChat { org, job: j } }) { mut inner => body(mut inner) }
+}
+
+fn OrgCalls.follow_chat(mut c: OrgCalls, mut app: teams.state.AppState, events: Vec<teams.state.AppEvent>, turn: teams.chat_pane.Turn, features: Features, user_active: bool, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { OnUi } {
+    let wanted = teams.chat_pane.call_chat(app)
+    let kept = std.mem.replace(mut c.chat, .None)
+    if move kept is .Some(pane) {
+        if wanted is .Some(chat) && pane.shows_call_chat(chat) {
+            OrgCalls.scoped(c.state, mut fx) { mut inner =>
+                for event in events { pane.on_app_event(mut app, event, turn, mut cx, mut inner) }
+                pane.take_answers(mut app, turn, mut cx, mut inner)
+            }
+            c.chat = .Some(move pane)
+            return
+        }
+        OrgCalls.scoped(c.state, mut fx) { mut inner => pane.close(mut app, turn, mut cx, mut inner) }
+    }
+    let .Some(chat) = wanted else { return }
+    let pane = teams.chat_pane.State.new(app.store, turn.lib, turn.language, call_chat_id(), call_chat_over_id())
+    pane.pin(chat.thread_root, false)
+    pane.window = call_viewer(c.state)
+    pane.can_view = features.viewers
+    pane.user_active = user_active
+    OrgCalls.scoped(c.state, mut fx) { mut inner => pane.open(mut app, .Some(chat.selection.clone()), turn, mut cx, mut inner) }
+    c.chat = .Some(move pane)
+}
+
+fn OrgCalls.on_chat(mut c: OrgCalls, mut app: teams.state.AppState, move msg: teams.chat_pane.Msg, turn: teams.chat_pane.Turn, mut cx: teams.state.Cx, mut fx: teams.ui_kit.Fx<Msg, Job>) needs { OnUi } {
+    let kept = std.mem.replace(mut c.chat, .None)
+    let .Some(pane) = move kept else { return }
+    let asked: Vec<teams.chat_pane.Request> = []
+    let org = c.state
+    fx.scope({ move m => Msg.Calls { org, msg: .Chat { msg: m } } }, { move j => Job.CallChat { org, job: j } }) { mut inner => asked = teams.chat_pane.on(mut pane, mut app, move msg, turn, mut cx, mut inner) }
+    c.chat = .Some(move pane)
+    // The card of a person and a new meeting open in the main window. What else a chat asks for has no control here.
+    for one in asked {
+        if one is .OpenProfile { user_id, at } { app.open_profile_card(user_id, at.right(), at.bottom(), mut cx) }
+        if one is .ViewText { .. } { c.wants.push(one.clone()) }
+        if one is .Box { action: .NewMeeting } && c.chat is .Some(open) && open.conversation_id() is .Some(id) { fx.send(Msg.PlanMeeting { state: org, people: chat_invitees(app, id) }) }
+    }
+}
+
+// ---- on the screen ----
+
+fn draw_calls_page(s: State, mut v: ui.View<Msg>, width: f32, e: teams.ui_kit.Env) {
+    let org = s.shown
+    let .Some(n) = s.calls_place(org) else { return }
+    let window = teams.ui_kit.widgets.window_size(mut v)
+    v.scope("calls-page", { move msg: teams.call_shell.CallsPageMsg => Msg.Calls { org, msg: .Page { msg } } }) { mut v => s.calls[n].page.draw(s.app, width, window.w, e, mut v) }
+}
+
+fn draw_calls_over(s: State, mut v: ui.View<Msg>, e: teams.ui_kit.Env) {
+    let org = s.shown
+    if s.tab != .Some(.Calls) { return }
+    let .Some(n) = s.calls_place(org) else { return }
+    v.scope("calls-over", { move msg: teams.call_shell.CallsPageMsg => Msg.Calls { org, msg: .Page { msg } } }) { mut v => s.calls[n].page.overlay(e, mut v) }
+}
+
+/// One window of a call, with the chat of the app in it.
+fn draw_call_window(s: State, org: teams.state.StateId, window: teams.call_shell.CallWindow, mut v: ui.View<Msg>) needs { DrawUi } {
+    let .Some(n) = s.calls_place(org) else { return }
+    let e = env(s)
+    let app = s.app_of(org)
+    let size = teams.ui_kit.widgets.window_size(mut v)
+    let all = v.open_stack("window", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) })
+    s.calls[n].shell.draw(app, window, e, mut v, { move msg => Msg.Calls { org, msg: .Window { msg } } })
+    if s.calls[n].shell.chat_room(app, window) is .Some(room) && s.calls[n].chat is .Some(pane) {
+        let look = v.style(ui.Style { nudge_x: room.x, nudge_y: room.y, clip_children: true })
+        let place = v.open_col("chat-place", ui.Box { w: .Fixed(room.w), h: .Fixed(room.h), style: look })
+        v.scope("chat", { move msg: teams.chat_pane.Msg => Msg.Calls { org, msg: .Chat { msg } } }) { mut v => teams.chat_pane.draw(pane, app, e, mut v, room.w) }
+        v.end(move place)
+        v.scope("chat-over", { move msg: teams.chat_pane.Msg => Msg.Calls { org, msg: .Chat { msg } } }) { mut v =>
+            teams.chat_pane.overlay(pane, app, teams.chat_pane.Turn { lib: s.library, now_ms: s.now_ms, language: s.emoji_names.clone() }, e, mut v, room.w)
+        }
+    }
+    s.calls[n].shell.draw_over(app, window, e, mut v, { move msg => Msg.Calls { org, msg: .Window { msg } } })
+    if window == .Stage { draw_viewer(s.calls[n].viewer, call_viewer(org), app, size, e, mut v) }
+    v.end(move all)
+}
+
+/// A picture that only a chat beside a call has.
+fn State.call_chat_picture(s: State, source: str) -> Option<Vec<u8>> {
+    for one in s.calls { if one.chat is .Some(pane) && pane.local_picture(source) is .Some(data) { return .Some(data.clone()) } }
+    .None
+}

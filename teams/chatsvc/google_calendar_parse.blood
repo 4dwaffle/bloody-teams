@@ -1,0 +1,226 @@
+namespace teams.chatsvc
+
+/// Id, name and whether it is the main calendar.
+pub fn parse_calendar_list(body: std.json.Value) -> Vec<(str, str, bool)> {
+    let out: Vec<(str, str, bool)> = []
+    for entry in items_at(body, "items") {
+        out.push((text_at(entry, "id") ?? continue, text_at(entry, "summary") ?? "Calendar", bool_at(entry, "primary") ?? false))
+    }
+    out
+}
+
+pub fn parse_google_events(
+    body: std.json.Value,
+    account_id: Option<str>,
+    calendar_id: Option<str>,
+) -> Vec<CalendarEvent> {
+    let defaults = reminder_minutes_from(items_at(body, "defaultReminders"))
+    let events: Vec<CalendarEvent> = []
+    for entry in items_at(body, "items") {
+        if google_calendar_parse_parse_event(entry, account_id, calendar_id, defaults) is .Some(event) { events.push(event) }
+    }
+    sort_events(mut events)
+    events
+}
+
+fn google_calendar_parse_parse_event(
+    entry: std.json.Value,
+    account_id: Option<str>,
+    calendar_id: Option<str>,
+    default_reminders: Vec<u32>,
+) -> Option<CalendarEvent> {
+    // A cancelled event is still shown when it has times.
+    let object_id = text_at(entry, "id") ?? return .None
+    let (start, all_day) = event_instant(json_at(entry, "start")) ?? return .None
+    let (end, _) = event_instant(json_at(entry, "end")) ?? return .None
+    let place = text_at(entry, "location")
+    let description = text_at(entry, "description")
+    let join_url = google_join_url(entry, place, description)
+    let location = place.filter { value => !value.contains("teams.microsoft.com") }
+    let body_preview: Option<str> = .None
+    let body_html: Option<str> = .None
+    if description is .Some(text) {
+        let preview = truncate_preview(strip_html(text))
+        if !preview.is_empty() { body_preview = .Some(preview) }
+        if !text.trim().is_empty() { body_html = .Some(description_html(text)) }
+    }
+    let series = !items_at(entry, "recurrence").is_empty() || at(entry, "recurringEventId").is_some()
+    .Some(CalendarEvent {
+        object_id,
+        subject: or_default(text_at(entry, "summary")),
+        start,
+        end,
+        all_day,
+        cancelled: text_at(entry, "status") == .Some("cancelled"),
+        online: join_url.is_some(),
+        join_url,
+        thread_id: .None,
+        organizer_name: text_at(entry, "organizer/displayName"),
+        organizer_address: text_at(entry, "organizer/email"),
+        ical_uid: text_at(entry, "iCalUID"),
+        response: response_status(entry),
+        show_as: ShowAs.Busy,
+        dial_in: .None,
+        source: CalendarSource.Google,
+        account_id: account_id.clone(),
+        calendar_id: calendar_id.clone(),
+        sources: [CalendarSource.Google],
+        location,
+        body_preview,
+        body_html,
+        series,
+        series_master_id: text_at(entry, "recurringEventId"),
+        response_counts: google_response_counts(entry),
+        attendees: google_attendees(entry),
+        reminders: google_reminders(entry, default_reminders),
+        source_link: google_source_link(entry),
+        web_link: text_at(entry, "htmlLink"),
+        calendar_name: .None,
+        categories: [],
+    })
+}
+
+/// Google descriptions become escaped HTML with http(s) links and line breaks.
+/// Existing markup is flattened first so untrusted schemes (e.g. `javascript:`)
+/// cannot become clickable `href`s through the message HTML pipeline.
+pub fn description_html(text: str) -> str {
+    let plain = if looks_like_html(text) {
+        strip_html(text)
+    } else {
+        text.clone()
+    }
+    let escaped = plain.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    let with_links = linkify_escaped(escaped)
+    with_links.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "<br>")
+}
+
+fn looks_like_html(text: str) -> bool {
+    let lower = std.text.ascii_lower_str(text)
+    for tag in ["<br", "<p", "<div", "<a ", "<b>", "<i>", "<ul", "<ol", "<li", "<span"] { if lower.contains(tag) { return true } }
+    false
+}
+
+fn linkify_escaped(text: str) -> str {
+    let out = ""
+    let from_: u64 = 0
+    loop {
+        let rest = text[from_..text.len()].clone()
+        let https = rest.find("https://") ?? rest.len()
+        let http = rest.find("http://") ?? rest.len()
+        let begin = std.num.min(https, http)
+        out.push(rest[0..begin])
+        if begin == rest.len() { return out }
+        let after = begin + (if https <= http { 8u64 } else { 7u64 })
+        let end = after + url_length(rest[after..rest.len()].clone())
+        while has([".", ",", ";", ":", "!"], rest[end - 1..end].clone()) { end -= 1 }
+        let url = rest[begin..end].clone()
+        out.push("<a href=\"${url.replace("\"", "&quot;")}\">${url}</a>")
+        from_ += end
+    }
+}
+
+/// How far a link goes on: up to white space, a quote or a closing bracket.
+fn url_length(text: str) -> u64 {
+    for (at, c) in std.text.char_indices(text) {
+        if std.text.is_whitespace(c) || c == '<' || c == '>' || c == '"' || c == '\'' || c == ')' || c == ']' || c == '}' { return at }
+    }
+    text.len()
+}
+
+fn google_reminders(entry: std.json.Value, defaults: Vec<u32>) -> Vec<u32> {
+    let overrides = items_at(entry, "reminders/overrides")
+    if !overrides.is_empty() { return reminder_minutes_from(overrides) }
+    if bool_at(entry, "reminders/useDefault") == .Some(true) { return defaults.clone() }
+    []
+}
+
+fn reminder_minutes_from(list: Vec<view std.json.Value>) -> Vec<u32> {
+    let minutes: Vec<u32> = []
+    for item in list {
+        let method = text_at(item, "method") ?? "popup"
+        if method != "popup" && method != "email" { continue }
+        // A larger number has no meaning as a reminder.
+        let value = u64_at(item, "minutes") ?? continue
+        if value <= 4294967295 { minutes.push(value.to_u32()) }
+    }
+    minutes.sort()
+    minutes.dedup()
+    minutes
+}
+
+fn google_source_link(entry: std.json.Value) -> Option<(str, str)> {
+    let url = calendar_text(json_at(entry, "source"), "url") ?? return .None
+    .Some((calendar_text(json_at(entry, "source"), "title") ?? url.clone(), url))
+}
+
+fn google_attendees(entry: std.json.Value) -> Vec<EventAttendee> {
+    let out: Vec<EventAttendee> = []
+    for attendee in items_at(entry, "attendees") {
+        if bool_at(attendee, "resource") == .Some(true) { continue }
+        let address = text_at(attendee, "email")
+        out.push(EventAttendee {
+            name: or_opt(text_at(attendee, "displayName"), address.clone()) ?? continue,
+            address,
+            response: google_reply(text_at(attendee, "responseStatus")),
+            required: bool_at(attendee, "optional") != .Some(true),
+        })
+    }
+    out
+}
+
+fn google_reply(status: Option<str>) -> ResponseType {
+    match status ?? "" {
+        "accepted" => ResponseType.Accepted,
+        "tentative" => ResponseType.Tentative,
+        "declined" => ResponseType.Declined,
+        _ => ResponseType.NotResponded,
+    }
+}
+
+fn google_response_counts(entry: std.json.Value) -> Option<AttendeeResponseCounts> {
+    let attendees = items_at(entry, "attendees")
+    if attendees.is_empty() { return .None }
+    let counts = AttendeeResponseCounts.default()
+    for attendee in attendees {
+        match google_reply(text_at(attendee, "responseStatus")) {
+            .Accepted => { counts.accepted += 1 },
+            .Declined => { counts.declined += 1 },
+            .Tentative => { counts.tentative += 1 },
+            _ => { counts.not_responded += 1 },
+        }
+    }
+    .Some(counts)
+}
+
+/// The link of the conference, of the location or in the description, the first there is.
+fn google_join_url(entry: std.json.Value, place: Option<str>, description: Option<str>) -> Option<str> {
+    for point in items_at(entry, "conferenceData/entryPoints") {
+        if text_at(point, "entryPointType") == .Some("video") && text_at(point, "uri") is .Some(uri) { return .Some(uri) }
+    }
+    if place is .Some(text) && text.contains("teams.microsoft.com") { return .Some(text.clone()) }
+    for token in std.text.split_whitespace(description.clone() ?? "") {
+        if token.contains("teams.microsoft.com") { return .Some(token.clone()) }
+    }
+    .None
+}
+
+/// The time, and whether it is a whole day.
+fn event_instant(value: std.json.Value) -> Option<(std.time.Timestamp, bool)> {
+    if text_at(value, "date") is .Some(date) { return .Some((parse_plain_day(date) ?? return .None, true)) }
+    .Some((parse_time(text_at(value, "dateTime") ?? return .None) ?? return .None, false))
+}
+
+fn response_status(entry: std.json.Value) -> ResponseType {
+    let organizer = bool_at(entry, "organizer/self") == .Some(true)
+    let status: Option<str> = .None
+    for attendee in items_at(entry, "attendees") {
+        if bool_at(attendee, "self") == .Some(true) {
+            status = text_at(attendee, "responseStatus")
+            break
+        }
+    }
+    if status.is_none() && organizer { status = .Some("accepted") }
+    let reply = google_reply(status)
+    if reply == .Accepted && organizer { ResponseType.Organizer } else { reply }
+}
+

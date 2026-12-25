@@ -1,0 +1,894 @@
+/// The part of WebRTC the app uses, over the C functions of `rt_media_webrtc.dll`. The names are
+/// those of LiveKit's `libwebrtc` library.
+///
+/// How the objects behave:
+/// - Every object is a small `Copy` handle. `close` or `release` ends it; closing a peer ends what
+///   was reached through it, and closing a factory ends everything it made. A handle used after
+///   that fails with an `RtcError`, it never touches freed memory.
+/// - Callbacks are events: `PeerConnection.next_event` and `DataChannel.next_event` wait for the
+///   next one. Nothing in Blood runs on a libwebrtc thread.
+namespace teams.media.webrtc
+
+@derive(Copy, Eq, Show) pub enum RtcErrorType { Internal, InvalidSdp, InvalidState, LibraryMissing }
+
+@derive(Eq, Show) pub struct RtcError { pub error_type: RtcErrorType, pub message: str }
+
+@derive(Copy, Eq, Show) pub enum MediaType { Audio, Video, Data, Unsupported }
+@derive(Copy, Eq, Show) pub enum PeerConnectionState { New, Connecting, Connected, Disconnected, Failed, Closed }
+@derive(Copy, Eq, Show) pub enum IceConnectionState { New, Checking, Connected, Completed, Failed, Disconnected, Closed, Max }
+@derive(Copy, Eq, Show) pub enum IceGatheringState { New, Gathering, Complete }
+@derive(Copy, Eq, Show) pub enum SignalingState { Stable, HaveLocalOffer, HaveLocalPrAnswer, HaveRemoteOffer, HaveRemotePrAnswer, Closed }
+@derive(Copy, Eq, Show) pub enum SdpType { Offer, PrAnswer, Answer, Rollback }
+@derive(Copy, Eq, Show) pub enum DataChannelState { Connecting, Open, Closing, Closed }
+@derive(Copy, Eq, Show) pub enum RtpTransceiverDirection { SendRecv, SendOnly, RecvOnly, Inactive, Stopped }
+@derive(Copy, Eq, Show) pub enum Priority { VeryLow, Low, Medium, High }
+@derive(Copy, Eq, Show) pub enum DegradationPreference { MaintainFramerateAndResolution, MaintainFramerate, MaintainResolution, Balanced }
+@derive(Copy, Eq, Show) pub enum ContinualGatheringPolicy { GatherOnce, GatherContinually }
+@derive(Copy, Eq, Show) pub enum IceTransportsType { Relay, All }
+@derive(Copy, Eq, Show) pub enum RtcTrackState { Live, Ended }
+@derive(Copy, Eq, Show) pub enum VideoRotation { VideoRotation0, VideoRotation90, VideoRotation180, VideoRotation270 }
+@derive(Copy, Eq, Show) pub enum VideoEncoderBackend { Auto, Software, Hardware, Nvenc, Vaapi, VideoToolbox, PreEncoded }
+
+const BAD_HANDLE: i32 = -1i32
+const TIMEOUT: i32 = -2i32
+const REFUSED: i32 = -3i32
+const CLOSED: i32 = -4i32
+const NO_LIBRARY: i32 = -5i32
+
+priv fn flag(on: bool) -> i32 { if on { 1i32 } else { 0i32 } }
+
+// ---- library, blobs and errors ----
+
+/// Loads `rt_media_webrtc.dll`: from `path`, or from the folder of the running program when it is
+/// empty. Later calls do nothing. Build it with `native/webrtc/build.ps1`.
+pub fn load(path: str) -> () needs { Native } fails { RtcError } {
+    let status = Native.load(path)
+    if status == NO_LIBRARY {
+        fail RtcError { error_type: .LibraryMissing, message: "rt_media_webrtc.dll was not found" }
+    }
+    if status != 0 { fail RtcError { error_type: .LibraryMissing, message: "rt_media_webrtc.dll has another version" } }
+}
+
+/// For tests: loads the library `native/webrtc/build.ps1` made in this checkout.
+pub fn load_built() -> () needs { Native } fails { RtcError } {
+    let path = Vec.filled(4096u64, 0u8)
+    path.truncate(Native.build_output(mut path))
+    if path.len() == 0 {
+        fail RtcError { error_type: .LibraryMissing, message: "run teams/media/native/webrtc/build.ps1 first" }
+    }
+    load(std.text.from_utf8_lossy(path))?
+}
+
+/// Objects alive inside the library. Tests compare it to find a leak.
+pub fn live_objects() -> u64 needs { Native } { Native.live_objects() }
+
+priv fn take_bytes(blob: u64) -> Vec<u8> needs { Native } {
+    let bytes = Vec.filled(Native.blob_len(blob), 0u8)
+    let _ = Native.blob_read(blob, mut bytes)
+    let _ = Native.release(blob)
+    bytes
+}
+
+priv fn take_text(blob: u64) -> str needs { Native } {
+    let bytes = take_bytes(blob)
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// Turns the status of a C call into a failure. `blob` holds libwebrtc's message for the positive
+/// ones, which are its `RTCErrorType`; 5 is a syntax error and 6 an invalid state.
+priv fn check(status: i32, blob: u64) -> () needs { Native } fails { RtcError } {
+    if status == 0 { return }
+    if status > 0 {
+        let message = if blob != 0 { take_text(blob) } else { "" }
+        let error_type: RtcErrorType = if status == 5i32 { .InvalidSdp } else if status == 6i32 { .InvalidState } else { .Internal }
+        fail RtcError { error_type, message }
+    }
+    fail_status(status)?
+}
+
+priv fn fail_status(status: i32) -> () fails { RtcError } {
+    if status == NO_LIBRARY { fail RtcError { error_type: .LibraryMissing, message: "rt_media_webrtc.dll is not loaded" } }
+    if status == BAD_HANDLE { fail RtcError { error_type: .InvalidState, message: "the object was closed" } }
+    if status == TIMEOUT { fail RtcError { error_type: .Internal, message: "no answer in time" } }
+    if status == CLOSED { fail RtcError { error_type: .InvalidState, message: "the object is closing" } }
+    fail RtcError { error_type: .InvalidState, message: "refused" }
+}
+
+/// A new handle, or the reason there is none.
+priv fn made(handle: u64, what: str) -> u64 needs { Native } fails { RtcError } {
+    if handle == 0 {
+        if Native.load("") == NO_LIBRARY { fail_status(NO_LIBRARY)? }
+        fail RtcError { error_type: .InvalidState, message: "$what could not be created" }
+    }
+    handle
+}
+
+/// Ends any object of this module. Releasing twice is harmless.
+pub fn release_handle(handle: u64) -> () needs { Native } { let _ = Native.release(handle) }
+
+@derive(Copy, Eq, Show) pub enum LogSeverity { Verbose, Info, Warning, Error, None }
+
+/// libwebrtc's own log, from the moment it is opened. A reader that falls 2000 lines behind loses
+/// the oldest ones.
+@derive(Copy) pub struct LogSink { pub handle: u64 }
+
+pub fn LogSink.open() -> LogSink needs { Native } fails { RtcError } { LogSink { handle: made(Native.log_open(), "the log")? } }
+
+pub fn LogSink.next(this: LogSink, timeout_ms: i32) -> Option<(LogSeverity, str)> needs { Native } {
+    let raw = RawEvent { kind: 0i32, value: 0i32, handle: 0, blob: 0 }
+    if Native.next_event(this.handle, timeout_ms, mut raw) != 0i32 { return .None }
+    let severity: LogSeverity = if raw.value == 0i32 { .Verbose } else if raw.value == 1i32 { .Info } else if raw.value == 2i32 { .Warning } else if raw.value == 3i32 { .Error } else { .None }
+    .Some((severity, take_text(raw.blob)))
+}
+
+// ---- factory ----
+
+@derive(Eq, Show) pub struct IceServer { pub urls: Vec<str>, pub username: str = "", pub password: str = "" }
+
+pub struct RtcConfiguration {
+    pub ice_servers: Vec<IceServer> = []
+    pub continual_gathering_policy: ContinualGatheringPolicy = .GatherContinually
+    pub ice_transport_type: IceTransportsType = .All
+}
+
+/// One line per server for the C side. Tabs and line feeds separate its fields, so a server whose
+/// fields hold one is refused instead of being read as something else.
+priv fn server_lines(servers: Vec<IceServer>) -> str fails { RtcError } {
+    let out = ""
+    for server in servers {
+        let line = "${server.username}\t${server.password}\t${std.text.join(server.urls, "\t")}"
+        let tabs: u64 = 0
+        for b in std.bytes.of_str(line) {
+            if b == '\t' { tabs = tabs + 1 }
+            if b == '\n' { tabs = tabs + 1000 }
+        }
+        if server.urls.len() == 0 || tabs != server.urls.len() + 1 {
+            fail RtcError { error_type: .InvalidState, message: "invalid ICE server" }
+        }
+        out.push(line)
+        out.push("\n")
+    }
+    out
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RtpCodecCapability {
+    pub index: u32
+    pub mime_type: str
+    pub clock_rate: Option<u64> = .None
+    pub channels: Option<u16> = .None
+    pub sdp_fmtp_line: Option<str> = .None
+    /// Set by `rtp_receiver_capabilities`: `index` counts in the receiving list.
+    pub receiving: Option<bool> = .None
+}
+
+@derive(std.Json) priv struct RawHeaderExtension { uri: str, direction: i32 }
+@derive(std.Json) priv struct RawCapabilities { codecs: Vec<RtpCodecCapability>, header_extensions: Vec<RawHeaderExtension> }
+
+@derive(Eq, Show) pub struct RtpHeaderExtensionCapability { pub uri: str, pub direction: RtpTransceiverDirection }
+@derive(Eq, Show) pub struct RtpCapabilities { pub codecs: Vec<RtpCodecCapability>, pub header_extensions: Vec<RtpHeaderExtensionCapability> }
+
+@derive(Copy, Eq) pub struct PeerConnectionFactory { pub handle: u64 }
+
+pub fn PeerConnectionFactory.new() -> PeerConnectionFactory needs { Native } fails { RtcError } {
+    PeerConnectionFactory { handle: made(Native.factory_new(0i32), "the peer connection factory")? }
+}
+
+pub fn PeerConnectionFactory.with_zero_playout_delay() -> PeerConnectionFactory needs { Native } fails { RtcError } {
+    PeerConnectionFactory { handle: made(Native.factory_new(1i32), "the peer connection factory")? }
+}
+
+/// Closes the peers and tracks made here too.
+pub fn PeerConnectionFactory.close(this: PeerConnectionFactory) -> () needs { Native } { release_handle(this.handle) }
+
+pub fn PeerConnectionFactory.create_peer_connection(this: PeerConnectionFactory, config: RtcConfiguration) -> PeerConnection needs { Native } fails { RtcError } {
+    let out: u64 = 0
+    let servers = server_lines(config.ice_servers)?
+    let status = Native.peer_new(this.handle, flag(config.continual_gathering_policy == .GatherContinually), flag(config.ice_transport_type == .Relay), servers, mut out)
+    check(status, out)?
+    PeerConnection { handle: out }
+}
+
+pub fn PeerConnectionFactory.create_audio_track(this: PeerConnectionFactory, label: str, source: NativeAudioSource) -> MediaStreamTrack needs { Native } fails { RtcError } {
+    MediaStreamTrack { handle: made(Native.audio_track_new(this.handle, label, source.handle), "the audio track")? }
+}
+
+/// A track that captures with the platform audio device. `acquire_platform_adm` comes first.
+pub fn PeerConnectionFactory.create_device_audio_track_with_options(this: PeerConnectionFactory, label: str, noise_suppression: bool, auto_gain_control: bool) -> MediaStreamTrack needs { Native } fails { RtcError } {
+    MediaStreamTrack { handle: made(Native.device_audio_track_new(this.handle, label, flag(noise_suppression), flag(auto_gain_control)), "the device audio track")? }
+}
+
+pub fn PeerConnectionFactory.create_device_audio_track(this: PeerConnectionFactory, label: str) -> MediaStreamTrack needs { Native } fails { RtcError } {
+    this.create_device_audio_track_with_options(label, true, true)?
+}
+
+pub fn PeerConnectionFactory.create_video_track(this: PeerConnectionFactory, label: str, source: NativeVideoSource) -> MediaStreamTrack needs { Native } fails { RtcError } {
+    MediaStreamTrack { handle: made(Native.video_track_new(this.handle, label, source.handle), "the video track")? }
+}
+
+priv fn capabilities(factory: PeerConnectionFactory, media_type: MediaType, sender: bool) -> RtpCapabilities needs { Native } fails { RtcError } {
+    let out: u64 = 0
+    check(Native.factory_capabilities(factory.handle, media_type_code(media_type), flag(sender), mut out), out)?
+    let text = take_text(out)
+    let raw = try { std.json.decode<RawCapabilities>(text)? } catch {
+        std.json.Bad { .. } => fail RtcError { error_type: .Internal, message: "unreadable capabilities" }
+    }
+    let codecs: Vec<RtpCodecCapability> = []
+    for codec in raw.codecs { codecs.push(RtpCodecCapability { receiving: .Some(!sender), ..codec.clone() }) }
+    RtpCapabilities {
+        codecs
+        header_extensions: [RtpHeaderExtensionCapability { uri: e.uri.clone(), direction: direction_from(e.direction) } for e in raw.header_extensions]
+    }
+}
+
+pub fn PeerConnectionFactory.get_rtp_sender_capabilities(this: PeerConnectionFactory, media_type: MediaType) -> RtpCapabilities needs { Native } fails { RtcError } {
+    capabilities(this, media_type, true)?
+}
+pub fn PeerConnectionFactory.get_rtp_receiver_capabilities(this: PeerConnectionFactory, media_type: MediaType) -> RtpCapabilities needs { Native } fails { RtcError } {
+    capabilities(this, media_type, false)?
+}
+
+// The audio device module. `false` and 0 also stand for "no library".
+
+priv fn adm(f: PeerConnectionFactory, op: i32, arg: i32) -> i32 needs { Native } { Native.adm(f.handle, op, arg) }
+
+pub fn PeerConnectionFactory.acquire_platform_adm(this: PeerConnectionFactory) -> bool needs { Native } { adm(this, 0i32, 0i32) == 1i32 }
+pub fn PeerConnectionFactory.release_platform_adm(this: PeerConnectionFactory) -> () needs { Native } { let _ = adm(this, 1i32, 0i32) }
+pub fn PeerConnectionFactory.platform_adm_ref_count(this: PeerConnectionFactory) -> i32 needs { Native } { adm(this, 2i32, 0i32) }
+pub fn PeerConnectionFactory.is_platform_adm_active(this: PeerConnectionFactory) -> bool needs { Native } { adm(this, 2i32, 0i32) > 0i32 }
+pub fn PeerConnectionFactory.playout_devices(this: PeerConnectionFactory) -> i32 needs { Native } { adm(this, 3i32, 0i32) }
+pub fn PeerConnectionFactory.recording_devices(this: PeerConnectionFactory) -> i32 needs { Native } { adm(this, 3i32, 1i32) }
+pub fn PeerConnectionFactory.set_playout_device(this: PeerConnectionFactory, index: i32) -> bool needs { Native } { adm(this, 4i32, index) == 1i32 }
+pub fn PeerConnectionFactory.set_recording_device(this: PeerConnectionFactory, index: i32) -> bool needs { Native } { adm(this, 5i32, index) == 1i32 }
+pub fn PeerConnectionFactory.stop_playout(this: PeerConnectionFactory) -> bool needs { Native } { adm(this, 6i32, 0i32) == 1i32 }
+pub fn PeerConnectionFactory.stop_recording(this: PeerConnectionFactory) -> bool needs { Native } { adm(this, 6i32, 1i32) == 1i32 }
+pub fn PeerConnectionFactory.init_playout(this: PeerConnectionFactory) -> bool needs { Native } { adm(this, 7i32, 0i32) == 1i32 }
+pub fn PeerConnectionFactory.init_recording(this: PeerConnectionFactory) -> bool needs { Native } { adm(this, 7i32, 1i32) == 1i32 }
+pub fn PeerConnectionFactory.start_playout(this: PeerConnectionFactory) -> bool needs { Native } { adm(this, 8i32, 0i32) == 1i32 }
+pub fn PeerConnectionFactory.start_recording(this: PeerConnectionFactory) -> bool needs { Native } { adm(this, 8i32, 1i32) == 1i32 }
+pub fn PeerConnectionFactory.playout_is_initialized(this: PeerConnectionFactory) -> bool needs { Native } { adm(this, 9i32, 0i32) == 1i32 }
+pub fn PeerConnectionFactory.recording_is_initialized(this: PeerConnectionFactory) -> bool needs { Native } { adm(this, 9i32, 1i32) == 1i32 }
+pub fn PeerConnectionFactory.playing(this: PeerConnectionFactory) -> bool needs { Native } { adm(this, 10i32, 0i32) == 1i32 }
+pub fn PeerConnectionFactory.recording(this: PeerConnectionFactory) -> bool needs { Native } { adm(this, 10i32, 1i32) == 1i32 }
+pub fn PeerConnectionFactory.adm_recording_enabled(this: PeerConnectionFactory) -> bool needs { Native } { adm(this, 11i32, 0i32) == 1i32 }
+pub fn PeerConnectionFactory.set_adm_recording_enabled(this: PeerConnectionFactory, enabled: bool) -> () needs { Native } { let _ = adm(this, 12i32, flag(enabled)) }
+pub fn PeerConnectionFactory.adm_playout_enabled(this: PeerConnectionFactory) -> bool needs { Native } { adm(this, 13i32, 0i32) == 1i32 }
+pub fn PeerConnectionFactory.set_adm_playout_enabled(this: PeerConnectionFactory, enabled: bool) -> () needs { Native } { let _ = adm(this, 14i32, flag(enabled)) }
+
+priv fn device_text(f: PeerConnectionFactory, recording: bool, index: i32, guid: bool) -> str needs { Native } {
+    let out: u64 = 0
+    if Native.adm_device(f.handle, flag(recording), index, flag(guid), mut out) == 0i32 { take_text(out) } else { "" }
+}
+pub fn PeerConnectionFactory.playout_device_name(this: PeerConnectionFactory, index: i32) -> str needs { Native } { device_text(this, false, index, false) }
+pub fn PeerConnectionFactory.recording_device_name(this: PeerConnectionFactory, index: i32) -> str needs { Native } { device_text(this, true, index, false) }
+pub fn PeerConnectionFactory.playout_device_guid(this: PeerConnectionFactory, index: i32) -> str needs { Native } { device_text(this, false, index, true) }
+pub fn PeerConnectionFactory.recording_device_guid(this: PeerConnectionFactory, index: i32) -> str needs { Native } { device_text(this, true, index, true) }
+/// Falls back to the first device when no device has this GUID.
+pub fn PeerConnectionFactory.set_playout_device_by_guid(this: PeerConnectionFactory, guid: str) -> bool needs { Native } { Native.adm_set_device_by_guid(this.handle, 0i32, guid) == 1i32 }
+pub fn PeerConnectionFactory.set_recording_device_by_guid(this: PeerConnectionFactory, guid: str) -> bool needs { Native } { Native.adm_set_device_by_guid(this.handle, 1i32, guid) == 1i32 }
+
+// ---- codes ----
+
+priv fn media_type_code(t: MediaType) -> i32 { match t { .Audio => 0i32, .Video => 1i32, .Data => 2i32, .Unsupported => 3i32 } }
+priv fn media_type_from(code: i32) -> MediaType {
+    if code == 0i32 { .Audio } else if code == 1i32 { .Video } else if code == 2i32 { .Data } else { .Unsupported }
+}
+priv fn direction_code(d: RtpTransceiverDirection) -> i32 { match d { .SendRecv => 0i32, .SendOnly => 1i32, .RecvOnly => 2i32, .Inactive => 3i32, .Stopped => 4i32 } }
+priv fn direction_from(code: i32) -> RtpTransceiverDirection {
+    if code == 0i32 { .SendRecv } else if code == 1i32 { .SendOnly } else if code == 2i32 { .RecvOnly } else if code == 4i32 { .Stopped } else { .Inactive }
+}
+priv fn connection_state_from(code: i32) -> PeerConnectionState {
+    if code == 0i32 { .New } else if code == 1i32 { .Connecting } else if code == 2i32 { .Connected } else if code == 3i32 { .Disconnected } else if code == 4i32 { .Failed } else { .Closed }
+}
+priv fn ice_connection_state_from(code: i32) -> IceConnectionState {
+    if code == 0i32 { .New } else if code == 1i32 { .Checking } else if code == 2i32 { .Connected } else if code == 3i32 { .Completed } else if code == 4i32 { .Failed } else if code == 5i32 { .Disconnected } else { .Closed }
+}
+priv fn gathering_state_from(code: i32) -> IceGatheringState { if code == 0i32 { .New } else if code == 1i32 { .Gathering } else { .Complete } }
+priv fn signaling_state_from(code: i32) -> SignalingState {
+    if code == 0i32 { .Stable } else if code == 1i32 { .HaveLocalOffer } else if code == 2i32 { .HaveLocalPrAnswer } else if code == 3i32 { .HaveRemoteOffer } else if code == 4i32 { .HaveRemotePrAnswer } else { .Closed }
+}
+priv fn channel_state_from(code: i32) -> DataChannelState { if code == 0i32 { .Connecting } else if code == 1i32 { .Open } else if code == 2i32 { .Closing } else { .Closed } }
+priv fn sdp_type_code(t: SdpType) -> i32 { match t { .Offer => 0i32, .PrAnswer => 1i32, .Answer => 2i32, .Rollback => 3i32 } }
+priv fn sdp_type_from(code: i32) -> SdpType { if code == 0i32 { .Offer } else if code == 1i32 { .PrAnswer } else if code == 2i32 { .Answer } else { .Rollback } }
+priv fn rotation_from(degrees: i32) -> VideoRotation { if degrees == 90i32 { .VideoRotation90 } else if degrees == 180i32 { .VideoRotation180 } else if degrees == 270i32 { .VideoRotation270 } else { .VideoRotation0 } }
+priv fn rotation_code(r: VideoRotation) -> i32 { match r { .VideoRotation0 => 0i32, .VideoRotation90 => 90i32, .VideoRotation180 => 180i32, .VideoRotation270 => 270i32 } }
+
+// ---- peer connection ----
+
+@derive(Eq, Show) pub struct SessionDescription { pub sdp_type: SdpType, pub sdp: str }
+
+/// `candidate` is the line libwebrtc writes, `candidate:...`.
+@derive(Eq, Show) pub struct IceCandidate { pub sdp_mid: str, pub sdp_mline_index: i32, pub candidate: str }
+@derive(Eq, Show) pub struct IceCandidateError { pub address: str, pub port: i32, pub url: str, pub error_code: i32, pub error_text: str }
+
+@derive(Copy, Eq) pub struct OfferOptions { pub ice_restart: bool = false, pub offer_to_receive_audio: bool = false, pub offer_to_receive_video: bool = false }
+@derive(Copy, Eq) pub struct AnswerOptions {}
+
+pub enum PeerConnectionEvent {
+    ConnectionChange { state: PeerConnectionState }
+    IceConnectionChange { state: IceConnectionState }
+    IceGatheringChange { state: IceGatheringState }
+    SignalingChange { state: SignalingState }
+    IceCandidate { candidate: IceCandidate }
+    IceCandidateError { error: IceCandidateError }
+    DataChannel { channel: DataChannel }
+    Track { transceiver: RtpTransceiver }
+    RemoveTrack { receiver: RtpReceiver }
+    NegotiationNeeded
+}
+
+@derive(Copy, Eq) pub struct PeerConnection { pub handle: u64 }
+
+/// The next event, `.None` after `timeout_ms` without one. Fails once the peer was released.
+pub fn PeerConnection.next_event(this: PeerConnection, timeout_ms: i32) -> Option<PeerConnectionEvent> needs { Native } fails { RtcError } {
+    let raw = RawEvent { kind: 0i32, value: 0i32, handle: 0, blob: 0 }
+    let status = Native.next_event(this.handle, timeout_ms, mut raw)
+    if status == TIMEOUT { return .None }
+    check(status, 0)?
+    let kind = raw.kind
+    if kind == 1i32 { return .Some(.SignalingChange { state: signaling_state_from(raw.value) }) }
+    if kind == 2i32 { return .Some(.ConnectionChange { state: connection_state_from(raw.value) }) }
+    if kind == 3i32 { return .Some(.IceConnectionChange { state: ice_connection_state_from(raw.value) }) }
+    if kind == 4i32 { return .Some(.IceGatheringChange { state: gathering_state_from(raw.value) }) }
+    if kind == 5i32 {
+        let text = take_text(raw.blob)
+        let parts = text.split("\n")
+        let candidate = if parts.len() > 1 { parts[1].clone() } else { "" }
+        return .Some(.IceCandidate { candidate: IceCandidate { sdp_mid: parts[0].clone(), sdp_mline_index: raw.value, candidate } })
+    }
+    if kind == 6i32 {
+        let parts = take_text(raw.blob).split("\n")
+        if parts.len() < 4 { return .None }
+        let port = (std.num.parse_i64(parts[1]) ?? 0i64).to_i32()
+        return .Some(.IceCandidateError { error: IceCandidateError { address: parts[0].clone(), port, url: parts[2].clone(), error_code: raw.value, error_text: parts[3].clone() } })
+    }
+    if kind == 7i32 { return .Some(.DataChannel { channel: DataChannel { handle: raw.handle } }) }
+    if kind == 8i32 { return .Some(.Track { transceiver: RtpTransceiver { handle: raw.handle } }) }
+    if kind == 9i32 { return .Some(.RemoveTrack { receiver: RtpReceiver { handle: raw.handle } }) }
+    .Some(.NegotiationNeeded)
+}
+
+pub fn PeerConnection.create_offer(this: PeerConnection, options: OfferOptions) -> SessionDescription needs { Native } fails { RtcError } {
+    let out: u64 = 0
+    check(Native.peer_create_sdp(this.handle, 0i32, flag(options.ice_restart), flag(options.offer_to_receive_audio), flag(options.offer_to_receive_video), mut out), out)?
+    SessionDescription { sdp_type: .Offer, sdp: take_text(out) }
+}
+
+pub fn PeerConnection.create_answer(this: PeerConnection, _options: AnswerOptions) -> SessionDescription needs { Native } fails { RtcError } {
+    let out: u64 = 0
+    check(Native.peer_create_sdp(this.handle, 1i32, 0i32, -1i32, -1i32, mut out), out)?
+    SessionDescription { sdp_type: .Answer, sdp: take_text(out) }
+}
+
+pub fn PeerConnection.set_local_description(this: PeerConnection, desc: SessionDescription) -> () needs { Native } fails { RtcError } {
+    let out: u64 = 0
+    check(Native.peer_set_description(this.handle, 0i32, sdp_type_code(desc.sdp_type), desc.sdp, mut out), out)?
+}
+
+pub fn PeerConnection.set_remote_description(this: PeerConnection, desc: SessionDescription) -> () needs { Native } fails { RtcError } {
+    let out: u64 = 0
+    check(Native.peer_set_description(this.handle, 1i32, sdp_type_code(desc.sdp_type), desc.sdp, mut out), out)?
+}
+
+priv fn description(p: PeerConnection, which: i32) -> Option<SessionDescription> needs { Native } {
+    let out: u64 = 0
+    let kind: i32 = 0
+    if Native.peer_description(p.handle, which, mut kind, mut out) != 0i32 { return .None }
+    .Some(SessionDescription { sdp_type: sdp_type_from(kind), sdp: take_text(out) })
+}
+pub fn PeerConnection.local_description(this: PeerConnection) -> Option<SessionDescription> needs { Native } { description(this, 0i32) }
+pub fn PeerConnection.remote_description(this: PeerConnection) -> Option<SessionDescription> needs { Native } { description(this, 1i32) }
+pub fn PeerConnection.current_local_description(this: PeerConnection) -> Option<SessionDescription> needs { Native } { description(this, 2i32) }
+pub fn PeerConnection.current_remote_description(this: PeerConnection) -> Option<SessionDescription> needs { Native } { description(this, 3i32) }
+pub fn PeerConnection.pending_local_description(this: PeerConnection) -> Option<SessionDescription> needs { Native } { description(this, 4i32) }
+pub fn PeerConnection.pending_remote_description(this: PeerConnection) -> Option<SessionDescription> needs { Native } { description(this, 5i32) }
+
+pub fn PeerConnection.add_ice_candidate(this: PeerConnection, candidate: IceCandidate) -> () needs { Native } fails { RtcError } {
+    let out: u64 = 0
+    check(Native.peer_add_ice_candidate(this.handle, candidate.sdp_mid, candidate.sdp_mline_index, candidate.candidate, mut out), out)?
+}
+
+/// Only the ICE servers can change on a running connection.
+pub fn PeerConnection.set_ice_servers(this: PeerConnection, servers: Vec<IceServer>) -> () needs { Native } fails { RtcError } {
+    let out: u64 = 0
+    let lines = server_lines(servers)?
+    check(Native.peer_set_servers(this.handle, lines, mut out), out)?
+}
+
+priv fn peer_state(p: PeerConnection, which: i32) -> i32 needs { Native } {
+    let state = Native.peer_state(p.handle, which)
+    if state < 0i32 { 100i32 } else { state }
+}
+pub fn PeerConnection.signaling_state(this: PeerConnection) -> SignalingState needs { Native } { signaling_state_from(peer_state(this, 1i32)) }
+pub fn PeerConnection.connection_state(this: PeerConnection) -> PeerConnectionState needs { Native } { connection_state_from(peer_state(this, 2i32)) }
+pub fn PeerConnection.ice_connection_state(this: PeerConnection) -> IceConnectionState needs { Native } { ice_connection_state_from(peer_state(this, 3i32)) }
+pub fn PeerConnection.ice_gathering_state(this: PeerConnection) -> IceGatheringState needs { Native } { gathering_state_from(peer_state(this, 4i32)) }
+
+pub fn PeerConnection.restart_ice(this: PeerConnection) -> () needs { Native } { let _ = Native.peer_restart_ice(this.handle) }
+/// Ends the connection; its senders, receivers and state can still be read until `release`.
+pub fn PeerConnection.close(this: PeerConnection) -> () needs { Native } { let _ = Native.peer_close(this.handle) }
+pub fn PeerConnection.release(this: PeerConnection) -> () needs { Native } { release_handle(this.handle) }
+
+/// The standard statistics as the JSON array libwebrtc writes.
+pub fn PeerConnection.get_stats_json(this: PeerConnection) -> str needs { Native } fails { RtcError } {
+    let out: u64 = 0
+    check(Native.peer_stats(this.handle, mut out), out)?
+    take_text(out)
+}
+
+pub struct RtpEncodingParameters {
+    pub active: bool = true
+    pub max_bitrate: Option<u64> = .None
+    pub max_framerate: Option<f64> = .None
+    pub priority: Priority = .Low
+    pub rid: str = ""
+    pub scale_resolution_down_by: Option<f64> = .None
+    pub scalability_mode: Option<str> = .None
+    pub has_ssrc: bool = false
+    pub ssrc: u32 = 0u32
+}
+
+pub struct RtpTransceiverInit {
+    pub direction: RtpTransceiverDirection
+    pub stream_ids: Vec<str> = []
+    pub send_encodings: Vec<RtpEncodingParameters> = []
+}
+
+priv fn short_text(text: str) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let bytes: [u8] = text
+    for i in 0..std.num.min(bytes.len(), 15u64) { out[i] = bytes[i] }
+    out
+}
+priv fn read_short(raw: [u8; 16]) -> str {
+    let len: u64 = 0
+    while len < 16 && raw[len] != 0u8 { len = len + 1 }
+    let bytes: [u8] = raw
+    std.text.from_utf8_lossy(bytes[0..len])
+}
+priv fn encoding_to_raw(e: RtpEncodingParameters) -> RawEncoding {
+    RawEncoding {
+        rid: short_text(e.rid)
+        scalability_mode: match e.scalability_mode { .Some(mode) => short_text(mode), .None => [0u8; 16] }
+        max_framerate: match e.max_framerate { .Some(v) => v, .None => -1.0 }
+        scale_resolution_down_by: match e.scale_resolution_down_by { .Some(v) => v, .None => -1.0 }
+        max_bitrate_bps: match e.max_bitrate { .Some(v) => v.to_i64(), .None => -1i64 }
+        active: flag(e.active)
+        network_priority: match e.priority { .VeryLow => 0i32, .Low => 1i32, .Medium => 2i32, .High => 3i32 }
+        ssrc: e.ssrc
+        has_ssrc: flag(e.has_ssrc)
+    }
+}
+priv fn encoding_from_raw(raw: RawEncoding) -> RtpEncodingParameters {
+    let mode = read_short(raw.scalability_mode)
+    RtpEncodingParameters {
+        active: raw.active != 0i32
+        max_bitrate: if raw.max_bitrate_bps < 0i64 { .None } else { .Some(raw.max_bitrate_bps.to_u64()) }
+        max_framerate: if raw.max_framerate < 0.0 { .None } else { .Some(raw.max_framerate) }
+        priority: if raw.network_priority == 0i32 { .VeryLow } else if raw.network_priority == 1i32 { .Low } else if raw.network_priority == 2i32 { .Medium } else { .High }
+        rid: read_short(raw.rid)
+        scale_resolution_down_by: if raw.scale_resolution_down_by < 0.0 { .None } else { .Some(raw.scale_resolution_down_by) }
+        scalability_mode: if mode == "" { .None } else { .Some(mode) }
+        has_ssrc: raw.has_ssrc != 0i32
+        ssrc: raw.ssrc
+    }
+}
+
+pub fn PeerConnection.add_transceiver(this: PeerConnection, track: MediaStreamTrack, init: RtpTransceiverInit) -> RtpTransceiver needs { Native } fails { RtcError } {
+    add_line(this, track.handle, 0i32, init)?
+}
+pub fn PeerConnection.add_transceiver_for_media(this: PeerConnection, media_type: MediaType, init: RtpTransceiverInit) -> RtpTransceiver needs { Native } fails { RtcError } {
+    add_line(this, 0, media_type_code(media_type), init)?
+}
+priv fn add_line(p: PeerConnection, track: u64, media: i32, init: RtpTransceiverInit) -> RtpTransceiver needs { Native } fails { RtcError } {
+    let out: u64 = 0
+    let encodings = [encoding_to_raw(e) for e in init.send_encodings]
+    check(Native.peer_add_transceiver(p.handle, track, media, direction_code(init.direction), std.text.join(init.stream_ids, "\n"), encodings, mut out), out)?
+    RtpTransceiver { handle: out }
+}
+pub fn PeerConnection.add_track(this: PeerConnection, track: MediaStreamTrack, stream_ids: Vec<str>) -> RtpSender needs { Native } fails { RtcError } {
+    let out: u64 = 0
+    check(Native.peer_add_track(this.handle, track.handle, std.text.join(stream_ids, "\n"), mut out), out)?
+    RtpSender { handle: out }
+}
+pub fn PeerConnection.remove_track(this: PeerConnection, sender: RtpSender) -> () needs { Native } fails { RtcError } {
+    let out: u64 = 0
+    check(Native.peer_remove_track(this.handle, sender.handle, mut out), out)?
+}
+
+/// A meeting has a few dozen lines; a list that grew past the first buffer is read again.
+priv fn parts(p: PeerConnection, what: i32) -> Vec<u64> needs { Native } {
+    let out = Vec.filled(64u64, 0u64)
+    let count = Native.peer_list(p.handle, what, mut out)
+    if count.to_i64() > out.len().to_i64() {
+        out = Vec.filled(count.to_u64(), 0u64)
+        count = Native.peer_list(p.handle, what, mut out)
+    }
+    out.truncate(if count < 0i32 { 0u64 } else { std.num.min(count.to_u64(), out.len()) })
+    out
+}
+pub fn PeerConnection.transceivers(this: PeerConnection) -> Vec<RtpTransceiver> needs { Native } { [RtpTransceiver { handle: h } for h in parts(this, 0i32)] }
+pub fn PeerConnection.senders(this: PeerConnection) -> Vec<RtpSender> needs { Native } { [RtpSender { handle: h } for h in parts(this, 1i32)] }
+pub fn PeerConnection.receivers(this: PeerConnection) -> Vec<RtpReceiver> needs { Native } { [RtpReceiver { handle: h } for h in parts(this, 2i32)] }
+
+// ---- data channels ----
+
+pub struct DataChannelInit {
+    pub ordered: bool = true
+    pub max_retransmit_time: Option<i32> = .None
+    pub max_retransmits: Option<i32> = .None
+    pub protocol: str = ""
+    pub negotiated: bool = false
+    pub id: i32 = -1i32
+}
+
+pub enum DataChannelEvent {
+    StateChange { state: DataChannelState }
+    Message { data: Vec<u8>, binary: bool }
+    BufferedAmountChange { sent: u64 }
+}
+
+@derive(Copy, Eq) pub struct DataChannel { pub handle: u64 }
+
+pub fn PeerConnection.create_data_channel(this: PeerConnection, label: str, init: DataChannelInit) -> DataChannel needs { Native } fails { RtcError } {
+    let out: u64 = 0
+    let retransmits = match init.max_retransmits { .Some(n) => n, .None => -1i32 }
+    let time = match init.max_retransmit_time { .Some(n) => n, .None => -1i32 }
+    check(Native.peer_create_data_channel(this.handle, label, init.protocol, flag(init.ordered), flag(init.negotiated), init.id, retransmits, time, mut out), out)?
+    DataChannel { handle: out }
+}
+
+pub fn DataChannel.next_event(this: DataChannel, timeout_ms: i32) -> Option<DataChannelEvent> needs { Native } fails { RtcError } {
+    let raw = RawEvent { kind: 0i32, value: 0i32, handle: 0, blob: 0 }
+    let status = Native.next_event(this.handle, timeout_ms, mut raw)
+    if status == TIMEOUT { return .None }
+    check(status, 0)?
+    if raw.kind == 20i32 { return .Some(.StateChange { state: channel_state_from(raw.value) }) }
+    if raw.kind == 21i32 { return .Some(.Message { data: take_bytes(raw.blob), binary: raw.value != 0i32 }) }
+    .Some(.BufferedAmountChange { sent: raw.value.to_u64() })
+}
+pub fn DataChannel.send(this: DataChannel, data: [u8], binary: bool) -> () needs { Native } fails { RtcError } {
+    let status = Native.channel_send(this.handle, data, flag(binary))
+    if status == REFUSED { fail RtcError { error_type: .InvalidState, message: "failed to send data, dc not open? send buffer is full ?" } }
+    check(status, 0)?
+}
+pub fn DataChannel.id(this: DataChannel) -> i32 needs { Native } {
+    let out: u64 = 0
+    if Native.channel_info(this.handle, 1i32, mut out) != 0i32 || out > 65535 { -1i32 } else { out.to_i32() }
+}
+pub fn DataChannel.label(this: DataChannel) -> str needs { Native } { channel_text(this, 2i32) }
+pub fn DataChannel.protocol(this: DataChannel) -> str needs { Native } { channel_text(this, 3i32) }
+priv fn channel_text(c: DataChannel, what: i32) -> str needs { Native } {
+    let out: u64 = 0
+    if Native.channel_info(c.handle, what, mut out) == 0i32 { take_text(out) } else { "" }
+}
+pub fn DataChannel.state(this: DataChannel) -> DataChannelState needs { Native } {
+    let out: u64 = 0
+    let state = Native.channel_info(this.handle, 0i32, mut out)
+    channel_state_from(if state < 0i32 { 3i32 } else { state })
+}
+pub fn DataChannel.buffered_amount(this: DataChannel) -> u64 needs { Native } { Native.channel_buffered(this.handle) }
+pub fn DataChannel.close(this: DataChannel) -> () needs { Native } { let _ = Native.channel_close(this.handle) }
+
+// ---- transceivers, senders, receivers ----
+
+@derive(Copy, Eq) pub struct RtpTransceiver { pub handle: u64 }
+@derive(Copy, Eq) pub struct RtpSender { pub handle: u64 }
+@derive(Copy, Eq) pub struct RtpReceiver { pub handle: u64 }
+
+pub fn RtpTransceiver.mid(this: RtpTransceiver) -> Option<str> needs { Native } {
+    let out: u64 = 0
+    if Native.transceiver_mid(this.handle, mut out) == 0i32 { .Some(take_text(out)) } else { .None }
+}
+pub fn RtpTransceiver.media_type(this: RtpTransceiver) -> MediaType needs { Native } { media_type_from(Native.transceiver_get(this.handle, 0i32)) }
+pub fn RtpTransceiver.direction(this: RtpTransceiver) -> RtpTransceiverDirection needs { Native } { direction_from(Native.transceiver_get(this.handle, 1i32)) }
+pub fn RtpTransceiver.current_direction(this: RtpTransceiver) -> Option<RtpTransceiverDirection> needs { Native } {
+    let code = Native.transceiver_get(this.handle, 2i32)
+    if code < 0i32 { .None } else { .Some(direction_from(code)) }
+}
+pub fn RtpTransceiver.stopped(this: RtpTransceiver) -> bool needs { Native } { Native.transceiver_get(this.handle, 3i32) != 0i32 }
+pub fn RtpTransceiver.set_direction(this: RtpTransceiver, direction: RtpTransceiverDirection) -> () needs { Native } fails { RtcError } {
+    let out: u64 = 0
+    check(Native.transceiver_set_direction(this.handle, direction_code(direction), mut out), out)?
+}
+pub fn RtpTransceiver.stop(this: RtpTransceiver) -> () needs { Native } fails { RtcError } {
+    let out: u64 = 0
+    check(Native.transceiver_stop(this.handle, mut out), out)?
+}
+pub fn RtpTransceiver.sender(this: RtpTransceiver) -> RtpSender needs { Native } { RtpSender { handle: Native.transceiver_part(this.handle, 0i32) } }
+pub fn RtpTransceiver.receiver(this: RtpTransceiver) -> RtpReceiver needs { Native } { RtpReceiver { handle: Native.transceiver_part(this.handle, 1i32) } }
+
+/// `codecs` come from the capabilities of `factory`: the C side looks
+/// the codecs up by their index instead of taking them apart.
+pub fn RtpTransceiver.set_codec_preferences(this: RtpTransceiver, factory: PeerConnectionFactory, codecs: Vec<RtpCodecCapability>) -> () needs { Native } fails { RtcError } {
+    let out: u64 = 0
+    let picks = [c.index | (if c.receiving == .Some(true) { 0x8000_0000u32 } else { 0u32 }) for c in codecs]
+    check(Native.transceiver_set_codecs(this.handle, factory.handle, picks, mut out), out)?
+}
+
+priv fn id_text(handle: u64, what: i32) -> str needs { Native } {
+    let out: u64 = 0
+    if Native.endpoint_id(handle, what, mut out) == 0i32 { take_text(out) } else { "" }
+}
+priv fn stream_list(handle: u64) -> Vec<str> needs { Native } {
+    let text = id_text(handle, 1i32)
+    if text == "" { [] } else { text.split("\n") }
+}
+priv fn track_of(handle: u64) -> Option<MediaStreamTrack> needs { Native } {
+    let track = Native.endpoint_track(handle)
+    if track == 0 { .None } else { .Some(MediaStreamTrack { handle: track }) }
+}
+
+pub fn RtpSender.id(this: RtpSender) -> str needs { Native } { id_text(this.handle, 0i32) }
+pub fn RtpSender.stream_ids(this: RtpSender) -> Vec<str> needs { Native } { stream_list(this.handle) }
+pub fn RtpSender.track(this: RtpSender) -> Option<MediaStreamTrack> needs { Native } { track_of(this.handle) }
+/// `.None` clears the sender.
+pub fn RtpSender.set_track(this: RtpSender, track: Option<MediaStreamTrack>) -> () needs { Native } fails { RtcError } {
+    let handle = match track { .Some(t) => t.handle, .None => 0u64 }
+    check(Native.sender_set_track(this.handle, handle), 0)?
+}
+
+/// The parameters the app reads and changes. The rest stays inside libwebrtc.
+pub struct RtpParameters { pub encodings: Vec<RtpEncodingParameters>, pub degradation_preference: Option<DegradationPreference> = .None }
+
+pub fn RtpSender.parameters(this: RtpSender) -> RtpParameters needs { Native } {
+    let empty = encoding_to_raw(RtpEncodingParameters {})
+    let raw = Vec.filled(8u64, empty)
+    let degradation: i32 = -1
+    let count = Native.sender_encodings(this.handle, mut raw, mut degradation)
+    raw.truncate(if count < 0i32 { 0u64 } else { std.num.min(count.to_u64(), 8u64) })
+    RtpParameters {
+        encodings: [encoding_from_raw(r) for r in raw]
+        degradation_preference: if degradation == 0i32 { .Some(.MaintainFramerateAndResolution) } else if degradation == 1i32 { .Some(.MaintainFramerate) } else if degradation == 2i32 { .Some(.MaintainResolution) } else if degradation == 3i32 { .Some(.Balanced) } else { .None }
+    }
+}
+pub fn RtpSender.set_parameters(this: RtpSender, parameters: RtpParameters) -> () needs { Native } fails { RtcError } {
+    let out: u64 = 0
+    let raw = [encoding_to_raw(e) for e in parameters.encodings]
+    let degradation = match parameters.degradation_preference {
+        .Some(.MaintainFramerateAndResolution) => 0i32, .Some(.MaintainFramerate) => 1i32, .Some(.MaintainResolution) => 2i32, .Some(.Balanced) => 3i32, .None => -1i32
+    }
+    check(Native.sender_set_encodings(this.handle, raw, degradation, mut out), out)?
+}
+/// Asks the encoder for a key frame, for the layers in `rids` or for all when it is empty.
+pub fn RtpSender.generate_key_frame(this: RtpSender, rids: Vec<str>) -> () needs { Native } fails { RtcError } {
+    let out: u64 = 0
+    check(Native.sender_key_frame(this.handle, std.text.join(rids, "\n"), mut out), out)?
+}
+pub fn RtpSender.set_video_encoder_backend(this: RtpSender, backend: VideoEncoderBackend) -> () needs { Native } {
+    let code = match backend { .Auto => 0i32, .Software => 1i32, .Hardware => 2i32, .Nvenc => 3i32, .Vaapi => 4i32, .VideoToolbox => 5i32, .PreEncoded => 6i32 }
+    let _ = Native.sender_set_backend(this.handle, code)
+}
+
+/// One RTP source; `audio_level` is in -dBov (0 loudest, 127 silent) when the packet carried it.
+@derive(Copy, Eq, Show) pub struct RtpSource { pub source_id: u32, pub contributing: bool, pub audio_level: Option<u8>, pub timestamp_ms: i64 }
+
+pub fn RtpReceiver.id(this: RtpReceiver) -> str needs { Native } { id_text(this.handle, 0i32) }
+pub fn RtpReceiver.stream_ids(this: RtpReceiver) -> Vec<str> needs { Native } { stream_list(this.handle) }
+pub fn RtpReceiver.track(this: RtpReceiver) -> Option<MediaStreamTrack> needs { Native } { track_of(this.handle) }
+/// Seconds of audio or video the jitter buffer keeps at least; `.None` leaves it to libwebrtc.
+pub fn RtpReceiver.set_jitter_buffer_minimum_delay(this: RtpReceiver, seconds: Option<f64>) -> () needs { Native } {
+    let _ = Native.receiver_set_minimum_delay(this.handle, match seconds { .Some(s) => s, .None => -1.0 })
+}
+/// The SSRC and CSRC sources of the last few seconds, like the browser's getSynchronizationSources and getContributingSources.
+pub fn RtpReceiver.sources(this: RtpReceiver) -> Vec<RtpSource> needs { Native } {
+    let raw = Vec.filled(64u64, RawRtpSource { source_id: 0u32, contributing: 0i32, audio_level: 0i32, reserved: 0i32, timestamp_ms: 0i64 })
+    let count = Native.receiver_sources(this.handle, mut raw)
+    raw.truncate(if count < 0i32 { 0u64 } else { std.num.min(count.to_u64(), 64u64) })
+    [RtpSource {
+        source_id: r.source_id
+        contributing: r.contributing != 0i32
+        audio_level: if r.audio_level < 0i32 || r.audio_level > 255i32 { .None } else { .Some(r.audio_level.to_u8()) }
+        timestamp_ms: r.timestamp_ms
+    } for r in raw]
+}
+
+// ---- tracks ----
+
+@derive(Copy, Eq) pub struct MediaStreamTrack { pub handle: u64 }
+
+pub fn MediaStreamTrack.id(this: MediaStreamTrack) -> str needs { Native } { id_text(this.handle, 0i32) }
+pub fn MediaStreamTrack.kind(this: MediaStreamTrack) -> MediaType needs { Native } {
+    let kind = Native.track_get(this.handle, 0i32)
+    if kind == 0i32 { .Audio } else if kind == 1i32 { .Video } else { .Unsupported }
+}
+pub fn MediaStreamTrack.enabled(this: MediaStreamTrack) -> bool needs { Native } { Native.track_get(this.handle, 1i32) == 1i32 }
+pub fn MediaStreamTrack.set_enabled(this: MediaStreamTrack, enabled: bool) -> () needs { Native } { let _ = Native.track_set(this.handle, 1i32, flag(enabled)) }
+pub fn MediaStreamTrack.state(this: MediaStreamTrack) -> RtcTrackState needs { Native } { if Native.track_get(this.handle, 2i32) == 0i32 { .Live } else { .Ended } }
+pub fn MediaStreamTrack.should_receive(this: MediaStreamTrack) -> bool needs { Native } { Native.track_get(this.handle, 3i32) == 1i32 }
+pub fn MediaStreamTrack.set_should_receive(this: MediaStreamTrack, on: bool) -> () needs { Native } { let _ = Native.track_set(this.handle, 3i32, flag(on)) }
+pub fn MediaStreamTrack.release(this: MediaStreamTrack) -> () needs { Native } { release_handle(this.handle) }
+
+// ---- audio ----
+
+@derive(Copy, Eq) pub struct AudioSourceOptions { pub echo_cancellation: bool = false, pub noise_suppression: bool = false, pub auto_gain_control: bool = false }
+
+pub struct AudioFrame { pub data: Vec<i16>, pub sample_rate: u32, pub num_channels: u32, pub samples_per_channel: u32 }
+
+/// Audio the program makes itself. With `queue_size_ms` 0 every frame is exactly 10 ms and goes out
+/// at once; otherwise a clock in the library takes 10 ms at a time from a queue of that length.
+@derive(Copy, Eq) pub struct NativeAudioSource { pub handle: u64, pub sample_rate: u32, pub num_channels: u32, pub queue_size_ms: u32 }
+
+pub fn NativeAudioSource.new(options: AudioSourceOptions, sample_rate: u32, num_channels: u32, queue_size_ms: u32) -> NativeAudioSource needs { Native } fails { RtcError } {
+    let handle = Native.audio_source_new(flag(options.echo_cancellation), flag(options.noise_suppression), flag(options.auto_gain_control), sample_rate, num_channels, queue_size_ms)
+    NativeAudioSource { handle: made(handle, "the audio source")?, sample_rate, num_channels, queue_size_ms }
+}
+pub fn NativeAudioSource.capture_frame(this: NativeAudioSource, data: [i16], sample_rate: u32, num_channels: u32) -> () needs { Native } fails { RtcError } {
+    let status = Native.audio_source_capture(this.handle, data, sample_rate, num_channels)
+    if status == REFUSED { fail RtcError { error_type: .InvalidState, message: "failed to capture frame" } }
+    check(status, 0)?
+}
+/// True once the queue is no longer above its nominal length.
+pub fn NativeAudioSource.wait_drained(this: NativeAudioSource, timeout_ms: i32) -> bool needs { Native } { Native.audio_source_wait(this.handle, timeout_ms) == 0i32 }
+pub fn NativeAudioSource.clear_buffer(this: NativeAudioSource) -> () needs { Native } { let _ = Native.audio_source_clear(this.handle) }
+pub fn NativeAudioSource.release(this: NativeAudioSource) -> () needs { Native } { release_handle(this.handle) }
+
+/// The decoded audio of a track in 10 ms frames. A full queue drops its oldest frame; 0 keeps all.
+@derive(Copy, Eq) pub struct NativeAudioStream { pub handle: u64, pub sample_rate: u32, pub num_channels: u32 }
+
+pub fn NativeAudioStream.new(track: MediaStreamTrack, sample_rate: u32, num_channels: u32, queue_size_frames: u32) -> NativeAudioStream needs { Native } fails { RtcError } {
+    NativeAudioStream { handle: made(Native.audio_stream_new(track.handle, sample_rate, num_channels, queue_size_frames), "the audio stream")?, sample_rate, num_channels }
+}
+pub fn NativeAudioStream.next(this: NativeAudioStream, timeout_ms: i32) -> Option<AudioFrame> needs { Native } fails { RtcError } {
+    // Twice 10 ms: libwebrtc never delivers more at once.
+    let data = Vec.filled((this.sample_rate / 50u32 * this.num_channels).to_u64(), 0i16)
+    let info = RawAudioInfo { sample_rate: 0u32, num_channels: 0u32, samples_per_channel: 0u32, dropped_frames: 0u32 }
+    let count = Native.audio_stream_read(this.handle, timeout_ms, mut data, mut info)
+    if count == TIMEOUT { return .None }
+    if count < 0i32 { check(count, 0)? }
+    data.truncate(count.to_u64())
+    .Some(AudioFrame { data, sample_rate: info.sample_rate, num_channels: info.num_channels, samples_per_channel: info.samples_per_channel })
+}
+pub fn NativeAudioStream.close(this: NativeAudioStream) -> () needs { Native } { release_handle(this.handle) }
+
+// ---- audio processing ----
+
+/// libwebrtc's audio processing on 10 ms frames.
+@derive(Copy, Eq) pub struct AudioProcessingModule { pub handle: u64 }
+
+pub fn AudioProcessingModule.new(echo_canceller: bool, gain_controller: bool, high_pass_filter: bool, noise_suppression: bool) -> AudioProcessingModule needs { Native } fails { RtcError } {
+    AudioProcessingModule { handle: made(Native.apm_new(flag(echo_canceller), flag(gain_controller), flag(high_pass_filter), flag(noise_suppression)), "audio processing")? }
+}
+pub fn AudioProcessingModule.new_gain(adaptive: bool, initial_gain_db: f32, fixed_gain_db: f32, max_gain_change_db_per_second: f32, max_output_noise_level_dbfs: f32) -> AudioProcessingModule needs { Native } fails { RtcError } {
+    AudioProcessingModule { handle: made(Native.gain_apm_new(flag(adaptive), initial_gain_db, fixed_gain_db, max_gain_change_db_per_second, max_output_noise_level_dbfs), "gain control")? }
+}
+pub fn AudioProcessingModule.process_stream(this: AudioProcessingModule, mut data: [i16], sample_rate: u32, num_channels: u32) -> () needs { Native } fails { RtcError } {
+    check(Native.apm_process(this.handle, 0i32, mut data, sample_rate, num_channels), 0)?
+}
+pub fn AudioProcessingModule.process_reverse_stream(this: AudioProcessingModule, mut data: [i16], sample_rate: u32, num_channels: u32) -> () needs { Native } fails { RtcError } {
+    check(Native.apm_process(this.handle, 1i32, mut data, sample_rate, num_channels), 0)?
+}
+pub fn AudioProcessingModule.set_stream_delay_ms(this: AudioProcessingModule, delay_ms: i32) -> () needs { Native } fails { RtcError } { check(Native.apm_set_delay(this.handle, delay_ms), 0)? }
+pub fn AudioProcessingModule.release(this: AudioProcessingModule) -> () needs { Native } { release_handle(this.handle) }
+
+// ---- video ----
+
+/// Planar 4:2:0 picture. The planes are tight: the luma row is `width` bytes, a chroma row
+/// `(width + 1) / 2`.
+@derive(Eq) pub struct I420Buffer { pub width: u32, pub height: u32, pub y: Vec<u8>, pub u: Vec<u8>, pub v: Vec<u8> }
+
+pub fn I420Buffer.new(width: u32, height: u32) -> I420Buffer {
+    let chroma = chroma_side(width).to_u64() * chroma_side(height).to_u64()
+    I420Buffer { width, height, y: Vec.filled(width.to_u64() * height.to_u64(), 0u8), u: Vec.filled(chroma, 0u8), v: Vec.filled(chroma, 0u8) }
+}
+pub fn I420Buffer.new_black(width: u32, height: u32) -> I420Buffer {
+    let chroma = chroma_side(width).to_u64() * chroma_side(height).to_u64()
+    I420Buffer { width, height, y: Vec.filled(width.to_u64() * height.to_u64(), 16u8), u: Vec.filled(chroma, 128u8), v: Vec.filled(chroma, 128u8) }
+}
+priv fn chroma_side(side: u32) -> u32 { side / 2u32 + side % 2u32 }
+pub fn I420Buffer.chroma_width(this: I420Buffer) -> u32 { chroma_side(this.width) }
+pub fn I420Buffer.chroma_height(this: I420Buffer) -> u32 { chroma_side(this.height) }
+
+/// A picture inside the library: a decoded frame in whatever format the decoder gave, or a captured
+/// desktop. Each one is owned by whoever received it and needs a `release`.
+@derive(Copy, Eq) pub struct NativeFrame {
+    pub handle: u64
+    pub width: u32
+    pub height: u32
+    pub rotation: VideoRotation
+    pub timestamp_us: i64
+    pub left: i32
+    pub top: i32
+}
+
+pub fn native_frame(handle: u64, info: RawFrameInfo) -> NativeFrame {
+    NativeFrame { handle, width: info.width, height: info.height, rotation: rotation_from(info.rotation), timestamp_us: info.timestamp_us, left: info.left, top: info.top }
+}
+pub fn no_info() -> RawFrameInfo { RawFrameInfo { width: 0u32, height: 0u32, rotation: 0i32, kind: 0i32, timestamp_us: 0i64, left: 0i32, top: 0i32 } }
+
+pub fn NativeFrame.from_i420(buffer: I420Buffer) -> NativeFrame needs { Native } fails { RtcError } {
+    let cw = buffer.chroma_width()
+    let handle = made(Native.frame_from_i420(buffer.width, buffer.height, buffer.y, buffer.width, buffer.u, cw, buffer.v, cw), "the frame")?
+    NativeFrame { handle, width: buffer.width, height: buffer.height, rotation: .VideoRotation0, timestamp_us: 0i64, left: 0i32, top: 0i32 }
+}
+pub fn NativeFrame.to_i420(this: NativeFrame) -> I420Buffer needs { Native } fails { RtcError } {
+    let out = I420Buffer.new(this.width, this.height)
+    check(Native.frame_read_i420(this.handle, mut out.y, mut out.u, mut out.v), 0)?
+    out
+}
+/// Tight 32-bit pixels, blue first as GPU textures want them, or red first with `rgba`.
+pub fn NativeFrame.to_pixels(this: NativeFrame, rgba: bool) -> Vec<u8> needs { Native } fails { RtcError } {
+    let out = Vec.filled(this.width.to_u64() * this.height.to_u64() * 4, 0u8)
+    check(Native.frame_read_bgra(this.handle, mut out, this.width * 4u32, flag(rgba)), 0)?
+    out
+}
+pub fn NativeFrame.scale(this: NativeFrame, width: u32, height: u32) -> NativeFrame needs { Native } fails { RtcError } {
+    let handle = made(Native.frame_scale(this.handle, width, height), "the scaled frame")?
+    NativeFrame { handle, width, height, ..this }
+}
+pub fn NativeFrame.release(this: NativeFrame) -> () needs { Native } { release_handle(this.handle) }
+
+@derive(Copy, Eq) pub struct VideoResolution { pub width: u32, pub height: u32 }
+
+/// Video the program makes itself. Black frames go out at 10 fps until the first captured one.
+@derive(Copy, Eq) pub struct NativeVideoSource { pub handle: u64 }
+
+pub fn NativeVideoSource.new(resolution: VideoResolution, is_screencast: bool) -> NativeVideoSource needs { Native } fails { RtcError } {
+    NativeVideoSource { handle: made(Native.video_source_new(resolution.width, resolution.height, flag(is_screencast), 1i32), "the video source")? }
+}
+/// False when libwebrtc dropped the frame to lower the size or rate. A `timestamp_us` of 0 means now.
+pub fn NativeVideoSource.capture_frame(this: NativeVideoSource, frame: NativeFrame) -> bool needs { Native } fails { RtcError } {
+    let status = Native.video_source_capture(this.handle, frame.handle, rotation_code(frame.rotation), frame.timestamp_us)
+    if status < 0i32 { check(status, 0)? }
+    status == 1i32
+}
+pub fn NativeVideoSource.capture_i420(this: NativeVideoSource, buffer: I420Buffer, timestamp_us: i64) -> bool needs { Native } fails { RtcError } {
+    let frame = NativeFrame.from_i420(buffer)?
+    defer frame.release()
+    this.capture_frame(NativeFrame { timestamp_us, ..frame })?
+}
+pub fn NativeVideoSource.release(this: NativeVideoSource) -> () needs { Native } { release_handle(this.handle) }
+
+/// The decoded frames of a track. A full queue drops its oldest frame; 0 keeps all.
+@derive(Copy, Eq) pub struct NativeVideoStream { pub handle: u64 }
+
+pub fn NativeVideoStream.new(track: MediaStreamTrack, queue_size_frames: u32) -> NativeVideoStream needs { Native } fails { RtcError } {
+    NativeVideoStream { handle: made(Native.video_stream_new(track.handle, queue_size_frames), "the video stream")? }
+}
+pub fn NativeVideoStream.next(this: NativeVideoStream, timeout_ms: i32) -> Option<NativeFrame> needs { Native } fails { RtcError } {
+    let handle: u64 = 0
+    let info = no_info()
+    let status = Native.video_stream_next(this.handle, timeout_ms, mut handle, mut info)
+    if status == TIMEOUT { return .None }
+    check(status, 0)?
+    .Some(native_frame(handle, info))
+}
+pub fn NativeVideoStream.close(this: NativeVideoStream) -> () needs { Native } { release_handle(this.handle) }
+
+// ---- desktop capture ----
+
+@derive(Copy, Eq, Show) pub enum DesktopCaptureSourceType { Screen, Window }
+@derive(std.Json, Eq, Show) pub struct CaptureSource { pub id: u64, pub title: str, pub display_id: i64 }
+@derive(Copy, Eq, Show) pub enum CaptureError { Temporary, Permanent }
+
+@derive(Copy, Eq) pub struct DesktopCapturer { pub handle: u64 }
+
+pub fn DesktopCapturer.new(source_type: DesktopCaptureSourceType, include_cursor: bool) -> DesktopCapturer needs { Native } fails { RtcError } {
+    DesktopCapturer { handle: made(Native.desktop_new(flag(source_type == .Window), flag(include_cursor)), "the capturer")? }
+}
+pub fn DesktopCapturer.get_source_list(this: DesktopCapturer) -> Vec<CaptureSource> needs { Native } fails { RtcError } {
+    let out: u64 = 0
+    check(Native.desktop_sources(this.handle, mut out), out)?
+    std.json.decode<Vec<CaptureSource>>(take_text(out)) ?? []
+}
+pub fn DesktopCapturer.select_source(this: DesktopCapturer, id: u64) -> bool needs { Native } { Native.desktop_select(this.handle, id) == 0i32 }
+/// Starts capturing, or changes the frame rate of a running capture.
+pub fn DesktopCapturer.start_capture(this: DesktopCapturer, max_fps: u32) -> () needs { Native } fails { RtcError } { check(Native.desktop_start(this.handle, max_fps), 0)? }
+/// `.None`: nothing new yet.
+pub fn DesktopCapturer.capture_frame(this: DesktopCapturer) -> Option<NativeFrame> needs { Native } fails { CaptureError } {
+    let handle: u64 = 0
+    let info = no_info()
+    let status = Native.desktop_capture(this.handle, mut handle, mut info)
+    if status == 0i32 { return .Some(native_frame(handle, info)) }
+    if status == 3i32 { return .None }
+    if status == 1i32 { fail CaptureError.Temporary }
+    fail CaptureError.Permanent
+}
+pub fn DesktopCapturer.close(this: DesktopCapturer) -> () needs { Native } { release_handle(this.handle) }
+
+/// Sets a DirectShow camera to 50 Hz mains and keeps its frame rate in the dark. The answer is a
+/// line for the diagnostics log. Opens the camera's driver, never its picture.
+pub fn tune_windows_camera(target: str) -> str needs { Native } {
+    let out: u64 = 0
+    if Native.tune_windows_camera(target, mut out) == 0i32 { take_text(out) } else { "library missing" }
+}

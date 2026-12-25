@@ -1,0 +1,343 @@
+/// Starts the browser with its own profile and picks the port it listens on.
+namespace teams.browser
+
+/// The program listening on the debugging port.
+@derive(Copy, Eq, Show)
+pub enum Owner {
+    /// Another user's program or a browser of another profile.
+    Other
+    /// The browser of this profile, as process `pid`.
+    This { pid: u32 }
+}
+
+priv const LISTEN_PROBE_NS: i64 = 200_000_000
+
+/// Of `candidates`, the port where this profile's browser already runs, else the first one
+/// nothing listens on. A port held by another user or profile is never chosen; one whose
+/// owner cannot be told is taken as this profile's.
+pub fn own_port(candidates: Vec<u16>, runs_own_profile: u16 -> Option<Owner>) -> Option<u16> needs { std.sys.Net } {
+    for port in candidates {
+        if listening(port) && runs_own_profile(port) != .Some(Owner.Other) { return .Some(port) }
+    }
+    first_free(candidates)
+}
+
+priv fn first_free(ports: Vec<u16>) -> Option<u16> needs { std.sys.Net } {
+    for port in ports {
+        if !listening(port) { return .Some(port) }
+    }
+    .None
+}
+
+/// `own_port` of `candidates`, but this profile's browser already running on a `fallbacks`
+/// port wins, and when every candidate is held by another profile the first free fallback is
+/// taken. A fallback port is adopted only when its listener is known to run this profile.
+pub fn own_port_with_fallbacks(candidates: Vec<u16>, fallbacks: Vec<u16>, runs_own_profile: u16 -> Option<Owner>) -> Option<u16> needs { std.sys.Net } {
+    for port in fallbacks {
+        if listening(port) && runs_own_profile(port) is .Some(owner) && owner is .This(_) { return .Some(port) }
+    }
+    if own_port(candidates, runs_own_profile) is .Some(port) { return .Some(port) }
+    first_free(fallbacks)
+}
+
+/// Below the range Linux and macOS take the ports of outgoing connections from, so the port is
+/// still free when the browser restarts hours later.
+priv const PRIVATE_PORTS_START: u16 = 10_000
+priv const PRIVATE_PORTS_END: u16 = 32_768
+priv const PRIVATE_PORT_TRIES: u64 = 32
+
+/// The port for a Firefox of this profile: the one a Firefox left running on it serves, else a
+/// random free one. Until the app opens the only session Firefox allows, any program that
+/// knows the port could take it. `None` for every other browser.
+pub fn firefox_port(config: Config) -> Option<u16> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } {
+    let platform = config.platform
+    if config.engine != .Firefox || !platform.uses_unix_paths() { return .None }
+    if firefox_profile_holder(platform, config.profile) is .Some(pid) && firefox_holder_still_serving(platform, pid) {
+        if firefox_debug_port(platform, pid) is .Some(port) { return .Some(port) }
+    }
+    random_free_port()
+}
+
+priv fn random_free_port() -> Option<u16> needs { std.sys.Net, std.sys.Random } {
+    let span = (PRIVATE_PORTS_END - PRIVATE_PORTS_START).to_u64()
+    for _ in 0..PRIVATE_PORT_TRIES {
+        let .Some(bytes) = (try std.sys.Random.bytes(4)).ok() else { return .None }
+        let number = bytes[0].to_u64() | (bytes[1].to_u64() << 8) | (bytes[2].to_u64() << 16) | (bytes[3].to_u64() << 24)
+        let port = PRIVATE_PORTS_START + (number % span).to_u16()
+        if can_listen(port) { return .Some(port) }
+    }
+    .None
+}
+
+priv fn can_listen(port: u16) -> bool needs { std.sys.Net } {
+    try {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+        std.sys.Net.close_quiet(move listener)
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Whether something answers on the loopback `port`.
+priv fn listening(port: u16) -> bool needs { std.sys.Net } {
+    try {
+        let probe = std.os.Timespec { sec: 0, nsec: LISTEN_PROBE_NS }
+        let socket = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(probe))?
+        std.sys.Net.close_quiet(move socket)
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+pub struct LaunchRequest { pub headless: bool, pub start_urls: Vec<str> }
+
+pub struct ArgumentSpec {
+    pub port: u16
+    /// DevTools over `--remote-debugging-pipe` instead of `port` (Chromium only).
+    pub pipe: bool
+    pub profile: str
+    pub headless: bool
+    pub user_agent: str
+    pub start_urls: Vec<str>
+}
+
+priv const HEADLESS_MEMORY_FLAGS: [str; 10] = [
+    "--disable-features=Translate,MediaRouter,OptimizationHints,WebUIOmniboxPopup,WebUIOmniboxAimPopup",
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disable-component-extensions-with-background-pages",
+    "--disable-default-apps",
+    "--disable-sync",
+    "--disable-breakpad",
+    "--disable-client-side-phishing-detection",
+    "--disable-extensions",
+    "--disable-gpu",
+]
+
+pub fn chrome_arguments(spec: ArgumentSpec) -> Vec<str> {
+    let arguments: Vec<str> = [
+        if spec.pipe { "--remote-debugging-pipe" } else { "--remote-debugging-port=${spec.port}" },
+        "--user-data-dir=${spec.profile}",
+        "--no-first-run",
+        "--no-default-browser-check",
+    ]
+    if spec.headless {
+        arguments.append_move(["--headless=new", "--user-agent=${spec.user_agent}", "--window-size=1400,1000"])
+        for flag in HEADLESS_MEMORY_FLAGS { arguments.push(flag.clone()) }
+    }
+    arguments.append_cloned(spec.start_urls)
+    arguments
+}
+
+/// Firefox keeps its own user agent: headless Firefox does not mark itself, so Microsoft accepts it.
+pub fn firefox_arguments(spec: ArgumentSpec) -> Vec<str> {
+    let arguments: Vec<str> = ["--remote-debugging-port=${spec.port}", "--profile", spec.profile.clone(), "--no-remote"]
+    if spec.headless { arguments.append_move(["--headless", "--window-size=1400,1000"]) }
+    arguments.append_cloned(spec.start_urls)
+    arguments
+}
+
+/// Prefs for the app's own Firefox profile: no first-run pages, no restored tabs, no quit prompts,
+/// no Safe Mode, and no shutdown clearing.
+priv const FIREFOX_PREFS: str = """
+    user_pref("browser.shell.checkDefaultBrowser", false);
+    user_pref("browser.startup.homepage_override.mstone", "ignore");
+    user_pref("browser.startup.page", 0);
+    user_pref("browser.aboutwelcome.enabled", false);
+    user_pref("browser.sessionstore.resume_from_crash", false);
+    user_pref("browser.tabs.warnOnClose", false);
+    user_pref("browser.warnOnQuit", false);
+    user_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);
+    user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);
+    // A browser the app stopped hard counts as a startup crash; Safe Mode would hang a headless start.
+    user_pref("toolkit.startup.max_resumed_crashes", -1);
+    user_pref("zen.welcome-screen.seen", true);
+    // The profile is the app's session store: Teams keeps its MSAL token cache in localStorage and
+    // the cache key in a cookie. LibreWolf and other hardened Firefox builds clear cookies and site
+    // storage on shutdown by default, which throws that cache away and asks for sign-in on every run.
+    user_pref("privacy.sanitize.sanitizeOnShutdown", false);
+    user_pref("privacy.clearOnShutdown_v2.cookiesAndStorage", false);
+    user_pref("privacy.clearOnShutdown.cookies", false);
+    user_pref("privacy.clearOnShutdown.offlineApps", false);
+
+    """
+
+/// Makes the profile folder, for this user alone where the system has file modes, and writes `user.js`.
+priv fn write_firefox_prefs(profile: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(profile)? {
+        std.sys.Fs.make_dir_all(unix_parent(profile.replace("\\", "/")))?
+        std.sys.Fs.create_dir_mode(profile, 448)?
+    }
+    std.sys.write_text(std.path.join_in(std.path.host_flavor(), profile, "user.js"), FIREFOX_PREFS)?
+}
+
+pub fn user_agent(platform: Platform, major: u32) -> str {
+    let system = match platform {
+        .Linux => "X11; Linux x86_64",
+        .Macos => "Macintosh; Intel Mac OS X 10_15_7",
+        .Windows | .Wsl => "Windows NT 10.0; Win64; x64",
+    }
+    "Mozilla/5.0 ($system) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$major.0.0.0 Safari/537.36"
+}
+
+/// The larger of the majors seen so far and the one `text` names.
+priv fn highest(best: Option<u32>, text: str) -> Option<u32> {
+    let .Some(major) = parse_pid(text) else { return best }
+    if best is .Some(known) && known >= major { return best }
+    .Some(major)
+}
+
+/// The Chromium major from the version folders beside `chrome.exe`.
+priv fn major_from_directory_names(names: Vec<str>) -> Option<u32> {
+    let best: Option<u32> = .None
+    for name in names {
+        let parts = name.split(".")
+        if parts.len() == 4 && parts.all({ part => parse_pid(part).is_some() }) { best = highest(best, parts[0]) }
+    }
+    best
+}
+
+/// The Chromium major from `--version`. Forks print their own version first, as in
+/// "Helium 0.21.3.1 (Chromium 157.0.8103.78)", so the highest major wins.
+priv fn major_from_version_output(output: str) -> Option<u32> {
+    let best: Option<u32> = .None
+    for word in std.text.split_whitespace(output.replace("(", " ").replace(")", " ")) {
+        if word.contains(".") { best = highest(best, word.split(".")[0]) }
+    }
+    best
+}
+
+priv const FALLBACK_MAJOR: u32 = 150
+
+priv fn chrome_major(platform: Platform, executable: str) -> u32 needs { std.sys.Fs, std.sys.Process } {
+    if platform.uses_unix_paths() {
+        let version = (try run_program(executable, ["--version"])).ok() ?? ""
+        return major_from_version_output(version) ?? FALLBACK_MAJOR
+    }
+    let folder = std.path.parent_in(std.path.host_flavor(), executable) ?? ""
+    let entries = (try std.sys.Fs.list(folder)).ok() ?? []
+    major_from_directory_names(entries.map { entry => entry.name.clone() }) ?? FALLBACK_MAJOR
+}
+
+/// How long a leftover Firefox gets to write cookies before SIGTERM. At 0.2 s a cookie written
+/// just before `browser.close` was lost; at 0.5 s it was on disk.
+priv const FIREFOX_PROFILE_RELEASE_MS: i64 = 500
+
+/// Starts and stops the browser of one profile.
+///
+/// The system's own launcher does not start a browser on the debugging pipe yet.
+pub shareable service Launcher {
+    /// Starts a browser: on its debugging port, or on a debugging pipe whose end comes back.
+    fn spawn(request: LaunchRequest) -> Option<PipeConnection> fails { BrowserError }
+    /// Whether the pipe browser this launcher started still runs; `None` when this launcher
+    /// does not track one.
+    fn child_alive() -> Option<bool> { .None }
+    /// Stops a browser that holds this profile without the app having started it in this run,
+    /// for example a Firefox that closed its port and kept the profile lock.
+    fn stop_profile_holder() -> () fails { BrowserError }
+    fn kill_listener(port: u16) -> () fails { BrowserError }
+    /// Lets the browser on `port` quit cleanly and returns once it is gone.
+    fn terminate_listener(port: u16) -> () fails { BrowserError }
+    /// The PID of the browser on `port`, when this launcher can signal it by PID.
+    fn browser_pid(port: u16) -> Option<str>
+    /// The PID of the running browser, to bring its window forward.
+    fn window_pid(port: u16) -> Option<u32>
+    /// Gives `pid` until `term_at` to quit by itself, then SIGTERM, and waits until `give_up`.
+    fn stop_pid(pid: str, term_at: u64, give_up: u64) -> () fails { BrowserError }
+    /// Who listens on `port`; `None` when that cannot be told.
+    fn runs_own_profile(port: u16) -> Option<Owner>
+    /// Whether `pid` still runs as this user, told without starting a program. `false` when
+    /// that cannot be told, which makes the caller check the port's owner again.
+    fn alive(pid: u32) -> bool
+}
+
+/// `path_variable` is the value of `PATH`, which parallel tasks cannot read themselves.
+pub layer Launcher.System(move config: Config, move path_variable: str): Launcher needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.Log } {
+    fn spawn(request: LaunchRequest) -> Option<PipeConnection> fails { BrowserError } {
+        start_browser(config, path_variable, request)?
+        .None
+    }
+    fn stop_profile_holder() -> () fails { BrowserError } { stop_firefox_profile_holder(config)? }
+    fn kill_listener(port: u16) -> () fails { BrowserError } { kill_listener(config.platform, port)? }
+    fn terminate_listener(port: u16) -> () fails { BrowserError } { terminate_listener(config.platform, port)? }
+    fn browser_pid(port: u16) -> Option<str> { browser_pid(config.platform, port) }
+    fn window_pid(port: u16) -> Option<u32> { parse_pid(browser_pid(config.platform, port) ?? "") }
+    fn stop_pid(pid: str, term_at: u64, give_up: u64) -> () fails { BrowserError } { stop_pid(config.platform, pid, term_at, give_up)? }
+    fn runs_own_profile(port: u16) -> Option<Owner> { listener_runs_profile(config.platform, port, config.engine, config.profile) }
+    fn alive(pid: u32) -> bool { alive(pid) }
+}
+
+/// The program and arguments that start the browser of `config`.
+priv fn browser_command(config: Config, path_variable: str, request: LaunchRequest) -> std.sys.Command needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.Log } fails { BrowserError } {
+    let executable = config.executable_on(path_variable)?
+    let spec = ArgumentSpec {
+        port: config.port
+        pipe: false
+        profile: config.profile.clone()
+        headless: request.headless
+        user_agent: ""
+        start_urls: request.start_urls.clone()
+    }
+    let arguments = if config.engine is .Firefox {
+        try { write_firefox_prefs(config.profile)? } catch {
+            std.sys.IoError { kind, path } => fail .Launch(io_reason(kind, path))
+        }
+        let allowed: Result<(), bsqlite.Error> = try allow_app_sites(config.profile, request.start_urls)
+        if allowed is .Err(_) { std.Log.warn("browser: could not add the Teams tracking protection exception") }
+        firefox_arguments(spec)
+    } else {
+        spec.user_agent = user_agent(config.platform, chrome_major(config.platform, executable))
+        chrome_arguments(spec)
+    }
+    let command = std.sys.command(executable)
+    for argument in arguments { std.sys.arg(mut command, argument) }
+    if config.platform is .Wsl { std.sys.in_dir(mut command, "/mnt/c") }
+    command.stdout = .Null
+    command.stderr = .Null
+    command
+}
+
+/// The browser outlives the app when the app ends, and shares no console with it.
+priv fn start_browser(config: Config, path_variable: str, request: LaunchRequest) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.Log } fails { BrowserError } {
+    if config.uses_pipe() { fail .Launch("the debugging pipe is not supported yet") }
+    let command = browser_command(config, path_variable, request)?
+    let options = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: true
+        detached: true
+    }
+    try {
+        let child = std.sys.spawn_io(command, options)?
+        match move std.sys.IoChild.detach(move child) {
+            .Ok(_) => {}
+            .Err(refused) => {
+                let std.sys.IoDetachError { child: still_ours, .. } = refused
+                std.sys.IoChild.abort(move still_ours)
+            }
+        }
+    } catch { std.sys.IoError { kind, path } => fail .Launch(io_reason(kind, path)) }
+}
+
+/// A Firefox that closed its debugging port but still holds the profile: give it a moment
+/// to finish writing cookies, then SIGTERM. A browser that still listens on its own port
+/// is this session's and is stopped through BiDi, never here. Another program on that
+/// old port does not count: the next start may already have fallen back.
+priv fn stop_firefox_profile_holder(config: Config) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process } fails { BrowserError } {
+    let platform = config.platform
+    if config.engine != .Firefox || !platform.uses_unix_paths() { return }
+    let .Some(pid) = firefox_profile_holder(platform, config.profile) else { return }
+    if firefox_holder_still_serving(platform, pid) { return }
+    // SIGTERM sooner than this lost a cookie written just before `browser.close`.
+    std.sys.Clock.sleep(std.time.millis(FIREFOX_PROFILE_RELEASE_MS))
+    // Recheck after the wait: the PID may have exited and been reused.
+    if firefox_profile_holder(platform, config.profile) != .Some(pid.clone()) || firefox_holder_still_serving(platform, pid) { return }
+    let now = std.sys.Clock.now()
+    if (try stop_pid(platform, pid, now, now + EXIT_WAIT.ns.to_u64())).is_ok() { return }
+    if firefox_profile_holder(platform, config.profile) == .Some(pid.clone()) { kill_pid(platform, pid)? }
+}
+
+priv fn firefox_holder_still_serving(platform: Platform, pid: str) -> bool needs { std.sys.Net, std.sys.Process } {
+    let .Some(port) = firefox_debug_port(platform, pid) else { return false }
+    listening(port) && pid_listens_on(platform, pid, port) != .Some(false)
+}

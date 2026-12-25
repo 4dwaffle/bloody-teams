@@ -1,0 +1,264 @@
+namespace teams.calling
+
+priv fn someone() -> Participant { Participant { mri: "8:orgid:me", display_name: "Me", endpoint_id: "ep-1", participant_id: "part-1", language_id: "en-gb" } }
+
+priv fn test_callbacks() -> CallbackLinks { CallbackLinks.new("https://trouter.example/v4/f/x/", "call-1") }
+
+priv fn meeting_data() -> std.json.Value { jp(r#"{"meetingCode": "234567890123", "passcode": "pw", "meetingUrl": "https://teams.microsoft.com/meet/234567890123?p=pw"}"#) }
+
+test "the resolve body is a roster subscription by meeting data" {
+    provide { std.sys.Random.Fixed } {
+        let body = resolve_body(someone(), test_callbacks(), meeting_data())
+        assert json_eq(body.get("meetingData")?, meeting_data())
+        assert at_is(body, "groupChat", "null") && at_is(body, "meetingInfo", "null")
+        assert json_text(body, "participants/from/id") == "8:orgid:me"
+        assert json_text(body, "meetingPreferences/shouldResurrect") == "resurrect"
+        assert json_str(body, "conversationRequest/links/conversationUpdate").is_some() && json_str(body, "conversationRequest/links/conversationEnd").is_some()
+        assert json_text(body, "conversationRequest/roster/rosterUpdate").contains("call-1")
+        assert body.get_view("callInvitation").is_none()
+    }
+}
+
+test "an answer with thread tenant and organizer gives a target" {
+    let target = target_from_answer(jp(r#"{"activeModalities": {"groupChat": {"threadId": "19:meeting_x@thread.v2", "messageId": "0"}}, "meetingInfo": {"tenantId": "tenant-1", "organizerId": "organizer-1"}}"#), meeting_data())?
+    assert target.thread_id == "19:meeting_x@thread.v2" && target.tenant_id == "tenant-1" && target.organizer_id == "organizer-1"
+    assert target.meeting_data == .Some(meeting_data())
+}
+
+test "resolving a channel meeting keeps the post that hosts its chat" {
+    let target = target_from_answer(jp(r#"{"activeModalities": {"groupChat": {"threadId": "19:channel@thread.tacv2", "messageId": "12345"}}, "meetingInfo": {"tenantId": "tenant-1", "organizerId": "organizer-1"}}"#), meeting_data())?
+    assert holds(target.message_id, "12345")
+}
+
+test "the top level tenant fills a missing meeting info tenant" {
+    let body = jp(r#"{"activeModalities": {"groupChat": {"threadId": "19:x"}}, "tenantId": "tenant-2", "meetingInfo": {"organizerId": "organizer-1"}}"#)
+    assert target_from_answer(body, meeting_data())?.tenant_id == "tenant-2"
+}
+
+test "an answer without a thread or organizer is not found" {
+    assert (try target_from_answer(jp(r#"{"meetingInfo": {"tenantId": "t", "organizerId": "o"}}"#), meeting_data())).is_err()
+    assert (try target_from_answer(jp(r#"{"activeModalities": {"groupChat": {"threadId": "19:x"}}, "meetingInfo": {"tenantId": "t"}}"#), meeting_data())).is_err()
+}
+
+test "a blind transfer names the target and the transferor" {
+    provide { std.sys.Random.Fixed } {
+        let body = transfer_body(someone(), TransferTarget { mri: "8:orgid:ana", replaces: .None }, test_callbacks())
+        assert at_is(body, "callTransfer/target", r#"{"id": "8:orgid:ana"}"#)
+        assert at_is(body, "callTransfer/transferor/details", r#"{"id": "8:orgid:me", "endpointId": "ep-1", "participantId": "part-1", "languageId": "en-gb"}"#)
+        assert at_is(body, "callTransfer/transferor/authorizationToken", "null")
+        assert at_is(body, "callTransfer/replacementDetails", "null")
+        assert json_text(body, "callTransfer/links/transferAcceptance").contains("/call/transferAcceptance/")
+        assert json_text(body, "callTransfer/links/transferCompletion").contains("/call/transferCompletion/")
+        assert json_bool(body, "callTransfer/disableForwardingAndUnanswered") == .Some(false)
+    }
+}
+
+test "a consulted transfer replaces the consulted persons leg" {
+    provide { std.sys.Random.Fixed } {
+        let leg = Replacement { link: "https://cc.skype.com/leg/replacement", participant_id: .Some("leg-7") }
+        let body = transfer_body(someone(), TransferTarget { mri: "8:orgid:ana", replaces: .Some(leg) }, test_callbacks())
+        assert at_is(body, "callTransfer/replacementDetails", r#"{"replaces": "https://cc.skype.com/leg/replacement", "replacementTargetParticipantId": "leg-7"}"#)
+        let whole = transfer_body(someone(), TransferTarget { mri: "8:orgid:ana", replaces: .Some(Replacement.of_call("https://cc.skype.com/replacement")) }, test_callbacks())
+        assert at_is(whole, "callTransfer/replacementDetails", r#"{"replaces": "https://cc.skype.com/replacement"}"#)
+    }
+}
+
+test "the completion callback tells success from failure" {
+    assert completion(jp(r#"{"transferCompletion": {"code": 0, "subCode": 0, "resultCategories": ["Success"]}}"#)).succeeded()
+    let failed = completion(jp(r#"{"transferCompletion": {"code": 603, "subCode": 10603}}"#))
+    assert failed == .Completed { code: 603, sub_code: 10603 }
+    assert !failed.succeeded()
+    assert !TransferEvent.Accepted.succeeded()
+}
+
+const NOW: i64 = 1_791_600_000
+
+priv fn live_state(status: str, expiration: i64) -> str {
+    jo([
+        ("conversationUrl", js("https://conv/1")), ("conversationId", js("1")), ("status", js(status)), ("expiration", ji(expiration)),
+        ("conversationType", js("scheduledMeeting")), ("meetingInfo", jp(r#"{"organizerId": "org-1", "tenantId": "tenant-1"}"#)),
+        ("meetingData", jp(r#"{"meetingCode": "123", "passcode": "pw"}"#)),
+    ]).encode()
+}
+
+priv fn state_property(key: str, state: str) -> std.json.Value { jo([(key.clone(), js(state))]) }
+
+test "the live preview uses only supplied attendees and keeps the total" {
+    let state = jp(r#"{"status": "Active", "meetingInfo": {"subject":"Design review"}, "participantCount": 6, "participants": [{"displayName":"Alex","mri":"8:orgid:alex"}, {"displayName":"Sam"}]}"#)
+    json_set(mut state, "startTime", ji((NOW - 7320) * 1000))
+    let .Some(meeting) = live_meeting("channel", jo([("awareness_conversationLiveState:42", state)]), NOW) else { assert false; return }
+    assert holds(meeting.subject, "Design review")
+    assert meeting.started_at == .Some(NOW - 7320)
+    assert meeting.attendance.count == 6
+    assert holds(meeting.attendance.people[0].user_id, "alex")
+    assert meeting.attendance.people[1].name == "Sam"
+}
+
+test "an active unexpired state is a running meeting" {
+    let .Some(meeting) = live_meeting("19:m@thread.v2", state_property("awareness_conversationLiveState:0", live_state("Active", NOW + 600)), NOW) else { assert false; return }
+    assert holds(meeting.organizer_id, "org-1")
+    assert holds(meeting.conversation_url, "https://conv/1")
+    let .Some(target) = meeting.target() else { assert false; return }
+    assert target.thread_id == "19:m@thread.v2" && target.tenant_id == "tenant-1"
+    assert json_text(target.meeting_data ?? jnull(), "meetingCode") == "123"
+}
+
+test "no state expired or ended means no join button" {
+    assert live_meeting("t", jp("{}"), NOW).is_none()
+    assert live_meeting("t", jp(r#"{"topic": "x"}"#), NOW).is_none()
+    assert live_meeting("t", state_property("awareness_conversationLiveState:0", live_state("Active", NOW - 1)), NOW).is_none()
+    assert live_meeting("t", state_property("awareness_conversationLiveState:0", live_state("Ended", NOW + 600)), NOW).is_none()
+}
+
+test "a known meeting stops running when it expires" {
+    let .Some(meeting) = live_meeting("t", state_property("awareness_conversationLiveState:0", live_state("Active", NOW + 600)), NOW) else { assert false; return }
+    assert meeting.is_running(NOW + 599)
+    assert !meeting.is_running(NOW + 600)
+}
+
+test "a second parallel state still counts" {
+    let properties = jo([("awareness_conversationLiveState:0", js(live_state("Ended", NOW + 600))), ("awareness_conversationLiveState:1", js(live_state("Active", NOW + 600)))])
+    assert live_meeting("t", properties, NOW).is_some()
+}
+
+test "expiration in milliseconds is understood" {
+    assert live_meeting("t", state_property("awareness_conversationLiveState", live_state("Active", (NOW + 600) * 1000)), NOW).is_some()
+    assert live_meeting("t", state_property("awareness_conversationLiveState", live_state("Active", (NOW - 600) * 1000)), NOW).is_none()
+}
+
+test "meeting info falls back to the meeting property" {
+    let state = jp(live_state("Active", NOW + 600))
+    json_remove(mut state, "", "meetingInfo")
+    let properties = jo([("awareness_conversationLiveState:0", js(state.encode())), ("meeting", js(r#"{"organizerId": "org-2", "tenantId": "tenant-2"}"#))])
+    let .Some(meeting) = live_meeting("t", properties, NOW) else { assert false; return }
+    assert holds(meeting.organizer_id, "org-2") && holds(meeting.tenant_id, "tenant-2")
+}
+
+test "without organizer or tenant there is no join target" {
+    let state = jo([("status", js("Active")), ("expiration", ji(NOW + 600))])
+    let .Some(meeting) = live_meeting("t", state_property("awareness_conversationLiveState:0", state.encode()), NOW) else { assert false; return }
+    assert meeting.target().is_none()
+}
+
+test "thread and conversation properties merge" {
+    let body = jo([("properties", jp(r#"{"a": 1}"#)), ("threadProperties", state_property("awareness_conversationLiveState:0", live_state("Active", NOW + 600)))])
+    let merged = thread_properties(body)
+    assert merged.get_view("a").is_some()
+    assert live_meeting("t", merged, NOW).is_some()
+}
+
+const ROOM_URL: str = "https://teams.microsoft.com/l/meetup-join/19%3ameeting_Room1abc%40thread.v2/0?context=%7b%22Tid%22%3a%22tenant-1%22%2c%22Oid%22%3a%22org-1%22%7d"
+
+priv fn room_update(open: bool, version: u64) -> std.json.Value {
+    let text = r#"{"breakoutDetails": {"mainMeetingProperties": {"breakoutRoomVersion": VERSION, "breakoutRoomManagers": [],
+        "allBreakoutRooms": [{"name": "Room 1", "isOpen": OPEN, "meetingJoinUrl": "URL", "invitees": []}],
+        "assignedBreakoutRooms": [{"name": "Room 1", "isOpen": OPEN, "meetingJoinUrl": "URL", "invitees": [{"id": "8:orgid:me"}], "eTag": "1", "moveJitter": 3}]}}}"#
+    jp(text.replace("VERSION", "$version").replace("OPEN", "$open").replace("URL", ROOM_URL))
+}
+
+test "a meetup join link becomes a meeting target" {
+    let .Some(target) = target_from_join_url(ROOM_URL) else { assert false; return }
+    assert target.thread_id == "19:meeting_Room1abc@thread.v2" && target.tenant_id == "tenant-1" && target.organizer_id == "org-1"
+    let .Some(plain) = target_from_join_url(r#"https://teams.cloud.microsoft/l/meetup-join/19:meeting_x@thread.v2/0?context={"Tid":"t","Oid":"o"}"#) else { assert false; return }
+    assert plain.organizer_id == "o"
+    assert target_from_join_url("https://example.com/other").is_none()
+    assert target_from_join_url("https://teams.microsoft.com/l/meetup-join/19:x@thread.v2/0").is_none()
+}
+
+test "coordinates name the meeting with the first colon replaced" {
+    let .Some(target) = target_from_coordinates("tenant-1/org-1/19_meeting_Room1abc@thread.v2/0") else { assert false; return }
+    assert target.thread_id == "19:meeting_Room1abc@thread.v2" && target.tenant_id == "tenant-1" && target.organizer_id == "org-1"
+    assert target_from_coordinates("tenant-1/org-1").is_none()
+    assert target_from_coordinates("t/o/nonsense/0").is_none()
+}
+
+test "the assigned room is read from the participant update" {
+    assert room_assignment(room_update(true, 5)) == .Some(RoomAssignment { name: "Room 1", open: true, join_url: ROOM_URL, version: 5 })
+    assert room_assignment(jp(r#"{"breakoutDetails": {"mainMeetingProperties": {"assignedBreakoutRooms": []}}}"#)).is_none()
+    assert room_assignment(jp(r#"{"other": 1}"#)).is_none()
+}
+
+test "an opening room moves you once" {
+    let watcher = RoomWatcher {}
+    assert watcher.apply(room_assignment(room_update(false, 1))).is_none()
+    let .Some(moved) = watcher.apply(room_assignment(room_update(true, 2))) else { assert false; return }
+    assert moved.room_name == "Room 1" && moved.target.thread_id == "19:meeting_Room1abc@thread.v2" && !moved.returning
+    assert watcher.apply(room_assignment(room_update(true, 3))).is_none()
+    assert watcher.apply(room_assignment(room_update(false, 4))).is_none()
+    assert watcher.apply(room_assignment(room_update(true, 5))).is_some()
+}
+
+test "old versions and the room you are already in do not move you" {
+    let watcher = RoomWatcher {}
+    assert watcher.apply(room_assignment(room_update(true, 9))).is_some()
+    assert watcher.apply(room_assignment(room_update(false, 4))).is_none()
+    let inside = RoomWatcher {}
+    inside.entered(ROOM_URL)
+    assert inside.apply(room_assignment(room_update(true, 1))).is_none()
+}
+
+priv fn room_invite(room: bool, main: bool) -> std.json.Value {
+    jp(r#"{"callNotification": {"callType": "replaces", "invitationData": {"breakoutRoomData": {"isRoomInvite": ROOM, "isMainMeetingInvite": MAIN, "meetingName": "Room 2",
+        "relatedMeetingCoords": "tenant-1/org-1/19_meeting_Room2@thread.v2/0", "shouldAutoAcceptInvite": true, "correlationId": "c"}}, "meetingInfo": {"tenantId": "tenant-1", "organizerId": "org-1"}}}"#.replace("ROOM", "$room").replace("MAIN", "$main"))
+}
+
+test "a room invite names the room and a main invite sends you back" {
+    let .Some(moved) = invite_move(room_invite(true, false)) else { assert false; return }
+    assert moved.room_name == "Room 2" && moved.target.thread_id == "19:meeting_Room2@thread.v2" && !moved.returning
+    let .Some(back) = invite_move(room_invite(false, true)) else { assert false; return }
+    assert back.returning
+    assert invite_move(room_invite(false, false)).is_none()
+    assert invite_move(jp(r#"{"callNotification": {}}"#)).is_none()
+}
+
+test "the room properties carry the way back" {
+    let update = jp(r#"{"meetingDetails": {"breakoutDetails": {"breakoutRoomProperties": {"mainMeetingJoinUrl": "URL", "remainingRoomDuration": 600}}}}"#.replace("URL", ROOM_URL))
+    let .Some(target) = main_meeting_target(update) else { assert false; return }
+    assert target.tenant_id == "tenant-1"
+    assert main_meeting_target(jp(r#"{"meetingDetails": {}}"#)).is_none()
+}
+
+priv fn options_target() -> MeetingTarget {
+    MeetingTarget { thread_id: "19:meeting_abc@thread.v2", message_id: .None, tenant_id: "00000000-0000-0000-0000-000000000001", organizer_id: "00000000-0000-0000-0000-000000000002", meeting_data: .None }
+}
+
+priv fn options_answer() -> MeetingOptions fails { NotFound } {
+    MeetingOptions.from_response(jp(r#"{"options": [
+        {"name": "AutoAdmittedUsers", "type": "List", "currentValue": "EveryoneInCompany"}, {"name": "PresenterOption", "type": "List", "currentValue": "Everyone"},
+        {"name": "AttendeeRestrictions", "type": "BitMask", "currentValue": "DisableAudio"}, {"name": "AllowMeetingChat", "type": "List", "currentValue": "InMeeting"},
+        {"name": "AllowTeamsMeetingReactions", "type": "Boolean", "currentValue": true}, {"name": "AutoRecordAndTranscribeMode", "type": "List", "currentValue": "AutoTranscriptionOnly"}
+    ], "meetingDetails": {"title": "Standup"}}"#)).get()?
+}
+
+test "the read url keeps the double slash and the write url adds a zero" {
+    assert read_url(options_target()) == "https://teams.microsoft.com/api/mt/emea//beta/meetings/v1/options/00000000-0000-0000-0000-000000000001/00000000-0000-0000-0000-000000000002/19%3Ameeting_abc%40thread.v2/0?monarch=true"
+    assert write_url(options_target()) == "https://teams.cloud.microsoft/api/mt/emea/beta/meetings/v1/options/00000000-0000-0000-0000-000000000001/00000000-0000-0000-0000-000000000002/19%3Ameeting_abc%40thread.v2/0/0?monarch=true"
+}
+
+test "the read answer becomes the dialog fields" {
+    let options = options_answer()?
+    assert options == MeetingOptions { bypass_lobby: "EveryoneInCompany", presenters: "Everyone", attendee_mic: false, attendee_camera: true, meeting_chat: "InMeeting", reactions: true, record_automatically: false, record_mode: "AutoTranscriptionOnly" }
+    assert MeetingOptions.from_response(jp(r#"{"options": []}"#)).is_none()
+}
+
+test "only changed options are written" {
+    let old = options_answer()?
+    assert old.changes(old).is_empty()
+    let edited = MeetingOptions { bypass_lobby: "OrganizerOnly", meeting_chat: "Disabled", record_automatically: true, reactions: false, attendee_mic: true, attendee_camera: false, ..old.clone() }
+    let writes = old.changes(edited)
+    assert [write.name.clone() for write in writes] == ["AutoAdmittedUsers", "AllowMeetingChat", "AutoRecordAndTranscribeMode", "AllowTeamsMeetingReactions", "AttendeeRestrictions"]
+    assert writes[2].value == js("AutoRecordingAndTranscription")
+    assert writes[4].value == js("DisableVideo")
+}
+
+test "a write sends one option in the captured shape" {
+    assert json_eq(OptionWrite { name: "AllowMeetingChat", kind: "List", value: js("Disabled") }.body(), jp(r#"{"options": [{"name": "AllowMeetingChat", "type": "List", "currentValue": "Disabled", "isRecommended": null}]}"#))
+    assert json_text(OptionWrite.restrictions(true, true).body(), "options/0/currentValue") == "DisableAudio,DisableVideo"
+    assert OptionWrite.restrictions(false, false).value == js("UnRestricted")
+}
+
+test "a refused write is told apart from an accepted one" {
+    assert !write_failed(jp(r#"{"success": true, "options": [{"success": true}]}"#))
+    assert write_failed(jp(r#"{"success": false}"#))
+    assert write_failed(jp(r#"{"success": true, "options": [{"success": false}]}"#))
+}

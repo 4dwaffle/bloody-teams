@@ -70,6 +70,9 @@ _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLI
 #define GLYPH_FALLBACK      (LARGE_GLYPH_CAP + 1)
 #define GLYPH_COLOR_BIT     0x8000u
 #define COLOR_GLYPH_KEY_BIT (1uLL << 50)
+// Registered SVG icons (icon_svg.h) are drawn up to this size and stretched beyond.
+#define SVG_MAX_PX           256u
+#define SVG_KEY_KIND         0x40u
 #define ICON_ATLAS_INIT_SIZE 1024u
 #define ICON_ATLAS_MAX_SIZE  2048u
 #define GLYPH_HASH_SIZE   32768
@@ -92,7 +95,7 @@ _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLI
 #define WIDTH_MAX_BYTES   96
 #define CTFRAME_CACHE_SIZE 128
 // Image ids are 1..MAX_IMAGES; 0 names none.
-#define MAX_IMAGES       256
+#define MAX_IMAGES       1024
 // TextRun.face slots 0..6 are the system faces; from FACE_USER on an app registers its own.
 #define FACE_MONO         4
 #define FACE_LIGHT        5
@@ -263,6 +266,7 @@ typedef struct {
 typedef struct {
     CTFontDescriptorRef desc;
     CFArrayRef          features;
+    bool                slanted; // FONT_OBLIQUE without an italic face: the letters are sheared
 } FaceSlot;
 
 typedef struct {
@@ -626,7 +630,7 @@ struct UiMetal {
     uint8_t                   *txb_color_raster_buf;
     uint32_t                   txb_color_raster_w;
     uint32_t                   txb_color_raster_h;
-    uint8_t                    icon_raster_buf[128 * 128 * 4];
+    uint8_t                    icon_raster_buf[SVG_MAX_PX * SVG_MAX_PX * 4];
     mach_timebase_info_data_t  tb;
     UiMetalTrace               trace;
 };
@@ -821,13 +825,9 @@ static inline float srgb_to_lin(uint8_t c) {
     return s <= 0.04045f ? s / 12.92f : powf((s + 0.055f) / 1.055f, 2.4f);
 }
 
-static inline uint8_t lin_to_srgb_u8(float c) {
-    if (!(c > 0.0f)) return 0u;
-    if (c >= 1.0f) return 255u;
-    float s = c <= 0.0031308f ? c * 12.92f : 1.055f * powf(c, 1.0f / 2.4f) - 0.055f;
-    if (!(s > 0.0f)) return 0u;
-    if (s >= 1.0f) return 255u;
-    return (uint8_t)roundf(s * 255.0f);
+static inline uint8_t unpremul_u8(uint8_t c, uint8_t a) {
+    uint32_t v = ((uint32_t)c * 255u + (uint32_t)a / 2u) / (uint32_t)a;
+    return v > 255u ? 255u : (uint8_t)v;
 }
 
 static inline MTLStorageMode cpu_tex_storage_mode(id<MTLDevice> dev) {
@@ -950,7 +950,9 @@ static CTFontRef get_font_locked(UiMetal *m, uint16_t size_milli, uint8_t face) 
     bool system_face = false;
     if (m->faces[face].desc) {
         // A registered face carries its own family and weight; a slot nobody filled is the system face.
-        base = CTFontCreateWithFontDescriptor(m->faces[face].desc, pt, NULL);
+        // As far as a browser slants letters that have no italic face.
+        static const CGAffineTransform slant = { 1.0, 0.0, 0.25, 1.0, 0.0, 0.0 };
+        base = CTFontCreateWithFontDescriptor(m->faces[face].desc, pt, m->faces[face].slanted ? &slant : NULL);
     }
     if (base) {
         // Registered and made: nothing more to choose.
@@ -1067,12 +1069,13 @@ static void invalidate_face_caches(UiMetal *m) {
 // `font_mu`, then clears cached frames/widths and marks the glyph atlas for reset next frame.
 // Preserves `m->faces[face].features` when `desc != NULL`; clears and releases it when
 // `desc == NULL` (failed rebind resetting the slot to the fallback system face).
-static void replace_face(UiMetal *m, uint8_t face, CTFontDescriptorRef desc) {
+static void replace_face(UiMetal *m, uint8_t face, CTFontDescriptorRef desc, bool slanted) {
     CTFontDescriptorRef old_desc = NULL;
     CFArrayRef old_features = NULL;
     os_unfair_lock_lock(&m->font_mu);
     old_desc = m->faces[face].desc;
     m->faces[face].desc = desc;
+    m->faces[face].slanted = slanted;
     if (!desc) {
         old_features = m->faces[face].features;
         m->faces[face].features = NULL;
@@ -1129,13 +1132,82 @@ static CTFontDescriptorRef file_desc(const uint8_t *path, uint64_t len) {
     return first;
 }
 
+// Fonts the program carries (blood_ui_register_font): `Window.font(face, "mem:name")` opens one.
+#define MEM_FONT_CAP 32u
+typedef struct { char name[64]; CTFontDescriptorRef desc; } MemFont;
+static os_unfair_lock g_font_reg_mu = OS_UNFAIR_LOCK_INIT;
+static MemFont        g_mem_fonts[MEM_FONT_CAP];
+static uint32_t       g_mem_font_n = 0u;
+
+static int32_t mem_font_find_locked(const uint8_t *name, uint64_t len) {
+    for (uint32_t i = 0u; i < g_mem_font_n; i++) {
+        if (strlen(g_mem_fonts[i].name) == len && memcmp(g_mem_fonts[i].name, name, (size_t)len) == 0) return (int32_t)i;
+    }
+    return -1;
+}
+
+// The first registration of a name wins. The descriptor keeps its copy of the bytes.
+uint64_t blood_ui_register_font(const uint8_t *name, uint64_t name_len, const uint8_t *data, uint64_t len) {
+    if (!name || name_len == 0uLL || name_len >= sizeof(g_mem_fonts[0].name) || !data || len == 0uLL || len > 0x10000000uLL) return 0uLL;
+    if (memchr(name, 0, (size_t)name_len) != NULL) return 0uLL;
+    os_unfair_lock_lock(&g_font_reg_mu);
+    bool known = mem_font_find_locked(name, name_len) >= 0;
+    os_unfair_lock_unlock(&g_font_reg_mu);
+    if (known) return 1uLL;
+    CFDataRef copy = CFDataCreate(NULL, data, (CFIndex)len);
+    CTFontDescriptorRef desc = copy ? CTFontManagerCreateFontDescriptorFromData(copy) : NULL;
+    if (copy) CFRelease(copy);
+    if (!desc) return 0uLL;
+    os_unfair_lock_lock(&g_font_reg_mu);
+    known = mem_font_find_locked(name, name_len) >= 0;
+    bool stored = !known && g_mem_font_n < MEM_FONT_CAP;
+    if (stored) {
+        MemFont *f = &g_mem_fonts[g_mem_font_n++];
+        memcpy(f->name, name, (size_t)name_len);
+        f->name[name_len] = '\0';
+        f->desc = desc;
+    }
+    os_unfair_lock_unlock(&g_font_reg_mu);
+    if (!stored) CFRelease(desc);
+    return known || stored ? 1uLL : 0uLL;
+}
+
+static CTFontDescriptorRef mem_desc(const uint8_t *name, uint64_t len) {
+    os_unfair_lock_lock(&g_font_reg_mu);
+    int32_t ix = mem_font_find_locked(name, len);
+    CTFontDescriptorRef desc = ix >= 0 ? (CTFontDescriptorRef)CFRetain(g_mem_fonts[ix].desc) : NULL;
+    os_unfair_lock_unlock(&g_font_reg_mu);
+    return desc;
+}
+
+// The italic face of the same family and weight, or `desc` itself with *slanted set when there is none. Takes `desc`.
+static CTFontDescriptorRef oblique_desc(CTFontDescriptorRef desc, bool *slanted) {
+    CTFontRef upright = CTFontCreateWithFontDescriptor(desc, 16.0, NULL);
+    CTFontRef italic = upright ? CTFontCreateCopyWithSymbolicTraits(upright, 16.0, NULL, kCTFontTraitItalic, kCTFontTraitItalic) : NULL;
+    bool found = italic && (CTFontGetSymbolicTraits(italic) & kCTFontTraitItalic) != 0;
+    if (found) {
+        CTFontDescriptorRef out = CTFontCopyFontDescriptor(italic);
+        CFRelease(desc);
+        desc = out;
+    }
+    *slanted = !found;
+    if (italic) CFRelease(italic);
+    if (upright) CFRelease(upright);
+    return desc;
+}
+
 bool ui_metal_register_face(UiMetal *m, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight) {
     if (!m || face < FACE_USER || face >= FACE_SLOTS || !spec || spec_len == 0 || spec_len > 4096) return false;
     if (memchr(spec, 0, (size_t)spec_len) != NULL) return false;
+    // `ui.FONT_OBLIQUE` on top of the weight.
+    bool oblique = (weight & 8u) != 0u, slanted = false;
+    weight &= 7u;
     // A spec with a slash is a font file; any other is a family or PostScript name.
     bool is_path = memchr(spec, '/', (size_t)spec_len) != NULL;
     CTFontDescriptorRef desc = NULL;
-    if (is_path) {
+    if (spec_len > 4u && memcmp(spec, "mem:", 4u) == 0) {
+        desc = mem_desc(spec + 4, spec_len - 4u);
+    } else if (is_path) {
         desc = file_desc(spec, spec_len);
     } else {
         CFStringRef name = CFStringCreateWithBytes(NULL, spec, (CFIndex)spec_len, kCFStringEncodingUTF8, false);
@@ -1144,7 +1216,8 @@ bool ui_metal_register_face(UiMetal *m, uint32_t face, const uint8_t *spec, uint
             CFRelease(name);
         }
     }
-    replace_face(m, (uint8_t)face, desc);
+    if (desc && oblique) desc = oblique_desc(desc, &slanted);
+    replace_face(m, (uint8_t)face, desc, slanted);
     return desc != NULL;
 }
 
@@ -4549,6 +4622,30 @@ static const AtlasEntry *lookup_or_raster_icon(
     return &m->icon_map[insert_ix];
 }
 
+// A registered SVG icon as a white mask, which the icon shader tints.
+static const AtlasEntry *lookup_or_raster_svg(UiMetal *m, uint32_t svg, uint16_t px, const uint8_t *bytes, uint32_t len) {
+    if (!m->icon_atlas_tex) return NULL;
+    uint64_t key = fnv1a_icon_key(SVG_KEY_KIND, 0u, 0u, px, px, bytes, len);
+    uint32_t insert_ix = ICON_HASH_SIZE;
+    AtlasEntry *hit = icon_map_find(m, key, &insert_ix);
+    if (hit) return hit;
+    if (insert_ix == ICON_HASH_SIZE) {
+        atomic_store_explicit(&m->icon_atlas_full, true, memory_order_release);
+        return NULL;
+    }
+    if (atomic_load_explicit(&m->icon_atlas_full, memory_order_acquire) || !icon_stage_fits(m, px, px)) return NULL;
+    size_t n = (size_t)px * px;
+    // Drawn at the end of the buffer, then spread from its start: the coverage of a pixel is read before it is overwritten.
+    uint8_t *cov = m->icon_raster_buf + n * 3u;
+    if (!ui_icon_raster(svg, px, cov)) return NULL;
+    for (size_t i = 0u; i < n; i++) memset(m->icon_raster_buf + i * 4u, cov[i], 4u);
+    uint16_t ax = 0, ay = 0;
+    if (!icon_upload(m, px, px, m->icon_raster_buf, &ax, &ay)) return NULL;
+    m->icon_map[insert_ix] = (AtlasEntry){ .key = key, .ax = ax, .ay = ay, .w = px, .h = px, .used = true };
+    m->icon_key_hashes[insert_ix] = fnv1a_bytes(bytes, len);
+    return &m->icon_map[insert_ix];
+}
+
 static void sync_icon_uv_scale(UiMetal *m, GlyphInst *out_insts, uint32_t count, uint32_t *uv_atlas_size, float *inv_atlas) {
     if (m->icon_atlas_size == *uv_atlas_size || m->icon_atlas_size == 0u) return;
     float ratio = (float)(*uv_atlas_size) / (float)m->icon_atlas_size;
@@ -4681,13 +4778,28 @@ static void shape_icons_to_insts(
         uint32_t dst_h = (uint32_t)fmaxf(1.0f, raw_hf);
         uint16_t pw = (uint16_t)fminf(128.0f, fmaxf(8.0f, raw_wf));
         uint16_t ph = (uint16_t)fminf(128.0f, fmaxf(8.0f, raw_hf));
-        const AtlasEntry *e = lookup_or_raster_icon(m, base_kind, icon_weight, ir->size_milli, pw, ph, dst_w, dst_h, ptr, len);
+        float pos_x = roundf(ir->rect[0] * m->scale), pos_y = roundf(ir->rect[1] * m->scale);
+        int32_t svg = base_kind == UI_ICON_SYMBOL ? ui_icon_find(ptr, len) : -1;
+        const AtlasEntry *e;
+        if (svg >= 0) {
+            // It fills the size it was asked for, centered in its rect.
+            float side = ir->size_milli != 0u ? (float)ir->size_milli / 16.0f : fminf(ir->rect[2], ir->rect[3]);
+            float px = fmaxf(1.0f, fminf(16384.0f, roundf(side * m->scale)));
+            pos_x = roundf((ir->rect[0] + ir->rect[2] * 0.5f) * m->scale - px * 0.5f);
+            pos_y = roundf((ir->rect[1] + ir->rect[3] * 0.5f) * m->scale - px * 0.5f);
+            quad_wf = px;
+            quad_hf = px;
+            monochrome_symbol = true;
+            e = lookup_or_raster_svg(m, (uint32_t)svg, (uint16_t)fminf(px, (float)SVG_MAX_PX), ptr, len);
+        } else {
+            e = lookup_or_raster_icon(m, base_kind, icon_weight, ir->size_milli, pw, ph, dst_w, dst_h, ptr, len);
+        }
         sync_icon_uv_scale(m, out_insts, *out_count, uv_atlas_size, &inv_atlas);
         if (!e || e->w == 0u || e->h == 0u) continue;
 
         GlyphInst *inst = &out_insts[(*out_count)++];
-        inst->pos[0] = roundf(ir->rect[0] * m->scale);
-        inst->pos[1] = roundf(ir->rect[1] * m->scale);
+        inst->pos[0] = pos_x;
+        inst->pos[1] = pos_y;
         inst->size[0] = (_Float16)quad_wf;
         inst->size[1] = (_Float16)quad_hf;
         inst->uv_pos[0] = (_Float16)((float)e->ax * inv_atlas);
@@ -4736,7 +4848,7 @@ static void create_offscreen_texture(UiMetal *m) {
     @autoreleasepool {
         uint32_t pw, ph;
         offscreen_target_dims(m, &pw, &ph);
-        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB width:pw height:ph mipmapped:NO];
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:pw height:ph mipmapped:NO];
         td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
         td.storageMode = cpu_tex_storage_mode(m->device);
         m->offscreen_tex = [m->device newTextureWithDescriptor:td];
@@ -4767,7 +4879,7 @@ static bool ensure_blur_textures(UiMetal *m) {
     uint32_t h = m->height_pt > 1 ? (m->height_pt / 2u) : 1u;
     m->blur_idle_frames = 0u;
     if (m->blur_tex_a && m->blur_tex_b && m->blur_w == w && m->blur_h == h) return true;
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB width:w height:h mipmapped:NO];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     td.storageMode = MTLStorageModePrivate;
     m->blur_tex_a = [m->device newTextureWithDescriptor:td];
@@ -4857,7 +4969,7 @@ static bool build_pipeline(UiMetalPipelines *p, UiPipeline pass, char *diag, siz
     }
 
     MTLRenderPipelineColorAttachmentDescriptor *color = pd.colorAttachments[0];
-    color.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
+    color.pixelFormat = MTLPixelFormatBGRA8Unorm; // the shaders write sRGB
     if (pass != PIPE_BLUR) {
         // Premultiplied source-over except for the dual-source mask of vibrancy
         // quads (punch a hole) and the alpha of a frosted composite.
@@ -4990,7 +5102,7 @@ void ui_metal_set_overlay_layer(UiMetal *m, void *ca_metal_layer_or_null) {
     m->overlay_allocated = false;
     if (ov) {
         ov.device = m->device;
-        ov.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
+        ov.pixelFormat = MTLPixelFormatBGRA8Unorm;
         ov.framebufferOnly = YES;
         ov.opaque = NO;
         CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
@@ -5080,7 +5192,7 @@ bool ui_metal_register_material(
         pd.vertexFunction = vert;
         pd.fragmentFunction = frag;
         MTLRenderPipelineColorAttachmentDescriptor *color = pd.colorAttachments[0];
-        color.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
+        color.pixelFormat = MTLPixelFormatBGRA8Unorm; // the shaders write sRGB
         color.blendingEnabled = YES;
         color.sourceRGBBlendFactor = MTLBlendFactorOne;
         color.sourceAlphaBlendFactor = MTLBlendFactorOne;
@@ -5285,6 +5397,61 @@ static id<MTLDevice> ui_default_device(void) {
     return MTLCreateSystemDefaultDevice();
 }
 
+// The device and its pipelines, opened by blood_ui_warm_up while the program still reads what it will show
+// (bloody-teams patch). Every window takes them from here.
+static pthread_mutex_t  g_warm_mu = PTHREAD_MUTEX_INITIALIZER;
+static id<MTLDevice>    g_warm_device = nil;
+static UiMetalPipelines g_warm_pipelines;
+
+static void *warm_up_main(void *started) {
+    @autoreleasepool {
+        pthread_mutex_lock(&g_warm_mu);
+        dispatch_semaphore_signal((__bridge_transfer dispatch_semaphore_t)started);
+        UiMetal *m = g_warm_device ? NULL : calloc(1, sizeof(UiMetal));
+        if (m) {
+            char diag[512] = { 0 };
+            m->device = ui_default_device();
+            if (m->device && open_ui_pipelines(m, diag, sizeof(diag))) {
+                bool ok = true;
+                for (UiPipeline i = 0; i < PIPE_COUNT && ok; i++) {
+                    if (!m->pipelines.state[i]) ok = build_pipeline(&m->pipelines, i, diag, sizeof(diag));
+                }
+                if (ok) {
+                    g_warm_pipelines = m->pipelines;
+                    g_warm_device = m->device;
+                }
+            }
+            m->pipelines = (UiMetalPipelines){ 0 };
+            m->device = nil;
+            free(m);
+        }
+        pthread_mutex_unlock(&g_warm_mu);
+        // The first letter of the system font reads the font files.
+        CTFontRef font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, 14.0, NULL);
+        if (font) {
+            UniChar c = 'a';
+            CGGlyph g = 0;
+            (void)CTFontGetGlyphsForCharacters(font, &c, &g, 1);
+            (void)CTFontGetAdvancesForGlyphs(font, kCTFontOrientationHorizontal, &g, NULL, 1);
+            CFRelease(font);
+        }
+    }
+    return NULL;
+}
+
+void blood_ui_warm_up(void) {
+    // Returns once the thread holds the lock, so a window opened right after waits for it.
+    dispatch_semaphore_t started = dispatch_semaphore_create(0);
+    pthread_t thread;
+    void *arg = (__bridge_retained void *)started;
+    if (pthread_create(&thread, NULL, warm_up_main, arg) != 0) {
+        CFRelease(arg);
+        return;
+    }
+    pthread_detach(thread);
+    dispatch_semaphore_wait(started, DISPATCH_TIME_FOREVER);
+}
+
 UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32_t height_pt, float scale, bool headless) {
     UiMetal *m = calloc(1, sizeof(UiMetal));
     if (!m) return NULL;
@@ -5317,7 +5484,11 @@ UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32
     m->icon_mu_init = true;
     m->pso_mu_init = true;
 
-    m->device = ui_default_device();
+    // Waits for blood_ui_warm_up when that is still at work.
+    pthread_mutex_lock(&g_warm_mu);
+    m->device = g_warm_device ? g_warm_device : ui_default_device();
+    if (m->device && m->device == g_warm_device) m->pipelines = g_warm_pipelines;
+    pthread_mutex_unlock(&g_warm_mu);
     if (!m->device) { ui_metal_destroy(m); return NULL; }
     m->queue = [m->device newCommandQueue];
     m->inflight = dispatch_semaphore_create(RING_COUNT);
@@ -5336,7 +5507,7 @@ UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32
     if (!m->async_state) { ui_metal_destroy(m); return NULL; }
     atomic_init(&m->async_state->fail_bits, 0u);
     char init_diag[512] = { 0 };
-    if (!open_ui_pipelines(m, init_diag, sizeof(init_diag))) {
+    if (!m->pipelines.state[PIPE_QUAD] && !open_ui_pipelines(m, init_diag, sizeof(init_diag))) {
         fprintf(stderr, "ui metal PSO error: %s\n", init_diag[0] ? init_diag : "unknown");
         ui_metal_destroy(m);
         return NULL;
@@ -5347,7 +5518,7 @@ UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32
     } else if (ca_metal_layer_or_null) {
         m->layer = (__bridge CAMetalLayer *)ca_metal_layer_or_null;
         m->layer.device = m->device;
-        m->layer.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
+        m->layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
         // Framebuffer-only until a frame first frosts: the blur reads the drawable, and a drawable
         // still framebuffer-only skips its frost (ui_metal_render) rather than fault.
         m->layer.framebufferOnly = YES;
@@ -5360,6 +5531,10 @@ UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32
         m->layer.drawableSize = CGSizeMake(width_pt * m->scale, height_pt * m->scale);
         // Keep 3 on the main layer to match RING_COUNT for stall-free 120 Hz ProMotion triple buffering.
         m->layer.maximumDrawableCount = 3;
+#if TARGET_OS_OSX
+        // A program that measures its own frames would measure the refresh rate otherwise.
+        if (getenv("BLOOD_UI_NO_VSYNC")) m->layer.displaySyncEnabled = NO;
+#endif
     } else {
         // A windowed renderer without a drawable layer can never present a frame.
         fprintf(stderr, "ui metal: windowed renderer without a CAMetalLayer\n");
@@ -6785,8 +6960,7 @@ bool ui_metal_save_png(UiMetal *m, const char *path) {
         if (!px) return false;
         [m->offscreen_tex getBytes:px bytesPerRow:bpr fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
 
-        // Metal writes linear-premultiplied texels into BGRA8Unorm_sRGB (srgb(C_lin * a), a).
-        // Un-premultiply in linear space and encode to straight-alpha RGBA8 gamma-sRGB for PNG.
+        // The shaders write premultiplied sRGB values; a PNG wants them straight.
         for (size_t i = 0; i < total; i += 4u) {
             uint8_t bl = px[i + 0u];
             uint8_t gr = px[i + 1u];
@@ -6797,10 +6971,9 @@ bool ui_metal_save_png(UiMetal *m, const char *path) {
             } else if (al == 255u) {
                 px[i + 0u] = r; px[i + 1u] = gr; px[i + 2u] = bl; px[i + 3u] = 255u;
             } else {
-                float af = (float)al / 255.0f;
-                px[i + 0u] = lin_to_srgb_u8(srgb_to_lin(r)  / af);
-                px[i + 1u] = lin_to_srgb_u8(srgb_to_lin(gr) / af);
-                px[i + 2u] = lin_to_srgb_u8(srgb_to_lin(bl) / af);
+                px[i + 0u] = unpremul_u8(r, al);
+                px[i + 1u] = unpremul_u8(gr, al);
+                px[i + 2u] = unpremul_u8(bl, al);
                 px[i + 3u] = al;
             }
         }

@@ -73,6 +73,10 @@ uint64_t   ui_mac_a11y_node_count(UiMacA11y *a);
 void       ui_mac_a11y_detach(UiMacA11y *a);
 void       ui_mac_a11y_destroy(UiMacA11y *a);
 
+// SVG icons registered with blood_ui_register_icon (../icon_svg.h).
+int32_t ui_icon_find(const uint8_t *name, uint64_t len);
+bool    ui_icon_raster(uint32_t ix, uint32_t px, uint8_t *out);
+
 // Metal renderer internal C interface (metal_mac.m -> shell_mac.m).
 typedef struct UiMetal UiMetal;
 UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32_t height_pt, float scale, bool headless);

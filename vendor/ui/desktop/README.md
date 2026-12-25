@@ -11,7 +11,8 @@ Optional desktop integration sibling package (`namespace ui.desktop`; `caps: []`
 - `cred.blood` — pure-Blood `CredentialHost` service and deterministic in-memory `CredentialHost.Memory` / `MemoryCredentialCtrl` test double
 - `cred_darwin.blood` — native Darwin Keychain `CredentialHost.Live` layer over `KeychainSys` (fails `CredentialError.Unsupported` on non-Darwin targets)
 - `darwin/` — Darwin Keychain shim (`keychain_darwin.h`, `keychain_darwin.m`; linked on macOS with `Foundation` and `Security`)
-- `desktop_abi.h`, `desktop_stub.c` — C ABI header and `Unsupported` stub linked on Linux
+- `desktop_abi.h` — C ABI header
+- `linux/` — Linux implementation (`desktop_linux.c`): the portal for dialogs, `org.freedesktop.Notifications`, the launcher API for the badge
 - `mac/` — macOS implementation (`desktop_mac.m`) and native test files (`desktop_mac_test_hooks.h`, `desktop_mac_tests.m`)
 - `win/` — Windows C23 Win32/COM implementation (`desktop_win.c`; dock badges and notifications return `Unsupported`)
 - `desktop_tests.blood`, `cred_tests.blood`, `cred_darwin_tests.blood` — unit tests

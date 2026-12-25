@@ -24,47 +24,23 @@ typedef uint16_t blood_f16x2 __attribute__((vector_size(4)));
 #endif
 #include "../ui_host_abi.h"
 
-// Optional desktop headers: headless Linux hosts without -dev packages compile fail-closed stubs
-// (NULL / 0 / false with errno = ENOSYS) instead of failing the whole batch at C compile time.
-#if defined(__has_include)
-#  if __has_include(<wayland-client.h>) && __has_include(<xcb/xcb.h>) && \
-      __has_include(<xkbcommon/xkbcommon.h>) && __has_include(<xkbcommon/xkbcommon-keysyms.h>)
-#    define UI_LINUX_HAS_SHELL 1
-#  endif
-#  if defined(UI_LINUX_HAS_SHELL) && __has_include(<wayland-util.h>)
-#    define UI_LINUX_HAS_WAYLAND_PROTO 1
-#  endif
-#  if defined(UI_LINUX_HAS_SHELL) && __has_include(<dbus/dbus.h>)
-#    define UI_LINUX_HAS_ATSPI 1
-#  endif
-#  if defined(UI_LINUX_HAS_WAYLAND_PROTO) && __has_include("third_party/text-input-unstable-v3-client-protocol.h")
-#    define UI_LINUX_HAS_TEXT_INPUT 1
-#  endif
-#  if !defined(UI_LINUX_HAS_WGPU) && __has_include(<webgpu/webgpu.h>) && __has_include(<webgpu/wgpu.h>)
-#    define UI_LINUX_HAS_WGPU 1
-#  endif
-#  if __has_include(<fontconfig/fontconfig.h>) && __has_include(<ft2build.h>) && \
-      __has_include(<hb.h>) && __has_include(<hb-ft.h>)
-#    define UI_LINUX_HAS_TEXT 1
-#  endif
+// A program without its window host or renderer would only fail when it runs, so the build says what is missing.
+#if !__has_include(<webgpu/webgpu.h>) || !__has_include(<webgpu/wgpu.h>)
+#  error "wgpu-native is missing: run tools/fetch-linux-deps.sh once in this checkout"
 #endif
-#ifndef UI_LINUX_HAS_SHELL
-#  define UI_LINUX_HAS_SHELL 0
+#if !__has_include(<wayland-client.h>) || !__has_include(<xcb/xcb.h>) || !__has_include(<xcb/randr.h>) || !__has_include(<xkbcommon/xkbcommon.h>)
+#  error "headers are missing: install the development packages of Wayland, XCB (with RandR) and xkbcommon"
 #endif
-#ifndef UI_LINUX_HAS_WAYLAND_PROTO
-#  define UI_LINUX_HAS_WAYLAND_PROTO 0
+#if !__has_include(<fontconfig/fontconfig.h>) || !__has_include(<ft2build.h>) || !__has_include(<hb.h>) || !__has_include(<fribidi.h>) || !__has_include(<cairo-ft.h>)
+#  error "headers are missing: install the development packages of Fontconfig, FreeType, HarfBuzz, FriBidi and Cairo"
 #endif
-#ifndef UI_LINUX_HAS_ATSPI
+#define UI_LINUX_HAS_SHELL 1
+#define UI_LINUX_HAS_WAYLAND_PROTO 1
+#define UI_LINUX_HAS_TEXT_INPUT 1
+#if __has_include(<dbus/dbus.h>)
+#  define UI_LINUX_HAS_ATSPI 1
+#else
 #  define UI_LINUX_HAS_ATSPI 0
-#endif
-#ifndef UI_LINUX_HAS_TEXT_INPUT
-#  define UI_LINUX_HAS_TEXT_INPUT 0
-#endif
-#ifndef UI_LINUX_HAS_WGPU
-#  define UI_LINUX_HAS_WGPU 0
-#endif
-#ifndef UI_LINUX_HAS_TEXT
-#  define UI_LINUX_HAS_TEXT 0
 #endif
 
 // On ELF (Clang or GCC), emit SHT_LLVM_DEPENDENT_LIBRARIES (0x6fff4c04) records only when the
@@ -114,6 +90,8 @@ uint64_t blood_linux_window_display(uint64_t host, UiDisplayMetrics *out, uint64
 #define UI_FACE_MONO         4u
 #define UI_FACE_LIGHT        5u
 #define UI_FACE_TABULAR_MONO 6u
+// Registered SVG icons: the run is one U+E000 + index scalar, centered in its rect.
+#define UI_FACE_SVG          8u
 #define UI_FACE_USER         16u
 #define UI_FACE_SLOTS   256u
 // TextRun.align: bits 0..1 horizontal align (0..2), bit 2 trim cap, bit 3 banded (clip lane 1
@@ -128,6 +106,7 @@ uint64_t blood_linux_window_display(uint64_t host, UiDisplayMetrics *out, uint64
 // QuadInst.flags, ImageInst.flags and StrokeInst.meta[2]: this bit puts the instance on the overlay layer.
 #define UI_FLAG_OVERLAY 4u
 #define UI_ATLAS_DIM    2048u
+#define UI_COLOR_ATLAS_DIM 1024u
 // The most pixels a side the Linux host asks a GPU for, in an image or a window.
 #define UI_MAX_IMAGE_DIM 16384u
 #define UI_NO_CLIP      0xFFFFFFFFu
@@ -146,8 +125,13 @@ bool         ui_linux_a11y_announce(UiLinuxA11y *a, const uint8_t *text, uint64_
 void         ui_linux_a11y_destroy(UiLinuxA11y *a);
 
 // Text (text_linux.c, for wgpu_linux.c): an R8 2048x2048 glyph atlas in 4 subpixel bins, rasterized
-// by FreeType from the faces Fontconfig finds, shaped by HarfBuzz.
+// by FreeType from the faces Fontconfig finds, shaped by HarfBuzz, and an RGBA one for glyphs with colors.
 typedef struct UiText UiText;
+// SVG icons registered with blood_ui_register_icon (../icon_svg.h).
+int32_t        ui_icon_find(const uint8_t *name, uint64_t len);
+bool           ui_icon_raster(uint32_t ix, uint32_t px, uint8_t *out);
+// A thread that reads the list of installed fonts.
+void          *ui_text_warm_up(void *unused);
 UiText        *ui_text_create(float scale);
 void           ui_text_destroy(UiText *t);
 // A changed backing scale starts the atlas and every sized face over.
@@ -179,6 +163,9 @@ uint32_t       ui_text_shape_band(
 // The atlas rows written since the last call, [*y0, *y1); false when there are none.
 bool           ui_text_take_dirty(UiText *t, uint32_t *y0, uint32_t *y1);
 const uint8_t *ui_text_atlas(const UiText *t);
+// The atlas of color glyphs when rows [*y0, *y1) of it were written since the last call, else NULL.
+const uint8_t *ui_text_take_color(UiText *t, uint32_t *dim, uint32_t *y0, uint32_t *y1);
+bool           ui_text_offsets(UiText *t, const uint8_t *text, uint32_t len, float size_pt, uint32_t face, const uint64_t *bytes, uint64_t count, float *out);
 float          ui_text_measure(UiText *t, float scale, const uint8_t *text, uint64_t text_len, float size_pt, uint32_t weight, const uint8_t *family, uint64_t family_len);
 // out[0..4] = ascent, descent (positive), leading, cap height in points.
 bool           ui_text_font_metrics(UiText *t, float size_pt, uint32_t face, float out[4]);
@@ -210,7 +197,8 @@ uint32_t ui_gpu_max_dim(const UiGpu *g);
 void     ui_gpu_enable_transparency(UiGpu *g);
 // Sets the opaque background clear theme (false = dark, true = light), matching macOS content_bg.
 void     ui_gpu_set_theme(UiGpu *g, bool light);
-void     ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale);
+// px_w and px_h are the pixels of the surface, 0 to take them from the points.
+void     ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale, uint32_t px_w, uint32_t px_h);
 // The next frame builds a new swapchain, even at the same size.
 void     ui_gpu_retire_swapchain(UiGpu *g);
 // Every slice is copied inside the call; answers the encode and submit time in microseconds.
@@ -242,8 +230,8 @@ void     ui_gpu_set_icon_run_prefix(UiGpu *g, uint32_t count);
 bool     ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
 uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h);
 void     ui_gpu_release_image(UiGpu *g, uint32_t image);
-// Headless only: the last frame as an 8-bit straight-alpha sRGB PNG.
 UiText  *ui_gpu_text(UiGpu *g);
+// The last frame as an 8-bit straight-alpha sRGB PNG. The first call for a window on screen only asks the next frame for a copy.
 bool     ui_gpu_save_png(UiGpu *g, const char *path);
 uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap);
 void     ui_gpu_destroy(UiGpu *g);

@@ -8,8 +8,8 @@
 #include "../ui_ime.h"
 #include "../ui_inbox.h"
 
-#if UI_LINUX_HAS_SHELL
 UI_LINUX_DEP_LIB("wayland-client");
+UI_LINUX_DEP_LIB("wayland-cursor");
 UI_LINUX_DEP_LIB("xkbcommon");
 UI_LINUX_DEP_LIB("xcb");
 #if defined(__has_include)
@@ -33,6 +33,8 @@ UI_LINUX_DEP_LIB("xcb-randr");
 #define UI_LINUX_SHELL_UNITY 1
 #endif
 #include "shell_linux.h"
+#include "window_linux.h"
+#include <sys/eventfd.h>
 
 _Static_assert(EV_TICK == UI_INBOX_EV_TICK, "EV_TICK must match UI_INBOX_EV_TICK");
 _Static_assert(EV_RESIZE == UI_INBOX_EV_RESIZE, "EV_RESIZE must match UI_INBOX_EV_RESIZE");
@@ -208,14 +210,12 @@ static bool push_ring_locked(HostEvent *ring, uint32_t head, uint32_t *tail, Hos
 
 static bool push_core_locked(LinuxShell *s, HostEvent ev) {
     bool queued = push_ring_locked(s->inbox, s->head, &s->tail, ev);
-#if UI_LINUX_HAS_SHELL
     if (ev.kind == EV_RESIZE) {
         // The window has this size even when the event finds no room, so none queued may keep an older one.
         if (!queued) stamp_resizes_locked(s, ev.a, ev.b);
         else order_resize_locked(s, ev);
         linux_clear_resize_synthetic(s);
     }
-#endif
     return queued;
 }
 
@@ -397,81 +397,32 @@ UI_LINUX_INTERNAL float effective_scale(const LinuxShell *s) {
     return bs * ui_scale_of(s);
 }
 
-static uint32_t gpu_px_for_pt(uint32_t pt, float es, uint32_t max_dim) {
-    float f = roundf((float)pt * es);
-    if (!(f >= 1.0f)) return 1u;
-    if (f > (float)max_dim) return max_dim;
-    return (uint32_t)f;
-}
+static uint32_t clamp_side(double v) { return !(v >= 1.0) ? 1u : (v > 16384.0 ? 16384u : (uint32_t)v); }
 
-// Snap a logical extent so wgpu's roundf(pt * es) pixel count stays divisible by Wayland's
-// integer wl_surface buffer_scale (preventing fatal WL_SURFACE_ERROR_INVALID_SIZE).
-static uint32_t snap_pt_for_buffer_scale(uint32_t pt, float es, uint32_t bs, uint32_t max_dim) {
-    if (pt < 1u) pt = 1u;
-    if (pt > 16384u) pt = 16384u;
-    if (bs <= 1u || gpu_px_for_pt(pt, es, max_dim) % bs == 0u) return pt;
-    for (uint32_t d = 1u; d <= bs * 4u; d++) {
-        if (pt <= 16384u - d && gpu_px_for_pt(pt + d, es, max_dim) % bs == 0u) return pt + d;
-        if (pt > d && gpu_px_for_pt(pt - d, es, max_dim) % bs == 0u) return pt - d;
-    }
-    return pt;
-}
-
-static void compute_wayland_gpu_dims(
-    uint32_t w_pt, uint32_t h_pt, float es, uint32_t comp_ver, float out_scale, uint32_t max_dim,
-    uint32_t *gw_out, uint32_t *gh_out, float *es_out, int32_t *bs_out
-) {
-    uint32_t gw = w_pt < 1u ? 1u : (w_pt > 16384u ? 16384u : w_pt);
-    uint32_t gh = h_pt < 1u ? 1u : (h_pt > 16384u ? 16384u : h_pt);
-    float out_es = es;
-    float px_scale = (isfinite(es) && es >= 0.25f) ? es : 1.0f;
-    int32_t want_bs = (comp_ver >= 3u && out_scale >= 1.0f) ? (int32_t)out_scale : 1;
-    if (want_bs < 1) want_bs = 1;
-    if (want_bs > 4) want_bs = 4;
-    if (want_bs > 1) {
-        uint32_t ubs = (uint32_t)want_bs;
-        gw = snap_pt_for_buffer_scale(gw, px_scale, ubs, max_dim);
-        gh = snap_pt_for_buffer_scale(gh, px_scale, ubs, max_dim);
-        if (gpu_px_for_pt(gw, px_scale, max_dim) % ubs != 0u || gpu_px_for_pt(gh, px_scale, max_dim) % ubs != 0u) {
-            // Near-integer fractional ui_scale (e.g. 1.015x) or max_dim % 3 != 0 can lack a nearby
-            // multiple; fall back to exact integer buffer_scale so swapchain px is always divisible
-            // by want_bs without resizing the Wayland surface by 2x.
-            uint32_t max_pt = max_dim / ubs;
-            gw = w_pt < 1u ? 1u : (w_pt > max_pt ? max_pt : w_pt);
-            gh = h_pt < 1u ? 1u : (h_pt > max_pt ? max_pt : h_pt);
-            out_es = (float)want_bs;
-        }
-    }
-    *gw_out = gw;
-    *gh_out = gh;
-    *es_out = out_es;
-    *bs_out = want_bs;
-}
-
-static void wayland_gpu_dims(LinuxShell *s, float es, uint32_t *gw_out, uint32_t *gh_out, float *es_out) {
-    int32_t want_bs = 1;
-    compute_wayland_gpu_dims(s->w_pt, s->h_pt, es, s->wl_comp_ver, s->scale, ui_gpu_max_dim(s->gpu), gw_out, gh_out, es_out, &want_bs);
-    if (s->wl_surf && s->wl_comp_ver >= 3u && s->wl_buffer_scale != want_bs) {
-        wl_surface_set_buffer_scale(s->wl_surf, want_bs);
-        s->wl_buffer_scale = want_bs;
-        s->wl_scale_pending = true;
-    }
+// The surface that holds the points the app asked for.
+UI_LINUX_INTERNAL void surface_from_points(LinuxShell *s) {
+    double k = s->kind == UI_SURFACE_WAYLAND ? ui_scale_of(s) : effective_scale(s);
+    s->surf_w = clamp_side(round((double)s->w_pt * k));
+    s->surf_h = clamp_side(round((double)s->h_pt * k));
 }
 
 UI_LINUX_INTERNAL void resize_gpu_for_shell(LinuxShell *s) {
     if (!s || !s->gpu) return;
-    float es = effective_scale(s);
-    uint32_t gw = s->w_pt;
-    uint32_t gh = s->h_pt;
-    if (s->kind == UI_SURFACE_WAYLAND) wayland_gpu_dims(s, es, &gw, &gh, &es);
-    ui_gpu_resize(s->gpu, gw, gh, es);
+    uint32_t pw = 0u, ph = 0u; // headless: from the points
+    if (s->kind == UI_SURFACE_WAYLAND) {
+        wayland_apply_size(s);
+        pw = clamp_side(floor((double)s->surf_w * (double)s->scale + 0.5));
+        ph = clamp_side(floor((double)s->surf_h * (double)s->scale + 0.5));
+    } else if (s->kind == UI_SURFACE_XCB) {
+        pw = s->surf_w;
+        ph = s->surf_h;
+    }
+    ui_gpu_resize(s->gpu, s->w_pt, s->h_pt, effective_scale(s), pw, ph);
 }
 
-#if UI_LINUX_HAS_TEXT_INPUT
 UI_LINUX_INTERNAL bool ui_linux_push_locked(LinuxShell *s, HostEvent ev) {
     return push_locked(s, ev);
 }
-#endif
 
 UI_LINUX_INTERNAL void ui_linux_push(LinuxShell *s, HostEvent ev) {
     push(s, ev);
@@ -490,11 +441,6 @@ UI_LINUX_INTERNAL void ui_linux_request_repaint(LinuxShell *s) {
     if (wake) signal_wake(s);
 }
 
-UI_LINUX_INTERNAL void ui_linux_wayland_gpu_dims(LinuxShell *s, float es, uint32_t *gw_out, uint32_t *gh_out, float *es_out) {
-    wayland_gpu_dims(s, es, gw_out, gh_out, es_out);
-}
-
-#if UI_LINUX_HAS_TEXT_INPUT
 UI_LINUX_INTERNAL void ui_linux_ime_queue_commit_locked(LinuxShell *s, const uint8_t *bytes, uint32_t len, bool composed, uint64_t ts) {
     UiImeCommitQueue *q = &s->ime_commits;
     uint32_t queued = ui_ime_commit_queue_push(q, bytes, len);
@@ -511,17 +457,20 @@ UI_LINUX_INTERNAL void ui_linux_ime_queue_commit_locked(LinuxShell *s, const uin
         }
     }
 }
-#endif
 
-UI_LINUX_INTERNAL void set_size(LinuxShell *s, uint32_t w, uint32_t h) {
+// The window has this size now, in the units of its surface.
+UI_LINUX_INTERNAL void take_surface_size(LinuxShell *s, uint32_t w, uint32_t h) {
     if (w < 1u || h < 1u) return;
-    if (w > 16384u) w = 16384u;
-    if (h > 16384u) h = 16384u;
-    if (w == s->w_pt && h == s->h_pt) return;
-    s->w_pt = w;
-    s->h_pt = h;
+    double k = s->kind == UI_SURFACE_WAYLAND ? ui_scale_of(s) : effective_scale(s);
+    uint32_t w_pt = clamp_side(ceil((double)w / k - 0.01)), h_pt = clamp_side(ceil((double)h / k - 0.01));
+    bool same = w_pt == s->w_pt && h_pt == s->h_pt;
+    if (same && w == s->surf_w && h == s->surf_h) return;
+    s->surf_w = w;
+    s->surf_h = h;
+    s->w_pt = w_pt;
+    s->h_pt = h_pt;
     resize_gpu_for_shell(s);
-    push(s, (HostEvent){ .kind = EV_RESIZE, .a = (int32_t)(w * 16u), .b = (int32_t)(h * 16u), .t_ns = mono_ns() });
+    push(s, (HostEvent){ .kind = EV_RESIZE, .a = (int32_t)(w_pt * 16u), .b = (int32_t)(h_pt * 16u), .t_ns = mono_ns() });
 }
 
 // The compositor or X server has gone: tell the host to quit, once, and never poll the dead fd again.
@@ -583,7 +532,24 @@ UI_LINUX_INTERNAL uint32_t xkb_mods(struct xkb_state *st) {
     return m;
 }
 
-static uint64_t toggle_fullscreen(LinuxShell *s);
+// The character a US keyboard has at this place, 0 for none. `key` is an xkb keycode.
+static uint32_t us_char(uint32_t key) {
+    static const char us[] = "\0\0001234567890-=\0\0qwertyuiop[]\0\0asdfghjkl;'`\0\\zxcvbnm,./";
+    return key >= 8u && key - 8u < sizeof(us) - 1u ? (uint32_t)(uint8_t)us[key - 8u] : 0u;
+}
+
+// What a shortcut calls this key. Letters go by their label, as long as it is a Latin one; digits and punctuation by
+// their place, so that a shortcut stays on the same key in every layout.
+static int32_t key_name(uint32_t key, xkb_keysym_t sym) {
+    int32_t named = named_key_code(sym);
+    if (named != 0) return named;
+    uint32_t label = xkb_keysym_to_utf32(sym), place = us_char(key);
+    if (label >= 'A' && label <= 'Z') label += 32u;
+    if (label >= 'a' && label <= 'z') return (int32_t)label;
+    if (place != 0u) return (int32_t)place;
+    return label >= 32u && label < 0xF700u ? (int32_t)label : 0;
+}
+
 static void push_text(LinuxShell *s, uint32_t ch, uint32_t mods, uint64_t ts);
 
 // Dead keys and Compose sequences, from the locale's Compose table. EV_TEXT is Unicode in every
@@ -646,53 +612,178 @@ static inline uint32_t linux_key_event_mods(uint32_t mods, bool is_repeat) {
     return is_repeat ? (mods | MOD_REPEAT) : mods;
 }
 
-// Typed text: a character that is not text on the wire is dropped.
-static void push_text(LinuxShell *s, uint32_t ch, uint32_t mods, uint64_t ts) {
-    if (ch >= 32u && ch != 127u && (ch < 0xD800u || ch > 0xDFFFu) && (ch < 0xF700u || ch > 0xF8FFu) && ch <= 0x10FFFFu) {
-        push(s, (HostEvent){ .kind = EV_TEXT, .mods = mods, .b = (int32_t)ch, .t_ns = ts });
-    }
+static bool is_text(uint32_t ch) {
+    return ch >= 32u && ch != 127u && (ch < 0xD800u || ch > 0xDFFFu) && (ch < 0xF700u || ch > 0xF8FFu) && ch <= 0x10FFFFu;
 }
 
-// One resolved keysym (with its Unicode scalar for plain text, or 0) as a HostEvent.
-UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint32_t text_ch, bool is_repeat) {
+// Typed text: a character that is not text on the wire is dropped.
+static void push_text(LinuxShell *s, uint32_t ch, uint32_t mods, uint64_t ts) {
+    if (is_text(ch)) push(s, (HostEvent){ .kind = EV_TEXT, .mods = mods, .b = (int32_t)ch, .t_ns = ts });
+}
+
+// One pressed key with its resolved keysym and its Unicode scalar for plain text, or 0. HostEvent.b carries the place of
+// the key, HostEvent.a of a text the name of the key that typed it.
+UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, uint32_t key, xkb_keysym_t sym, uint32_t text_ch, bool is_repeat) {
     if (!s->xkb_st) return;
     uint32_t mods = xkb_mods(s->xkb_st);
     uint32_t ev_mods = linux_key_event_mods(mods, is_repeat);
     uint64_t ts = mono_ns();
     if (compose_key(s, sym, mods, is_repeat, ts)) return;
-    int32_t named = named_key_code(sym);
-    // The chords the shell owns, as the Mac's menu bar owns Quit and Enter Full Screen, run here
-    // and nowhere else.
-    bool primary = (mods & MOD_PRIMARY) != 0;
-    if (primary && (mods & MOD_SUPER) == 0 && (sym == XKB_KEY_q || sym == XKB_KEY_Q)) {
-        push(s, (HostEvent){ .kind = EV_QUIT, .t_ns = ts });
-    } else if ((sym == XKB_KEY_F11 && mods == 0u) || ((mods & (MOD_PRIMARY | MOD_SUPER)) == (MOD_PRIMARY | MOD_SUPER) && (sym == XKB_KEY_f || sym == XKB_KEY_F))) {
-        (void)toggle_fullscreen(s);
-    } else if (named != 0) {
-        push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = named, .t_ns = ts });
-    } else if ((mods & (MOD_PRIMARY | MOD_SUPER)) != 0) {
-        // Ctrl or Super chords name the key as pressed, lowercase, so Ctrl+K is 'k' with or without Shift.
-        uint32_t ch = xkb_keysym_to_utf32(sym);
-        if (ch >= 'A' && ch <= 'Z') ch += 32u;
-        if (ch >= 32u && ch < 0xF700u) push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = (int32_t)ch, .t_ns = ts });
-    } else {
-        // The character with Shift and Alt applied; a key that types nothing is not text.
-        push_text(s, text_ch, ev_mods, ts);
+    int32_t name = key_name(key, sym);
+    if (named_key_code(sym) != 0 || (mods & (MOD_PRIMARY | MOD_ALT | MOD_SUPER)) != 0u) {
+        if (name != 0) push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = name, .b = (int32_t)(key - 8u), .t_ns = ts });
+    } else if (is_text(text_ch)) {
+        push(s, (HostEvent){ .kind = EV_TEXT, .mods = ev_mods, .a = name, .b = (int32_t)text_ch, .t_ns = ts });
     }
+}
+
+UI_LINUX_INTERNAL void key_up(LinuxShell *s, uint32_t key, xkb_keysym_t sym) {
+    int32_t name = key_name(key, sym);
+    if (name != 0) push(s, (HostEvent){ .kind = UI_EV_KEY_UP, .mods = xkb_mods(s->xkb_st), .a = name, .b = (int32_t)(key - 8u), .t_ns = mono_ns() });
 }
 
 // One pressed key (an xkb keycode) as the HostEvent the Mac host would send for it.
 UI_LINUX_INTERNAL void key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat) {
     if (!s->xkb_st) return;
     xkb_keysym_t sym = xkb_state_key_get_one_sym(s->xkb_st, key);
-    key_down_sym_repeat(s, sym, xkb_state_key_get_utf32(s->xkb_st, key), is_repeat);
+    key_down_sym_repeat(s, key, sym, xkb_state_key_get_utf32(s->xkb_st, key), is_repeat);
 }
 
 UI_LINUX_INTERNAL void key_down(LinuxShell *s, uint32_t key) {
     key_down_repeat(s, key, false);
 }
 
+// --- The frame of a window that draws its own title bar ---------------------------------------
+
+// Whether the window has areas of its own: a borderless one, or a panel the user can drag.
+static bool has_areas(const LinuxShell *s) { return s->borderless || (s->is_panel && s->area_n > 0u); }
+
+// The last matching area wins, so a button declared inside a drag area stays clickable.
+static uint32_t area_at(const LinuxShell *s, double x, double y) {
+    uint32_t kind = UI_AREA_CLIENT;
+    for (uint32_t i = 0u; i < s->area_n; i++) {
+        const ClipRect *r = &s->areas[i];
+        if (x < r->rect[0] || y < r->rect[1] || x >= r->rect[0] + r->rect[2] || y >= r->rect[1] + r->rect[3]) continue;
+        kind = s->area_kinds[i];
+    }
+    return kind;
+}
+
+// The edges of the window a press at this place resizes. Compositors leave that to a window without their own frame.
+static uint32_t edges_at(const LinuxShell *s, double x, double y) {
+    if (!s->borderless || s->fullscreen || s->maximized) return 0u;
+    double k = 1.0 / (double)ui_scale_of(s);
+    if (s->kind == UI_SURFACE_XCB) k = 1.0 / (double)effective_scale(s);
+    double w = (double)s->surf_w * k, h = (double)s->surf_h * k;
+    double side = 4.0, corner = 12.0;
+    // Over a caption button only half as much, so it stays easy to hit.
+    double top = area_at(s, x, y) > UI_AREA_DRAG ? 2.0 : side;
+    uint32_t e = 0u;
+    if (y < top) e |= UI_EDGE_TOP;
+    else if (y >= h - side) e |= UI_EDGE_BOTTOM;
+    if (x < side) e |= UI_EDGE_LEFT;
+    else if (x >= w - side) e |= UI_EDGE_RIGHT;
+    if (e == UI_EDGE_TOP || e == UI_EDGE_BOTTOM) e |= x < corner ? UI_EDGE_LEFT : (x >= w - corner ? UI_EDGE_RIGHT : 0u);
+    else if (e == UI_EDGE_LEFT || e == UI_EDGE_RIGHT) e |= y < corner ? UI_EDGE_TOP : (y >= h - corner ? UI_EDGE_BOTTOM : 0u);
+    return e & ~s->tiled;
+}
+
+// The pointer's shape at its place: that of an edge, or what the app wants.
+static uint32_t shape_at_pointer(const LinuxShell *s) {
+    switch (s->held == 0u ? edges_at(s, s->ptr_x, s->ptr_y) : 0u) {
+        case 0u: return s->cur_kind;
+        case UI_EDGE_TOP: case UI_EDGE_BOTTOM: return UI_CURSOR_RESIZE_NS;
+        case UI_EDGE_LEFT: case UI_EDGE_RIGHT: return UI_CURSOR_RESIZE_EW;
+        case UI_EDGE_TOP | UI_EDGE_LEFT: case UI_EDGE_BOTTOM | UI_EDGE_RIGHT: return UI_CURSOR_NWSE;
+        default: return UI_CURSOR_NESW;
+    }
+}
+
+static uint64_t window_op(LinuxShell *s, uint64_t op);
+
+static void begin_move(LinuxShell *s) {
+    s->nc_buttons = 0u;
+    if (s->kind == UI_SURFACE_WAYLAND) wayland_begin_move(s);
+    else x11_begin_move_resize(s, 0u);
+}
+
+// Whether the press belongs to the frame. `button` is 0 left, 1 right, 2 middle.
+static bool frame_press(LinuxShell *s, uint32_t button) {
+    if (!has_areas(s) || s->held != 0u) return false;
+    uint32_t edges = edges_at(s, s->ptr_x, s->ptr_y), area = edges ? UI_AREA_CLIENT : area_at(s, s->ptr_x, s->ptr_y);
+    if (!edges && area == UI_AREA_CLIENT) return false;
+    s->nc_buttons |= 1u << button;
+    s->nc_pressed = 0u;
+    if (edges) {
+        if (button != 0u) return true;
+        s->nc_buttons = 0u;
+        if (s->kind == UI_SURFACE_WAYLAND) wayland_begin_resize(s, edges);
+        else x11_begin_move_resize(s, edges);
+        return true;
+    }
+    if (button == 1u && area == UI_AREA_DRAG && s->borderless && s->kind == UI_SURFACE_WAYLAND) wayland_window_menu(s);
+    if (button != 0u) return true;
+    uint64_t now = mono_ns();
+    bool twice = area == UI_AREA_DRAG && s->borderless && now - s->nc_click_ns < 500000000uLL
+        && fabs(s->ptr_x - s->nc_x) < 4.0 && fabs(s->ptr_y - s->nc_y) < 4.0;
+    s->nc_click_ns = area == UI_AREA_DRAG && !twice ? now : 0uLL;
+    s->nc_x = s->ptr_x;
+    s->nc_y = s->ptr_y;
+    if (twice) (void)window_op(s, UI_OP_TOGGLE_MAXIMIZE);
+    else s->nc_pressed = area;
+    return true;
+}
+
+static bool frame_release(LinuxShell *s, uint32_t button) {
+    if ((s->nc_buttons & (1u << button)) == 0u) return false;
+    s->nc_buttons &= ~(1u << button);
+    uint32_t pressed = button == 0u ? s->nc_pressed : 0u;
+    if (button == 0u) s->nc_pressed = 0u;
+    if (pressed <= UI_AREA_DRAG || area_at(s, s->ptr_x, s->ptr_y) != pressed) return true;
+    (void)window_op(s, pressed == UI_AREA_MINIMIZE ? UI_OP_MINIMIZE : (pressed == UI_AREA_MAXIMIZE ? UI_OP_TOGGLE_MAXIMIZE : UI_OP_CLOSE));
+    return true;
+}
+
+// The window moves once the pointer has, so that a double click is none.
+static void frame_motion(LinuxShell *s) {
+    if (s->nc_pressed != UI_AREA_DRAG || (fabs(s->ptr_x - s->nc_x) < 4.0 && fabs(s->ptr_y - s->nc_y) < 4.0)) return;
+    if (s->kind != UI_SURFACE_WAYLAND || s->xdg_top) s->nc_pressed = 0u;
+    s->nc_click_ns = 0uLL;
+    begin_move(s);
+}
+
+static void push_button(LinuxShell *s, uint32_t button, bool down, uint32_t mods) {
+    s->fling_ns = 0uLL;
+    if (down ? frame_press(s, button) : frame_release(s, button)) return;
+    if (down) s->held |= 1u << button;
+    else s->held &= ~(1u << button);
+    push_point(s, down ? EV_DOWN : EV_UP, mods | (button << UI_BUTTON_SHIFT), s->ptr_x, s->ptr_y);
+}
+
+// Nothing is under a pointer that has left. While a button is held the app keeps what it drags.
+static void push_pointer_gone(LinuxShell *s, uint32_t mods) {
+    if (s->held == 0u) push_point(s, EV_MOVE, mods, -1000.0, -1000.0);
+}
+
+// The wheel turns what is under the pointer, also when the pointer has not moved since it came.
+static void push_scroll(LinuxShell *s, uint32_t mods, double dx, double dy) {
+    if (dx == 0.0 && dy == 0.0) return;
+    uint64_t ts = mono_ns();
+    push(s, (HostEvent){ .kind = EV_MOVE, .mods = mods & 15u, .a = clamp_fp16(s->ptr_x), .b = clamp_fp16(s->ptr_y), .t_ns = ts });
+    push(s, (HostEvent){ .kind = EV_SCROLL, .mods = mods, .a = clamp_fp16(dx), .b = clamp_fp16(dy), .t_ns = ts });
+}
+
+static void fling_step(LinuxShell *s, uint64_t now) {
+    double ms = (double)(now - s->fling_ns) / 1e6;
+    if (ms < 1.0) return;
+    push_scroll(s, xkb_mods(s->xkb_st) | UI_WHEEL_PRECISE, s->fling_x * ms, s->fling_y * ms);
+    double keep = exp(-ms / 325.0);
+    s->fling_x *= keep;
+    s->fling_y *= keep;
+    s->fling_ns = hypot(s->fling_x, s->fling_y) < 0.03 ? 0uLL : now;
+}
 #ifdef UI_LINUX_SHELL_UNITY
+#include "clipboard_linux.c"
 #include "wayland_linux.c"
 #include "x11_linux.c"
 #endif
@@ -782,20 +873,13 @@ uint64_t blood_linux_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t
 // Opens the window; with UI_WINDOW_START_HIDDEN it stays unmapped (no buffer reaches a Wayland
 // surface, no map request an X11 one) until blood_linux_set_visible(host, 1).
 uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
-#if !UI_LINUX_HAS_WGPU
-    // Report the missing renderer before a display connection can mask it.
-    fputs("ui linux: built without the wgpu-native v29 renderer; rebuild with webgpu/webgpu.h "
-          "and webgpu/wgpu.h on the include path. For a custom prefix use a BLOOD_CC wrapper "
-          "(see pkg/ui/README.md).\n", stderr);
-    errno = ENOSYS;
-    return 0;
-#endif
     LinuxShell *s = calloc(1, sizeof(LinuxShell));
     if (!s) return 0;
     uint64_t base_kind = kind & UI_WINDOW_KIND_MASK;
     bool start_hidden = (kind & UI_WINDOW_START_HIDDEN) != 0;
     s->is_overlay = base_kind == UI_WINDOW_OVERLAY_HUD;
     s->is_panel = base_kind == UI_WINDOW_FLOATING_PANEL || s->is_overlay;
+    s->borderless = (kind & UI_WINDOW_BORDERLESS) != 0uLL && !s->is_panel;
     s->no_key = (kind & UI_WINDOW_NO_KEY) != 0 || s->is_overlay;
     s->ignores_mouse = (kind & UI_WINDOW_IGNORES_MOUSE) != 0;
     s->activating = (kind & UI_WINDOW_ACTIVATING) != 0 && !s->no_key;
@@ -824,6 +908,8 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
     s->script_len = 240;
     s->rep_rate = 25;
     s->rep_delay_ms = 400;
+    s->surf_w = s->w_pt;
+    s->surf_h = s->h_pt;
     size_t tl = 0u;
     if (title && title_len > 0uLL) {
         size_t max_t = title_len < (uint64_t)(sizeof(s->title) - 1u) ? (size_t)title_len : (sizeof(s->title) - 1u);
@@ -905,6 +991,19 @@ static int ms_until(uint64_t when, uint64_t now) {
     if (when <= now) return 0;
     uint64_t ms = (when - now + 999999uLL) / 1000000uLL;
     return ms > 2000u ? 2000 : (int)ms;
+}
+
+// How long the UI thread may sleep before this window has something to do by itself.
+static int shell_wait_limit(LinuxShell *s) {
+    uint64_t now = mono_ns();
+    int limit = 2000;
+    pthread_mutex_lock(&s->mu);
+    if (s->head != s->tail || s->quit_pending || s->posts.head != s->posts.tail || repaint_ready_locked(s)) limit = 0;
+    pthread_mutex_unlock(&s->mu);
+    if (s->animating && ms_until(s->next_tick_ns, now) < limit) limit = ms_until(s->next_tick_ns, now);
+    if (s->rep_active && ms_until(s->rep_next_ns, now) < limit) limit = ms_until(s->rep_next_ns, now);
+    if (s->fling_ns != 0uLL && ms_until(s->fling_ns + TICK_NS, now) < limit) limit = ms_until(s->fling_ns + TICK_NS, now);
+    return limit;
 }
 
 // Watches own a CLOEXEC duplicate, never the caller's fd or a shell pointer. A window
@@ -1012,10 +1111,58 @@ static void reset_fd_watches(uint64_t host) {
     for (uint32_t i = 0; i < count; i++) close(fds[i]);
 }
 
+// ui.Waker: any thread ends the wait of the UI thread, with or without a window. An event descriptor remembers a wake that
+// comes between two waits.
+static atomic_int g_wake_fd = -1;
+static int ui_wake_fd(void) {
+    int fd = atomic_load_explicit(&g_wake_fd, memory_order_acquire);
+    if (fd >= 0) return fd;
+    int made = eventfd(0u, EFD_CLOEXEC | EFD_NONBLOCK), none = -1;
+    if (atomic_compare_exchange_strong(&g_wake_fd, &none, made)) return made;
+    if (made >= 0) close(made);
+    return none;
+}
+
+static void ui_wake_take(void) {
+    uint64_t count;
+    (void)!read(ui_wake_fd(), &count, sizeof(count));
+}
+
+uint64_t blood_ui_wake(void) {
+    uint64_t one = 1uLL;
+    return write(ui_wake_fd(), &one, sizeof(one)) == (ssize_t)sizeof(one) ? 1uLL : 0uLL;
+}
+
+// The app waits in one window for all of them, and each window has a connection of its own: what comes for another window
+// has to end the wait too. Answers how long the wait may be.
+static int add_other_windows(const LinuxShell *self, struct pollfd *fds, nfds_t *n, int timeout) {
+    if (self->kind == UI_SURFACE_HEADLESS || timeout == 0) return timeout;
+    pthread_mutex_lock(&g_linux_slot_mu);
+    for (uint32_t i = 0u; i < UI_MAX_WINDOWS; i++) {
+        LinuxShell *o = g_linux_shell_at[i];
+        if (!o || o == self || o->kind == UI_SURFACE_HEADLESS || atomic_load_explicit(&o->dead, memory_order_acquire)) continue;
+        int limit = shell_wait_limit(o);
+        if (o->kind == UI_SURFACE_WAYLAND) {
+            // Events already read, by the graphics driver for example, make no descriptor readable.
+            if (wl_display_prepare_read(o->wl_dpy) != 0) limit = 0;
+            else wl_display_cancel_read(o->wl_dpy);
+            (void)wl_display_flush(o->wl_dpy);
+            fds[(*n)++] = (struct pollfd){ .fd = wl_display_get_fd(o->wl_dpy), .events = POLLIN };
+        } else {
+            if (limit > 100) limit = 100;
+            fds[(*n)++] = (struct pollfd){ .fd = xcb_get_file_descriptor(o->xcb), .events = POLLIN };
+        }
+        fds[(*n)++] = (struct pollfd){ .fd = o->wake_fds[0], .events = POLLIN };
+        if (limit < timeout) timeout = limit;
+    }
+    pthread_mutex_unlock(&g_linux_slot_mu);
+    return timeout;
+}
+
 // Wait on the display, wake pipe and this window's armed watches together. A zero
 // host is a Wayland protocol-only wait: it must not consume a wake-only watch.
 UI_LINUX_INTERNAL int ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pollfd *display, int timeout) {
-    struct pollfd fds[2 + UI_FD_WATCH_CAP];
+    struct pollfd fds[2 + UI_FD_WATCH_CAP + 1 + 2 * UI_MAX_WINDOWS];
     uint64_t handles[UI_FD_WATCH_CAP];
     fds[0] = display ? *display : (struct pollfd){ .fd = -1 };
     fds[1] = (struct pollfd){ .fd = s->wake_fds[0], .events = POLLIN };
@@ -1034,11 +1181,17 @@ UI_LINUX_INTERNAL int ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pol
         pthread_mutex_unlock(&g_fd_mu);
     }
 
+    nfds_t watched = n;
+    if (host) {
+        timeout = add_other_windows(s, fds, &n, timeout);
+        fds[n++] = (struct pollfd){ .fd = ui_wake_fd(), .events = POLLIN };
+    }
     int ready = poll(fds, n, timeout);
+    if (host && ready > 0 && (fds[n - 1].revents & POLLIN)) ui_wake_take();
     if (host) {
         pthread_mutex_lock(&g_fd_mu);
         s->fd_waiting = false;
-        for (nfds_t i = 2; ready > 0 && i < n; i++) {
+        for (nfds_t i = 2; ready > 0 && i < watched; i++) {
             if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) continue;
             LinuxFdWatch *w = fd_watch_locked(handles[i - 2]);
             if (!w || !w->armed) continue;
@@ -1216,6 +1369,10 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
             int t = ms_until(s->rep_next_ns, now);
             if (t < timeout) timeout = t;
         }
+        if (s->fling_ns != 0uLL) {
+            int t = ms_until(s->fling_ns + TICK_NS, now);
+            if (t < timeout) timeout = t;
+        }
         if (s->dead) {
             // Its fd would report hangup at once on every read: sleep out the wait, never spin.
             (void)ui_linux_poll_fds(s, host, NULL, timeout);
@@ -1245,6 +1402,7 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
             s->rep_next_ns = now + 1000000000uLL / (uint64_t)s->rep_rate;
         }
     }
+    if (s->fling_ns != 0uLL && inbox_empty) fling_step(s, now);
     if (drive_ticks && now >= s->next_tick_ns) {
         push(s, (HostEvent){ .kind = EV_TICK, .t_ns = now });
         s->next_tick_ns = now + TICK_NS;
@@ -1501,6 +1659,8 @@ static void linux_lower_icons(
 
         const uint8_t *name = text_bytes + ic->byte_off;
         const char *glyph = NULL;
+        char svg_text[4];
+        uint8_t face = 0u;
         bool passthrough = (base_kind == UI_ICON_EMOJI)
                         || (base_kind == UI_ICON_SYMBOL && ((name[0] & 0x80u) != 0u || ui_is_ascii_keycap(name, ic->byte_len)));
         if (passthrough) {
@@ -1510,9 +1670,20 @@ static void linux_lower_icons(
         } else if (base_kind == UI_ICON_FILE) {
             glyph = ui_icon_is_folder(name, ic->byte_len) ? "\xE2\x96\xA0" : "\xE2\x96\xA1";
         } else {
-            glyph = ui_lookup_symbol(name, ic->byte_len);
+            int32_t svg = ui_icon_find(name, ic->byte_len);
+            if (svg >= 0) {
+                uint32_t cp = 0xE000u + (uint32_t)svg;
+                svg_text[0] = (char)(0xE0u | (cp >> 12));
+                svg_text[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+                svg_text[2] = (char)(0x80u | (cp & 0x3Fu));
+                svg_text[3] = '\0';
+                glyph = svg_text;
+                face = (uint8_t)UI_FACE_SVG;
+            } else {
+                glyph = ui_lookup_symbol(name, ic->byte_len);
+            }
         }
-        tr.face = 0u;
+        tr.face = face;
 
         // File and emoji icons ignore size_milli (matching macOS). Symbol icons clamp explicit
         // size_milli to 0.95*side, and glyphs are fitted against actual shaped advance so wide
@@ -1526,13 +1697,15 @@ static void linux_lower_icons(
         } else {
             pt = side * ((base_kind == UI_ICON_EMOJI) ? 0.65f : 0.8f);
         }
-        if (txt && side > 1.0f) {
+        if (txt && side > 1.0f && face != UI_FACE_SVG) {
             const uint8_t *gb = glyph ? (const uint8_t *)glyph : name;
             uint64_t gl_m = glyph ? (uint64_t)strlen(glyph) : (uint64_t)ic->byte_len;
             float fit_pt = pt < 1.0f ? 1.0f : (pt > 4095.9375f ? 4095.9375f : pt);
             float adv = ui_text_measure(txt, scale, gb, gl_m, fit_pt, 0u, NULL, 0u);
             if (isfinite(adv) && adv > side) pt = fit_pt * (side * 0.96f) / adv;
         }
+        // An SVG icon fills the size it was asked for.
+        if (face == UI_FACE_SVG) pt = ic->size_milli != 0u ? (float)ic->size_milli / 16.0f : side;
         tr.size_milli = linux_pack_size_milli(pt);
 
         size_t gl = glyph ? strlen(glyph) : 0u;
@@ -1660,6 +1833,8 @@ static uint64_t present_scene(
     if (s->kind == UI_SURFACE_WAYLAND) {
         // A resize that arrived during the wait is queued, and this scene is laid out for the old size.
         uint32_t w = s->w_pt, h = s->h_pt;
+        // Measuring frames must not measure the screen.
+        if (getenv("BLOOD_UI_NO_VSYNC")) wayland_drop_frame(s);
         if (!wayland_frame_ready(s) || s->w_pt != w || s->h_pt != h) return 0;
         wayland_request_frame(s);
     }
@@ -1739,8 +1914,6 @@ uint64_t blood_linux_present(
 }
 
 // Shows or hides the window; 1 when it changed. Wayland unmaps by committing no buffer, and maps
-
-// Shows or hides the window; 1 when it changed. Wayland unmaps by committing no buffer, and maps
 // again once the compositor configures the next commit and a present attaches a frame.
 uint64_t blood_linux_set_visible(uint64_t host, uint64_t visible) {
     BORROW_SHELL(s, host);
@@ -1763,7 +1936,7 @@ uint64_t blood_linux_toggle_fullscreen(uint64_t host) {
 uint64_t blood_linux_font(uint64_t host, uint64_t face, const uint8_t *spec, uint64_t spec_len, uint64_t weight) {
     BORROW_SHELL(s, host);
     if (!s || !s->gpu || face > 255u) return 0;
-    return ui_gpu_register_face(s->gpu, (uint32_t)face, spec, spec_len, (uint32_t)(weight > 3u ? 3u : weight)) ? 1u : 0u;
+    return ui_gpu_register_face(s->gpu, (uint32_t)face, spec, spec_len, (uint32_t)(weight > 15u ? 3u : weight)) ? 1u : 0u;
 }
 
 uint64_t blood_linux_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint64_t rgba_len, uint64_t w, uint64_t h) {
@@ -1864,6 +2037,9 @@ static void destroy_shell(LinuxShell *s, bool save_png) {
     free(s->icon_runs);
     free(s->icon_text);
     free(s->icon_clips);
+    free(s->areas);
+    free(s->area_kinds);
+    free(s->drop_paths);
     if (s->mu_init) pthread_mutex_destroy(&s->mu);
     free(s);
 }
@@ -1879,10 +2055,6 @@ uint64_t blood_linux_close(uint64_t host) {
 
 
 uint64_t blood_ui_capabilities(void) {
-#if !UI_LINUX_HAS_WGPU
-    return 0uLL;
-#endif
-#if UI_LINUX_HAS_WGPU
     uint64_t caps = UI_CAP_UI_SCALE;
     // Before open, only an X11-only session guarantees positioning. Window.open
     // also probes the selected backend in case Wayland falls back to X11.
@@ -1894,11 +2066,8 @@ uint64_t blood_ui_capabilities(void) {
 #if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
     caps |= UI_CAP_A11Y;
 #endif
-#if UI_LINUX_HAS_TEXT_INPUT
     caps |= UI_CAP_IME;
-#endif
     return caps;
-#endif
 }
 
 static bool match_scripted_headless(void *ptr, void *ctx) {
@@ -1954,7 +2123,6 @@ uint64_t blood_ui_adopt(uint64_t host) {
     if (s->kind == UI_SURFACE_HEADLESS) s->custom_headless = true;
     s->rep_active = false;
     compose_reset(s);
-#if UI_LINUX_HAS_TEXT_INPUT
     s->ime_preedit_len = 0u;
     s->ime_preedit[0] = '\0';
     s->ime_commits = (UiImeCommitQueue){ 0 };
@@ -1962,7 +2130,6 @@ uint64_t blood_ui_adopt(uint64_t host) {
     s->ti_pending_commit = false;
     s->ti_preedit_pend_len = 0u;
     s->ti_commit_pend_len = 0u;
-#endif
     bool had_pending = s->quit_pending;
     uint32_t saved_mods = s->quit_pending_mods;
     uint64_t saved_ns = s->quit_pending_ns;
@@ -2004,9 +2171,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
     pthread_mutex_unlock(&g_linux_a11y_mu);
     if (old_a11y) ui_linux_a11y_destroy(old_a11y);
 #endif
-#if UI_LINUX_HAS_TEXT_INPUT
     if (s->kind == UI_SURFACE_WAYLAND) (void)wayland_sync_ime_cursor(s, (UiImeCursor){ 0 });
-#endif
     bool cursor_ok = true;
     if (s->kind == UI_SURFACE_XCB) cursor_ok = x11_set_cursor(s, UI_CURSOR_DEFAULT) != 0uLL;
     if (!cursor_ok) shell_die(s);
@@ -2059,8 +2224,11 @@ void blood_ui_set_logical_size(uint64_t host, uint32_t w_pt, uint32_t h_pt) {
     if (h_pt < min_h_u) h_pt = min_h_u;
     if (w_pt > 16384u) w_pt = 16384u;
     if (h_pt > 16384u) h_pt = 16384u;
+    // The app repeats the size it was told; the surface may be a part of a point smaller.
+    if (w_pt == s->w_pt && h_pt == s->h_pt) return;
     s->w_pt = w_pt;
     s->h_pt = h_pt;
+    surface_from_points(s);
     configure_x11_window_size(s);
     resize_gpu_for_shell(s);
     pthread_mutex_lock(&s->mu);
@@ -2078,6 +2246,7 @@ uint64_t blood_ui_set_min_size(uint64_t host, float min_w_pt, float min_h_pt) {
     if (min_w_u > s->w_pt || min_h_u > s->h_pt) {
         if (min_w_u > s->w_pt) s->w_pt = min_w_u;
         if (min_h_u > s->h_pt) s->h_pt = min_h_u;
+        surface_from_points(s);
         configure_x11_window_size(s);
         resize_gpu_for_shell(s);
         pthread_mutex_lock(&s->mu);
@@ -2237,13 +2406,21 @@ uint64_t blood_ui_window_display(uint64_t host, UiDisplayMetrics *out, uint64_t 
 uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli) {
     BORROW_SHELL(s, host);
     if (!s || s->dead || scale_milli == 0uLL) return 0u;
-    if (scale_milli < 750uLL) scale_milli = 750uLL;
-    if (scale_milli > 1600uLL) scale_milli = 1600uLL;
+    if (scale_milli < 500uLL) scale_milli = 500uLL;
+    if (scale_milli > 4000uLL) scale_milli = 4000uLL;
     float next_ui = (float)scale_milli / 1000.0f;
     if (fabsf(next_ui - ui_scale_of(s)) < 0.0005f) return 1u;
     s->ui_scale = next_ui;
     sync_wayland_min_size(s);
     sync_x11_min_size(s);
+    if (!s->is_panel && s->kind != UI_SURFACE_HEADLESS) {
+        // Zoom as a browser does: the window keeps its size and the content gets more or less room.
+        uint32_t w = s->surf_w, h = s->surf_h;
+        s->surf_w = 0u;
+        take_surface_size(s, w, h);
+        return 1u;
+    }
+    surface_from_points(s);
     configure_x11_window_size(s);
     resize_gpu_for_shell(s);
     return 1u;
@@ -2352,7 +2529,6 @@ uint64_t blood_ui_a11y_announce(uint64_t host, const uint8_t *text, uint64_t tex
 uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint64_t count) {
     BORROW_SHELL(s, host);
     if (!s || s->dead || !cursor || count == 0u) return 0u;
-#if UI_LINUX_HAS_TEXT_INPUT
     UiImeCursor next = cursor[0];
     if (next.active == 0u) {
         pthread_mutex_lock(&s->mu);
@@ -2360,15 +2536,10 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
         s->ime_preedit[0] = '\0';
         pthread_mutex_unlock(&s->mu);
     }
-    if (s->kind == UI_SURFACE_WAYLAND) return wayland_sync_ime_cursor(s, next);
-    return 0u;
-#endif
-#if !UI_LINUX_HAS_TEXT_INPUT
-    return 0u;
-#endif
+    if (s->kind == UI_SURFACE_HEADLESS) return 1u;
+    return s->kind == UI_SURFACE_WAYLAND ? wayland_sync_ime_cursor(s, next) : 0u;
 }
 uint64_t blood_ui_ime_preedit(uint64_t host, uint8_t *out, uint64_t out_cap) {
-#if UI_LINUX_HAS_TEXT_INPUT
     BORROW_SHELL(s, host);
     if (!s || s->dead || !out || out_cap == 0u) return 0u;
     size_t cap = out_cap > (uint64_t)UI_IME_BUF_CAP ? (size_t)UI_IME_BUF_CAP : (size_t)out_cap;
@@ -2381,14 +2552,8 @@ uint64_t blood_ui_ime_preedit(uint64_t host, uint8_t *out, uint64_t out_cap) {
     }
     pthread_mutex_unlock(&s->mu);
     return n;
-#endif
-#if !UI_LINUX_HAS_TEXT_INPUT
-    (void)host; (void)out; (void)out_cap;
-    return 0u;
-#endif
 }
 uint64_t blood_ui_ime_commit(uint64_t host, uint8_t *out, uint64_t out_cap) {
-#if UI_LINUX_HAS_TEXT_INPUT
     BORROW_SHELL(s, host);
     if (!s || s->dead || !out || out_cap == 0u) return 0u;
     size_t cap = out_cap > (uint64_t)UI_IME_BUF_CAP ? (size_t)UI_IME_BUF_CAP : (size_t)out_cap;
@@ -2397,11 +2562,6 @@ uint64_t blood_ui_ime_commit(uint64_t host, uint8_t *out, uint64_t out_cap) {
     n = (uint64_t)ui_ime_commit_queue_pop(&s->ime_commits, out, cap);
     pthread_mutex_unlock(&s->mu);
     return n;
-#endif
-#if !UI_LINUX_HAS_TEXT_INPUT
-    (void)host; (void)out; (void)out_cap;
-    return 0u;
-#endif
 }
 uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *features, uint64_t features_len) {
     (void)host; (void)face; (void)features; (void)features_len; return 0uLL;
@@ -2409,335 +2569,231 @@ uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *fea
 void blood_ui_wait(uint64_t wait_ms) {
     if (wait_ms == 0uLL || tl_linux_in_live_cb) return;
     int timeout = wait_ms > 2000uLL ? 2000 : (int)wait_ms;
-    (void)poll(NULL, 0, timeout);
+    struct pollfd pfd = { .fd = ui_wake_fd(), .events = POLLIN };
+    if (poll(&pfd, 1, timeout) > 0) ui_wake_take();
 }
 
-#ifndef UI_LINUX_SHELL_UNITY
-UI_LINUX_INTERNAL uint64_t wayland_clipboard_read(LinuxShell *s, uint8_t *out, uint64_t cap);
-UI_LINUX_INTERNAL uint64_t wayland_clipboard_write(LinuxShell *s, const uint8_t *text, size_t len);
-UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint64_t cap);
-UI_LINUX_INTERNAL uint64_t x11_clipboard_write(LinuxShell *s, const uint8_t *text, size_t len);
-#endif
+// --- Window state, caption areas and dropped files (bloody-teams patch, see PATCH.md) -----------
 
-// Windowed hosts delegate to Wayland wl_data_device or X11 CLIPBOARD (with a per-window local
-// buffer while owning the selection or when the protocol is unavailable). Headless shells return 0
-// to match macOS (!s->window) and Windows (s->headless) data-loss guards.
-uint64_t blood_ui_clipboard_read(uint64_t host, uint8_t *out, uint64_t cap) {
+static uint64_t window_op(LinuxShell *s, uint64_t op) {
+    switch (op) {
+        case UI_OP_CLOSE:
+            push(s, (HostEvent){ .kind = EV_QUIT, .t_ns = mono_ns() });
+            signal_wake(s);
+            return 1uLL;
+        // Full screen by name: blood_ui_toggle_fullscreen needs the state first, which can change in between.
+        case UI_OP_ENTER_FULLSCREEN:
+        case UI_OP_LEAVE_FULLSCREEN: {
+            bool full = op == UI_OP_ENTER_FULLSCREEN;
+            if (s->fullscreen == full) return 1uLL;
+            return s->kind == UI_SURFACE_WAYLAND ? wayland_set_fullscreen(s, full) : toggle_fullscreen(s);
+        }
+        default: return s->kind == UI_SURFACE_WAYLAND ? wayland_window_op(s, op) : x11_window_op(s, op);
+    }
+}
+
+uint64_t blood_ui_window_op(uint64_t host, uint64_t op) {
     BORROW_SHELL(s, host);
-    if (!s || s->dead) return 0uLL;
-    if (s->kind == UI_SURFACE_WAYLAND) return wayland_clipboard_read(s, out, cap);
-    if (s->kind == UI_SURFACE_XCB) return x11_clipboard_read(s, out, cap);
-    return 0uLL;
+    if (!s || s->dead || s->kind == UI_SURFACE_HEADLESS || op > UI_OP_LEAVE_FULLSCREEN) return 0uLL;
+    if (op == UI_OP_ACTIVATE) (void)blood_linux_set_visible(host, 1uLL);
+    return window_op(s, op);
 }
 
-uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text, uint64_t len) {
+uint64_t blood_ui_window_state(uint64_t host) {
     BORROW_SHELL(s, host);
-    if (!s || s->dead || (len > 0uLL && !text) || len > (4uLL * 1024uLL * 1024uLL)) return 0uLL;
-    if (len > 0uLL && ui_utf8_clamp(text, (size_t)len, (size_t)len) != (size_t)len) return 0uLL;
-    if (s->kind == UI_SURFACE_WAYLAND) return wayland_clipboard_write(s, text, (size_t)len);
-    if (s->kind == UI_SURFACE_XCB) return x11_clipboard_write(s, text, (size_t)len);
-    return 0uLL;
+    if (!s || s->dead || s->kind == UI_SURFACE_HEADLESS) return 0uLL;
+    bool minimized = false;
+    if (s->kind == UI_SURFACE_XCB) x11_read_state(s, &minimized);
+    uint64_t bits = 0uLL;
+    if (s->maximized) bits |= UI_STATE_MAXIMIZED;
+    if (minimized) bits |= UI_STATE_MINIMIZED;
+    if (s->fullscreen) bits |= UI_STATE_FULLSCREEN;
+    if (ui_shell_core_is_visible(&s->core)) bits |= UI_STATE_VISIBLE;
+    if (s->focused || s->active) bits |= UI_STATE_FOREGROUND;
+    return bits;
+}
+
+// Linux has no one kind of window handle, so this is the host itself, for the calls of window_linux.h. 0 when headless.
+uint64_t blood_ui_native_window(uint64_t host) {
+    BORROW_SHELL(s, host);
+    return s && s->kind != UI_SURFACE_HEADLESS ? host : 0uLL;
+}
+
+uint64_t blood_ui_set_window_areas(uint64_t host, const ClipRect *rects, uint64_t rects_len, const uint32_t *kinds, uint64_t kinds_len) {
+    if (rects_len != kinds_len || rects_len > (uint64_t)UI_OVERLAY_HIT_CAP) return 0uLL;
+    if (rects_len > 0uLL && (!rects || !kinds)) return 0uLL;
+    BORROW_SHELL(s, host);
+    if (!s) return 0uLL;
+    if (rects_len > 0uLL) {
+        ClipRect *areas = linux_ensure_buf(s->areas, &s->areas_cap, (size_t)rects_len, sizeof(ClipRect));
+        if (areas) s->areas = areas;
+        uint32_t *area_kinds = linux_ensure_buf(s->area_kinds, &s->area_kinds_cap, (size_t)rects_len, sizeof(uint32_t));
+        if (area_kinds) s->area_kinds = area_kinds;
+        if (!areas || !area_kinds) { s->area_n = 0u; return 0uLL; }
+        memcpy(s->areas, rects, (size_t)rects_len * sizeof(ClipRect));
+        memcpy(s->area_kinds, kinds, (size_t)rects_len * sizeof(uint32_t));
+    }
+    s->area_n = (uint32_t)rects_len;
+    return 1uLL;
+}
+
+uint64_t blood_ui_drop_paths(uint64_t host, uint8_t *out, uint64_t out_cap) {
+    BORROW_SHELL(s, host);
+    if (!s) return 0uLL;
+    pthread_mutex_lock(&s->mu);
+    uint64_t len = s->drop_len;
+    if (out && out_cap >= len && len > 0uLL) memcpy(out, s->drop_paths, (size_t)len);
+    pthread_mutex_unlock(&s->mu);
+    return len;
+}
+
+// out: x, y, width and height of the restored window, then 1 when it is maximized. The place is 0, 0 on Wayland, which
+// tells no program where its windows are.
+uint64_t blood_ui_window_placement(uint64_t host, int32_t *out, uint64_t out_cap) {
+    BORROW_SHELL(s, host);
+    if (!s || s->dead || s->kind == UI_SURFACE_HEADLESS || !out || out_cap < 5uLL) return 0uLL;
+    float at[2] = { 0.0f, 0.0f };
+    if (s->kind == UI_SURFACE_XCB) {
+        x11_read_state(s, NULL);
+        (void)x11_panel_origin(s, at);
+    }
+    bool floating = !s->maximized && !s->fullscreen;
+    out[0] = (int32_t)lroundf(at[0] * s->scale);
+    out[1] = (int32_t)lroundf(at[1] * s->scale);
+    out[2] = (int32_t)(floating || s->rest_w == 0u ? s->surf_w : s->rest_w);
+    out[3] = (int32_t)(floating || s->rest_h == 0u ? s->surf_h : s->rest_h);
+    out[4] = s->maximized ? 1 : 0;
+    return 1uLL;
+}
+
+uint64_t blood_ui_set_window_placement(uint64_t host, int32_t x, int32_t y, int32_t w, int32_t h, uint64_t maximized) {
+    BORROW_SHELL(s, host);
+    if (!s || s->dead || s->kind == UI_SURFACE_HEADLESS || w < 1 || h < 1 || w > 16384 || h > 16384) return 0uLL;
+    if (s->kind == UI_SURFACE_XCB) {
+        // False when the place is on no screen any more.
+        if (!x11_set_panel_origin(s, (float)x / s->scale, (float)y / s->scale)) return 0uLL;
+        s->surf_w = (uint32_t)w;
+        s->surf_h = (uint32_t)h;
+        uint32_t size[2] = { (uint32_t)w, (uint32_t)h };
+        xcb_configure_window(s->xcb, s->xwin, XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, size);
+        xcb_flush(s->xcb);
+        s->surf_w = 0u;
+    }
+    s->rest_w = (uint32_t)w;
+    s->rest_h = (uint32_t)h;
+    if (!s->maximized && !s->fullscreen && s->tiled == 0u) take_surface_size(s, (uint32_t)w, (uint32_t)h);
+    if ((maximized != 0uLL) != s->maximized) (void)window_op(s, UI_OP_TOGGLE_MAXIMIZE);
+    return 1uLL;
+}
+
+// --- window_linux.h ---------------------------------------------------------------------------
+
+uint64_t blood_linux_front_window(void) { return clip_window(); }
+
+uint64_t blood_linux_window_show(uint64_t host, uint64_t visible) { return blood_linux_set_visible(host, visible); }
+
+uint64_t blood_linux_window_pointer_over(uint64_t host) {
+    BORROW_SHELL(s, host);
+    return s && !s->dead && s->ptr_inside ? 1uLL : 0uLL;
+}
+
+uint64_t blood_linux_window_screen(uint64_t host, int32_t out[5]) {
+    UiDisplayMetrics m;
+    if (!out || blood_linux_window_display(host, &m, 1uLL) == 0uLL) return 0uLL;
+    for (int i = 0; i < 4; i++) out[i] = (int32_t)lroundf(m.visible[i]);
+    out[4] = (int32_t)lroundf(m.scale * 1000.0f);
+    return 1uLL;
+}
+
+uint64_t blood_linux_window_place(uint64_t host, int32_t x, int32_t y, int32_t w, int32_t h) {
+    BORROW_SHELL(s, host);
+    if (!s || s->dead || !s->is_panel || w < 1 || h < 1) return 0uLL;
+    s->w_pt = clamp_side(round((double)w / (double)ui_scale_of(s)));
+    s->h_pt = clamp_side(round((double)h / (double)ui_scale_of(s)));
+    surface_from_points(s);
+    if (s->kind == UI_SURFACE_WAYLAND) {
+        bool placed = wayland_place_layer(s, x, y);
+        resize_gpu_for_shell(s);
+        ui_linux_request_repaint(s);
+        return placed ? 1uLL : 0uLL;
+    }
+    if (s->kind != UI_SURFACE_XCB) return 0uLL;
+    configure_x11_window_size(s);
+    return x11_set_panel_origin(s, (float)x, (float)y) ? 1uLL : 0uLL;
+}
+
+uint64_t blood_linux_window_rect(uint64_t host, int32_t out[4]) {
+    BORROW_SHELL(s, host);
+    if (!s || s->dead || !out) return 0uLL;
+    float at[2] = { 0.0f, 0.0f };
+    bool known = s->kind == UI_SURFACE_WAYLAND ? wayland_layer_origin(s, at) : (s->kind == UI_SURFACE_XCB && x11_panel_origin(s, at));
+    double k = s->kind == UI_SURFACE_XCB ? 1.0 / (double)s->scale : 1.0;
+    out[0] = (int32_t)lroundf(at[0]);
+    out[1] = (int32_t)lroundf(at[1]);
+    out[2] = (int32_t)lround((double)s->surf_w * k);
+    out[3] = (int32_t)lround((double)s->surf_h * k);
+    return known ? 1uLL : 0uLL;
+}
+
+uint64_t blood_linux_window_keyboard(uint64_t host, uint64_t on) {
+    BORROW_SHELL(s, host);
+    if (!s || s->dead || !s->is_panel || s->is_overlay) return 0uLL;
+    if (s->no_key == (on == 0uLL)) return 1uLL;
+    s->no_key = on == 0uLL;
+    if (!s->no_key) compose_open(s);
+    if (s->kind == UI_SURFACE_WAYLAND) wayland_set_keyboard(s);
+    else if (s->kind == UI_SURFACE_XCB) x11_set_keyboard(s);
+    if (s->no_key) set_focus(s, false);
+    return 1uLL;
+}
+
+uint64_t blood_linux_window_icon(uint64_t host, const uint8_t *bgra, uint32_t size) {
+    BORROW_SHELL(s, host);
+    if (!s || s->dead || s->kind != UI_SURFACE_XCB || !bgra || size == 0u || size > 512u) return 0uLL;
+    x11_set_icon(s, bgra, size);
+    return 1uLL;
+}
+
+uint64_t blood_linux_own_windows(char *out, uint64_t cap) {
+    uint64_t hosts[UI_MAX_WINDOWS], len = 0uLL;
+    pthread_mutex_lock(&g_linux_slot_mu);
+    memcpy(hosts, g_linux_slot_handle, sizeof(hosts));
+    pthread_mutex_unlock(&g_linux_slot_mu);
+    for (uint32_t i = 0u; i < UI_MAX_WINDOWS; i++) {
+        BORROW_SHELL(s, hosts[i]);
+        if (!s || s->dead || s->kind == UI_SURFACE_HEADLESS || !ui_shell_core_is_visible(&s->core)) continue;
+        int32_t rect[4] = { 0 };
+        (void)blood_linux_window_rect(hosts[i], rect);
+        char line[384], title[sizeof(s->title)];
+        memcpy(title, s->title, sizeof(title));
+        for (char *at = title; *at; at++) if (*at == '\t' || *at == '\n') *at = ' ';
+        int n = snprintf(line, sizeof(line), "%llu\t%d\t%s\n", (unsigned long long)hosts[i], rect[1], title);
+        if (n > 0 && len + (uint64_t)n <= cap) memcpy(out + len, line, (size_t)n);
+        if (n > 0) len += (uint64_t)n;
+    }
+    return len;
+}
+
+uint64_t blood_linux_window_parent(uint64_t host, char *out, uint64_t cap) {
+    BORROW_SHELL(s, host);
+    if (!s || s->dead || !out || cap == 0uLL) return 0uLL;
+    int n = 0;
+    if (s->kind == UI_SURFACE_XCB) {
+        n = snprintf(out, (size_t)cap, "x11:%x", s->xwin);
+    } else {
+        pthread_mutex_lock(&s->mu);
+        if (s->foreign[0]) n = snprintf(out, (size_t)cap, "wayland:%s", s->foreign);
+        pthread_mutex_unlock(&s->mu);
+    }
+    return n > 0 && (uint64_t)n < cap ? (uint64_t)n : 0uLL;
 }
 
 
-#else
-#include <errno.h>
-#include <stdio.h>
-
-uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
-    (void)w; (void)h; (void)title; (void)title_len; (void)kind;
-    fprintf(stderr, "ui linux: built without Wayland/XCB/xkbcommon headers; native window host unavailable\n");
-    errno = ENOSYS;
-    return 0;
-}
-
-uint64_t blood_linux_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len) {
-    return blood_linux_open_kind(w, h, title, title_len, 0);
-}
-
-uint64_t blood_linux_set_visible(uint64_t host, uint64_t visible) {
-    (void)host; (void)visible;
-    errno = ENOSYS;
-    return 0;
-}
-
-uint64_t blood_linux_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b) {
-    (void)host; (void)kind; (void)mods; (void)a; (void)b;
-    errno = ENOSYS;
-    return 0;
-}
-
-uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap) {
-    (void)host; (void)wait_ms; (void)ev_buf; (void)ev_cap;
-    errno = ENOSYS;
-    return 0;
-}
-
-uint64_t blood_linux_present(
-    uint64_t host,
-    const QuadInst *quads, uint64_t quad_count,
-    const TextRun *runs, uint64_t run_count,
-    const uint8_t *text_bytes, uint64_t text_len,
-    const StrokeInst *strokes, uint64_t stroke_count,
-    const ImageInst *images, uint64_t image_count,
-    const ClipRect *clips, uint64_t clip_count,
-    uint64_t flags,
-    uint64_t sidebar_w_milli
-) {
-    (void)host; (void)quads; (void)quad_count; (void)runs; (void)run_count;
-    (void)text_bytes; (void)text_len; (void)strokes; (void)stroke_count;
-    (void)images; (void)image_count; (void)clips; (void)clip_count; (void)flags; (void)sidebar_w_milli;
-    errno = ENOSYS;
-    return 0;
-}
-
-uint64_t blood_linux_toggle_fullscreen(uint64_t host) {
-    (void)host;
-    errno = ENOSYS;
-    return 0;
-}
-
-uint64_t blood_linux_font(uint64_t host, uint64_t face, const uint8_t *spec, uint64_t spec_len, uint64_t weight) {
-    (void)host; (void)face; (void)spec; (void)spec_len; (void)weight;
-    errno = ENOSYS;
-    return 0;
-}
-
-uint64_t blood_linux_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint64_t rgba_len, uint64_t w, uint64_t h) {
-    (void)host; (void)image; (void)rgba; (void)rgba_len; (void)w; (void)h;
-    errno = ENOSYS;
-    return 0;
-}
-
-uint64_t blood_linux_image_release(uint64_t host, uint64_t image) {
-    (void)host; (void)image;
-    errno = ENOSYS;
-    return 0;
-}
-
-uint64_t blood_linux_screenshot(uint64_t host, const uint8_t *path, uint64_t path_len) {
-    (void)host; (void)path; (void)path_len;
-    errno = ENOSYS;
-    return 0;
-}
-
-uint64_t blood_linux_post_next(uint64_t host, UiLinuxPostPass fn, void *ctx) {
-    (void)host; (void)fn; (void)ctx;
-    return 0;
-}
-uint64_t blood_linux_read_pixels(uint64_t host, uint8_t *dst, uint64_t dst_cap) {
-    (void)host; (void)dst; (void)dst_cap;
-    errno = ENOSYS;
-    return 0uLL;
-}
-
-uint64_t blood_linux_display_at_pointer(uint64_t host, UiDisplayMetrics *out, uint64_t out_cap) {
-    (void)host; (void)out; (void)out_cap;
-    errno = ENOSYS;
-    return 0;
-}
-
-uint64_t blood_linux_window_display(uint64_t host, UiDisplayMetrics *out, uint64_t out_cap) {
-    (void)host; (void)out; (void)out_cap;
-    errno = ENOSYS;
-    return 0;
-}
-
-uint64_t blood_linux_close(uint64_t host) {
-    if (host != 0) errno = ENOSYS;
-    return 0;
-}
-
-// Unified WindowHost ABI (blood_ui_*, headless build without Wayland/XCB headers).
-uint64_t blood_ui_capabilities(void) { return 0uLL; }
-uint64_t blood_ui_now_ns(void) { return 0uLL; }
-uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
-    return blood_linux_open_kind(w, h, title, title_len, kind);
-}
-uint64_t blood_ui_close(uint64_t host) { return blood_linux_close(host); }
-uint64_t blood_ui_adopt(uint64_t host) { (void)host; errno = ENOSYS; return 0uLL; }
-uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) { return blood_linux_set_visible(host, visible); }
-uint64_t blood_ui_set_title(uint64_t host, const uint8_t *title, uint64_t title_len) {
-    (void)host; (void)title; (void)title_len; errno = ENOSYS; return 0u;
-}
-uint64_t blood_ui_set_theme(uint64_t host, uint64_t light) {
-    (void)host; (void)light; errno = ENOSYS; return 0u;
-}
-uint64_t blood_ui_set_window_level(uint64_t host, uint64_t level) {
-    (void)host; (void)level; errno = ENOSYS; return 0u;
-}
-void blood_ui_set_logical_size(uint64_t host, uint32_t w_pt, uint32_t h_pt) {
-    (void)host; (void)w_pt; (void)h_pt; errno = ENOSYS;
-}
-uint64_t blood_ui_set_min_size(uint64_t host, float min_w_pt, float min_h_pt) {
-    (void)host; (void)min_w_pt; (void)min_h_pt; errno = ENOSYS; return 0u;
-}
-uint64_t blood_ui_set_cursor(uint64_t host, uint32_t kind) {
-    (void)host; (void)kind; errno = ENOSYS; return 0u;
-}
-uint64_t blood_ui_set_overlay_hits(uint64_t host, const ClipRect *rects, uint64_t rects_len, uint64_t blocking_len) {
-    (void)host; (void)rects; (void)rects_len; (void)blocking_len; errno = ENOSYS; return 0uLL;
-}
-uint64_t blood_ui_toggle_fullscreen(uint64_t host) { return blood_linux_toggle_fullscreen(host); }
-uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b) {
-    return blood_linux_post_event(host, kind, mods, a, b);
-}
-uint64_t blood_ui_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap) {
-    return blood_linux_poll(host, wait_ms, ev_buf, ev_cap);
-}
-uint64_t blood_ui_poll_live(
-    uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap,
-    UiLiveEventFn on_live, uint64_t ctx
-) {
-    (void)on_live; (void)ctx;
-    return blood_linux_poll(host, wait_ms, ev_buf, ev_cap);
-}
-uint64_t blood_ui_present_frame(
-    uint64_t host, const QuadInst *quads, uint64_t quad_count, const TriInst *tris, uint64_t tri_count,
-    const IconRun *icons, uint64_t icon_count, const TextRun *runs, uint64_t run_count,
-    const uint8_t *text_bytes, uint64_t text_len, const StrokeInst *strokes, uint64_t stroke_count,
-    const ImageInst *images, uint64_t image_count, const ClipRect *clips, uint64_t clip_count,
-    uint64_t flags, uint64_t sidebar_w_milli
-) {
-    (void)tris; (void)tri_count; (void)icons; (void)icon_count;
-    return blood_linux_present(
-        host, quads, quad_count, runs, run_count, text_bytes, text_len,
-        strokes, stroke_count, images, image_count, clips, clip_count, flags, sidebar_w_milli
-    );
-}
-uint64_t blood_ui_font(uint64_t host, uint64_t face, const uint8_t *spec, uint64_t spec_len, uint64_t weight) {
-    return blood_linux_font(host, face, spec, spec_len, weight);
-}
-float blood_ui_measure_text(
-    uint64_t host, const uint8_t *text, uint64_t text_len, float size_pt, uint64_t weight,
-    const uint8_t *family, uint64_t family_len
-) {
-    (void)host; (void)text; (void)text_len; (void)size_pt; (void)weight; (void)family; (void)family_len;
-    errno = ENOSYS;
-    return 0.0f;
-}
-uint64_t blood_ui_font_metrics(uint64_t host, float size_pt, uint64_t face, float *out, uint64_t out_cap) {
-    (void)host; (void)size_pt; (void)face; (void)out; (void)out_cap;
-    errno = ENOSYS;
-    return 0;
-}
-uint64_t blood_ui_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint64_t rgba_len, uint64_t w, uint64_t h) {
-    return blood_linux_image(host, image, rgba, rgba_len, w, h);
-}
-uint64_t blood_ui_image_release(uint64_t host, uint64_t image) { return blood_linux_image_release(host, image); }
-uint64_t blood_ui_screenshot(uint64_t host, const uint8_t *path, uint64_t path_len) {
-    return blood_linux_screenshot(host, path, path_len);
-}
-uint64_t blood_ui_read_pixels(uint64_t host, uint8_t *dst, uint64_t dst_cap) {
-    return blood_linux_read_pixels(host, dst, dst_cap);
-}
-uint64_t blood_ui_display_at_pointer(uint64_t host, UiDisplayMetrics *out, uint64_t out_cap) {
-    return blood_linux_display_at_pointer(host, out, out_cap);
-}
-uint64_t blood_ui_window_display(uint64_t host, UiDisplayMetrics *out, uint64_t out_cap) {
-    return blood_linux_window_display(host, out, out_cap);
-}
-uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli) {
-    (void)host; (void)scale_milli; errno = ENOSYS; return 0u;
-}
-float blood_ui_ui_scale(uint64_t host) {
-    if (host != 0) errno = ENOSYS;
-    return 1.0f;
-}
-uint64_t blood_ui_register_hotkey(uint64_t host, uint64_t id, uint64_t key_code, uint64_t mods) {
-    (void)host; (void)id; (void)key_code; (void)mods; return 0u;
-}
-uint64_t blood_ui_unregister_hotkey(uint64_t host, uint64_t id) { (void)host; (void)id; return 0u; }
-uint64_t blood_ui_set_glass(uint64_t host, const GlassKnobs *knobs, uint64_t count) {
-    (void)host; (void)knobs; (void)count; return 0u;
-}
-uint64_t blood_ui_upload_external_pixels(
-    uint64_t host, uint64_t slot, const uint8_t *pixels, uint64_t pixels_len,
-    uint64_t w, uint64_t h, uint64_t row_bytes, uint64_t order
-) {
-    (void)host; (void)slot; (void)pixels; (void)pixels_len; (void)w; (void)h; (void)row_bytes; (void)order;
-    return 0u;
-}
-uint64_t blood_ui_clear_external_texture(uint64_t host, uint64_t slot) { (void)host; (void)slot; return 0u; }
-// This backend has no external texture leases.
-uint64_t blood_ui_gpu_fence(uint64_t host, uint64_t token) { (void)host; (void)token; return 0u; }
-uint64_t blood_ui_evict_icon(uint64_t host, const uint8_t *key, uint64_t key_len) {
-    (void)host; (void)key; (void)key_len; return 0u;
-}
-uint64_t blood_ui_haptic(uint64_t host, uint64_t kind) { (void)host; (void)kind; return 0u; }
-uint64_t blood_ui_set_screen_share_private(uint64_t host, uint64_t hidden) { (void)host; (void)hidden; return 0u; }
-uint64_t blood_ui_set_dock_icon_visible(uint64_t host, uint64_t visible) { (void)host; (void)visible; return 0u; }
-uint64_t blood_ui_panel_has_key_focus(uint64_t host) { (void)host; return 0u; }
-uint64_t blood_ui_panel_origin(uint64_t host, float *xy_out, uint64_t xy_cap) {
-    (void)host; (void)xy_out; (void)xy_cap; return 0u;
-}
-uint64_t blood_ui_set_panel_origin(uint64_t host, float x, float y) { (void)host; (void)x; (void)y; return 0u; }
-uint64_t blood_ui_hide_to_app(uint64_t host, int32_t target_pid) { (void)host; (void)target_pid; return 0u; }
-int32_t  blood_ui_launch_prev_pid(uint64_t host) { (void)host; return 0; }
-uint64_t blood_ui_reload_shaders(uint64_t host, const uint8_t *msl_src, uint64_t msl_len) {
-    (void)host; (void)msl_src; (void)msl_len; return 0u;
-}
-uint64_t blood_ui_shader_reload_status(uint64_t host, uint8_t *msg_out, uint64_t msg_cap) {
-    (void)host; (void)msg_out; (void)msg_cap; return 0u;
-}
-uint64_t blood_ui_a11y_update(
-    uint64_t host,
-    const UiA11yNode *nodes, uint64_t node_count,
-    const uint64_t *removed, uint64_t removed_count,
-    const uint8_t *text_bytes, uint64_t text_len,
-    uint64_t focus_id, uint64_t focus_changed
-) {
-    (void)host; (void)nodes; (void)node_count; (void)removed; (void)removed_count;
-    (void)text_bytes; (void)text_len; (void)focus_id; (void)focus_changed;
-    errno = ENOSYS;
-    return 0u;
-}
-uint64_t blood_ui_a11y_announce(uint64_t host, const uint8_t *text, uint64_t text_len, uint64_t polite) {
-    (void)host; (void)text; (void)text_len; (void)polite;
-    errno = ENOSYS;
-    return 0u;
-}
-uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint64_t count) {
-    (void)host; (void)cursor; (void)count;
-    errno = ENOSYS;
-    return 0u;
-}
-uint64_t blood_ui_ime_preedit(uint64_t host, uint8_t *out, uint64_t out_cap) {
-    (void)host; (void)out; (void)out_cap;
-    errno = ENOSYS;
-    return 0u;
-}
-uint64_t blood_ui_ime_commit(uint64_t host, uint8_t *out, uint64_t out_cap) {
-    (void)host; (void)out; (void)out_cap;
-    errno = ENOSYS;
-    return 0u;
-}
-uint64_t blood_ui_watch_fd(uint64_t host, int32_t fd, uint32_t event_kind) {
-    (void)host; (void)fd; (void)event_kind; return 0u;
-}
-uint64_t blood_ui_rearm_fd(uint64_t watch) { (void)watch; return 0u; }
-uint64_t blood_ui_unwatch_fd(uint64_t watch) { (void)watch; return 0u; }
-uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *features, uint64_t features_len) {
-    (void)host; (void)face; (void)features; (void)features_len; return 0uLL;
-}
-void blood_ui_wait(uint64_t wait_ms) { (void)wait_ms; }
-uint64_t blood_ui_clipboard_read(uint64_t host, uint8_t *out, uint64_t cap) {
-    (void)host; (void)out; (void)cap;
-    errno = ENOSYS;
-    return 0uLL;
-}
-uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text, uint64_t len) {
-    (void)host; (void)text; (void)len;
-    errno = ENOSYS;
-    return 0uLL;
-}
-#endif
-
-// Linux has no native caret map: pkg/ui/field_offsets.blood lays the line out in Blood
-// over blood_ui_measure_text when this returns 0.
 uint64_t blood_ui_field_offsets(uint64_t host, const uint8_t *text, uint64_t len, float size,
                                 uint64_t face, const uint64_t *bytes, uint64_t count,
                                 float *out, uint64_t cap) {
-    (void)host; (void)text; (void)len; (void)size; (void)face; (void)bytes; (void)count; (void)out; (void)cap;
-    return 0uLL;
+    BORROW_SHELL(s, host);
+    if (!s || !s->gpu || !text || !bytes || !out || count == 0uLL || cap < count || len > 0x10000uLL) return 0uLL;
+    // 0 sends the caller to its own layout over measure_text.
+    return ui_text_offsets(ui_gpu_text(s->gpu), text, (uint32_t)len, size, (uint32_t)face, bytes, count, out) ? count : 0uLL;
 }

@@ -23,7 +23,7 @@ Patches are for Windows, macOS and Linux. The iOS, Android and web sources are n
 
 ## Package files
 
-Batch and test paths say `vendor/` instead of `pkg/`. `ui` also compiles `win/icon_win.c` and `mac/icon_mac.c` and links `shell32`.
+Batch and test paths say `vendor/` instead of `pkg/`. `ui` also compiles `win/icon_win.c`, `mac/icon_mac.c` and new files of `linux`, and links `shell32`.
 `ui.app` declares the `blood_ui_*` symbols its tests reach.
 
 ## Windows host (`ui/win`)
@@ -84,12 +84,37 @@ What the Windows table asks for is there too, unless this says otherwise. `shade
 Already there in Blood: color emoji, text in both directions, caret stops, cursors, key releases, screenshots (the first call saves one).
 Not there: the app stands still while a menu of the menu bar is open; while the window is resized only drawing goes on.
 
+## Linux host (`ui/linux`)
+
+What the Windows table asks for is there too, unless this says otherwise. Wayland comes first, X11 is the fallback. wgpu-native is linked in
+statically; `tools/fetch-linux-deps.sh` gets it, and without it the build stops.
+
+| Patch | Where |
+|---|---|
+| Text is new: bidi order, caret stops, color emoji, fallback fonts, fonts from memory, `FONT_OBLIQUE`; HarfBuzz, FriBidi, FreeType, Fontconfig, and Cairo for the emoji | `text_linux.c`, `text_shape.h`, `text_faces.h` |
+| SVG icons | `icon_linux.c` (new) |
+| One graphics device for all windows, opened by `ui.Waker.warm_up`; 1024 images, new pixels go into the texture there is; screenshots of a window on screen; `BLOOD_UI_NO_VSYNC` | `wgpu_linux.c` |
+| Colors mix as sRGB values; letters are gray, never for the stripes of the screen | `shaders.wgsl.inc`, `wgpu_linux.c` |
+| Right and middle button, the wheel as far as in a browser, touchpads by the pixel with a run-out | `wayland_linux.c`, `x11_linux.c` |
+| `borderless: true`: own edges to resize, the `.Drag` area moves the window, a double click maximizes it and a right click opens the window menu. X11 has no such menu | `shell_linux.c` (`frame_press`) |
+| Window state, operations, placement. Wayland tells no program where its window is and lets none choose, so there only the size counts. `.Flash` asks for attention with xdg-activation | `wayland_linux.c`, `x11_linux.c` |
+| Panels lie at their place through layer-shell (Hyprland, KDE, sway). GNOME has no layer-shell and places them itself | `wayland_linux.c` |
+| Scales between whole numbers (fractional-scale, viewporter), sharp | `wayland_linux.c` |
+| Input methods: text-input-v3. Not on X11, where dead keys and Compose still work | `wayland_linux.c` |
+| Files dragged in, on both; the clipboard with several formats, for `teams.ui_kit` | `clipboard_linux.c` (new) |
+| `ui.Waker`; the loop waits for the events of all windows, and an `EnterFullscreen` holds before the window is on screen | `shell_linux.c` |
+| Punctuation and digits go by the place of the key; letters by their label, and by their place where the label is not Latin; F11 is a key like any other | `shell_linux.c` (`key_name`) |
+| `Window.native_window` is the host handle, since Wayland has no number for a window. `window_linux.h` says what `teams.desktop` can do with it | `window_linux.h` (new) |
+
+Not there: the accessibility tree (AT-SPI stays off, as in Blood).
+
 ## Desktop (`ui/desktop`)
 
 | Patch | Where |
 |---|---|
 | `Host` and `DesktopSys` are `shareable`, so a job on a worker can show a dialog while the window goes on drawing | `desktop.blood`, `system.blood` |
 | A file dialog belongs to the topmost window of the program, which takes no input until the answer; without an owner it opened behind it. On macOS it is a sheet when a worker asks, so the window goes on drawing | `win/desktop_win.c`, `mac/desktop_mac.m` (`desktop_ask`) |
+| Linux: file dialogs and links through the desktop portal, with the window as owner; notifications of `org.freedesktop.Notifications`; the number on the icon by the launcher signal KDE and docks read. A dialog takes files or folders, not both | `linux/desktop_linux.c` (new, instead of `desktop_stub.c`) |
 
 ## Toolkit
 
@@ -119,6 +144,9 @@ new `MeasureTextHost.stops`. `field_offsets_tests.blood` expects the native care
 `window_host_tests.blood` reads `shell_win.c` and expected F11 to toggle full screen there; it now expects that it does not. New: `patch_tests.blood`.
 Five tests of `input_handler_tests.blood` for moves sent to every container are gone, and `probe_prune_tests.blood` allows the allocations of the way up.
 `quick_wins_tests.blood` no longer asks for equal weight of all letters: DirectWrite's curve makes gray and light ones 7 to 21 % heavier than black.
+
+On Linux `s_tier_layout_tests.blood` lets bold be as wide as regular, `window_host_tests.blood` no longer compiles `wgpu_linux.c` by itself,
+and `desktop_tests.blood` opens nothing on the desktop.
 
 ## Known gaps
 

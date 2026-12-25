@@ -7,7 +7,7 @@
 // - Instanced 64-byte ImageInst: an uploaded RGBA8 texture stretched over a rect, clipped and tinted.
 // The structs below are mac/ui_types.h (derived from libs/ui/gpu_abi.blood) byte for byte, with
 // each f16x4 read as two u32 halves and each f16x2 as one u32, since storage buffers here carry no
-// f16. Colours arrive linear and premultiplied; the sRGB target encodes them.
+// f16. Colours arrive linear and premultiplied; `target_srgb` encodes them.
 
 struct QuadInst {
     rect: vec4<f32>,
@@ -77,11 +77,25 @@ struct ClipRect {
 @group(0) @binding(5) var<storage, read> images: array<ImageInst>;
 @group(0) @binding(6) var atlas: texture_2d<f32>;
 @group(0) @binding(7) var atlas_samp: sampler;
+// Glyphs with colors of their own, premultiplied sRGB.
+@group(0) @binding(9) var color_atlas: texture_2d<f32>;
 @group(1) @binding(0) var image_tex: texture_2d<f32>;
 @group(1) @binding(1) var image_samp: sampler;
 
 fn f16x4(v: vec2<u32>) -> vec4<f32> {
     return vec4<f32>(unpack2x16float(v.x), unpack2x16float(v.y));
+}
+
+// The render target takes sRGB values as they are, so layers mix as in a browser: half transparent
+// ink over dark ground stays dark. Shading stays linear; this turns its premultiplied result into sRGB.
+fn to_srgb(l: vec3<f32>) -> vec3<f32> {
+    let c = clamp(l, vec3<f32>(0.0), vec3<f32>(1.0));
+    return select(1.055 * pow(max(c, vec3<f32>(0.0031308)), vec3<f32>(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3<f32>(0.0031308));
+}
+
+fn target_srgb(premul: vec4<f32>) -> vec4<f32> {
+    let a = clamp(premul.a, 0.0, 1.0);
+    return vec4<f32>(to_srgb(premul.rgb / max(a, 1e-6)) * a, a);
 }
 
 fn to_ndc(pt: vec2<f32>) -> vec4<f32> {
@@ -270,7 +284,7 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
     if (q.kind == 1u) {
         let vc = fill_cov * clip_cov;
         if (vc <= 0.0005) { discard; }
-        return fill * vc;
+        return target_srgb(fill * vc);
     }
     // Radial Gaussian glow (kind 4): rect = center/half-extents, fill = peak premul linear sRGB, shadow.x = sigma.
     if (q.kind == 4u) {
@@ -284,7 +298,7 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
         let fall = clamp((exp(-k * d2) - edge) / max(1.0 - edge, 1e-5), 0.0, 1.0) * (1.0 - d2);
         let out_col = fill * (fall * clip_cov);
         if (out_col.a <= 0.0005) { discard; }
-        return vec4<f32>(ign_dither_srgb(in.pos.xy, out_col), out_col.a);
+        return target_srgb(vec4<f32>(ign_dither_srgb(in.pos.xy, out_col), out_col.a));
     }
     // Glass (kind 2 a surface, kind 3 a pill), lit as mac/shaders.metal.inc lights it. border: rim width,
     // glow spread, glow strength; shadow: rim sheen, corner catch-light, top-down wash.
@@ -336,7 +350,7 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
         }
         col = col * clip_cov;
         if (col.a <= 0.0005) { discard; }
-        return vec4<f32>(ign_dither_srgb(in.pos.xy, col), col.a);
+        return target_srgb(vec4<f32>(ign_dither_srgb(in.pos.xy, col), col.a));
     }
     // Rounded 2-stop linear gradient (kind 5): fill -> second_ink, shadow.x > 0.5 vertical,
     // border.x + shadow.y optional inner rim.
@@ -355,7 +369,7 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
         }
         let gcol = (vec4<f32>(ra, ra, ra, ra) + grad * max(fill_cov - ra, 0.0)) * clip_cov;
         if (gcol.a <= 0.0005) { discard; }
-        return vec4<f32>(ign_dither_srgb(in.pos.xy, gcol), gcol.a);
+        return target_srgb(vec4<f32>(ign_dither_srgb(in.pos.xy, gcol), gcol.a));
     }
     // 1. Wallace analytical Gaussian box shadow (drawn outside and behind the box).
     var out_col = vec4<f32>(0.0);
@@ -382,7 +396,7 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
     if (has_shadow && quad_col.a < 1.0) {
         out_col = vec4<f32>(ign_dither_srgb(in.pos.xy, out_col), out_col.a);
     }
-    return out_col;
+    return target_srgb(out_col);
 }
 
 // Vibrancy hole punch (kind 1): clears premultiplied RGB and alpha by (1 - fill_cov) under
@@ -457,38 +471,30 @@ fn glyph_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) 
     return out;
 }
 
-fn txb_srgb_encode(l: f32) -> f32 {
-    return select(1.055 * pow(max(l, 0.0031308), 1.0 / 2.4) - 0.055, l * 12.92, l <= 0.0031308);
+// Contrast and gamma of the letters, as DirectWrite does it (MIT, Microsoft Terminal's
+// `dwrite.hlsl`): the ratios are those of gamma 1.8.
+const TEXT_GAMMA = vec4<f32>(0.14805, -0.89459, 1.47591, -0.32467);
+
+fn text_coverage(cov: f32, ink: vec3<f32>) -> f32 {
+    let brightness = dot(ink, vec3<f32>(0.30, 0.59, 0.11));
+    let k = clamp(4.0 * (0.75 - brightness), 0.0, 1.0);
+    let a = cov * (k + 1.0) / (cov * k + 1.0);
+    let correction = (TEXT_GAMMA.x * brightness + TEXT_GAMMA.y) * a + (TEXT_GAMMA.z * brightness + TEXT_GAMMA.w);
+    return a + a * (1.0 - a) * correction;
 }
 
-fn txb_srgb_decode(c: f32) -> f32 {
-    return select(pow(max(c + 0.055, 0.09545) / 1.055, 2.4), c / 12.92, c <= 0.04045);
-}
-
-fn txb_srgb_cov(a: f32, ink_lin: f32, ink_srgb: f32, bg_srgb: f32) -> f32 {
-    let bg_lin = txb_srgb_decode(bg_srgb);
-    let denom = ink_lin - bg_lin;
-    if (abs(denom) < 0.02) { return a; }
-    let target_lin = txb_srgb_decode(mix(bg_srgb, ink_srgb, a));
-    return clamp((target_lin - bg_lin) / denom, 0.0, 1.0);
-}
-
-// Linear-light *_sRGB coverage transfer (matches mac/shaders.metal.inc): analytical IEC 61966-2-1
-// sRGB-blend inverse across light backdrops (pol == 1) and dark backdrops (pol == 2).
-fn txb_text_coverage(cov: f32, luminance: f32, pol: u32) -> f32 {
-    let a = clamp(cov, 0.0, 1.0);
-    let ink_lin = clamp(luminance, 0.0, 1.0);
-    let ink_srgb = txb_srgb_encode(ink_lin);
-    if (pol == 1u) { return txb_srgb_cov(a, ink_lin, ink_srgb, 0.94); }
-    if (pol == 2u) { return txb_srgb_cov(a, ink_lin, ink_srgb, 0.06); }
-    let t = smoothstep(0.35, 0.65, ink_srgb);
-    return mix(txb_srgb_cov(a, ink_lin, ink_srgb, 0.94), txb_srgb_cov(a, ink_lin, ink_srgb, 0.06), t);
+// One texel of a glyph: its coverage four times, or the color of a picture.
+fn glyph_texel(uv: vec2<f32>, picture: bool) -> vec4<f32> {
+    if (picture) { return textureSampleLevel(color_atlas, atlas_samp, uv, 0.0); }
+    return vec4<f32>(textureSampleLevel(atlas, atlas_samp, uv, 0.0).r);
 }
 
 @fragment
 fn glyph_fs(in: GlyphVOut) -> @location(0) vec4<f32> {
     var coverage_scale = 1.0;
-    let pol = in.clip_ix >> 30u;
+    // 0 is an icon, 1 and 2 are letters, 3 is a picture (emoji).
+    let look = in.clip_ix >> 30u;
+    let picture = look == 3u;
     let slot = in.clip_ix & 0xFFFFu;
     if (slot < arrayLength(&clips)) {
         let cr = clips[slot];
@@ -502,29 +508,30 @@ fn glyph_fs(in: GlyphVOut) -> @location(0) vec4<f32> {
             coverage_scale = coverage_scale * clamp(edge * (64.0 / f32(feather)), 0.0, 1.0);
         }
     }
-    var cov = textureSampleLevel(atlas, atlas_samp, in.uv, 0.0).r;
+    var px = glyph_texel(in.uv, picture);
     if (in.frac.x > 0.0 || in.frac.y > 0.0) {
         // The glyph is frac of a pixel right of and below this pixel grid, so each pixel takes its
         // own texel and the ones to the left and above, weighted by frac: the bitmap moved by a
         // fraction of a pixel. A texel outside the glyph's own bitmap counts as empty, whatever
         // the atlas holds there.
-        let texel = 1.0 / vec2<f32>(textureDimensions(atlas));
+        let texel = 1.0 / vec2<f32>(select(textureDimensions(atlas), textureDimensions(color_atlas), vec2<bool>(picture)));
         let here = step(in.cell, in.size);
         let back = step(vec2<f32>(1.0), in.cell);
-        let c00 = cov * here.x * here.y;
-        let c10 = textureSampleLevel(atlas, atlas_samp, in.uv - vec2<f32>(texel.x, 0.0), 0.0).r * back.x * here.y;
-        let c01 = textureSampleLevel(atlas, atlas_samp, in.uv - vec2<f32>(0.0, texel.y), 0.0).r * here.x * back.y;
-        let c11 = textureSampleLevel(atlas, atlas_samp, in.uv - texel, 0.0).r * back.x * back.y;
-        cov = mix(mix(c00, c10, in.frac.x), mix(c01, c11, in.frac.x), in.frac.y);
+        let c00 = px * here.x * here.y;
+        let c10 = glyph_texel(in.uv - vec2<f32>(texel.x, 0.0), picture) * back.x * here.y;
+        let c01 = glyph_texel(in.uv - vec2<f32>(0.0, texel.y), picture) * here.x * back.y;
+        let c11 = glyph_texel(in.uv - texel, picture) * back.x * back.y;
+        px = mix(mix(c00, c10, in.frac.x), mix(c01, c11, in.frac.x), in.frac.y);
     }
+    if (px.a <= 0.002) { discard; }
+    let alpha = clamp(in.color.a, 0.0, 1.0);
+    if (picture) { return px * (alpha * coverage_scale); }
+    let ink = to_srgb(in.color.rgb / max(alpha, 1e-6));
+    var cov = px.a;
+    if (look != 0u) { cov = clamp(text_coverage(cov, ink), 0.0, 1.0); }
+    cov = cov * coverage_scale * alpha;
     if (cov <= 0.002) { discard; }
-    // Unpremultiply the linear run colour to judge polarity, then apply polarity-aware coverage.
-    let lin = in.color;
-    let alpha = max(lin.a, 1e-6);
-    let luminance = clamp(dot(lin.rgb / alpha, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
-    let boosted = txb_text_coverage(cov, luminance, pol) * coverage_scale;
-    if (boosted <= 0.002) { discard; }
-    return lin * boosted;
+    return vec4<f32>(ink * cov, cov);
 }
 
 struct StrokeVOut {
@@ -748,7 +755,7 @@ fn stroke_fs(in: StrokeVOut) -> @location(0) vec4<f32> {
     if (feather > 0.01) {
         out_col = vec4<f32>(ign_dither_srgb(in.pos.xy, out_col), a);
     }
-    return out_col;
+    return target_srgb(out_col);
 }
 
 struct ImageVOut {
@@ -787,7 +794,7 @@ fn image_fs(in: ImageVOut) -> @location(0) vec4<f32> {
     let c = textureSampleLevel(image_tex, image_samp, in.uv, 0.0);
     let out_col = vec4<f32>(c.rgb * c.a, c.a) * f16x4(m.tint) * clip_cov;
     if (out_col.a <= 0.0005) { discard; }
-    return out_col;
+    return target_srgb(out_col);
 }
 
 // Premultiplied linear corner colors. Fixed-function rasterization owns shared
@@ -814,5 +821,5 @@ fn tri_fs(in: TriVOut) -> @location(0) vec4f {
         clip_cov = clip_coverage(clips[slot], in.pt, 0.5 / max(u.scale, 1.0));
         if (clip_cov <= 0.0005) { discard; }
     }
-    return in.color * clip_cov;
+    return target_srgb(in.color * clip_cov);
 }

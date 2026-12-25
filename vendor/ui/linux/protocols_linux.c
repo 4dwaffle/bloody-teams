@@ -13,10 +13,16 @@ UI_LINUX_DEP_LIB("wayland-client");
 WL_PRIVATE __attribute__((weak)) const struct wl_interface zwp_tablet_tool_v2_interface = {
     .name = "zwp_tablet_tool_v2", .version = 1,
 };
-#if UI_LINUX_HAS_TEXT_INPUT && __has_include("third_party/text-input-unstable-v3-protocol.c")
 #undef WL_PRIVATE
 #include "third_party/text-input-unstable-v3-protocol.c"
-#endif
+#undef WL_PRIVATE
+#include "third_party/fractional-scale-v1-protocol.c"
+#undef WL_PRIVATE
+#include "third_party/viewporter-protocol.c"
+#undef WL_PRIVATE
+#include "third_party/xdg-activation-v1-protocol.c"
+#undef WL_PRIVATE
+#include "third_party/xdg-foreign-unstable-v2-protocol.c"
 #else
 typedef int ui_linux_protocols_stub_t;
 #endif

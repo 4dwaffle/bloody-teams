@@ -1,14 +1,15 @@
-# pkg/ui/linux — the Linux host behind `ui.Window` (`pkg/ui/window/shell.blood`).
+# The Linux host behind `ui.Window` (`../window/shell.blood`)
+
+The patched copy: `../../PATCH.md` says what differs from Blood.
 
 Wayland (xdg-shell and optional layer-shell, X11 fallback) or headless shell, a wgpu-native v29 Vulkan renderer (`shaders.wgsl.inc`, the port of
 `../mac/shaders.metal.inc`), and HarfBuzz + FreeType + Fontconfig text. It reads `../mac/ui_types.h` (derived from
 `../gpu/abi.blood`) and speaks the Mac host's `HostEvent` codes: Ctrl arrives as Cmd (bit 0), Super as the Mac's Ctrl (bit 3).
 
 ## The first check
-`blood test pkg/ui/linux_shell_tests.blood` (plain and `BLOOD_RT_SCRUB=1`): clang-23 `-std=c23 -Wall -Wextra -Wshadow -Werror`
-on the translation units in `linux_c()` (`shell_linux.c` includes the Wayland and X11 backends), then `smoke_linux.c` headless through real Vulkan into a checked PNG. On Linux these need
-`libwayland-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libxkbcommon-dev libxcb1-dev` (plus optional `libxcb-randr0-dev`), wgpu-native v29 in
-`/usr/local/{include/webgpu,lib}`; the compile check skips without the pkg-config flags or `webgpu.h`, and the render check skips without the flags or `libwgpu_native.so`. The smoke also needs a Vulkan driver (`mesa-vulkan-drivers` gives lavapipe).
+`tools/fetch-linux-deps.sh` once, then `tools/blood-slot.sh test vendor/ui`. The sources must also be free of warnings with
+`-std=c23 -Wall -Wextra -Wshadow`. Headless tests need a Vulkan driver (lavapipe will do). For a look at windows, keys and drops use an isolated
+compositor (`WLR_BACKENDS=headless sway` with an `XDG_RUNTIME_DIR` and a bus of its own), never the desktop of the user.
 
 ## Wayland panels and HUDs
 
@@ -26,12 +27,12 @@ let pinned = bar.uses_layer_shell()
 
 Each specified edge anchors with that margin. Opposite anchors let the compositor size that axis; other axes use the window size. Omit `output` for compositor choice. `uses_layer_shell()` checks the live window's role, including after adoption.
 
-Run `blood test pkg/ui/window/wayland_tests.blood` with `DISPLAY` unset and `WAYLAND_DISPLAY` pointing to an isolated compositor. Set `BLOOD_UI_TEST_WAYLAND_ROLE=layer` for Sway or `=xdg` for Weston to exercise real windows. The live test skips by default.
+Run `blood test vendor/ui/window/wayland_tests.blood` with `DISPLAY` unset and `WAYLAND_DISPLAY` pointing to an isolated compositor. Set `BLOOD_UI_TEST_WAYLAND_ROLE=layer` for Sway or `=xdg` for Weston to exercise real windows. The live test skips by default.
 
 `protocols/` contains unmodified `wayland-scanner` 1.23.1 output from [wlr-protocols](https://github.com/swaywm/wlr-protocols/blob/b010a03648b88d143236de193bddbfea0c08bc84/unstable/wlr-layer-shell-unstable-v1.xml). Regenerate with `client-header` and `private-code` as for xdg-shell. `wayland_linux.c` includes both files inside the optional desktop-header guard so the standalone Linux smoke build and the package link the same protocol.
 
 ## Traps
 - `shaders_wgsl.h` embeds `shaders.wgsl.inc` directly with C23 `#embed`. Keep the `.inc` suffix: the native object cache tracks it as a header dependency.
-- `third_party/` is `wayland-scanner` output (1.22 for xdg-shell and xdg-decoration-unstable-v1, 1.23.1 for cursor-shape-v1); regenerate, never hand-edit. The optional text-input-v3 bindings are absent. AT-SPI stays off by default (`UI_LINUX_A11Y_ENABLED = 0`).
+- `third_party/` is `wayland-scanner` output (1.22 for xdg-shell and xdg-decoration-unstable-v1, 1.23.1 or newer for the others); regenerate, never hand-edit. AT-SPI stays off by default (`UI_LINUX_A11Y_ENABLED = 0`).
 - WGSL storage carries no f16: each `f16x4` is `vec2<u32>` read by `unpack2x16float`; `meta` is `info` (reserved word).
 - App-specific desktop host pieces (icons, SVG, dictionary, media, notifications, tabs, file watching, daemon socket) stay in each app's own host layer.

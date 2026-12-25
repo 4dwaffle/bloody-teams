@@ -42,9 +42,11 @@ licences() {
   part "MediaPipe Selfie Segmentation (model)" "Apache-2.0" teams/media/native/models/SELFIE_SEGMENTATION_LICENSE.md licenses/Apache-2.0.txt
   part "DeepFilterNet (model and code)" "MIT or Apache-2.0" teams/media/native/models/deep_filter/LICENSE-MIT teams/media/native/models/deep_filter/LICENSE-APACHE
   part "SQLite" "public domain"
+  part "stb_image" "public domain or MIT, see teams/media/native/third_party/stb_image.h of this repository"
   if [ "$2" = 1 ]; then
     part "The library for calls: libwebrtc and the libraries in it" "BSD-3-Clause and others" teams/media/native/out/rt_media_webrtc.LICENSE.md licenses/libwebrtc.md
     part "The library for calls: webrtc-sys" "Apache-2.0" teams/media/native/webrtc/webrtc-sys/NOTICE.md licenses/Apache-2.0.txt
+    part "ONNX Runtime and the libraries in it" "MIT and others" teams/media/native/out/onnxruntime_LICENSE.txt teams/media/native/out/onnxruntime_ThirdPartyNotices.txt
   fi
 }
 

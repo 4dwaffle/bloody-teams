@@ -2,14 +2,14 @@
 # Builds a release of the app as a folder in dist/linux, with a script that installs it for one user, and starts it once with --demo when
 # there is a desktop. It downloads nothing. The program uses the libraries of the distribution it was built on; README.md lists them.
 #
-#   tools/package-linux.sh [--out folder] [--program file] [--without-calls] [--onnxruntime libonnxruntime.so] [--skip-check]
+#   tools/package-linux.sh [--out folder] [--program file] [--without-calls] [--skip-check]
 set -euo pipefail
 . "$(dirname "$0")/package-common.sh"
 [ "$(uname)" = Linux ] || die "this script runs on Linux"
-out="$repo/dist/linux"; program=""; calls=1; check=1; onnx=""
+out="$repo/dist/linux"; program=""; calls=1; check=1
 while [ $# -gt 0 ]; do
   case "$1" in
-    --out) out="$2"; shift ;; --program) program="$2"; shift ;; --onnxruntime) onnx="$2"; shift ;;
+    --out) out="$2"; shift ;; --program) program="$2"; shift ;;
     --without-calls) calls=0 ;; --skip-check) check=0 ;; *) die "unknown argument $1" ;;
   esac; shift
 done
@@ -23,12 +23,12 @@ missing="$(ldd "$work/$name" | awk '/not found/ { print $1 }')"
 [ -z "$missing" ] || die "the program does not find $missing"
 
 if [ $calls = 1 ]; then
-  step "the library for calls"
-  built="$repo/teams/media/native/out/librt_media_webrtc.so"
-  [ -f "$built" ] || die "librt_media_webrtc.so is missing: run teams/media/native/webrtc/build.sh, which downloads libwebrtc, or pass --without-calls"
-  cp "$built" "$work/"
+  step "the libraries for calls"
+  for file in librt_media_webrtc.so libonnxruntime.so; do
+    [ -f "$repo/teams/media/native/out/$file" ] || die "$file is missing: run teams/media/native/webrtc/build.sh, which downloads it, or pass --without-calls"
+    cp "$repo/teams/media/native/out/$file" "$work/"
+  done
 fi
-[ -z "$onnx" ] || cp "$onnx" "$work/libonnxruntime.so"
 cp "$repo/teams/ui_kit/native/icon/bloody-teams-256.png" "$work/$name.png"
 
 step "licences"

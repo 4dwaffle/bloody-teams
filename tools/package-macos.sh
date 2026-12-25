@@ -2,14 +2,14 @@
 # Builds a release of the app as "Bloody Teams.app" in dist/macos and starts it once with --demo. It needs Xcode and Blood. It downloads
 # nothing, and the app is only signed for this computer ("ad hoc"): on another Mac, open it with a right click the first time.
 #
-#   tools/package-macos.sh [--out folder] [--program file] [--without-calls] [--onnxruntime libonnxruntime.dylib] [--skip-check]
+#   tools/package-macos.sh [--out folder] [--program file] [--without-calls] [--skip-check]
 set -euo pipefail
 . "$(dirname "$0")/package-common.sh"
 [ "$(uname)" = Darwin ] || die "this script runs on macOS"
-out="$repo/dist/macos"; program=""; calls=1; check=1; onnx=""
+out="$repo/dist/macos"; program=""; calls=1; check=1
 while [ $# -gt 0 ]; do
   case "$1" in
-    --out) out="$2"; shift ;; --program) program="$2"; shift ;; --onnxruntime) onnx="$2"; shift ;;
+    --out) out="$2"; shift ;; --program) program="$2"; shift ;;
     --without-calls) calls=0 ;; --skip-check) check=0 ;; *) die "unknown argument $1" ;;
   esac; shift
 done
@@ -22,12 +22,12 @@ step "program"
 if [ -n "$program" ]; then cp "$program" "$app/MacOS/$name"; else ( cd "$repo" && tools/blood-slot.sh build teams.app.main --release -o "$app/MacOS/$name" ); fi
 
 if [ $calls = 1 ]; then
-  step "the library for calls"
-  built="$repo/teams/media/native/out/librt_media_webrtc.dylib"
-  [ -f "$built" ] || die "librt_media_webrtc.dylib is missing: run teams/media/native/webrtc/build.sh, which downloads libwebrtc, or pass --without-calls"
-  cp "$built" "$app/Frameworks/"
+  step "the libraries for calls"
+  for file in librt_media_webrtc.dylib libonnxruntime.dylib; do
+    [ -f "$repo/teams/media/native/out/$file" ] || die "$file is missing: run teams/media/native/webrtc/build.sh, which downloads it, or pass --without-calls"
+    cp "$repo/teams/media/native/out/$file" "$app/Frameworks/"
+  done
 fi
-[ -z "$onnx" ] || cp "$onnx" "$app/Frameworks/libonnxruntime.dylib"
 
 step "icon"
 icons="$work/icon.iconset"; mkdir "$icons"

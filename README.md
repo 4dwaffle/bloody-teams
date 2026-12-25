@@ -42,8 +42,8 @@ The app is signed for this Mac only. On another one, open it with a right click 
 
 ### Linux x64
 
-Needs clang, a Vulkan driver, and the development files of: Wayland, xkbcommon, XCB, FreeType, HarfBuzz, Fontconfig, D-Bus, OpenSSL,
-libcurl, WebKitGTK 4.1, PulseAudio (or PipeWire's), libpng, libjpeg-turbo with TurboJPEG, and libwebp. Passwords need a Secret Service
+Needs clang 21 or newer, a Vulkan driver, and the development files of: Wayland, xkbcommon, XCB, FreeType, HarfBuzz, Fontconfig, D-Bus, OpenSSL,
+libcurl, WebKitGTK 4.1, libpulse, libpng, libjpeg-turbo with TurboJPEG, and libwebp. Passwords need a Secret Service
 such as GNOME Keyring or KWallet, with libsecret. Videos in chats need libmpv.
 
 ```sh

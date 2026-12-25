@@ -121,6 +121,9 @@ typedef struct MacShell {
     NSPoint            drop_last;
     NSInteger          attention;
     bool               entering_fullscreen;
+    // macOS changes to full screen and back over a second and takes no other wish meanwhile: what was asked for last.
+    bool               fullscreen_wanted;
+    bool               fullscreen_moving;
     int32_t            launch_prev_pid;
     bool               changing_policy;
     bool               screen_share_private;
@@ -2070,6 +2073,16 @@ static bool shell_sync_fullscreen_toolbar(MacShell *s, NSWindow *target) {
     return shell_restore_fullscreen_toolbar(s, target);
 }
 
+// Goes where the last wish was. A hidden window waits until it is shown.
+static void follow_fullscreen(MacShell *s) {
+    if (!s->window || s->is_panel || s->fullscreen_moving || !s->window.isVisible) return;
+    if (((s->window.styleMask & NSWindowStyleMaskFullScreen) != 0) == s->fullscreen_wanted) return;
+    s->fullscreen_moving = true;
+    [s->window toggleFullScreen:nil];
+}
+
+static void place_traffic_lights(MacShell *s);
+
 static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *window, NSNotificationName name) {
     NSWindow *target = window;
     if (!target || !name) return;
@@ -2084,10 +2097,13 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
         }
         s->sync_next_present = true;
         s->entering_fullscreen = false;
+        s->fullscreen_moving = false;
+        s->fullscreen_wanted = (target.styleMask & NSWindowStyleMaskFullScreen) != 0;
         if ((target.styleMask & NSWindowStyleMaskFullScreen) == 0) {
             s->shadow_dirty = true;
             (void)shell_restore_fullscreen_toolbar(s, target);
         }
+        place_traffic_lights(s);
         should_wake = !s->headless;
     }
     // Post after dropping BORROW_SHELL so observers may inspect or close the shell without
@@ -2249,6 +2265,9 @@ static bool take_drop_paths(MacShell *s, id<NSDraggingInfo> info) {
         BORROW_SHELL(s, self.shellHandle);
         if (s && s->window == target) {
             s->entering_fullscreen = true;
+            // The user may have asked for it with the green button.
+            if (!s->fullscreen_moving) s->fullscreen_wanted = true;
+            s->fullscreen_moving = true;
             wake = shell_stash_fullscreen_toolbar(s, target) && !s->headless;
         }
     }
@@ -2264,9 +2283,18 @@ static bool take_drop_paths(MacShell *s, id<NSDraggingInfo> info) {
             s->entering_fullscreen = false;
             wake = shell_sync_fullscreen_toolbar(s, target) && !s->headless;
             place_traffic_lights(s);
+            s->fullscreen_moving = false;
+            follow_fullscreen(s);
         }
     }
     if (wake) post_wakeup_event();
+}
+- (void)windowWillExitFullScreen:(NSNotification *)n {
+    (void)n;
+    BORROW_SHELL(s, self.shellHandle);
+    if (!s) return;
+    if (!s->fullscreen_moving) s->fullscreen_wanted = false;
+    s->fullscreen_moving = true;
 }
 - (void)windowDidExitFullScreen:(NSNotification *)n {
     NSWindow *target = n ? (NSWindow *)n.object : nil;
@@ -2278,6 +2306,8 @@ static bool take_drop_paths(MacShell *s, id<NSDraggingInfo> info) {
             s->entering_fullscreen = false;
             wake = shell_sync_fullscreen_toolbar(s, target) && !s->headless;
             place_traffic_lights(s);
+            s->fullscreen_moving = false;
+            follow_fullscreen(s);
         }
     }
     if (wake) post_wakeup_event();
@@ -2914,6 +2944,7 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
             [NSApp activateIgnoringOtherApps:YES];
         }
         if (visible && !s->no_key && s->metal_view) [s->window makeFirstResponder:s->metal_view];
+        if (visible) follow_fullscreen(s);
     }
     return 1;
 }
@@ -3520,8 +3551,8 @@ static uint64_t blood_ui_poll_impl(
                             dst->pointer_on_sibling = false;
                             if (t == NSEventTypeRightMouseDragged || t == NSEventTypeOtherMouseDragged) {
                                 inbox_push(dst, (HostEvent){ .kind = 3u, .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
-                            } else if (e.buttonNumber == 1 || e.buttonNumber == 2) {
-                                push_button(dst, e, down ? 4u : 5u, (uint32_t)e.buttonNumber);
+                            } else if (t == NSEventTypeRightMouseDown || t == NSEventTypeRightMouseUp || e.buttonNumber == 2) {
+                                push_button(dst, e, down ? 4u : 5u, t == NSEventTypeRightMouseDown || t == NSEventTypeRightMouseUp ? 1u : 2u);
                                 if (!down && [NSEvent pressedMouseButtons] == 0u && !NSPointInRect(pt, dst->metal_view.bounds)) {
                                     inbox_push(dst, (HostEvent){ .kind = 3u, .a = UI_POINTER_GONE, .b = UI_POINTER_GONE, .t_ns = ts });
                                 }
@@ -3934,7 +3965,8 @@ uint64_t blood_ui_toggle_fullscreen(uint64_t host) {
     BORROW_SHELL(s, host);
     if (!s || s->headless || !s->window || s->is_panel) return 0;
     @autoreleasepool {
-        [s->window toggleFullScreen:nil];
+        s->fullscreen_wanted = !s->fullscreen_wanted;
+        follow_fullscreen(s);
     }
     return 1;
 }
@@ -5417,8 +5449,8 @@ uint64_t blood_ui_window_state(uint64_t host) {
     if (!s || s->headless || !s->window) return 0uLL;
     uint64_t bits = 0uLL;
     @autoreleasepool {
-        bool full = is_fullscreen(s);
-        if (!full && !s->is_panel && s->window.isZoomed) bits |= UI_STATE_MAXIMIZED;
+        bool full = s->fullscreen_wanted;
+        if (!full && !is_fullscreen(s) && !s->is_panel && s->window.isZoomed) bits |= UI_STATE_MAXIMIZED;
         if (s->window.isMiniaturized) bits |= UI_STATE_MINIMIZED;
         if (full) bits |= UI_STATE_FULLSCREEN;
         if (s->window.isVisible) bits |= UI_STATE_VISIBLE;
@@ -5471,10 +5503,9 @@ uint64_t blood_ui_window_op(uint64_t host, uint64_t op) {
             case UI_OP_ENTER_FULLSCREEN:
             case UI_OP_LEAVE_FULLSCREEN:
                 if (s->is_panel) return 0uLL;
-                if (is_fullscreen(s) != (op == UI_OP_ENTER_FULLSCREEN)) {
-                    if (!is_fullscreen(s) && !win.isZoomed) remember_frame(s);
-                    [win toggleFullScreen:nil];
-                }
+                s->fullscreen_wanted = op == UI_OP_ENTER_FULLSCREEN;
+                if (s->fullscreen_wanted && !is_fullscreen(s) && !s->fullscreen_moving && !win.isZoomed) remember_frame(s);
+                follow_fullscreen(s);
                 return 1uLL;
             default: return 0uLL;
         }
@@ -5516,7 +5547,7 @@ uint64_t blood_ui_window_placement(uint64_t host, int32_t *out, uint64_t out_cap
     BORROW_SHELL(s, host);
     if (!s || s->headless || !s->window || !out || out_cap < 5uLL) return 0uLL;
     @autoreleasepool {
-        bool full = is_fullscreen(s) || s->entering_fullscreen;
+        bool full = is_fullscreen(s) || s->fullscreen_moving;
         bool zoomed = !full && s->window.isZoomed;
         if (!full && !zoomed) remember_frame(s);
         NSRect f = top_left(s->has_restored_frame ? s->restored_frame : s->window.frame);

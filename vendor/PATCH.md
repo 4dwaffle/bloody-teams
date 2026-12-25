@@ -68,7 +68,7 @@ What the Windows table asks for is there too, unless this says otherwise. `shade
 | `borderless: true`: the content covers the title bar and the traffic lights stay, centered in the topmost `Style.window_area: .Drag`. They end 67 points from the left; the app leaves that room. The strip moves the window, a double click does what the system settings say, controls in it get their clicks | `shell_mac.m` (`title_bar_press`, `place_traffic_lights`) |
 | `Style.window_area: .Drag` moves a `FloatingPanel` | `shell_mac.m` |
 | Files dragged in | `shell_mac.m` (window delegate) |
-| Window state, operations and placement. `.Flash` lets the icon in the Dock jump once. `WindowPlacement` counts in pixels of the window's screen from the top left of the first screen | `shell_mac.m` |
+| Window state, operations and placement. macOS needs a second for full screen: the state says where the window is going, and the last wish wins. `.Flash` lets the icon in the Dock jump once. `WindowPlacement` counts in pixels of the window's screen from the top left of the first screen | `shell_mac.m` |
 | Origins of panels and `DisplayMetrics` count from the top left, not from the bottom left | `shell_mac.m` (`top_left`) |
 | `Window.native_window`: the CGWindowID. `[NSApp windowWithWindowNumber:]` finds the window, and a shared window of another program has a number of the same kind | `shell_mac.m` |
 | `ui.Waker` and `warm_up`: any thread wakes the loop; a thread opens the device and all pipelines, which every window then shares | `shell_mac.m`, `metal_mac.m` |

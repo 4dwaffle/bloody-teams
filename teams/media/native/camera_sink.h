@@ -2,8 +2,7 @@
 #pragma once
 #define COBJMACROS
 #define CINTERFACE
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#include "platform.h"
 #include <ole2.h>
 #include <oleauto.h>
 #include <dshow.h>
@@ -11,7 +10,7 @@
 #include <ks.h>
 #include <ksproxy.h>
 #include <stdint.h>
-#include "camera.h"
+#include "camera_win.h"
 
 typedef struct {
     IBaseFilterVtbl *filter;

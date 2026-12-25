@@ -8,8 +8,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CAPTURE_FPS 30
-
 // ---- media types ----
 
 void clear_type(AM_MEDIA_TYPE *t) {
@@ -51,20 +49,6 @@ static int pixel_of(const GUID *g) {
     if (IsEqualGUID(g, &MEDIASUBTYPE_RGB24)) return PIXEL_RGB24;
     if (IsEqualGUID(g, &MEDIASUBTYPE_MJPG)) return PIXEL_MJPEG;
     return -1;
-}
-
-// The visible part of a buffer: an empty target is all of it, one from the origin crops it, and
-// any other is refused. 0 when refused, else width << 32 | height.
-uint64_t rt_media_dshow_target_rect(int32_t left, int32_t top, int32_t right, int32_t bottom, uint32_t stride_pixels, uint32_t buffer_height) {
-    if (!left && !top && !right && !bottom) return (uint64_t)stride_pixels << 32 | buffer_height;
-    if (left || top || right <= 0 || bottom <= 0 || (uint32_t)right > stride_pixels || (uint32_t)bottom > buffer_height) return 0;
-    return (uint64_t)right << 32 | (uint32_t)bottom;
-}
-// From 100-nanosecond units per frame, rounded. A source without a rate counts as 30 fps.
-int32_t rt_media_dshow_rate(int64_t avg_time_per_frame) {
-    if (avg_time_per_frame <= 0) return CAPTURE_FPS;
-    int64_t rate = (10000000 + avg_time_per_frame / 2) / avg_time_per_frame;
-    return rate < 1 ? 1 : (int32_t)rate;
 }
 
 static uint32_t magnitude(LONG v) { return v < 0 ? 0u - (uint32_t)v : (uint32_t)v; }

@@ -3,16 +3,14 @@
 // C, because the device track runs them inside WebRTC's capture callback, on a thread Blood does
 // not own. The software chain (mic_chain.blood) uses the same functions. Which stages run is
 // decided in noise_stage.blood.
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#include "platform.h"
+
 #include <math.h>
-#include <stdlib.h>
-#include <string.h>
 
 #include "deep_filter.h"
 #include "rt_media_api.h"
 
-// Forwarded to rt_media_webrtc.dll by loader.c.
+// Forwarded to the libwebrtc library by loader.c.
 uint64_t rt_media_gain_apm_new(int32_t adaptive, float initial, float fixed, float change, float noise);
 uint64_t rt_media_apm_new(int32_t echo, int32_t gain, int32_t high_pass, int32_t noise);
 int32_t rt_media_apm_process(uint64_t apm, int32_t reverse, int16_t *data, size_t len, uint32_t rate, uint32_t channels);
@@ -47,18 +45,18 @@ typedef struct Gain {
   uint32_t measured_frames;
 } Gain;
 
-static volatile LONG g_learned_bits;  // a float; 0 is 0 dB, the start of the first call
+static uint32_t g_learned_bits;  // a float; 0 is 0 dB, the start of the first call
 
 float rt_media_gain_learned(void) {
-  const LONG bits = InterlockedCompareExchange(&g_learned_bits, 0, 0);
+  const uint32_t bits = pf_get(&g_learned_bits);
   float value;
   memcpy(&value, &bits, sizeof(value));
   return value;
 }
 void rt_media_gain_set_learned(float db) {
-  LONG bits;
+  uint32_t bits;
   memcpy(&bits, &db, sizeof(bits));
-  InterlockedExchange(&g_learned_bits, bits);
+  pf_set(&g_learned_bits, bits);
 }
 
 static void gain_start(Gain *g, float start_db, int before_noise) {
@@ -139,9 +137,9 @@ void rt_media_gain_process(uint64_t gain, int16_t *frame, size_t len) { gain_pro
 #define FRAME_BUDGET_US 6000
 #define SLOW_FRAME_LIMIT 5
 
-static SRWLOCK g_model_lock = SRWLOCK_INIT;
+static pf_lock g_model_lock = PF_LOCK_INIT;
 static DfModel *g_prototype;
-static volatile LONG g_overloaded;
+static int32_t g_overloaded;
 
 typedef struct Noise {
   DfModel *channels[MAX_CHANNELS];
@@ -185,24 +183,24 @@ int32_t rt_media_noise_prepare(const uint8_t *enc, size_t enc_len, const uint8_t
   if (!model) return RT_REFUSED;
   set_limits(model, 30.f);
   warm_up(model);
-  AcquireSRWLockExclusive(&g_model_lock);
+  pf_enter(&g_model_lock);
   DfModel *old = g_prototype;
   g_prototype = model;
-  ReleaseSRWLockExclusive(&g_model_lock);
+  pf_leave(&g_model_lock);
   df_close(old);
   return RT_OK;
 }
 
 static DfModel *ready_model(void) {
-  AcquireSRWLockShared(&g_model_lock);
+  pf_enter(&g_model_lock);
   DfModel *model = g_prototype ? df_fork(g_prototype) : NULL;
-  ReleaseSRWLockShared(&g_model_lock);
+  pf_leave(&g_model_lock);
   return model;
 }
 int32_t rt_media_noise_ready(void) {
-  AcquireSRWLockShared(&g_model_lock);
+  pf_enter(&g_model_lock);
   const int ready = g_prototype != NULL;
-  ReleaseSRWLockShared(&g_model_lock);
+  pf_leave(&g_model_lock);
   return ready;
 }
 
@@ -260,8 +258,8 @@ void rt_media_noise_fallback(uint64_t noise, uint32_t channel, float *samples, s
   noise_fallback((Noise *)(uintptr_t)noise, channel, samples, len);
 }
 
-int32_t rt_media_noise_overloaded(void) { return InterlockedCompareExchange(&g_overloaded, 0, 0) != 0; }
-void rt_media_noise_set_overloaded(int32_t on) { InterlockedExchange(&g_overloaded, on != 0); }
+int32_t rt_media_noise_overloaded(void) { return pf_get(&g_overloaded) != 0; }
+void rt_media_noise_set_overloaded(int32_t on) { pf_set(&g_overloaded, on != 0); }
 
 // Reports when frames keep running over their budget, and remembers it until the last call is gone.
 int32_t rt_media_noise_over_budget(uint64_t noise, uint64_t elapsed_us) {
@@ -270,13 +268,6 @@ int32_t rt_media_noise_over_budget(uint64_t noise, uint64_t elapsed_us) {
   if (n->slow_frames < SLOW_FRAME_LIMIT) return 0;
   rt_media_noise_set_overloaded(1);
   return 1;
-}
-
-static uint64_t micros(void) {
-  LARGE_INTEGER now, frequency;
-  QueryPerformanceCounter(&now);
-  QueryPerformanceFrequency(&frequency);
-  return (uint64_t)(now.QuadPart / frequency.QuadPart * 1000000 + now.QuadPart % frequency.QuadPart * 1000000 / frequency.QuadPart);
 }
 
 // ---- the capture hook ----
@@ -326,9 +317,9 @@ static void stage_process(Stage *s, uint32_t channel, float *samples, size_t len
     for (size_t i = 0; i < len; ++i) samples[i] = pcm[i];
   }
   if (!(work & WORK_NOISE)) return;
-  const uint64_t started = micros();
+  const uint64_t started = pf_now_ns();
   if (!overloaded && noise_ml(&s->noise, channel, samples, len)) {
-    rt_media_noise_over_budget((uint64_t)(uintptr_t)&s->noise, micros() - started);
+    rt_media_noise_over_budget((uint64_t)(uintptr_t)&s->noise, (pf_now_ns() - started) / 1000);
   } else {
     noise_fallback(&s->noise, channel, samples, len);
   }
@@ -337,28 +328,28 @@ void rt_media_stage_process(uint64_t stage, uint32_t channel, float *samples, si
   stage_process((Stage *)(uintptr_t)stage, channel, samples, len, work, overloaded);
 }
 
-static SRWLOCK g_stage_lock = SRWLOCK_INIT;
+static pf_lock g_stage_lock = PF_LOCK_INIT;
 static Stage g_stage;
-static volatile LONG g_work;  // both stages in one value, so the audio thread never sees half of a change
+static uint32_t g_work;  // both stages in one value, so the audio thread never sees half of a change
 
 static void capture_hook(uint32_t channel, float *samples, size_t len) {
-  const LONG work = InterlockedCompareExchange(&g_work, 0, 0);
+  const uint32_t work = pf_get(&g_work);
   // The audio thread never waits: a frame that meets a reset passes unchanged.
-  if (!work || !TryAcquireSRWLockExclusive(&g_stage_lock)) return;
-  stage_process(&g_stage, channel, samples, len, (uint32_t)work, rt_media_noise_overloaded());
-  ReleaseSRWLockExclusive(&g_stage_lock);
+  if (!work || !pf_try_enter(&g_stage_lock)) return;
+  stage_process(&g_stage, channel, samples, len, work, rt_media_noise_overloaded());
+  pf_leave(&g_stage_lock);
 }
 
-uint32_t rt_media_hook_work(void) { return (uint32_t)InterlockedCompareExchange(&g_work, 0, 0); }
+uint32_t rt_media_hook_work(void) { return pf_get(&g_work); }
 void rt_media_hook_set_work(uint32_t work) {
-  InterlockedExchange(&g_work, (LONG)(work & (WORK_GAIN | WORK_NOISE)));
+  pf_set(&g_work, work & (WORK_GAIN | WORK_NOISE));
   rt_media_set_capture_hook(work ? capture_hook : NULL);
 }
 // After the last call: the next one starts with fresh stages.
 void rt_media_hook_reset(void) {
   rt_media_noise_set_overloaded(0);
-  AcquireSRWLockExclusive(&g_stage_lock);
+  pf_enter(&g_stage_lock);
   stage_end(&g_stage);
   memset(&g_stage, 0, sizeof(g_stage));
-  ReleaseSRWLockExclusive(&g_stage_lock);
+  pf_leave(&g_stage_lock);
 }

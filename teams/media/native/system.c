@@ -1,5 +1,5 @@
-// Small Windows services of a call: a sleep finer than the timer tick, and a power request that
-// keeps the computer and its display awake.
+// Small Windows services of a call: a sleep finer than the timer tick, a power request that
+// keeps the computer and its display awake, and what the capture of a screen asks of Windows.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdint.h>
@@ -56,4 +56,15 @@ void rt_media_awake_release(uint64_t handle) {
     PowerClearRequest(request, PowerRequestSystemRequired);
     PowerClearRequest(request, PowerRequestDisplayRequired);
     CloseHandle(request);
+}
+
+int32_t rt_media_shareable_style(uint32_t style);
+int32_t rt_media_shareable_window(uint64_t id) { return rt_media_shareable_style((uint32_t)GetWindowLongPtrW((HWND)(uintptr_t)id, GWL_EXSTYLE)); }
+
+void rt_media_screen_turn(void) {
+    MSG message;
+    while (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
 }

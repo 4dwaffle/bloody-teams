@@ -1,12 +1,7 @@
 // The capture of a screen or window. Windows Graphics Capture hands its frames to the message
-// queue of the thread that asked for them, so the capturer stays on a thread of its own, which
-// keeps the newest frame.
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <process.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
+// queue of the thread that asked for them, and the capturers of the other systems also want one thread, so the capturer
+// stays on a thread of its own, which keeps the newest frame.
+#include "platform.h"
 #include "rt_media_api.h"
 
 // `loader.c` forwards these to the library.
@@ -14,64 +9,59 @@
 RT_MEDIA_FUNCTIONS(X)
 #undef X
 
-#define SOURCE_GONE_AFTER_MS 3000
+#define SOURCE_GONE_AFTER_NS 3000000000ull
 #define KIND_WINDOW 1
 #define KIND_SYNTHETIC 100
 
 void rt_media_sleep_precise(uint64_t nanoseconds);
+// Lets the system deliver what waits for the calling thread.
+void rt_media_screen_turn(void);
 
 enum { SCREEN_RUNS = 0, SCREEN_GONE = -1, SCREEN_UNAVAILABLE = -2 };
 
 typedef struct {
-    volatile LONG refs;
-    volatile LONG stop;
-    volatile LONG fps;
+    int32_t refs;
+    int32_t stop;
+    int32_t fps;
     int32_t kind;
     uint64_t source;
-    CRITICAL_SECTION lock;
-    CONDITION_VARIABLE ready;
+    pf_lock lock;
+    pf_cond ready;
     uint64_t frame; // 0 without one
     RtFrameInfo info;
     int32_t state;
 } screen;
 
-static volatile LONG g_running;
+static int32_t g_running;
 
-// Some shells set APPWINDOW on non-activating surfaces to expose a taskbar entry.
-int32_t rt_media_shareable_style(uint32_t style) { return (style & WS_EX_NOACTIVATE) == 0; }
-int32_t rt_media_shareable_window(uint64_t id) { return rt_media_shareable_style((uint32_t)GetWindowLongPtrW((HWND)(uintptr_t)id, GWL_EXSTYLE)); }
+// From the extended style of a Windows window: some shells set APPWINDOW on non-activating surfaces to expose a taskbar
+// entry.
+int32_t rt_media_shareable_style(uint32_t style) { return (style & 0x08000000) == 0; }
 
 static void screen_unref(screen *s) {
-    if (InterlockedDecrement(&s->refs)) return;
+    if (pf_down(&s->refs)) return;
     if (s->frame) rt_media_release(s->frame);
-    DeleteCriticalSection(&s->lock);
+    pf_cond_free(&s->ready);
+    pf_lock_free(&s->lock);
     free(s);
 }
 static void put_frame(screen *s, uint64_t frame, const RtFrameInfo *info) {
-    EnterCriticalSection(&s->lock);
+    pf_enter(&s->lock);
     uint64_t old = s->stop ? frame : s->frame;
     if (!s->stop) {
         s->frame = frame;
         s->info = *info;
-        WakeAllConditionVariable(&s->ready);
+        pf_wake(&s->ready);
     }
-    LeaveCriticalSection(&s->lock);
+    pf_leave(&s->lock);
     if (old) rt_media_release(old);
 }
 static void end_with(screen *s, int32_t state) {
-    EnterCriticalSection(&s->lock);
+    pf_enter(&s->lock);
     s->state = state;
-    WakeAllConditionVariable(&s->ready);
-    LeaveCriticalSection(&s->lock);
+    pf_wake(&s->ready);
+    pf_leave(&s->lock);
 }
-static void pump_messages(void) {
-    MSG message;
-    while (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) {
-        TranslateMessage(&message);
-        DispatchMessageW(&message);
-    }
-}
-
 // A picture without a screen, for tests. Source 2 is one that went away.
 static int32_t synthetic_frame(const screen *s, int n, uint64_t *frame, RtFrameInfo *info) {
     static uint8_t luma[64 * 36], chroma[32 * 18];
@@ -82,7 +72,7 @@ static int32_t synthetic_frame(const screen *s, int n, uint64_t *frame, RtFrameI
     return *frame ? rt_media_frame_info(*frame, info) : RT_CAPTURE_TEMPORARY;
 }
 
-static unsigned __stdcall screen_thread(void *argument) {
+static void screen_thread(void *argument) {
     screen *s = argument;
     int synthetic = s->kind == KIND_SYNTHETIC;
     uint64_t capturer = synthetic ? 0 : rt_media_desktop_new(s->kind == KIND_WINDOW, 1);
@@ -92,12 +82,10 @@ static unsigned __stdcall screen_thread(void *argument) {
         else if (rt_media_desktop_select(capturer, s->source) != RT_OK) state = SCREEN_GONE;
         else if (rt_media_desktop_start(capturer, (uint32_t)s->fps) != RT_OK) state = SCREEN_UNAVAILABLE;
     }
-    LARGE_INTEGER frequency, started, now;
-    QueryPerformanceFrequency(&frequency);
-    ULONGLONG gone_since = 0;
-    for (int n = 0; state == SCREEN_RUNS && !s->stop; n++) {
-        QueryPerformanceCounter(&started);
-        pump_messages();
+    uint64_t gone_since = 0;
+    for (int n = 0; state == SCREEN_RUNS && !pf_get(&s->stop); n++) {
+        const uint64_t started = pf_now_ns();
+        rt_media_screen_turn();
         uint64_t frame = 0;
         RtFrameInfo info;
         int32_t result = synthetic ? synthetic_frame(s, n, &frame, &info) : rt_media_desktop_capture(capturer, &frame, &info);
@@ -105,20 +93,19 @@ static unsigned __stdcall screen_thread(void *argument) {
             gone_since = 0;
             put_frame(s, frame, &info);
         } else if (result == RT_CAPTURE_PERMANENT) {
-            if (!gone_since) gone_since = GetTickCount64();
-            if (GetTickCount64() - gone_since >= SOURCE_GONE_AFTER_MS) state = SCREEN_GONE;
+            if (!gone_since) gone_since = started;
+            if (started - gone_since >= SOURCE_GONE_AFTER_NS) state = SCREEN_GONE;
         }
-        QueryPerformanceCounter(&now);
-        uint64_t spent = (uint64_t)((double)(now.QuadPart - started.QuadPart) * 1e9 / (double)frequency.QuadPart);
-        uint64_t period = 1000000000ull / (uint64_t)(s->fps > 0 ? s->fps : 1);
+        const uint64_t spent = pf_now_ns() - started;
+        const int32_t fps = pf_get(&s->fps);
+        const uint64_t period = 1000000000ull / (uint64_t)(fps > 0 ? fps : 1);
         if (spent < period) rt_media_sleep_precise(period - spent);
     }
     if (state != SCREEN_RUNS) end_with(s, state);
     if (capturer) rt_media_release(capturer);
-    pump_messages();
-    InterlockedDecrement(&g_running);
+    rt_media_screen_turn();
+    pf_down(&g_running);
     screen_unref(s);
-    return 0;
 }
 
 uint64_t rt_media_screen_open(int32_t kind, uint64_t source, uint32_t fps) {
@@ -127,23 +114,21 @@ uint64_t rt_media_screen_open(int32_t kind, uint64_t source, uint32_t fps) {
     s->refs = 2;
     s->kind = kind;
     s->source = source;
-    s->fps = (LONG)fps;
-    InitializeCriticalSection(&s->lock);
-    InitializeConditionVariable(&s->ready);
-    InterlockedIncrement(&g_running);
-    HANDLE thread = (HANDLE)_beginthreadex(NULL, 0, screen_thread, s, 0, NULL);
-    if (!thread) {
-        InterlockedDecrement(&g_running);
+    s->fps = (int32_t)fps;
+    pf_lock_init(&s->lock);
+    pf_cond_init(&s->ready);
+    pf_up(&g_running);
+    if (!pf_thread(screen_thread, s)) {
+        pf_down(&g_running);
         s->refs = 1;
         screen_unref(s);
         return 0;
     }
-    CloseHandle(thread);
     return (uint64_t)(uintptr_t)s;
 }
 void rt_media_screen_set_fps(uint64_t handle, uint32_t fps) {
     screen *s = (screen *)(uintptr_t)handle;
-    if (s) InterlockedExchange(&s->fps, (LONG)fps);
+    if (s) pf_set(&s->fps, (int32_t)fps);
 }
 // 1 with a frame the caller releases, 0 when none came in time, -1 when the source is gone, -2
 // when there is no capture on this computer.
@@ -151,24 +136,24 @@ int32_t rt_media_screen_next(uint64_t handle, uint32_t wait_ms, uint64_t *frame,
     screen *s = (screen *)(uintptr_t)handle;
     *frame = 0;
     if (!s) return SCREEN_UNAVAILABLE;
-    EnterCriticalSection(&s->lock);
-    if (!s->frame && s->state == SCREEN_RUNS) SleepConditionVariableCS(&s->ready, &s->lock, wait_ms);
+    pf_enter(&s->lock);
+    if (!s->frame && s->state == SCREEN_RUNS) pf_cond_wait(&s->ready, &s->lock, wait_ms);
     int32_t result = s->frame ? 1 : s->state;
     if (s->frame) {
         *frame = s->frame;
         *info = s->info;
         s->frame = 0;
     }
-    LeaveCriticalSection(&s->lock);
+    pf_leave(&s->lock);
     return result;
 }
 void rt_media_screen_close(uint64_t handle) {
     screen *s = (screen *)(uintptr_t)handle;
     if (!s) return;
-    EnterCriticalSection(&s->lock);
-    InterlockedExchange(&s->stop, 1);
-    LeaveCriticalSection(&s->lock);
+    pf_enter(&s->lock);
+    pf_set(&s->stop, 1);
+    pf_leave(&s->lock);
     screen_unref(s);
 }
 // Capture threads that still run, for tests.
-int32_t rt_media_screen_running(void) { return (int32_t)g_running; }
+int32_t rt_media_screen_running(void) { return pf_get(&g_running); }

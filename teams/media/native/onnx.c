@@ -1,45 +1,74 @@
 // Runs one-input, one-output float models with ONNX Runtime.
 //
-// An onnxruntime.dll beside the program wins, and otherwise the one Windows ships since version 1809 serves, so there is no
-// second engine. third_party/onnxruntime_c_api.h is the unchanged header of ONNX Runtime 1.17.3
+// A library beside the program wins, and otherwise the one of the system serves: Windows ships one since version 1809. On
+// macOS the app brings its own. third_party/onnxruntime_c_api.h is the unchanged header of ONNX Runtime 1.17.3
 // (MIT, github.com/microsoft/onnxruntime); newer libraries still answer for its version.
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <stdlib.h>
-#include <string.h>
-
+#include "library.h"
 #include "third_party/onnxruntime_c_api.h"
 
 typedef const OrtApiBase *(ORT_API_CALL *BaseFn)(void);
-typedef OrtStatus *(ORT_API_CALL *DmlFn)(OrtSessionOptions *options, int device);
+// Runs a session on the GPU.
+typedef OrtStatus *(ORT_API_CALL *GpuFn)(OrtSessionOptions *options, int device);
 
-static INIT_ONCE g_once = INIT_ONCE_STATIC_INIT;
+static pf_lock g_lock = PF_LOCK_INIT;
 static const OrtApi *g_api;
 static OrtEnv *g_env;
 static OrtMemoryInfo *g_memory;
-static DmlFn g_dml;
+static GpuFn g_gpu;
 
-static BOOL CALLBACK load_library(PINIT_ONCE once, PVOID parameter, PVOID *context) {
-  (void)once, (void)parameter, (void)context;
-  HMODULE module = LoadLibraryExW(L"onnxruntime.dll", NULL, LOAD_LIBRARY_SEARCH_APPLICATION_DIR);
-  if (!module) module = LoadLibraryExW(L"onnxruntime.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-  if (!module) return TRUE;
-  const BaseFn base = (BaseFn)(void *)GetProcAddress(module, "OrtGetApiBase");
+void rt_media_library_folder(char *out, size_t room);
+
+#ifdef _WIN32
+static library find_library(void) {
+  static int tried;
+  if (tried) return NULL;
+  tried = 1;
+  library module = LoadLibraryExW(L"onnxruntime.dll", NULL, LOAD_LIBRARY_SEARCH_APPLICATION_DIR);
+  return module ? module : LoadLibraryExW(L"onnxruntime.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+}
+#define GPU_FUNCTION "OrtSessionOptionsAppendExecutionProvider_DML"
+#else
+// Looks again when the libwebrtc library was loaded from another folder in the meantime: tests have both there.
+static library find_library(void) {
+  static int tried;
+  static char tried_folder[PATH_ROOM];
+  char folder[PATH_ROOM], path[PATH_ROOM + 80];
+  library module = NULL;
+  if (!tried) module = library_beside_program(LIBRARY_FILE("onnxruntime"));
+#ifdef __linux__
+  if (!tried && !module) module = dlopen("libonnxruntime.so.1", RTLD_NOW | RTLD_LOCAL);
+#endif
+  tried = 1;
+  rt_media_library_folder(folder, sizeof folder);
+  if (module || !folder[0] || !strcmp(folder, tried_folder)) return module;
+  strcpy(tried_folder, folder);
+  snprintf(path, sizeof path, "%s/%s", folder, LIBRARY_FILE("onnxruntime"));
+  return library_open(path);
+}
+#define GPU_FUNCTION "OrtSessionOptionsAppendExecutionProvider_CoreML"
+#endif
+
+static void load_library(void) {
+  library module = find_library();
+  if (!module) return;
+  const BaseFn base = (BaseFn)library_symbol(module, "OrtGetApiBase");
   const OrtApi *api = base ? base()->GetApi(ORT_API_VERSION) : NULL;
-  if (!api) return TRUE;
+  if (!api) return;
   OrtStatus *status = api->CreateEnv(ORT_LOGGING_LEVEL_FATAL, "segmentation", &g_env);
   if (!status) status = api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &g_memory);
   if (status) {
     api->ReleaseStatus(status);
-    return TRUE;
+    return;
   }
-  g_dml = (DmlFn)(void *)GetProcAddress(module, "OrtSessionOptionsAppendExecutionProvider_DML");
+  g_gpu = (GpuFn)library_symbol(module, GPU_FUNCTION);
   g_api = api;
-  return TRUE;
 }
 static const OrtApi *runtime(void) {
-  InitOnceExecuteOnce(&g_once, load_library, NULL, NULL);
-  return g_api;
+  pf_enter(&g_lock);
+  if (!g_api) load_library();
+  const OrtApi *api = g_api;
+  pf_leave(&g_lock);
+  return api;
 }
 
 typedef struct Session {
@@ -50,7 +79,7 @@ typedef struct Session {
 } Session;
 
 int32_t rt_media_onnx_available(void) { return runtime() != NULL; }
-int32_t rt_media_onnx_gpu(void) { return runtime() && g_dml; }
+int32_t rt_media_onnx_gpu(void) { return runtime() && g_gpu; }
 
 // Copies the message of a failed call and frees it. True when `status` was a failure.
 static int failed(OrtStatus *status, uint8_t *message, size_t cap) {
@@ -82,7 +111,7 @@ static int copy_name(OrtStatus *status, char *from, OrtAllocator *allocator, cha
   return *to != NULL;
 }
 
-// `threads` 0 runs the model on the GPU with DirectML. Returns 0 and a message on failure.
+// `threads` 0 runs the model on the GPU: with DirectML on Windows, with Core ML on macOS. Returns 0 and a message on failure.
 uint64_t rt_media_onnx_open(const uint8_t *model, size_t model_len, uint32_t threads, uint32_t width, uint32_t height,
                             uint8_t *message, size_t cap) {
   if (cap) message[0] = 0;
@@ -100,8 +129,8 @@ uint64_t rt_media_onnx_open(const uint8_t *model, size_t model_len, uint32_t thr
     ok = !failed(api->SetIntraOpNumThreads(options, (int)threads), message, cap);
   } else if (ok) {
     // DirectML takes neither parallel execution nor memory patterns.
-    ok = g_dml && !failed(api->SetSessionExecutionMode(options, ORT_SEQUENTIAL), message, cap) &&
-         !failed(api->DisableMemPattern(options), message, cap) && !failed(g_dml(options, 0), message, cap);
+    ok = g_gpu && !failed(api->SetSessionExecutionMode(options, ORT_SEQUENTIAL), message, cap) &&
+         !failed(api->DisableMemPattern(options), message, cap) && !failed(g_gpu(options, 0), message, cap);
   }
   // The MediaPipe model says IR version 10, which only added data types it does not use, and ONNX
   // Runtime 1.17 refuses anything above 9. The version is the first field of the file.

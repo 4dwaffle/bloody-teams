@@ -1,4 +1,4 @@
-// The DirectShow half of `camera.c`: lists video sources without binding them, and runs a graph
+// The DirectShow half of `camera_mf.c`: lists video sources without binding them, and runs a graph
 // from one of them into the sink of `camera_sink.c`.
 #include "camera_sink.h"
 #include <stdio.h>
@@ -65,9 +65,9 @@ int dshow_list(char *text, size_t room, size_t *used) {
     source_name *name = malloc(sizeof *name);
     while (all && name && (hr = IEnumMoniker_Next(all, 1, &moniker, NULL)) == S_OK) {
         if (name_source(moniker, name) && *used + 9 * CAMERA_ID < room) {
-            list_field(text, room, used, name->display, '\t');
-            list_field(text, room, used, name->friendly, '\t');
-            list_field(text, room, used, name->path, '\n');
+            list_wide(text, room, used, name->display, '\t');
+            list_wide(text, room, used, name->friendly, '\t');
+            list_wide(text, room, used, name->path, '\n');
         }
         IMoniker_Release(moniker);
     }

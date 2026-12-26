@@ -11,6 +11,22 @@ The interface is native. A hidden web view (WebView2, WKWebView or WebKitGTK) is
 > [!NOTE]
 > Unofficial, not affiliated with Microsoft. It uses the web APIs of the Teams web app, which can change at any time. Calls are untested with real people.
 
+## Compared with Rusty Teams
+
+Both release builds on the same Windows computer, showing the same demo chats in a window of the same size. Middle of ten starts, 2026-12-26.
+
+| | Bloody Teams | Rusty Teams 0.12.0 |
+|---|---|---|
+| Start until the window is there | **201 ms** | 287 ms |
+| Start until its content is there | **405 ms** | 1030 ms |
+| Processor time until then | **281 ms** | 492 ms |
+| Private memory | 245 MB | **161 MB** |
+| Working set | 153 MB | **103 MB** |
+| Program with its libraries | **89 MB** | 192 MB |
+
+Only the start and an open window are compared, not syncing, scrolling or calls.
+[How it was measured](docs/performance.md#compared-with-rusty-teams).
+
 ## Build and run
 
 Needs Blood 0.0.23, and `export SOURCE_DATE_EPOCH=1767225600` (otherwise every build compiles all C files again). Then `blood pkg fetch`, and:

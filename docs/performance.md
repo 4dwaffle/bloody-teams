@@ -37,6 +37,30 @@ What a user has to wait for, how it is measured, and what keeps it short.
 | Longest turn of the window's loop | 2091 | 27 | 131 | 44 |
 | Requests to services | 253 | 230 | 79 | 92 |
 
+## Compared with Rusty Teams
+
+`tools/compare-rusty-teams.ps1 -Rusty <its program>` on 2026-12-26: the package of e620200 and the Windows x64 release 0.12.0 of
+[Rusty Teams](https://github.com/danieldaeschle/rusty-teams/releases/tag/v0.12.0), both with `--demo`, which shows nearly the same in both. Ryzen 9 9950X,
+Windows 11, over Remote Desktop, window of 2506 x 1653 pixels, with other programs open. The two start in turns, and the first start of each does not count.
+
+| Middle of 10 starts (lowest to highest) | Bloody Teams | Rusty Teams |
+|---|---|---|
+| Program with its libraries | 89 MB | 192 MB |
+| Start until the window is there | 201 ms (173 to 358) | 287 ms (246 to 331) |
+| Start until its content is there | 405 ms (326 to 524) | 1030 ms (971 to 1106) |
+| Processor time until then | 281 ms (156 to 344) | 492 ms (359 to 578) |
+| Private memory, window open | 245 MB (242 to 254) | 161 MB (161 to 162) |
+| Working set, window open | 153 MB (151 to 155) | 103 MB (102 to 103) |
+| Processor time in a second, window open and untouched | 10.9 ms (6.2 to 16.1) | 14.3 ms (10.4 to 19.3) |
+| Threads | 85 (85 to 96) | 62 (62 to 62) |
+
+- "Content" is the first picture of the window in which 90 % of what is not background looks as it does three seconds later. Taking the pictures
+  costs both programs some time.
+- The open window is measured for 30 seconds, from ten seconds after the start. The demo shows a running clock and a spinner, so neither program is
+  quite idle, and the two ranges overlap: that row shows no clear winner.
+- Memory depends on the graphics driver and the size of the window: compare only numbers of one run.
+- Not compared: sync, scrolling, calls, macOS and Linux. The start with a scripted Teams above has no counterpart in Rusty Teams.
+
 ## Rules
 
 - Measure first, change then, measure again. Give both numbers. A guess is not a finding.

@@ -1,10 +1,12 @@
 /// Sharing a screen or window: what can be shared, its thumbnails, and the capture.
 ///
-/// The system pickers of Wayland and macOS are not here: on Windows the app has a list of its own.
+/// On Windows and X11 the app has a list of its own. On Wayland and macOS the dialog of the system picks the source.
 namespace teams.media.screen
 
 const WINDOW: i32 = 1i32
 const SCREEN: i32 = 0i32
+const PICK_SCREEN: i32 = 2i32
+const PICK_WINDOW: i32 = 3i32
 const POLL_NS: u64 = 4_000_000
 const THUMBNAIL_WAIT_MS: u32 = 300u32
 const THUMBNAIL_FPS: u32 = 25u32
@@ -12,6 +14,7 @@ const THUMBNAIL_FPS: u32 = 25u32
 pub const SHARE_SEND_MAX_FS: u32 = 8160u32
 const MACROBLOCK: u32 = 16u32
 pub const SOURCE_GONE: str = "the shared source is gone"
+const SYSTEM_STOPPED: str = "the system stopped the capture"
 const NO_CAPTURE: str = "screen capture is not available"
 
 pub shareable extern service Native {
@@ -20,6 +23,7 @@ pub shareable extern service Native {
     priv fn next(screen: u64, wait_ms: u32, mut frame: u64, mut info: teams.media.webrtc.RawFrameInfo) -> i32 = "rt_media_screen_next"
     priv fn close(screen: u64) -> () = "rt_media_screen_close"
     priv fn running() -> i32 = "rt_media_screen_running"
+    priv fn picks() -> i32 = "rt_media_screen_picks"
     priv fn shareable_window(id: u64) -> i32 = "rt_media_shareable_window"
     priv fn shareable_style(style: u32) -> i32 = "rt_media_shareable_style"
 }
@@ -62,12 +66,12 @@ pub fn share_thumbnail(wanted: ShareSource, max_width: u32, max_height: u32) -> 
     picture
 }
 
-enum Taken { Frame { frame: teams.media.webrtc.NativeFrame }, Nothing, Gone, Unavailable }
+enum Taken { Frame { frame: teams.media.webrtc.NativeFrame }, Nothing, Gone, Unavailable, Stopped, Failed }
 priv fn take(screen: u64, wait_ms: u32) -> Taken needs { Native } {
     let handle: u64 = 0
     let info = teams.media.webrtc.no_info()
     let status = Native.next(screen, wait_ms, mut handle, mut info)
-    if status == 1i32 { .Frame { frame: teams.media.webrtc.native_frame(handle, info) } } else if status == 0i32 { .Nothing } else if status == -1i32 { .Gone } else { .Unavailable }
+    if status == 1i32 { .Frame { frame: teams.media.webrtc.native_frame(handle, info) } } else if status == 0i32 { .Nothing } else if status == -1i32 { .Gone } else if status == -3i32 { .Stopped } else if status == -4i32 { .Failed } else { .Unavailable }
 }
 
 priv fn scaled_bgra(bytes: [u8], width: u32, height: u32, stride: u32, max_width: u32, max_height: u32) -> Option<teams.media.video_frame.VideoPicture> {
@@ -140,12 +144,40 @@ pub fn run_screen_capture(wanted: ShareSource, fps: std.sync.Shared<std.sync.Mut
     if !present { return .Some(SOURCE_GONE) }
     capture(if wanted.kind == .Window { WINDOW } else { SCREEN }, wanted.id, fps, runs, run, deliver)
 }
-
 priv fn capture(kind: i32, source: u64, fps: std.sync.Shared<std.sync.Mutex<u32>>, runs: std.sync.Shared<std.sync.Mutex<u64>>, run: u64, deliver: (teams.media.webrtc.I420Buffer) -> ()) -> Option<str> needs { Native, teams.media.webrtc.Native, std.sys.Clock } {
+    match pump(kind, source, fps, runs, run, deliver) {
+        .Replaced => .None
+        .Gone => .Some(SOURCE_GONE)
+        .Unavailable | .Stopped | .Failed => .Some(NO_CAPTURE)
+    }
+}
+
+/// How a share out of the dialog of the system ended.
+@derive(Copy, Eq, Show) pub enum PickEnd {
+    /// Another capture took over, or the call stopped it.
+    Replaced
+    /// The user closed the dialog, or stopped the share outside the app.
+    Stopped
+    Gone
+    Failed
+}
+/// Opens the dialog of the system and captures what the user picks there. `deliver` hears nothing before the pick.
+pub fn run_picked_capture(kind: ShareKind, fps: std.sync.Shared<std.sync.Mutex<u32>>, runs: std.sync.Shared<std.sync.Mutex<u64>>, run: u64, deliver: (teams.media.webrtc.I420Buffer) -> ()) -> PickEnd needs { Native, teams.media.webrtc.Native, std.sys.Clock } {
+    match pump(if kind == .Window { PICK_WINDOW } else { PICK_SCREEN }, 0, fps, runs, run, deliver) {
+        .Replaced => .Replaced
+        .Stopped => .Stopped
+        .Gone => .Gone
+        .Unavailable | .Failed => .Failed
+    }
+}
+
+@derive(Copy, Eq) enum CaptureEnd { Replaced, Gone, Unavailable, Stopped, Failed }
+
+priv fn pump(kind: i32, source: u64, fps: std.sync.Shared<std.sync.Mutex<u32>>, runs: std.sync.Shared<std.sync.Mutex<u64>>, run: u64, deliver: (teams.media.webrtc.I420Buffer) -> ()) -> CaptureEnd needs { Native, teams.media.webrtc.Native, std.sys.Clock } {
     let rate = fps.with_mutex() { mut f => f }
     let screen = Native.open(kind, source, rate)
-    let reason: Option<str> = .None
-    while teams.media.capture.is_current(runs, run) {
+    let end = CaptureEnd.Replaced
+    while end == .Replaced && teams.media.capture.is_current(runs, run) {
         let wanted = fps.with_mutex() { mut f => f }
         if wanted != rate {
             rate = wanted
@@ -158,20 +190,16 @@ priv fn capture(kind: i32, source: u64, fps: std.sync.Shared<std.sync.Mutex<u32>
                 if picture is .Some(p) && teams.media.capture.is_current(runs, run) { deliver(p) }
             }
             .Nothing => teams.media.capture.pause(POLL_NS)
-            .Gone => {
-                reason = .Some(SOURCE_GONE)
-                break
-            }
-            .Unavailable => {
-                reason = .Some(NO_CAPTURE)
-                break
-            }
+            .Gone => end = .Gone
+            .Unavailable => end = .Unavailable
+            .Stopped => end = .Stopped
+            .Failed => end = .Failed
         }
     }
     Native.close(screen)
-    reason
+    end
 }
 
-/// Where the share menu gets its sources. Windows has a list; Wayland and macOS a system dialog.
+/// Where the share menu gets its sources. Windows and X11 have a list; Wayland and macOS a system dialog.
 @derive(Copy, Eq, Show) pub enum SharePicker { List, Portal }
-pub fn current_share_picker() -> SharePicker { .List }
+pub fn current_share_picker() -> SharePicker needs { Native } { if Native.picks() != 0i32 { .Portal } else { .List } }

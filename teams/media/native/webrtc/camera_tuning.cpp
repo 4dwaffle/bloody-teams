@@ -1,5 +1,8 @@
 // tune_windows_camera() of src/webrtc.cpp in LiveKit's webrtc-sys, unchanged but for the strings: it
 // sets the power line filter to 50 Hz and stops the camera from lowering its frame rate in the dark.
+#include "shim.h"
+
+#ifdef _WIN32
 #include <windows.h>
 #include <dshow.h>
 #include <ks.h>
@@ -7,8 +10,6 @@
 #include <wrl/client.h>
 
 #include <string>
-
-#include "shim.h"
 
 namespace rt {
 namespace {
@@ -180,3 +181,11 @@ int32_t tune_windows_camera(RT_STR(target), uint64_t* out) {
 }
 
 }  // namespace rt
+
+#else
+
+namespace rt {
+int32_t tune_windows_camera(const uint8_t*, size_t, uint64_t*) { return RT_REFUSED; }
+}  // namespace rt
+
+#endif

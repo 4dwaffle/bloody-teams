@@ -82,14 +82,6 @@ static IWICImagingFactory *shared_factory(void) {
   return other;
 }
 
-void rt_media_swap_red_blue(uint8_t *pixels, size_t len) {
-  for (size_t at = 0; at + 4 <= len; at += 4) {
-    const uint8_t blue = pixels[at];
-    pixels[at] = pixels[at + 2];
-    pixels[at + 2] = blue;
-  }
-}
-
 // One frame of a camera that sends JPEG pictures, as BGRA rows from the top. 0 and the size, 1
 // when `cap` is too small, or -1 for anything that is no JPEG picture.
 int32_t rt_media_jpeg_bgra(const uint8_t *data, size_t len, uint8_t *out, size_t cap, uint32_t *width, uint32_t *height) {

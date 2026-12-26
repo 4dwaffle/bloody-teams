@@ -25,6 +25,12 @@
 #include "rtc_base/task_utils/repeating_task.h"
 #include "rtc_base/time_utils.h"
 #include "rtc_base/timestamp_aligner.h"
+#ifdef WEBRTC_MAC
+#include "livekit/sck_window_capturer.h"
+#endif
+#ifdef WEBRTC_USE_PIPEWIRE
+#include <glib.h>
+#endif
 
 namespace rt {
 namespace {
@@ -307,18 +313,88 @@ struct Apm final : Object {
   scoped_refptr<webrtc::AudioProcessing> apm;
 };
 
-struct Desktop final : Object, webrtc::DesktopCapturer::Callback {
+#ifdef WEBRTC_USE_PIPEWIRE
+// The desktop portal answers through the main context of the thread that asks. A capturer has one of its own, so it
+// does not depend on a loop of the program and never takes work from it.
+struct MainContext {
+  GMainContext* context = g_main_context_new();
+  ~MainContext() { g_main_context_unref(context); }
+  void Turn() {
+    while (g_main_context_iteration(context, FALSE)) {}
+  }
+  struct Use {
+    GMainContext* context;
+    explicit Use(MainContext& of) : context(of.context) { g_main_context_push_thread_default(context); }
+    ~Use() { g_main_context_pop_thread_default(context); }
+  };
+};
+#else
+struct MainContext {
+  void Turn() {}
+  struct Use {
+    explicit Use(MainContext&) {}
+    ~Use() {}
+  };
+};
+#endif
+
+struct Desktop final : Object, webrtc::DesktopCapturer::Callback, webrtc::DelegatedSourceListController::Observer {
+  MainContext context;
   std::unique_ptr<webrtc::DesktopCapturer> capturer;
+  // The dialog of the system that picks the source, when there is one that reports by itself.
+  webrtc::DelegatedSourceListController* picker = nullptr;
+  int32_t picked = RT_OK;
+  bool delivered = false;
+#ifdef WEBRTC_MAC
+  livekit_ffi::SckWindowCapturer* window = nullptr;
+#endif
   bool started = false;
   int32_t result = RT_CAPTURE_NOTHING;
   std::shared_ptr<Frame> frame;
   int32_t left = 0;
   int32_t top = 0;
 
+  ~Desktop() override {
+    MainContext::Use use(context);
+    if (picker) picker->Observe(nullptr);
+    capturer = nullptr;
+    context.Turn();
+  }
+
+  void OnSelection() override { picked = RT_OK; }
+  void OnCancelled() override { picked = RT_CAPTURE_STOPPED; }
+  void OnError() override { picked = RT_CAPTURE_FAILED; }
+
+  // Why there is no frame, as far as the system says it.
+  int32_t Reason(webrtc::DesktopCapturer::Result outcome) const {
+#ifdef WEBRTC_MAC
+    using livekit_ffi::SckCaptureStatus;
+    if (window) {
+      switch (window->last_status()) {
+        case SckCaptureStatus::kPickerCancelled:
+        case SckCaptureStatus::kStoppedByUser: return RT_CAPTURE_STOPPED;
+        case SckCaptureStatus::kStartFailed:
+        case SckCaptureStatus::kInterrupted: return RT_CAPTURE_FAILED;
+        case SckCaptureStatus::kWindowGone: return RT_CAPTURE_PERMANENT;
+        case SckCaptureStatus::kActive: break;
+      }
+    }
+#endif
+    if (outcome == webrtc::DesktopCapturer::Result::ERROR_TEMPORARY) return RT_CAPTURE_TEMPORARY;
+#ifdef WEBRTC_MAC
+    // The picker for screens tells a cancel only by ending before the first picture.
+    return delivered ? RT_CAPTURE_FAILED : RT_CAPTURE_STOPPED;
+#else
+    // The portal does not say why a running share ends; mostly the user stopped it in the desktop.
+    if (picker) return delivered ? RT_CAPTURE_STOPPED : RT_CAPTURE_FAILED;
+    return RT_CAPTURE_PERMANENT;
+#endif
+  }
+
   void OnCaptureResult(webrtc::DesktopCapturer::Result outcome, std::unique_ptr<webrtc::DesktopFrame> from) override {
     frame = nullptr;
     if (outcome != webrtc::DesktopCapturer::Result::SUCCESS || !from) {
-      result = outcome == webrtc::DesktopCapturer::Result::ERROR_TEMPORARY ? RT_CAPTURE_TEMPORARY : RT_CAPTURE_PERMANENT;
+      result = Reason(outcome);
       return;
     }
     const int width = from->size().width(), height = from->size().height();
@@ -334,6 +410,7 @@ struct Desktop final : Object, webrtc::DesktopCapturer::Callback {
     left = from->rect().left();
     top = from->rect().top();
     frame = std::move(copy);
+    delivered = true;
     result = RT_OK;
   }
 };
@@ -600,6 +677,10 @@ int32_t apm_set_delay(uint64_t a, int32_t delay_ms) {
 
 uint64_t desktop_new(int32_t window, int32_t cursor) {
   auto options = webrtc::DesktopCaptureOptions::CreateDefault();
+  options.set_prefer_cursor_embedded(cursor != 0);
+  auto desktop = std::make_shared<Desktop>();
+  MainContext::Use use(desktop->context);
+#if defined(_WIN32)
   if (window) {
     options.set_allow_wgc_window_capturer(true);
     // desktop_capture_options.h: enumerating our own windows can deadlock with their message loop.
@@ -608,16 +689,30 @@ uint64_t desktop_new(int32_t window, int32_t cursor) {
     options.set_allow_wgc_screen_capturer(true);
   }
   options.set_allow_directx_capturer(true);
-  options.set_prefer_cursor_embedded(cursor != 0);
-  auto desktop = std::make_shared<Desktop>();
+#elif defined(WEBRTC_MAC)
+  options.set_allow_sck_capturer(true);
+  options.set_allow_sck_system_picker(true);
+  if (window) {
+    auto capturer = livekit_ffi::CreateSckWindowCapturer(options);
+    desktop->window = capturer.get();
+    desktop->capturer = std::move(capturer);
+    return Put(std::move(desktop));
+  }
+#elif defined(WEBRTC_USE_PIPEWIRE)
+  options.set_allow_pipewire(true);
+#endif
   desktop->capturer = window ? webrtc::DesktopCapturer::CreateWindowCapturer(options)
                              : webrtc::DesktopCapturer::CreateScreenCapturer(options);
-  return desktop->capturer ? Put(std::move(desktop)) : 0;
+  if (!desktop->capturer) return 0;
+  desktop->picker = desktop->capturer->GetDelegatedSourceListController();
+  if (desktop->picker) desktop->picker->Observe(desktop.get());
+  return Put(std::move(desktop));
 }
 
 int32_t desktop_sources(uint64_t d, uint64_t* out) {
   auto desktop = Get<Desktop>(d);
   if (!desktop) return RT_BAD_HANDLE;
+  MainContext::Use use(desktop->context);
   webrtc::DesktopCapturer::SourceList list;
   if (!desktop->capturer->GetSourceList(&list)) list.clear();
   std::string json = "[";
@@ -639,8 +734,12 @@ int32_t desktop_select(uint64_t d, uint64_t source) {
 int32_t desktop_start(uint64_t d, uint32_t max_fps) {
   auto desktop = Get<Desktop>(d);
   if (!desktop) return RT_BAD_HANDLE;
+  MainContext::Use use(desktop->context);
   if (max_fps) desktop->capturer->SetMaxFrameRate(max_fps);
-  if (!desktop->started) desktop->capturer->Start(desktop.get());
+  if (!desktop->started) {
+    desktop->capturer->Start(desktop.get());
+    if (desktop->picker) desktop->picker->EnsureVisible();
+  }
   desktop->started = true;
   return RT_OK;
 }
@@ -649,6 +748,9 @@ int32_t desktop_capture(uint64_t d, uint64_t* frame, RtFrameInfo* info) {
   auto desktop = Get<Desktop>(d);
   if (!desktop) return RT_BAD_HANDLE;
   if (!desktop->started) return RT_REFUSED;
+  MainContext::Use use(desktop->context);
+  desktop->context.Turn();
+  if (desktop->picked != RT_OK) return desktop->picked;
   desktop->result = RT_CAPTURE_NOTHING;
   desktop->capturer->CaptureFrame();
   if (desktop->result != RT_OK) return desktop->result;
@@ -675,7 +777,13 @@ uint64_t blob_read(uint64_t h, uint8_t* out, size_t cap) {
 
 }  // namespace rt
 
-extern "C" __declspec(dllexport) const RtMediaTable* rt_media_webrtc_table(uint32_t abi, uint64_t size) {
+#ifdef _WIN32
+#define RT_EXPORT __declspec(dllexport)
+#else
+#define RT_EXPORT __attribute__((visibility("default")))
+#endif
+
+extern "C" RT_EXPORT const RtMediaTable* rt_media_webrtc_table(uint32_t abi, uint64_t size) {
   static const RtMediaTable table = {
 #define X(ret, name, params, args) rt::name,
       RT_MEDIA_FUNCTIONS(X)

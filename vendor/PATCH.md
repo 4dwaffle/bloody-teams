@@ -57,6 +57,7 @@ Batch and test paths say `vendor/` instead of `pkg/`. `ui` also compiles `win/ic
 | Letters for the stripes of the screen (ClearType) where Windows has that on, with the contrast and gamma of DirectWrite | `shaders.hlsl` (`glyph_fs`), `text_win.c` (`raster_glyph`), `d3d12_win.c` (second blend source) |
 | `Style.window_area: .Drag` also moves a `FloatingPanel` | `shell_win.c`, `window/shell.blood` |
 | `Runner.take_waited_ns`: how long the loop waited, so the app knows how long its turns are | `app/runner.blood` |
+| Atlas, upload slots and DirectWrite caches begin small and grow; the arrays a frame is put together in belong to the thread, not to each window | `d3d12_win.c` (`ensure_frame_upload`, `ensure_atlas_upload`, `lend_scratch`), `text_win.c` |
 | `BLOOD_UI_NO_VSYNC` in the environment: a frame does not wait for the screen, to measure frames | `d3d12_win.c` |
 
 ## macOS host (`ui/mac`)
@@ -136,6 +137,7 @@ Not there: the accessibility tree (AT-SPI stays off, as in Blood).
 | `View.text_line`: text at least as high as asked; `View.time_ns` | `view.blood` |
 | `View.note`, `View.hint`, `Scene.hint`, `View.ime_caret`, `View.closed_id` | `text/stops.blood`, `slab/slab.blood`, `slab/field.blood` |
 | `Scene.take_key_releases`, `Runner.slot_key_releases`: the keys and modifiers let go in a window, wherever the focus is. For what lasts as long as a key is held | `text/stops.blood`, `step.blood`, `window/core.blood`, `app/runner.blood` |
+| A new window shows with its first finished frame: up to four frames wait while handlers with `Style.reports` have yet to hear of the layout. Windows opens it hidden for that, as macOS did already; `Runner.is_revealed` says when it is there | `app/runner.blood`, `step.blood`, `shell_win.c` (`show_maximized`) |
 | `Runner.post`, `slot_notes`, `slot_hint`, `slot_image`, `slot_release_image`, `slot_handle`, `slot_typing` | `app/runner.blood` |
 | 16384 measured texts instead of 1024, 4096 new ones per pass instead of 256: a chat has more words than that | `text/measure_cache.blood` |
 

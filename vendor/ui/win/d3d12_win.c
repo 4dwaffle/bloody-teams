@@ -1321,6 +1321,34 @@ static bool create_gpu_objects(UiGpu *g) {
     return configure_targets(g);
 }
 
+// The arrays a frame is put together in. Nothing in them outlives ui_gpu_render, so the windows of a thread share one set of 2.2 MB.
+typedef struct FrameScratch {
+    QuadInst   *quads;
+    TriInst    *tris;
+    GlyphInst  *glyphs;
+    ClipRect   *clips;
+    ImageInst  *imgs;
+    StrokeInst *strokes; // only for frames whose strokes come unsorted
+} FrameScratch;
+
+static _Thread_local FrameScratch tl_scratch;
+
+static bool lend_scratch(UiGpu *g) {
+    FrameScratch *t = &tl_scratch;
+    if (!t->quads)  t->quads  = calloc(MAX_QUADS, sizeof(QuadInst));
+    if (!t->tris)   t->tris   = calloc(MAX_TRIS, sizeof(TriInst));
+    if (!t->glyphs) t->glyphs = calloc(MAX_GLYPHS, sizeof(GlyphInst));
+    if (!t->clips)  t->clips  = calloc(MAX_CLIPS, sizeof(ClipRect));
+    if (!t->imgs)   t->imgs   = calloc(MAX_IMAGE_INSTS, sizeof(ImageInst));
+    g->quads = t->quads;
+    g->tris = t->tris;
+    g->glyphs = t->glyphs;
+    g->clips = t->clips;
+    g->imgs = t->imgs;
+    g->strokes = t->strokes;
+    return t->quads && t->tris && t->glyphs && t->clips && t->imgs;
+}
+
 UiGpu *ui_gpu_create(const UiWinSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale) {
     UiGpu *g = calloc(1, sizeof(UiGpu));
     if (!g) return NULL;
@@ -1331,15 +1359,10 @@ UiGpu *ui_gpu_create(const UiWinSurface *surf, uint32_t width_pt, uint32_t heigh
     g->scale = (isfinite(scale) && scale >= 0.5f) ? scale : 1.0f;
 
     g->fence_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
-    g->quads    = calloc(MAX_QUADS, sizeof(QuadInst));
-    g->tris     = calloc(MAX_TRIS, sizeof(TriInst));
-    g->glyphs   = calloc(MAX_GLYPHS, sizeof(GlyphInst));
-    g->clips    = calloc(MAX_CLIPS, sizeof(ClipRect));
-    g->imgs     = calloc(MAX_IMAGE_INSTS, sizeof(ImageInst));
     g->text     = ui_text_create(g->scale);
     g->shared   = shared_acquire(g->surf.prefer_warp);
 
-    if (!g->fence_ev || !g->quads || !g->tris || !g->glyphs || !g->clips || !g->imgs || !g->text || !g->shared) {
+    if (!g->fence_ev || !g->text || !g->shared) {
         ui_gpu_destroy(g);
         return NULL;
     }
@@ -1365,12 +1388,6 @@ void ui_gpu_destroy(UiGpu *g) {
         ui_text_destroy(g->text);
         g->text = NULL;
     }
-    free(g->strokes);
-    free(g->imgs);
-    free(g->clips);
-    free(g->glyphs);
-    free(g->tris);
-    free(g->quads);
     free(g);
 }
 
@@ -1715,7 +1732,7 @@ uint64_t ui_gpu_render(
     float sidebar_w_pt,
     uint64_t flags
 ) {
-    if (!g) return 0uLL;
+    if (!g || !lend_scratch(g)) return 0uLL;
     uint32_t ic_prefix = g->icon_run_prefix;
     g->icon_run_prefix = 0u;
     if (ic_prefix > run_count) ic_prefix = run_count;
@@ -1778,7 +1795,7 @@ uint64_t ui_gpu_render(
             ui_band_mask_or(base_mask, part_base_m);
             ui_band_mask_or(ov_mask, part_ov_m);
         } else {
-            if (!g->strokes) g->strokes = calloc(MAX_STROKES, sizeof(StrokeInst));
+            if (!g->strokes) g->strokes = tl_scratch.strokes = calloc(MAX_STROKES, sizeof(StrokeInst));
             if (g->strokes) {
                 ui_partition_strokes_banded(strokes, stroke_count, fb_cn, g->strokes, MAX_STROKES,
                     &base_s, &base_s_max, part_base_m, &ov_s, &ov_s_max, part_ov_m);

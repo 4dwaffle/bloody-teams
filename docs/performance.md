@@ -61,6 +61,35 @@ Windows 11, over Remote Desktop, window of 2506 x 1653 pixels, with other progra
 - Memory depends on the graphics driver and the size of the window: compare only numbers of one run.
 - Not compared: sync, scrolling, calls, macOS and Linux. The start with a scripted Teams above has no counterpart in Rusty Teams.
 
+## Size, memory and the first picture
+
+`tools/compare-builds.ps1 -Programs <a.exe>,<b.exe>` starts builds in turns and prints a table. Only numbers of one table compare: memory depends on the
+driver, the screen and what else runs. On 2026-12-27, Ryzen 9 9950X, Windows 11 over Remote Desktop:
+
+| `--demo`, six windows and cards, middle of 10 starts (lowest to highest) | f329ef8 with Blood 0.0.25 | Package of this change |
+|---|---|---|
+| Program | 54.9 MB | 39.1 MB |
+| Start until the window is there | 238 ms (225 to 264) | 199 ms (180 to 245) |
+| Start until its content is there | 388 ms (370 to 430) | 320 ms (275 to 359) |
+| Private memory | 252 MB (251 to 257) | 196 MB (195 to 198) |
+| Working set | 168 MB (168 to 171) | 141 MB (141 to 143) |
+| Threads | 94 | 40 |
+| **An empty account, one window:** private memory, working set | 201 MB, 136 MB | 124 MB, 111 MB |
+
+What keeps it so:
+
+- A window shows with its first finished frame (`present_slot` in `vendor/ui/app/runner.blood`). A list learns its height and its rows learn theirs from the
+  frame before, so the first two or three frames are not right yet, and nobody sees them.
+- A thread costs about 1.5 MB, because Blood gives each an arena of 1 MB. The workers beside the window start when a job finds none free and leave after ten
+  seconds without one (`teams/app/lanes.blood`). Do not start a worker that only waits.
+- Each window has a renderer of its own. Its buffers begin small and grow; the arrays a frame is put together in belong to the thread.
+- Of the Noto font the program holds only the flags and keycaps (`tools/pack-noto-flags.py`), and translations are compressed (`tools/pack-locales.py`).
+  Run these after a change of the font or of `teams/base/locales`; tests compare the translations.
+- The Windows package is built for size with a profile that the script makes while it builds. Without a profile `--opt s` makes turns slower.
+
+The floor: the driver takes 70 to 85 ms to open a graphics device and Windows another 10. The program asks for it after 15 ms, so no window can show before
+about 100 ms, and with an account and a cache the first turn is done after about 115.
+
 ## Rules
 
 - Measure first, change then, measure again. Give both numbers. A guess is not a finding.

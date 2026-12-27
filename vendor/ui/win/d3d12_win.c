@@ -1321,32 +1321,39 @@ static bool create_gpu_objects(UiGpu *g) {
     return configure_targets(g);
 }
 
-// The arrays a frame is put together in. Nothing in them outlives ui_gpu_render, so the windows of a thread share one set of 2.2 MB.
+// The arrays a frame is put together in, 2.2 MB. Nothing in them outlives ui_gpu_render, so a frame borrows a set and gives it back: there are as many
+// sets as frames were ever put together at the same time, which is one for a program with one UI thread.
 typedef struct FrameScratch {
-    QuadInst   *quads;
-    TriInst    *tris;
-    GlyphInst  *glyphs;
-    ClipRect   *clips;
-    ImageInst  *imgs;
+    struct FrameScratch *next;
     StrokeInst *strokes; // only for frames whose strokes come unsorted
+    QuadInst    quads[MAX_QUADS];
+    TriInst     tris[MAX_TRIS];
+    GlyphInst   glyphs[MAX_GLYPHS];
+    ClipRect    clips[MAX_CLIPS];
+    ImageInst   imgs[MAX_IMAGE_INSTS];
 } FrameScratch;
 
-static _Thread_local FrameScratch tl_scratch;
+static SRWLOCK       g_scratch_lock = SRWLOCK_INIT;
+static FrameScratch *g_scratch = NULL;
 
-static bool lend_scratch(UiGpu *g) {
-    FrameScratch *t = &tl_scratch;
-    if (!t->quads)  t->quads  = calloc(MAX_QUADS, sizeof(QuadInst));
-    if (!t->tris)   t->tris   = calloc(MAX_TRIS, sizeof(TriInst));
-    if (!t->glyphs) t->glyphs = calloc(MAX_GLYPHS, sizeof(GlyphInst));
-    if (!t->clips)  t->clips  = calloc(MAX_CLIPS, sizeof(ClipRect));
-    if (!t->imgs)   t->imgs   = calloc(MAX_IMAGE_INSTS, sizeof(ImageInst));
-    g->quads = t->quads;
-    g->tris = t->tris;
-    g->glyphs = t->glyphs;
-    g->clips = t->clips;
-    g->imgs = t->imgs;
-    g->strokes = t->strokes;
-    return t->quads && t->tris && t->glyphs && t->clips && t->imgs;
+static FrameScratch *borrow_scratch(void) {
+    AcquireSRWLockExclusive(&g_scratch_lock);
+    FrameScratch *t = g_scratch;
+    if (t) g_scratch = t->next;
+    ReleaseSRWLockExclusive(&g_scratch_lock);
+    if (t) return t;
+    t = _aligned_malloc(sizeof(*t), _Alignof(FrameScratch));
+    if (t) memset(t, 0, sizeof(*t));
+    return t;
+}
+
+static void return_scratch(FrameScratch **lent) {
+    FrameScratch *t = *lent;
+    if (!t) return;
+    AcquireSRWLockExclusive(&g_scratch_lock);
+    t->next = g_scratch;
+    g_scratch = t;
+    ReleaseSRWLockExclusive(&g_scratch_lock);
 }
 
 UiGpu *ui_gpu_create(const UiWinSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale) {
@@ -1732,7 +1739,15 @@ uint64_t ui_gpu_render(
     float sidebar_w_pt,
     uint64_t flags
 ) {
-    if (!g || !lend_scratch(g)) return 0uLL;
+    if (!g) return 0uLL;
+    FrameScratch *scratch __attribute__((cleanup(return_scratch))) = borrow_scratch();
+    if (!scratch) return 0uLL;
+    g->quads = scratch->quads;
+    g->tris = scratch->tris;
+    g->glyphs = scratch->glyphs;
+    g->clips = scratch->clips;
+    g->imgs = scratch->imgs;
+    g->strokes = scratch->strokes;
     uint32_t ic_prefix = g->icon_run_prefix;
     g->icon_run_prefix = 0u;
     if (ic_prefix > run_count) ic_prefix = run_count;
@@ -1795,7 +1810,7 @@ uint64_t ui_gpu_render(
             ui_band_mask_or(base_mask, part_base_m);
             ui_band_mask_or(ov_mask, part_ov_m);
         } else {
-            if (!g->strokes) g->strokes = tl_scratch.strokes = calloc(MAX_STROKES, sizeof(StrokeInst));
+            if (!g->strokes) g->strokes = scratch->strokes = calloc(MAX_STROKES, sizeof(StrokeInst));
             if (g->strokes) {
                 ui_partition_strokes_banded(strokes, stroke_count, fb_cn, g->strokes, MAX_STROKES,
                     &base_s, &base_s_max, part_base_m, &ov_s, &ov_s_max, part_ov_m);

@@ -3785,7 +3785,7 @@ uint64_t blood_ui_present_frame(
     BORROW_SHELL(s, host);
     if (!s || !s->gpu) return 0uLL;
     bool offscreen_only = (flags & UI_PRESENT_OFFSCREEN) != 0uLL;
-    if (s->hidden && !s->headless && !offscreen_only) {
+    if (s->hidden && !s->headless && !offscreen_only && (flags & UI_PRESENT_REVEAL) == 0uLL) {
         if ((flags & 1uLL) == 0uLL) s->animating = false;
         return 0uLL;
     }
@@ -4360,7 +4360,8 @@ uint64_t blood_ui_window_op(uint64_t host, uint64_t op) {
         case UI_OP_CLOSE: (void)PostMessageW(s->hwnd, WM_CLOSE, 0, 0); return 1uLL;
         case UI_OP_ACTIVATE:
             s->hidden = false;
-            ShowWindow(s->hwnd, IsIconic(s->hwnd) ? SW_RESTORE : SW_SHOW);
+            ShowWindow(s->hwnd, IsIconic(s->hwnd) ? SW_RESTORE : s->show_maximized ? SW_SHOWMAXIMIZED : SW_SHOW);
+            s->show_maximized = false;
             (void)SetForegroundWindow(s->hwnd);
             return 1uLL;
         case UI_OP_FLASH:

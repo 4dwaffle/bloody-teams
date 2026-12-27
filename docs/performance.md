@@ -82,7 +82,7 @@ What keeps it so:
   frame before, so the first two or three frames are not right yet, and nobody sees them.
 - A thread costs about 1.5 MB, because Blood gives each an arena of 1 MB. The workers beside the window start when a job finds none free and leave after ten
   seconds without one (`teams/app/lanes.blood`). Do not start a worker that only waits.
-- Each window has a renderer of its own. Its buffers begin small and grow; the arrays a frame is put together in belong to the thread.
+- Each window has a renderer of its own. Its buffers begin small and grow; the arrays a frame is put together in are borrowed for it.
 - Of the Noto font the program holds only the flags and keycaps (`tools/pack-noto-flags.py`), and translations are compressed (`tools/pack-locales.py`).
   Run these after a change of the font or of `teams/base/locales`; tests compare the translations.
 - The Windows package is built for size with a profile that the script makes while it builds. Without a profile `--opt s` makes turns slower.

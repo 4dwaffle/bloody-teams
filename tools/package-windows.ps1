@@ -102,15 +102,18 @@ if ($Program) { Copy-Item -LiteralPath $Program $exe } else {
     # The same limit as in toolslood-slot.sh.
     if (-not $env:BLOOD_CACHE_MAX_GB) { $env:BLOOD_CACHE_MAX_GB = '20' }
     $how = @('--release')
-    $training = Join-Path ([IO.Path]::GetTempPath()) "bloody-teams-training-$PID"
+    $training = $null
     Push-Location $repo
     try {
-        if (-not $WithoutProfile) { $how = @('--opt', 's', '--pgo', "use=$(New-Profile $training)") }
+        if (-not $WithoutProfile) {
+            $training = Join-Path ([IO.Path]::GetTempPath()) "bloody-teams-training-$([guid]::NewGuid().ToString('N'))"
+            $how = @('--opt', 's', '--pgo', "use=$(New-Profile $training)")
+        }
         & blood build teams.app.main @how -o $exe
         if ($LASTEXITCODE) { throw 'the build failed' }
     } finally {
         Pop-Location
-        Remove-Item -LiteralPath $training -Recurse -Force -ErrorAction Ignore
+        if ($training) { Remove-Item -LiteralPath $training -Recurse -Force -ErrorAction Ignore }
     }
 }
 

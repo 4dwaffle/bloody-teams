@@ -82,7 +82,8 @@ Measured with `teams.picture_times` and with `--demo`, on a computer where five 
 | Memory in an hour of that (7,200 steps before, 3,600 after) | at most 281 MB | at most 228 MB |
 | The texts of a German window | 16.4 ms | 2.7 ms |
 
-- A release build has `-O3` for Blood and for every C file, and AVX2 in both; a `c_flags` without `-O2` loses nothing. `blood build` without a flag is a
+- A release build defaults to `-O3` and AVX2 for Blood and C. The C files in `teams.store` use `-Os` on all three systems.
+  That took the Windows executable from 57,957,888 to 57,390,592 bytes. `blood build` without a flag is a
   release build too, `--dev` is the slow one: 2 to 4 times for what is written in Blood.
 - `--lto thin` made nothing measurably faster and the program 4 MB larger, so the package is built without it.
 - `package-info.txt` holds size, start time and memory. `tools/package-windows.ps1` warns when a new package is clearly worse than the one it replaces.

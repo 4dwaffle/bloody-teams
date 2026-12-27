@@ -148,6 +148,7 @@ struct UiText {
     uint16_t               next_face_id;
     GlyphEntry             glyphs[GLYPH_CAP];
     uint8_t               *atlas;
+    uint32_t               atlas_rows;
     bool                   lcd;     // Windows smooths letters for the stripes of the screen
     uint8_t               *scratch; // GLYPH_MAX_PX * GLYPH_MAX_PX, three times for lcd
     uint32_t               shelf_x, shelf_y, shelf_h;
@@ -435,12 +436,12 @@ static void forget_glyphs(UiText *t) {
     memset(t->color_entries, 0, sizeof(ColorEntry) * COLOR_CAP);
     t->color_layer_n = 0u;
     memset(t->glyphs, 0, sizeof(t->glyphs));
-    memset(t->atlas, 0, (size_t)UI_ATLAS_DIM * UI_ATLAS_DIM);
+    memset(t->atlas, 0, (size_t)t->atlas_rows * UI_ATLAS_DIM);
     t->shelf_x = 1u;
     t->shelf_y = 1u;
     t->shelf_h = 0u;
     t->dirty_y0 = 0u;
-    t->dirty_y1 = UI_ATLAS_DIM;
+    t->dirty_y1 = t->atlas_rows;
     t->atlas_full = false;
     clear_face_cache(t);
     for (uint32_t i = 0u; i < UI_FACE_SLOTS; i++) {
@@ -757,7 +758,8 @@ static bool init_default_slot(UiText *t, uint32_t slot, const WCHAR *primary, co
 UiText *ui_text_create(float scale) {
     UiText *t = calloc(1, sizeof(UiText));
     if (!t) return NULL;
-    t->atlas = calloc((size_t)UI_ATLAS_DIM * UI_ATLAS_DIM, 1u);
+    t->atlas_rows = 128u;
+    t->atlas = calloc(t->atlas_rows, UI_ATLAS_DIM);
     t->scratch = calloc((size_t)GLYPH_MAX_PX * GLYPH_MAX_PX * 3u, 1u);
     BOOL smooth = FALSE;
     UINT kind = 0u;
@@ -1046,6 +1048,19 @@ static bool atlas_put(UiText *t, GlyphEntry *e, uint64_t key, uint32_t gw, uint3
     if (t->shelf_y + gh + 1u >= UI_ATLAS_DIM) {
         t->atlas_full = true;
         return false;
+    }
+    // Keep the full texture coordinates, but back only shelves that have glyphs.
+    if (t->shelf_y + gh + 1u > t->atlas_rows) {
+        uint32_t rows = t->atlas_rows;
+        while (rows < t->shelf_y + gh + 1u) rows *= 2u;
+        uint8_t *atlas = realloc(t->atlas, (size_t)rows * UI_ATLAS_DIM);
+        if (!atlas) {
+            t->atlas_full = true;
+            return false;
+        }
+        memset(atlas + (size_t)t->atlas_rows * UI_ATLAS_DIM, 0, (size_t)(rows - t->atlas_rows) * UI_ATLAS_DIM);
+        t->atlas = atlas;
+        t->atlas_rows = rows;
     }
     uint32_t ax = t->shelf_x, ay = t->shelf_y;
     for (uint32_t r = 0u; r < gh; r++) {
@@ -1834,12 +1849,12 @@ const uint8_t *ui_text_atlas(const UiText *t) {
 void ui_text_mark_all_dirty(UiText *t) {
     if (!t) return;
     t->dirty_y0 = 0u;
-    t->dirty_y1 = UI_ATLAS_DIM;
+    t->dirty_y1 = t->atlas_rows;
 }
 
 void ui_text_mark_dirty_range(UiText *t, uint32_t y0, uint32_t y1) {
     if (!t || y1 <= y0) return;
-    if (y1 > UI_ATLAS_DIM) y1 = UI_ATLAS_DIM;
+    if (y1 > t->atlas_rows) y1 = t->atlas_rows;
     if (y0 < t->dirty_y0) t->dirty_y0 = y0;
     if (y1 > t->dirty_y1) t->dirty_y1 = y1;
 }

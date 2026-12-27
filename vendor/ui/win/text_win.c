@@ -1868,6 +1868,10 @@ bool ui_text_take_dirty(UiText *t, uint32_t *y0, uint32_t *y1) {
     return true;
 }
 
+uint32_t ui_text_atlas_rows(const UiText *t) {
+    return t->atlas_rows;
+}
+
 const uint8_t *ui_text_atlas(const UiText *t) {
     return t ? t->atlas : NULL;
 }

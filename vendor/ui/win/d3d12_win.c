@@ -559,7 +559,7 @@ struct UiGpu {
     ID3D12Resource             *atlas_tex;
     ID3D12Resource             *atlas_upload;
     uint8_t                    *atlas_upload_ptr;
-    uint32_t                    atlas_upload_rows;
+    uint32_t                    atlas_rows, atlas_upload_rows;
     ID3D12Resource             *dummy_tex;
 
     // Uploaded & external image slots.
@@ -1237,6 +1237,7 @@ static void release_gpu_objects(UiGpu *g, bool skip_wait) {
     COM_RELEASE(g->atlas_upload);
     g->atlas_upload_rows = 0u;
     COM_RELEASE(g->atlas_tex);
+    g->atlas_rows = 0u;
     for (uint32_t i = 0u; i < RING_COUNT; i++) drop_frame_upload(&g->ring[i]);
     COM_RELEASE(g->cmd);
     for (uint32_t i = 0u; i < RING_COUNT; i++) COM_RELEASE(g->allocs[i]);
@@ -1265,6 +1266,34 @@ static bool ensure_atlas_upload(UiGpu *g, uint32_t rows) {
     g->atlas_upload_ptr = ptr;
     g->atlas_upload_rows = capacity;
     return true;
+}
+
+// The CPU atlas doubles as shelves fill. Replace the shared descriptor only after
+// earlier frames have finished sampling it, then upload even the unchanged shelves.
+static bool ensure_atlas_texture(UiGpu *g) {
+    uint32_t rows = ui_text_atlas_rows(g->text);
+    if (rows == g->atlas_rows) return true;
+    ID3D12Resource *tex = create_tex2d(g->shared->device, UI_ATLAS_DIM, rows, DXGI_FORMAT_R8_UNORM,
+        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, NULL);
+    if (!tex) return false;
+    if (g->atlas_tex) {
+        wait_gpu_idle(g);
+        COM_RELEASE(g->atlas_tex);
+        ui_text_mark_all_dirty(g->text);
+    }
+    g->atlas_tex = tex;
+    g->atlas_rows = rows;
+    write_tex_srv(g->shared->device, tex, DXGI_FORMAT_R8_UNORM, srv_cpu(g, SRV_SLOT_ATLAS));
+    return true;
+}
+
+// UVs are binary16 pairs. A nonzero coordinate is at least 1/2048, so it
+// is normal. Adjust its exponent directly to avoid half-float runtime calls.
+static void scale_atlas_y(blood_f16x2 *uv, uint16_t exponent) {
+    uint16_t bits[2];
+    memcpy(bits, uv, sizeof(bits));
+    if (bits[1]) bits[1] += exponent;
+    memcpy(uv, bits, sizeof(bits));
 }
 
 static bool create_gpu_objects(UiGpu *g) {
@@ -1309,9 +1338,7 @@ static bool create_gpu_objects(UiGpu *g) {
     // 3. Frame upload slots are allocated on first use, once the instance counts are known.
 
     // 4. R8 glyph texture. The upload buffer grows with the largest dirty span.
-    g->atlas_tex = create_tex2d(dev, UI_ATLAS_DIM, UI_ATLAS_DIM, DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, NULL);
-    if (!g->atlas_tex) return false;
-    write_tex_srv(dev, g->atlas_tex, DXGI_FORMAT_R8_UNORM, srv_cpu(g, SRV_SLOT_ATLAS));
+    if (!ensure_atlas_texture(g)) return false;
 
     // 5. Dummy 1x1 transparent RGBA8 texture (bound when no image slot is selected).
     static const uint8_t zero_px[4] = { 0u, 0u, 0u, 0u };
@@ -1887,6 +1914,17 @@ uint64_t ui_gpu_render(
         );
     }
     uint32_t gn = base_g + ov_g + base_ig + ov_ig;
+    // Shaping can grow the atlas mid-frame. Normalize all vertical UVs to
+    // the final height together. The ratio is always an exact power of two.
+    if (!ensure_atlas_texture(g)) return 0uLL;
+    if (g->atlas_rows < UI_ATLAS_DIM) {
+        uint16_t exponent = 0;
+        for (uint32_t h = g->atlas_rows; h < UI_ATLAS_DIM; h *= 2u) exponent += 1u << 10;
+        for (uint32_t i = 0; i < gn; i++) {
+            scale_atlas_y(&g->glyphs[i].uv_pos, exponent);
+            scale_atlas_y(&g->glyphs[i].uv_size, exponent);
+        }
+    }
     uint32_t upload_cn = cn;
     if (cn < g->prev_clip_count) {
         memset(g->clips + cn, 0, (size_t)(g->prev_clip_count - cn) * sizeof(ClipRect));

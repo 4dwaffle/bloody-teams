@@ -158,6 +158,7 @@ struct UiText {
 
     ColorEntry            *color_entries;
     ColorLayer            *color_layers;
+    uint32_t               color_layer_cap;
     uint32_t               color_layer_n;
     ShapedGlyph           *visual; // SHAPE_CAP: reordering scratch for right-to-left text
 
@@ -177,6 +178,7 @@ struct UiText {
     ShapeCacheEntry       *sc_entries;
     ShapedGlyph           *sc_glyphs;
     uint8_t               *sc_text;
+    uint32_t               sc_glyph_cap;
     uint32_t               sc_glyph_used;
     uint32_t               sc_text_used;
     uint64_t               shape_cache_hits;
@@ -766,10 +768,12 @@ UiText *ui_text_create(float scale) {
     t->lcd = SystemParametersInfoW(SPI_GETFONTSMOOTHING, 0u, &smooth, 0u) && smooth
         && SystemParametersInfoW(SPI_GETFONTSMOOTHINGTYPE, 0u, &kind, 0u) && kind == FE_FONTSMOOTHINGCLEARTYPE;
     t->sc_entries = calloc(SHAPE_CACHE_SLOTS, sizeof(ShapeCacheEntry));
-    t->sc_glyphs = malloc((size_t)SHAPE_CACHE_GLYPH_CAP * sizeof(ShapedGlyph));
+    t->sc_glyph_cap = SHAPE_CAP;
+    t->sc_glyphs = malloc((size_t)t->sc_glyph_cap * sizeof(ShapedGlyph));
     t->sc_text = malloc(SHAPE_CACHE_TEXT_CAP);
     t->color_entries = calloc(COLOR_CAP, sizeof(ColorEntry));
-    t->color_layers = malloc((size_t)COLOR_LAYER_CAP * sizeof(ColorLayer));
+    t->color_layer_cap = 256u;
+    t->color_layers = malloc((size_t)t->color_layer_cap * sizeof(ColorLayer));
     t->visual = malloc((size_t)SHAPE_CAP * sizeof(ShapedGlyph));
     if (!t->color_entries || !t->color_layers || !t->visual || !t->atlas || !t->scratch || !t->sc_entries || !t->sc_glyphs || !t->sc_text) {
         ui_text_destroy(t);
@@ -1135,6 +1139,18 @@ static uint32_t color_layers_of(UiText *t, IDWriteFontFace *face, uint16_t face_
             const DWRITE_COLOR_GLYPH_RUN *run = NULL;
             if (FAILED(en->lpVtbl->GetCurrentRun(en, &run)) || !run) break;
             for (UINT32 i = 0u; i < run->glyphRun.glyphCount && t->color_layer_n < COLOR_LAYER_CAP; i++) {
+                if (t->color_layer_n == t->color_layer_cap) {
+                    uint32_t cap = t->color_layer_cap * 2u;
+                    ColorLayer *layers = realloc(t->color_layers, (size_t)cap * sizeof(ColorLayer));
+                    if (!layers) {
+                        DW_RELEASE(en);
+                        t->color_layer_n = from;
+                        t->atlas_full = true;
+                        return 0u;
+                    }
+                    t->color_layers = layers;
+                    t->color_layer_cap = cap;
+                }
                 ColorLayer *l = &t->color_layers[t->color_layer_n++];
                 l->gid = run->glyphRun.glyphIndices[i];
                 l->ink = run->paletteIndex == 0xFFFFu;
@@ -1458,6 +1474,16 @@ static uint32_t shape_cached(
             || t->sc_text_used + utf8_len > SHAPE_CACHE_TEXT_CAP) {
             clear_shape_cache(t);
             empty_ix = home & (SHAPE_CACHE_SLOTS - 1u);
+        }
+        // Entries store offsets. If growth fails, return the shaped run without caching it.
+        if (t->sc_glyph_used + n > t->sc_glyph_cap) {
+            uint32_t cap = t->sc_glyph_cap;
+            while (cap < t->sc_glyph_used + n) cap *= 2u;
+            if (cap > SHAPE_CACHE_GLYPH_CAP) cap = SHAPE_CACHE_GLYPH_CAP;
+            ShapedGlyph *glyphs = realloc(t->sc_glyphs, (size_t)cap * sizeof(ShapedGlyph));
+            if (!glyphs) return n;
+            t->sc_glyphs = glyphs;
+            t->sc_glyph_cap = cap;
         }
         uint32_t t_off = t->sc_text_used;
         uint32_t g_off = t->sc_glyph_used;

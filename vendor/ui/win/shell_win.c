@@ -339,6 +339,7 @@ typedef struct WinShell {
     bool              custom_headless;
     bool              prefer_warp;
     bool              hidden;
+    bool              show_maximized; // a placement given while hidden asks for it
     bool              is_panel;
     // Custom title bar: the client area covers the caption; areas below drive WM_NCHITTEST.
     bool              borderless;
@@ -2953,7 +2954,8 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
     if (want_hidden) {
         ShowWindow(s->hwnd, SW_HIDE);
     } else {
-        ShowWindow(s->hwnd, s->no_key ? SW_SHOWNOACTIVATE : SW_SHOW);
+        ShowWindow(s->hwnd, s->no_key ? SW_SHOWNOACTIVATE : s->show_maximized ? SW_SHOWMAXIMIZED : SW_SHOW);
+        s->show_maximized = false;
         UpdateWindow(s->hwnd);
     }
     return 1uLL;
@@ -4431,6 +4433,7 @@ uint64_t blood_ui_set_window_placement(uint64_t host, int32_t x, int32_t y, int3
     if (s->hidden) {
         wp.showCmd = SW_HIDE;
         wp.flags = maximized ? WPF_RESTORETOMAXIMIZED : 0u;
+        s->show_maximized = maximized != 0uLL;
     } else {
         wp.showCmd = maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
     }

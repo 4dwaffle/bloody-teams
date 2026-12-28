@@ -39,7 +39,7 @@ Batch and test paths say `vendor/` instead of `pkg/`. `ui` also compiles `win/ic
 | Borderless window with its own title bar: `borderless: true`, `Style.window_area`, snap layouts on the maximize button | `shell_win.c`, `host/abi.blood`, `window/shell.blood`, `app/spec.blood` |
 | Files dragged in: `InputKind.Files` over, drop and leave | `shell_win.c`, `ui_inbox.h`, `step.blood` |
 | Window state, minimize, maximize, close, activate, flash, saved placement: `Window.state/op/placement/set_placement`, `Cmds.window(op)` | `shell_win.c`, `window/shell.blood`, `app.blood` |
-| `ui.Waker`: any thread wakes the UI loop | `shell_win.c`, `host/abi.blood` |
+| `ui.Waker`: any thread wakes the UI loop, also when it wakes it between two sleeps | `shell_win.c`, `host/abi.blood` |
 | `ui.Waker.warm_up`: a thread opens the graphics device while the program loads, so the first window does not wait for it | `d3d12_win.c` (`warm_up_main`), `host/abi.blood` |
 | `set_ui_scale` from 0.5 to 4 zooms like a browser: the window keeps its size | `shell_win.c` |
 | Color emoji, bidi shaping and order, fonts from memory (`register_font`, `"mem:name"`), caret stops from the shaped line | `text_win.c`, `dwrite_c.h` |

@@ -2694,8 +2694,12 @@ static void close_shell_discard(void *ptr) { destroy_shell((WinShell *)ptr, fals
 // 2. blood_ui_open
 // The thread that runs the event loop, for blood_ui_wake.
 static volatile LONG g_ui_tid = 0;
+// Set until the loop is about to sleep or has slept. The message alone gets lost: whatever empties the queue between two
+// sleeps takes it, and the loop would sleep to the end with an answer waiting.
+static volatile LONG g_woken = 0;
 
 uint64_t blood_ui_wake(void) {
+    (void)InterlockedExchange(&g_woken, 1);
     LONG tid = InterlockedCompareExchange(&g_ui_tid, 0, 0);
     return tid != 0 && PostThreadMessageW((DWORD)tid, WM_NULL, 0, 0) ? 1uLL : 0uLL;
 }
@@ -3169,7 +3173,8 @@ static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf
         s->next_tick_ns = now;
     }
     bool frame_ready_woke = false;
-    if (empty && !explicit_wake && !ui_shell_core_is_closing(&s->core)) {
+    bool woken = wait_ms > 0uLL && InterlockedExchange(&g_woken, 0) != 0;
+    if (empty && !explicit_wake && !woken && !ui_shell_core_is_closing(&s->core)) {
         DWORD timeout = wait_ms > 2000uLL ? 2000u : (DWORD)wait_ms;
         HANDLE frame_ev = NULL;
         if (drive_ticks) {
@@ -3201,6 +3206,8 @@ static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf
                 ui_gpu_note_frame_latency_ready(s->gpu);
                 frame_ready_woke = true;
             }
+            // Who asked for the loop has it now.
+            (void)InterlockedExchange(&g_woken, 0);
         }
         pump_win_messages();
         if (ui_shell_core_is_closing(&s->core)) return 0uLL;
@@ -4335,8 +4342,10 @@ uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *fea
 void blood_ui_wait(uint64_t wait_ms) {
     (void)InterlockedExchange(&g_ui_tid, (LONG)GetCurrentThreadId());
     if (wait_ms == 0uLL || tl_win_in_live_cb) return;
+    if (InterlockedExchange(&g_woken, 0) != 0) { pump_win_messages(); return; }
     DWORD timeout = wait_ms > 2000uLL ? 2000u : (DWORD)wait_ms;
     (void)MsgWaitForMultipleObjectsEx(0u, NULL, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    (void)InterlockedExchange(&g_woken, 0);
     pump_win_messages();
 }
 

@@ -66,15 +66,16 @@ Windows 11, over Remote Desktop, window of 2506 x 1653 pixels, with other progra
 `tools/compare-builds.ps1 -Programs <a.exe>,<b.exe>` starts builds in turns and prints a table. Only numbers of one table compare: memory depends on the
 driver, the screen and what else runs. On 2026-12-27, Ryzen 9 9950X, Windows 11 over Remote Desktop:
 
-| `--demo`, six windows and cards, middle of 10 starts (lowest to highest) | f329ef8 with Blood 0.0.25 | Package of this change |
+| `--demo`, the window and its cards, middle of 10 starts (lowest to highest) | f329ef8 with Blood 0.0.25 | Package of this change |
 |---|---|---|
-| Program | 54.9 MB | 39.1 MB |
-| Start until the window is there | 238 ms (225 to 264) | 199 ms (180 to 245) |
-| Start until its content is there | 388 ms (370 to 430) | 320 ms (275 to 359) |
-| Private memory | 252 MB (251 to 257) | 196 MB (195 to 198) |
-| Working set | 168 MB (168 to 171) | 141 MB (141 to 143) |
-| Threads | 94 | 40 |
-| **An empty account, one window:** private memory, working set | 201 MB, 136 MB | 124 MB, 111 MB |
+| Program | 54.9 MB | 39.2 MB |
+| Start until the window is there | 250 ms (233 to 293) | 224 ms (203 to 268) |
+| Start until its content is there | 414 ms (374 to 470) | 271 ms (252 to 327) |
+| Private memory | 267 MB (266 to 271) | 184 MB (182 to 186) |
+| Working set | 185 MB (185 to 187) | 149 MB (148 to 150) |
+| Threads | 100 | 42 |
+| Processor time in a second, untouched, over 30 s | 8 to 10 ms | 6 to 10 ms |
+| **An empty account, one window:** private memory, working set | 217 MB, 151 MB | 136 MB, 128 MB |
 
 What keeps it so:
 
@@ -82,6 +83,8 @@ What keeps it so:
   frame before, so the first two or three frames are not right yet, and nobody sees them.
 - A thread costs about 1.5 MB, because Blood gives each an arena of 1 MB. The workers beside the window start when a job finds none free and leave after ten
   seconds without one (`teams/app/lanes.blood`). Do not start a worker that only waits.
+- The queues of an organization and of the calls have one waiter each, and a task only for work that is there (`teams/state/dispatch.blood`).
+- Until the window shows it cannot have the focus. What depends on the focus asks `State.main_comes` too, or a start behaves as if nobody looked.
 - Each window has a renderer of its own. Its buffers begin small and grow; the arrays a frame is put together in are borrowed for it.
 - Of the Noto font the program holds only the flags and keycaps (`tools/pack-noto-flags.py`), and translations are compressed (`tools/pack-locales.py`).
   Run these after a change of the font or of `teams/base/locales`; tests compare the translations.

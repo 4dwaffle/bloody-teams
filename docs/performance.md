@@ -80,17 +80,16 @@ driver, the screen and what else runs. On 2026-12-28, Ryzen 9 9950X, Windows 11 
 Both were programs with windows here. A plain build is a console program: started through the shell, Windows opens a console for it first, which takes about
 75 ms that the package never needs. The scripts start programs without the shell for that reason.
 
-A second round, also on 2026-12-28, plain builds as programs with windows beside each other. The first two rows are the start with a cached account and were
-measured with the change of the start alone:
+A second round, also on 2026-12-28, both as finished packages in turns:
 
-| | Before | After |
+| | Package of the first round | Package of the second |
 |---|---|---|
-| Cached account: start until the window is there (14 starts) | 247 ms (236 to 263) | 173 ms (154 to 185) |
-| Cached account: start until 95 % of the picture is there | 385 ms | 309 ms |
-| `--demo`: content is there (14 starts) | 289 ms (258 to 436) | 302 ms (250 to 325), no clear difference |
-| `--demo`: private memory, threads | 212 MB, 42 | 177 MB, 34 |
-| An empty account, one window: private memory, threads | 136 MB, 44 | 118 MB, 33 |
-| Program | 43.9 MB | 42.9 MB |
+| Cached account: start until the window is there (14 starts) | 255 ms (222 to 283) | 203 ms (193 to 224) |
+| Cached account: start until 95 % of the picture is there | 589 ms (482 to 633) | 409 ms (380 to 551) |
+| `--demo`: content is there (12 starts) | 340 ms (302 to 1355) | 334 ms (298 to 628), no clear difference |
+| `--demo`: private memory, threads | 185 MB, 42 | 157 MB, 34 |
+| An empty account, one window: private memory, threads | 136 MB, 44 | 119 MB, 32 |
+| Program | 39.2 MB | 38.4 MB |
 
 A window with a graphics device and nothing else takes 38 MB and 10 threads here: that is the driver, and the floor of the memory.
 

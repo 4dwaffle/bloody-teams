@@ -15,14 +15,14 @@ pub fn SyncEngine.schedule_message_with_rekey(e: SyncEngine, conversation_id: st
             if thread_root_id.is_some() { fail error }
             let chat = e.recover_one_on_one(conversation_id, error)?
             let name = e.sender_name()?
-            ScheduledSend { draft: Remote.create_scheduled(e.connection, chat.conversation_id, html, send_at, name)?, recovered: .Some(chat) }
+            ScheduledSend { draft: Remote.create_scheduled(e.connection, chat.conversation_id, html, object_of([]), send_at, name)?, recovered: .Some(chat) }
         }
     }
 }
 
 priv fn SyncEngine.create_scheduled(e: SyncEngine, conversation_id: str, thread_root_id: Option<str>, html: str, send_at: std.time.Timestamp) -> teams.chatsvc.ScheduledDraft needs { EngineIo } fails { Error } {
     let id = e.inner_thread_id(conversation_id, thread_root_id)?
-    Remote.create_scheduled(e.connection, id, html, send_at, e.sender_name()?)?
+    Remote.create_scheduled(e.connection, id, html, object_of([]), send_at, e.sender_name()?)?
 }
 
 pub fn SyncEngine.scheduled_messages(e: SyncEngine) -> Vec<teams.chatsvc.ScheduledDraft> needs { Remote } fails { Error } {
@@ -31,8 +31,71 @@ pub fn SyncEngine.scheduled_messages(e: SyncEngine) -> Vec<teams.chatsvc.Schedul
     drafts
 }
 
-pub fn SyncEngine.update_scheduled(e: SyncEngine, draft: teams.chatsvc.ScheduledDraft, html: str) -> teams.chatsvc.ScheduledDraft needs { EngineIo } fails { Error } {
-    Remote.update_scheduled(e.connection, draft, html, e.sender_name()?)?
+/// The scheduled message as a message of its conversation, so that its mentions, quotes, files and pictures are read like those of others.
+pub fn scheduled_record(draft: teams.chatsvc.ScheduledDraft) -> Option<teams.store.MessageRecord> from {} needs { LocalTime } {
+    let native = object_of([
+        ("id", json_str(if draft.id.is_empty() { draft.client_message_id } else { draft.id }))
+        ("messagetype", json_str("RichText/Html"))
+        ("content", json_str(draft.html))
+        ("originalarrivaltime", json_str(std.time.format_rfc3339(draft.send_at)))
+        ("properties", draft.properties.clone())
+    ])
+    message_record(draft.inner_thread_id, teams.core.native.graph_message(draft.inner_thread_id, native)?)
+}
+
+/// The body and the `properties` of a scheduled message whose text becomes `html`. What the message box cannot change stays: files,
+/// pictures, cards and importance, and with `keep_quotes` the quotes. Pictures go after the text. `None` when a mention has no chat
+/// service id.
+pub fn changed_scheduled(draft: teams.chatsvc.ScheduledDraft, html: str, all: Vec<MentionInput>, keep_quotes: bool) -> Option<(str, std.json.Value)> from {} needs { LocalTime } {
+    let (text, sent) = apply_mentions(html, all)
+    let entries = mention_entries(sent)?
+    let quotes = teams.core.native.inline_quotes(draft.html)
+    let own = if quotes.is_empty() { draft.html.clone() } else { quotes[quotes.len() - 1].rest.clone() }
+    let body = if keep_quotes { draft.html[0..draft.html.len() - own.len()].clone() } else { "" }
+    body.push(chatsvc_mention_html(text, sent))
+    if scheduled_record(draft) is .Some(record) { body.push(edit_preserved(record).images_html) }
+    let properties = teams.chatsvc.kept_properties(draft.properties, body)
+    properties.retain({ one => one.0 != "mentions" })
+    properties.push(("mentions", json_str(json_list(entries).encode())))
+    let quoted = json_field(draft.properties, "qtdMsgs")
+    properties.push(("qtdMsgs", if keep_quotes && !quoted.is_null() { quoted } else { json_str("[]") }))
+    .Some((body, object_of(properties)))
+}
+
+pub fn SyncEngine.update_scheduled(e: SyncEngine, draft: teams.chatsvc.ScheduledDraft, html: str, all: Vec<MentionInput>, keep_quotes: bool) -> teams.chatsvc.ScheduledDraft needs { EngineIo } fails { Error } {
+    let known = e.with_chatsvc_ids(e.with_bot_app_ids(scheduled_place(draft).0, all))?
+    let (body, properties) = changed_scheduled(draft, html, known, keep_quotes) ?? fail Error.Unsupported { what: "a team or tag mention in a scheduled message" }
+    Remote.update_scheduled(e.connection, draft, body, properties, e.sender_name()?)?
+}
+
+/// The conversation of a scheduled message, and the post it answers.
+priv fn scheduled_place(draft: teams.chatsvc.ScheduledDraft) -> (str, Option<str>) from {} {
+    if cut(draft.inner_thread_id, ";messageid=") is .Some((id, root)) { (id.clone(), .Some(root.clone())) } else { (draft.inner_thread_id.clone(), .None) }
+}
+
+const CANCEL_TRIES: u32 = 3
+const CANCEL_PAUSE: std.time.Duration = std.time.millis(1000)
+
+/// Posts a scheduled message now exactly as Teams stored it, and then takes the scheduled one away: in this order nothing is lost.
+/// False when it went out but still waits as well.
+pub fn SyncEngine.send_scheduled_now(e: SyncEngine, draft: teams.chatsvc.ScheduledDraft) -> bool needs { EngineIo } fails { Error } {
+    let (id, root) = scheduled_place(draft)
+    let in_channel = !is_meeting_thread(id) && (try e.resolve_stored(id)) is .Ok(.Channel { .. })
+    let to = if root is .Some(post) { teams.chatsvc.ConversationRef.channel_reply(id, post) } else if in_channel { teams.chatsvc.ConversationRef.channel_root(id) } else { teams.chatsvc.ConversationRef.chat(id) }
+    let properties = teams.chatsvc.kept_properties(draft.properties, draft.html)
+    let quoted = json_field(draft.properties, "qtdMsgs")
+    if !quoted.is_null() { properties.push(("qtdMsgs", quoted)) }
+    let _ = Remote.post_chatsvc_message(e.connection, to, draft.html, e.sender_name()?, object_of(properties))?
+    let taken = false
+    for attempt in 0..CANCEL_TRIES {
+        if attempt > 0 { std.sys.Clock.sleep(CANCEL_PAUSE) }
+        if (try e.cancel_scheduled(draft.id)).is_ok() {
+            taken = true
+            break
+        }
+    }
+    if (try e.fetch_newer(id)) is .Err(error) { e.report("cannot refresh after sending a scheduled message: $error") }
+    taken
 }
 
 pub fn SyncEngine.cancel_scheduled(e: SyncEngine, draft_id: str) needs { Remote } fails { Error } { Remote.cancel_scheduled(e.connection, draft_id)? }

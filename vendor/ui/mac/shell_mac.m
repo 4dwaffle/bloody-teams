@@ -2599,6 +2599,9 @@ static bool event_is_close_key(NSEvent *e) {
 // fields rather than being swallowed by AppKit or an obscured hosted sibling view. When
 // `skip_close_key` is true (a Cmd chord addressed to a non-key tabbed window), skips the Window
 // submenu on W/keyCode 13 without mutating `g_close_menu_item` or closing the key window.
+// The Apple menu is not in `itemArray`: only the whole bar finds its Lock Screen (Ctrl+Cmd+Q) and
+// Log Out (Cmd+Shift+Q). The bar would take Edit chords too, so it only gets those of Q.
+static uint32_t key_base_char(NSEvent *e);
 static bool menu_bar_perform_key(NSEvent *e, bool skip_close_key) {
     NSMenu *bar = [NSApp mainMenu];
     if (!bar || !e || e.type != NSEventTypeKeyDown) return false;
@@ -2609,7 +2612,7 @@ static bool menu_bar_perform_key(NSEvent *e, bool skip_close_key) {
         if (!sub || sub == g_edit_menu || sub == skip_menu) continue;
         if ([sub performKeyEquivalent:e]) return true;
     }
-    return false;
+    return key_base_char(e) == 'q' && [bar performKeyEquivalent:e];
 }
 
 static void ensure_app_initialized(NSString *title) {

@@ -339,7 +339,7 @@ typedef struct WinShell {
     bool              custom_headless;
     bool              prefer_warp;
     bool              hidden;
-    bool              show_maximized; // a placement given while hidden asks for it
+    bool              placing_hidden;
     bool              is_panel;
     // Custom title bar: the client area covers the caption; areas below drive WM_NCHITTEST.
     bool              borderless;
@@ -1320,6 +1320,16 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             if (s->ignores_mouse) return HTTRANSPARENT;
             if (has_areas(s)) return borderless_hit(s, hwnd, wp, lp);
             return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+
+        case WM_WINDOWPOSCHANGING: {
+            // Let Windows maximize the hidden window and keep its restore bounds.
+            // Only the reveal after the first completed frame may show or activate it.
+            if (s->placing_hidden) {
+                WINDOWPOS *pos = (WINDOWPOS *)lp;
+                pos->flags = (pos->flags & ~SWP_SHOWWINDOW) | SWP_NOACTIVATE | SWP_NOZORDER;
+            }
+            return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+        }
 
         case WM_NCCALCSIZE: {
             if (!s->borderless || !wp) return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
@@ -2954,8 +2964,7 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
     if (want_hidden) {
         ShowWindow(s->hwnd, SW_HIDE);
     } else {
-        ShowWindow(s->hwnd, s->no_key ? SW_SHOWNOACTIVATE : s->show_maximized ? SW_SHOWMAXIMIZED : SW_SHOW);
-        s->show_maximized = false;
+        ShowWindow(s->hwnd, s->no_key ? SW_SHOWNOACTIVATE : SW_SHOW);
         UpdateWindow(s->hwnd);
     }
     return 1uLL;
@@ -4360,8 +4369,7 @@ uint64_t blood_ui_window_op(uint64_t host, uint64_t op) {
         case UI_OP_CLOSE: (void)PostMessageW(s->hwnd, WM_CLOSE, 0, 0); return 1uLL;
         case UI_OP_ACTIVATE:
             s->hidden = false;
-            ShowWindow(s->hwnd, IsIconic(s->hwnd) ? SW_RESTORE : s->show_maximized ? SW_SHOWMAXIMIZED : SW_SHOW);
-            s->show_maximized = false;
+            ShowWindow(s->hwnd, IsIconic(s->hwnd) ? SW_RESTORE : SW_SHOW);
             (void)SetForegroundWindow(s->hwnd);
             return 1uLL;
         case UI_OP_FLASH:
@@ -4431,12 +4439,9 @@ uint64_t blood_ui_set_window_placement(uint64_t host, int32_t x, int32_t y, int3
     WINDOWPLACEMENT wp = { .length = sizeof(wp) };
     if (!GetWindowPlacement(s->hwnd, &wp)) return 0uLL;
     wp.rcNormalPosition = want;
-    if (s->hidden) {
-        wp.showCmd = SW_HIDE;
-        wp.flags = maximized ? WPF_RESTORETOMAXIMIZED : 0u;
-        s->show_maximized = maximized != 0uLL;
-    } else {
-        wp.showCmd = maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
-    }
-    return SetWindowPlacement(s->hwnd, &wp) ? 1uLL : 0uLL;
+    wp.showCmd = maximized ? SW_SHOWMAXIMIZED : s->hidden ? SW_HIDE : SW_SHOWNORMAL;
+    s->placing_hidden = s->hidden;
+    BOOL placed = SetWindowPlacement(s->hwnd, &wp);
+    s->placing_hidden = false;
+    return placed ? 1uLL : 0uLL;
 }

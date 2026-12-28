@@ -78,6 +78,7 @@ What the Windows table asks for is there too, unless this says otherwise. `shade
 | `ui.Waker` and `warm_up`: any thread wakes the loop; a thread opens the device and all pipelines, which every window then shares | `shell_mac.m`, `metal_mac.m` |
 | Zoom from 0.5 to 4 | `shell_mac.m` |
 | Punctuation and digits go by the place of the key; letters by their label, and by their place where the label is not Latin | `shell_mac.m` (`key_base_char`) |
+| Lock Screen (Ctrl+Cmd+Q) and Log Out (Cmd+Shift+Q) of the Apple menu work while a window has the focus | `shell_mac.m` (`menu_bar_perform_key`) |
 | Fonts from memory; `FONT_OBLIQUE` takes the italic face of the family, or slants the letters | `metal_mac.m` |
 | SVG icons, in the icon atlas, up to 256 pixels sharp | `icon_mac.c` (new), `metal_mac.m` |
 | 1024 images. New pixels for one already went into a free texture of its own | `metal_mac.m` |

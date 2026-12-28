@@ -154,6 +154,10 @@ typedef struct UiWinSurface {
 
 typedef struct UiGpu UiGpu;
 
+// A hidden window can measure text while warm-up still holds the device lock.
+bool     ui_gpu_warming(void);
+UiGpu   *ui_gpu_prepare(const UiWinSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale);
+bool     ui_gpu_start(UiGpu *g, UiWinSurfaceKind kind);
 UiGpu   *ui_gpu_create(const UiWinSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale);
 void     ui_gpu_destroy(UiGpu *g);
 bool     ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale);

@@ -74,16 +74,40 @@ pub fn State.of_account(session: teams.app_session.AccountSession, with: teams.a
 }
 
 /// Follows the theme files until `watch` stops, so saving one restyles the app without a restart.
-fn follow_themes(watch: teams.ui_kit.theme.Watch, dir: str, done: std.sync.Channel<Msg>)
-    needs { ui.Waker, teams.ui_kit.theme.FolderWatch, std.sys.Fs }
+fn follow_themes(watch: teams.ui_kit.theme.Watch, done: std.sync.Channel<Msg>)
+    needs { ui.Waker, teams.ui_kit.theme.FolderWatch, std.sys.Env, std.sys.Fs }
 {
     while watch.changed(std.u32.MAX.to_u64()) {
         // A save is several file events; read once they have stopped.
         while watch.changed(teams.widgets.active_appearance.THEME_FILE_SETTLE_MS.to_u64()) {}
-        let _ = done.send(Msg.ThemeFiles { sources: teams.ui_kit.theme.user_sources(dir) })
+        let _ = done.send(Msg.ThemeFiles { sources: teams.ui_kit.theme.read_sources() })
         let _ = ui.Waker.wake()
     }
 }
+
+/// Wakes the window loop directly whenever any organization's backend state changes, without a waiter thread.
+layer WakingBackends: teams.state.Backends needs { teams.state.Backends, ui.Waker } {
+    fn open(home: Option<teams.state.BackendId>, active: bool) -> teams.state.BackendId {
+        let id = teams.state.Backends.open(home, active)
+        let _ = ui.Waker.wake()
+        id
+    }
+    fn with(id: teams.state.BackendId, body: |mut teams.state.BackendState| -> ()) -> () {
+        teams.state.Backends.with(id, body)
+        let _ = ui.Waker.wake()
+    }
+    fn look(id: teams.state.BackendId, body: |mut teams.state.BackendState| -> ()) -> () { teams.state.Backends.look(id, body) }
+    fn close(id: teams.state.BackendId) -> () {
+        teams.state.Backends.close(id)
+        let _ = ui.Waker.wake()
+    }
+    fn all() -> Vec<teams.state.BackendId> { teams.state.Backends.all() }
+    fn engine(id: teams.state.EngineId) -> Option<teams.core.SyncEngine> { teams.state.Backends.engine(id) }
+    fn generation() -> u64 { teams.state.Backends.generation() }
+    fn wait(seen: u64, timeout: std.time.Duration) -> () { teams.state.Backends.wait(seen, timeout) }
+}
+
+linear struct AppTask { task: std.tasks.Task<(), std.tasks.NoError> }
 
 fn wall_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1000000 }
 
@@ -101,17 +125,6 @@ pub struct Run {
     pub hidden: bool
     /// Ends the program when something still works a while after the window is gone. A test may not.
     pub ends_late_tasks: bool = false
-}
-
-/// Turns the loop at once when a sync has told something. The loop also looks by itself, but only a few times a second.
-fn follow_syncs() needs { ui.Waker, teams.state.Backends, std.sys.Clock, std.tasks.Tasks } {
-    let seen = teams.state.Backends.generation()
-    while !std.tasks.scope_cancelled() {
-        teams.state.Backends.wait(seen, std.time.seconds(5))
-        let now = teams.state.Backends.generation()
-        if now != seen { let _ = ui.Waker.wake() }
-        seen = now
-    }
 }
 
 /// Does what a message handler cannot: starts the program again, signs out, ends the loop. Gives what did not work, for the state that asked.
@@ -143,6 +156,115 @@ priv fn is_away(mut r: ui.app.Runner<Win, Msg>) -> bool needs { ui.WindowHost } 
 /// job loads them.
 priv const CALL_PICTURE: str = "call-"
 
+/// What the window loop asks its background supervisor to start lazily.
+enum LazyTask {
+    Player
+    Previews
+    Themes { watch: teams.ui_kit.theme.Watch }
+    Agents
+}
+
+/// One task forked by `serve_background`: either a lane worker or an optional subsystem started on demand.
+enum BgTask {
+    Lane
+    Player
+    Previews
+    Themes { watch: teams.ui_kit.theme.Watch }
+    Agents
+}
+
+/// Takes one of `tasks` and does it. Tasks may start in another order than they were asked for, so `id` is that of the task which runs, and not of what it takes:
+/// what leaves is joined by it, and joining one that still runs would hold up every lane.
+priv fn run_bg_task(
+    tasks: std.sync.Channel<BgTask>,
+    crews: std.sync.Shared<std.sync.Mutex<Crews>>,
+    plays: std.sync.Channel<Play>,
+    done: std.sync.Channel<Msg>,
+    waited: std.sync.Channel<Waited>,
+    store: teams.store.Store,
+    left: std.sync.Channel<u64>,
+    hub: Option<teams.mcp.AgentHub>,
+    agent_jobs: std.sync.Channel<teams.agents_state.AgentsJob>,
+    agents_found: std.sync.Channel<teams.agents_state.AgentsDone>,
+    id: u64,
+) needs { WorkerIo, teams.agents_shell.ServeIo, teams.ui_kit.theme.FolderWatch, teams.call_shell.PreviewIo, teams.viewers.Mpv, std.sys.Env } {
+    if tasks.try_recv() is .Ok(one) {
+        match one {
+            .Lane => take_jobs(crews, done, waited, store, left, id),
+            .Player => serve_player(plays, done),
+            .Previews => teams.call_shell.serve_previews(),
+            .Themes { watch } => follow_themes(watch, done),
+            .Agents => serve_agents(hub, store, agent_jobs, agents_found),
+        }
+    }
+}
+
+/// Starts optional background tasks only when first needed, and runs the lane dispatcher on the same task.
+priv fn serve_background(
+    work: std.sync.Channel<Waiting>,
+    lazy: std.sync.Channel<LazyTask>,
+    plays: std.sync.Channel<Play>,
+    done: std.sync.Channel<Msg>,
+    waited: std.sync.Channel<Waited>,
+    store: teams.store.Store,
+    hub: Option<teams.mcp.AgentHub>,
+    agent_jobs: std.sync.Channel<teams.agents_state.AgentsJob>,
+    agents_found: std.sync.Channel<teams.agents_state.AgentsDone>,
+) needs { WorkerIo, teams.agents_shell.ServeIo, teams.ui_kit.theme.FolderWatch, teams.call_shell.PreviewIo, teams.viewers.Mpv, std.sys.Env } {
+    let crews = new_crews()
+    let left = std.sync.Channel.unbounded<u64>()
+    let tasks = std.sync.Channel.unbounded<BgTask>()
+    scope {
+        let running = Vec.new_linear<Worker>()
+        let has_player = false
+        let has_previews = false
+        let has_themes = false
+        let has_agents = false
+        let last_id: u64 = 0
+        loop {
+            let spawn: Vec<BgTask> = []
+            while lazy.try_recv() is .Ok(ask) {
+                match ask {
+                    .Player => if !has_player { has_player = true; spawn.push(.Player) },
+                    .Previews => if !has_previews { has_previews = true; spawn.push(.Previews) },
+                    .Themes { watch } => if !has_themes { has_themes = true; spawn.push(.Themes { watch }) },
+                    .Agents => if !has_agents { has_agents = true; spawn.push(.Agents) },
+                }
+            }
+            if spawn.is_empty() {
+                let next = work.recv() catch { std.sync.ChannelClosed { .. } => break }
+                while left.try_recv() is .Ok(id) { join_worker(mut running, id) }
+                let one = move next
+                if !one.wake {
+                    let lane = lane_of(one.job)
+                    if give(crews, lane, move one) { spawn.push(.Lane) }
+                }
+            }
+            for bg in move spawn {
+                last_id += 1
+                let id = last_id
+                let _ = tasks.try_send(bg)
+                let task = fork { run_bg_task(tasks, crews, plays, done, waited, store, left, hub, agent_jobs, agents_found, id) }
+                running.push_linear(Worker { id, task })
+            }
+        }
+        close_crews(crews)
+        for one in move running {
+            let Worker { task, .. } = one
+            let _ = std.tasks.Task.join_ok(move task)
+        }
+    }
+    left.release()
+    tasks.release()
+    std.sync.Shared.release_mutex(move crews)
+}
+
+/// Wakes `serve_background` so it starts a lazy task right away, even when no lane job was queued.
+priv fn ask_lazy(lazy: std.sync.Channel<LazyTask>, work: std.sync.Channel<Waiting>, move ask: LazyTask) {
+    let _ = lazy.send(move ask)
+    let _ = work.send(Waiting { job: no_job(), since: 0, wake: true })
+}
+
 /// Runs until the window closes, or until `stop` says so. `stop` is asked in each turn and may post messages, so a test can act as the user.
 /// A guest organization to sync goes into `guests`.
 pub fn run_app(mut s: State, store: teams.store.Store, opts: Run, guests: std.sync.Channel<teams.app_session.GuestRun>, stop: |State, mut Vec<Msg>| -> bool) needs { Io } {
@@ -164,21 +286,34 @@ pub fn run_app(mut s: State, store: teams.store.Store, opts: Run, guests: std.sy
     let plays = std.sync.Channel.unbounded<Play>()
     let agent_jobs = std.sync.Channel.unbounded<teams.agents_state.AgentsJob>()
     let agents_found = std.sync.Channel.unbounded<teams.agents_state.AgentsDone>()
+    let lazy = std.sync.Channel.unbounded<LazyTask>()
     let hub = s.agents.hub()
+    let theme_watch: Option<teams.ui_kit.theme.Watch> = .None
+    let themes_watched: Vec<str> = []
+    if opts.follows_themes {
+        let targets = teams.ui_kit.theme.existing_watch_targets()
+        if !targets.is_empty() {
+            let w = teams.ui_kit.theme.Watch.over(targets)
+            theme_watch = .Some(w)
+            themes_watched = targets.clone()
+            ask_lazy(lazy, work, .Themes { watch: w })
+        }
+    }
+    let player_started = false
+    let previews_started = false
+    let agents_started = false
+    if s.agents.needs_service() {
+        agents_started = true
+        ask_lazy(lazy, work, .Agents)
+    }
+    let settings_was_open = false
     // The tasks may read only a copy of the environment.
     provide { std.sys.Env = std.sys.Env.Snapshot } { scope {
         let lanes_ended = std.sync.Channel.unbounded<()>()
         let workers = fork {
-            serve_lanes(work, done, waited, store)
+            serve_background(work, lazy, plays, done, waited, store, hub, agent_jobs, agents_found)
             let _ = lanes_ended.send(())
         }
-        let watch = teams.ui_kit.theme.Watch.over(if opts.follows_themes { teams.ui_kit.theme.watch_targets() } else { [] })
-        let theme_dir = teams.ui_kit.theme.themes_dir() ?? ""
-        let themes = fork { if opts.follows_themes { follow_themes(watch, theme_dir, done) } }
-        let syncs = fork { follow_syncs() }
-        let player = fork { serve_player(plays, done) }
-        let previews = fork { teams.call_shell.serve_previews() }
-        let agents = fork { serve_agents(hub, store, agent_jobs, agents_found) }
         // Without a screen there is nothing to put into the tray or to hear.
         let desk = teams.notify_shell.Desk.open(s.app.mode.demo || opts.headless, s.look.settings.app_icon)
         mark("tray and sounds")
@@ -225,7 +360,12 @@ pub fn run_app(mut s: State, store: teams.store.Store, opts: Run, guests: std.sy
             trace.drawn(s)
             s.take_done(done)
             gate.look(s.is_settled(), wall_ms())
-            for job in move gate.pass_agents(s.agents.take_jobs()) { let _ = agent_jobs.try_send(move job) }
+            let passed_agents = gate.pass_agents(s.agents.take_jobs())
+            if (!passed_agents.is_empty() || s.agents.needs_service()) && !agents_started {
+                agents_started = true
+                ask_lazy(lazy, work, .Agents)
+            }
+            for job in move passed_agents { let _ = agent_jobs.try_send(move job) }
             loop { match agents_found.try_recv() { .Ok(found) => s.waiting.push(Msg.AgentsFound { done: found }), .Err(_) => break } }
             s.now_ms = wall_ms()
             teams.base.native_dumps.heartbeat()
@@ -237,7 +377,8 @@ pub fn run_app(mut s: State, store: teams.store.Store, opts: Run, guests: std.sy
             if !s.news.is_empty() { s.waiting.push(Msg.Pump) }
             // Slow locks of the store and its warnings.
             for line in teams.store.take_reports() { teams.base.diagnostics.record(line) }
-            if s.now_ms - ticked >= (if s.splash.is_up() { STILL_RECHECK_MS } else { 1000 }) {
+            let splash_done = s.splash.is_up() && phase(facts(s), s.strings) == .Ready
+            if splash_done || s.now_ms - ticked >= (if s.splash.is_up() { STILL_RECHECK_MS } else { 1000 }) {
                 ticked = s.now_ms
                 if s.tick_shows() { r.post(Msg.Tick) }
             }
@@ -246,7 +387,13 @@ pub fn run_app(mut s: State, store: teams.store.Store, opts: Run, guests: std.sy
                 r.post(Msg.UserActive { on: now_active })
                 teams.state.set_backend_activity(now_active)
             }
-            for guest in move std.mem.replace(mut s.guests, []) { let _ = guests.send(move guest) }
+            for guest in move std.mem.replace(mut s.guests, []) {
+                if s.loaded.backend_of(s.loaded.home_id()) is .Some(home) {
+                    teams.state.start_guest(home, teams.state.GuestStart { id: guest.id, org: guest.org, store: guest.store })
+                } else {
+                    let _ = guests.send(move guest)
+                }
+            }
             if !s.asks.is_empty() {
                 let quit = false
                 let raise: Vec<u64> = []
@@ -255,7 +402,14 @@ pub fn run_app(mut s: State, store: teams.store.Store, opts: Run, guests: std.sy
                 for n in raise { if n == 0 { s.notes.show_main() } else { let _ = r.with_window(Win.Chat { n }) { mut w => { let _ = w.op(.Activate) } } } }
                 if quit { r.request_quit() }
             }
-            for one in move std.mem.replace(mut s.plays, []) { let _ = plays.send(move one) }
+            let new_plays = std.mem.replace(mut s.plays, [])
+            if !new_plays.is_empty() {
+                if !player_started {
+                    player_started = true
+                    ask_lazy(lazy, work, .Player)
+                }
+                for one in move new_plays { let _ = plays.send(move one) }
+            }
             s.main_window = r.native_window(Win.Main).to_i64()
             for event in s.page_events() { r.post(Msg.PageEvent { n: event.0, event: event.1.clone() }) }
             let wait: u64 = if s.has_pages() { 30 } else { 250 }
@@ -272,6 +426,10 @@ pub fn run_app(mut s: State, store: teams.store.Store, opts: Run, guests: std.sy
             } else if s.views.waits && r.window(Win.Main) is .Some(info) && info.focused { r.post(Msg.Seen) }
             if s.follow_device_preview(mut wait) { r.invalidate(Win.Main) }
             s.follow_calls(mut r, mut wait)
+            if !previews_started && teams.call_shell.previews_have_work() {
+                previews_started = true
+                ask_lazy(lazy, work, .Previews)
+            }
             s.follow_pop_outs(mut r, mut wait)
             let pictures_since = std.sys.Clock.now()
             // Nobody sees what moves in a window that is minimized or in the tray.
@@ -287,9 +445,16 @@ pub fn run_app(mut s: State, store: teams.store.Store, opts: Run, guests: std.sy
             if s.tips.follow(r.slot_hint(0), s.now_ms, mut wait) { r.invalidate_all() }
             let focus: teams.widgets.shortcuts.Focus = if r.slot_typing(0) { .Field } else { .Shell }
             if focus != s.focus { r.post(Msg.Focus { at: focus }) }
+            let check_themes = false
+            let settings_open = s.settings.is_open()
+            if settings_open && !settings_was_open { check_themes = true }
+            settings_was_open = settings_open
             if r.window(Win.Main) is .Some(info) {
                 width = info.w
-                if info.focused && !active { r.post(Msg.SystemLook { system: teams.ui_kit.appearance.system_theme() }) }
+                if info.focused && !active {
+                    r.post(Msg.SystemLook { system: teams.ui_kit.appearance.system_theme() })
+                    check_themes = true
+                }
                 // Without a window nobody can give the focus to anything.
                 active = info.focused || opts.headless || s.main_comes(r)
                 if s.pane.window_active != active { r.post(Msg.Active { on: active }) }
@@ -311,9 +476,23 @@ pub fn run_app(mut s: State, store: teams.store.Store, opts: Run, guests: std.sy
                     }
                 }
             }
+            if opts.follows_themes && check_themes {
+                let targets = teams.ui_kit.theme.existing_watch_targets()
+                if targets != themes_watched {
+                    // There is one watch. A folder that comes later is read whenever its user returns to the window or opens the settings.
+                    if theme_watch.is_none() {
+                        themes_watched = targets.clone()
+                        let w = teams.ui_kit.theme.Watch.over(targets)
+                        theme_watch = .Some(w)
+                        ask_lazy(lazy, work, .Themes { watch: w })
+                    }
+                    let _ = done.send(Msg.ThemeFiles { sources: teams.ui_kit.theme.read_sources() })
+                    let _ = ui.Waker.wake()
+                }
+            }
             if opts.keeps_place && moved_at > 0 && s.now_ms - moved_at > SAVE_DELAY_MS { save_place(store, place); moved_at = 0 }
             hand_on(jobs, mut gate, work)
-            if s.splash.is_up() { wait = std.num.min<u64>(wait, STILL_RECHECK_MS.to_u64()) }
+            if s.splash.is_up() { wait = std.num.min<u64>(wait, s.splash.next_look_ms(s.now_ms).to_u64()) }
             r.set_idle_wait_ms(wait)
             if !opts.shot.is_empty() && s.now_ms - start > SHOT_AFTER_MS {
                 let saved = false
@@ -338,27 +517,23 @@ pub fn run_app(mut s: State, store: teams.store.Store, opts: Run, guests: std.sy
         desk.close()
         // Jobs still finish and the syncs sign off at the server. What hangs does not hold the program.
         if opts.ends_late_tasks { teams.base.updater.exit_after_grace() }
-        std.tasks.Task.cancel(move syncs)
         for one in mut s.calls { one.shell.stop() }
-        teams.call_shell.close_previews()
-        let _ = previews.join_ok()
+        if previews_started { teams.call_shell.close_previews() }
         teams.agents_state.LiveWork.want_server(.None)
         agent_jobs.close()
-        std.tasks.Task.cancel(move agents)
         if opts.keeps_place && moved_at > 0 { save_place(store, place) }
         s.save_view_now(s.app.store)
         s.stop_players()
         plays.close()
         teams.ui_kit.stop(jobs)
+        if theme_watch is .Some(w) { w.stop() }
         drop_waiting(work)
-        watch.stop()
-        let _ = themes.join_ok()
-        watch.close()
+        lazy.close()
         // A job may need a web view, for a token.
         teams.desktop.serve_main_thread(lanes_ended)
         let _ = workers.join_ok()
         lanes_ended.release()
-        let _ = player.join_ok()
+        if theme_watch is .Some(w) { w.close() }
     } }
     plays.release()
     jobs.release()
@@ -367,6 +542,7 @@ pub fn run_app(mut s: State, store: teams.store.Store, opts: Run, guests: std.sy
     done.release()
     agent_jobs.release()
     agents_found.release()
+    lazy.release()
 }
 
 priv fn save_place(store: teams.store.Store, place: Option<Placement>) needs { teams.store.Native, std.Log } {
@@ -464,24 +640,26 @@ priv fn demo(a: Arguments) -> u8 needs { DemoIo } {
 
 /// The demo with its calls: they play beside the window, and no camera, microphone or screen is opened for them.
 fn run_demo(session: teams.app_session.AccountSession, startup: Startup, window: Run, calls: DemoCalls, stop: |State, mut Vec<Msg>| -> bool) -> u8 needs { Io } {
-    let home = teams.state.Backends.open(.None, true)
-    let s = State.of_account(session, .Nothing, .Some(home), built_in(), teams.ui_kit.appearance.system_theme(), [], wall_ms()) catch { _ => {
-        complain("the window cannot start: its pictures or its store do not open")
-        return 1
-    } }
-    s.loaded.plays_calls = true
-    s.app.demo_switches = teams.state.DemoSwitches.from_env()
-    s.begin_with(startup)
-    s.demo_calls = calls
-    let guests = std.sync.Channel.unbounded<teams.app_session.GuestRun>()
-    scope {
-        let engine = fork { teams.state.run_demo_calls(home) }
-        run_app(mut s, session.store, window, guests) { s, mut posts => stop(s, mut posts) }
-        s.leave()
-        teams.state.stop_backend(home)
-        let _ = engine.join_ok()
+    provide { teams.state.Backends = WakingBackends } {
+        let home = teams.state.Backends.open(.None, true)
+        let s = State.of_account(session, .Nothing, .Some(home), built_in(), teams.ui_kit.appearance.system_theme(), [], wall_ms()) catch { _ => {
+            complain("the window cannot start: its pictures or its store do not open")
+            return 1
+        } }
+        s.loaded.plays_calls = true
+        s.app.demo_switches = teams.state.DemoSwitches.from_env()
+        s.begin_with(startup)
+        s.demo_calls = calls
+        let guests = std.sync.Channel.unbounded<teams.app_session.GuestRun>()
+        scope {
+            let engine = fork { teams.state.run_demo_calls(home) }
+            run_app(mut s, session.store, window, guests) { s, mut posts => stop(s, mut posts) }
+            s.leave()
+            teams.state.stop_backend(home)
+            let _ = engine.join_ok()
+        }
+        guests.release()
+        s.close_stores()
+        0
     }
-    guests.release()
-    s.close_stores()
-    0
 }

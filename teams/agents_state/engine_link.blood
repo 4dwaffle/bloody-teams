@@ -15,23 +15,50 @@ pub shareable service OpenEngine {
     /// The first engine stays. A guest organization never takes its place.
     fn set(engine: teams.state.EngineId) -> bool
     fn id() -> Option<teams.state.EngineId>
+    /// Waits without polling until an engine is set or the scope is cancelled.
+    fn wait_id() -> Option<teams.state.EngineId>
 }
 
-priv fn engine_cell() -> std.sync.Shared<std.sync.Mutex<Option<teams.state.EngineId>>> { std.sync.Shared.new_mutex(Option<teams.state.EngineId>.None) }
+priv linear struct OpenEngineState { id: Option<teams.state.EngineId>, flag: std.sync.Shared<std.sync.WaitFlag> }
 
-priv fn close_engine_cell(move cell: std.sync.Shared<std.sync.Mutex<Option<teams.state.EngineId>>>) { std.sync.Shared.release_mutex(move cell) }
+priv fn engine_cell() -> std.sync.Shared<std.sync.Mutex<OpenEngineState>> {
+    std.sync.Shared.new_mutex(OpenEngineState { id: .None, flag: std.sync.Shared.new(std.sync.WaitFlag.new()) })
+}
+
+priv fn close_engine_cell(move cell: std.sync.Shared<std.sync.Mutex<OpenEngineState>>) {
+    std.sync.Shared.release_mutex_with(move cell) { move last =>
+        let OpenEngineState { flag, .. } = move last
+        std.sync.Shared.release(move flag)
+    }
+}
 
 pub layer OpenEngine.Live(): OpenEngine {
-    let cell: std.sync.Shared<std.sync.Mutex<Option<teams.state.EngineId>>> = engine_cell()
+    let cell: std.sync.Shared<std.sync.Mutex<OpenEngineState>> = engine_cell()
     defer close_engine_cell(move cell)
     fn set(engine: teams.state.EngineId) -> bool {
-        std.sync.Shared.with_mutex(cell) { mut known =>
-            if known.is_some() { return false }
-            known = .Some(engine)
+        std.sync.Shared.with_mutex(cell) { mut s =>
+            if s.id.is_some() { return false }
+            s.id = .Some(engine)
+            std.sync.Shared.with(s.flag, { flag => flag.notify_all() })
             true
         }
     }
-    fn id() -> Option<teams.state.EngineId> { std.sync.Shared.with_mutex(cell, { mut known => known }) }
+    fn id() -> Option<teams.state.EngineId> { std.sync.Shared.with_mutex(cell, { mut s => s.id }) }
+    fn wait_id() -> Option<teams.state.EngineId> {
+        loop {
+            let (found, held): (Option<teams.state.EngineId>, Option<std.sync.Shared<std.sync.WaitFlag>>) = std.sync.Shared.with_mutex(cell) { mut s =>
+                if s.id.is_some() { (s.id, .None) } else { (.None, .Some(s.flag.share())) }
+            }
+            match move held {
+                .None => return found,
+                .Some(flag) => {
+                    std.sync.Shared.with(flag, { f => f.wait_cancel(.None) })
+                    std.sync.Shared.release(move flag)
+                }
+            }
+            if std.tasks.scope_cancelled() { return .None }
+        }
+    }
 }
 
 priv fn open_engine() -> teams.state.EngineId needs { OpenEngine } fails { EngineError } { OpenEngine.id() ?? fail .NotConnected }
@@ -93,18 +120,25 @@ pub bundle BridgeIo = { OpenEngine, WatchIo, teams.state.Backends, teams.core.En
 
 /// Tells the hub about messages and reactions of the open organization, until the scope is cancelled. Fork it once per hub.
 pub fn serve_bridge(hub: teams.mcp.AgentHub, store: teams.store.Store) needs { BridgeIo } {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    serve_bridge_until(hub, store, stop)
+}
+
+/// Like [[serve_bridge]], also stopping when `stop` is cancelled. Before there is an engine only the end of the scope stops it.
+pub fn serve_bridge_until(hub: teams.mcp.AgentHub, store: teams.store.Store, stop: std.tasks.CancelSource) needs { BridgeIo } {
     let engine: Option<teams.core.SyncEngine> = .None
     while engine.is_none() {
-        if teams.net.cancelled() { return }
-        if OpenEngine.id() is .Some(id) { engine = teams.state.Backends.engine(id) }
-        if engine.is_none() { std.sys.Clock.sleep(BRIDGE_SLICE) }
+        if stop.is_cancelled() || teams.net.cancelled() { return }
+        if OpenEngine.wait_id() is .Some(id) { engine = teams.state.Backends.engine(id) }
+        if engine.is_none() && !stop.is_cancelled() && !teams.net.cancelled() { std.sys.Clock.sleep(BRIDGE_SLICE) }
     }
     let .Some(running) = engine else { return }
     let bridge = MessageBridge.new(std.sys.Clock.wall())
     let receiver = running.subscribe()
     defer receiver.close()
     let next_seed: u64 = 0
-    while !teams.net.cancelled() && running.is_open() {
+    while !stop.is_cancelled() && !teams.net.cancelled() && running.is_open() {
         if std.sys.Clock.now() >= next_seed {
             // The policy is in memory; the store only when work is due.
             if bridge.watch.work_due(hub.policy(), false) { bridge.watch.reseed_if_needed(hub, store, my_user_id(store)) }

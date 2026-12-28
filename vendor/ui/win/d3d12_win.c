@@ -404,13 +404,20 @@ static UiWinShared *shared_acquire(bool prefer_warp) {
     return s;
 }
 
-// Opens the device and its pipelines while the program still reads what it will show. A window that opens meanwhile waits
-// for the lock and then has them.
+// Opens the device and its pipelines while the program reads and lays out what it will show.
+static volatile LONG g_warming;
+
+bool ui_gpu_warming(void) {
+    return InterlockedCompareExchange(&g_warming, 0, 0) != 0;
+}
+
 static DWORD WINAPI warm_up_main(void *unused) {
     (void)unused;
     AcquireSRWLockExclusive(&g_dev_lock);
     if (!g_current[0]) {
+        InterlockedExchange(&g_warming, 1);
         UiWinShared *s = shared_create_new(false, g_next_gen[0]++);
+        InterlockedExchange(&g_warming, 0);
         if (s) {
             g_current[0] = s;
             g_warm_ref = true;
@@ -551,7 +558,6 @@ struct UiGpu {
     uint64_t                    fence_next;
     uint64_t                    ring_fence[RING_COUNT];
     uint64_t                    atlas_fence;
-    uint32_t                    ring_ix;
 
     // Persistent triple-buffered UPLOAD ring + atlas upload buffer.
     FrameUpload                 ring[RING_COUNT];
@@ -1383,7 +1389,7 @@ static void return_scratch(FrameScratch **lent) {
     ReleaseSRWLockExclusive(&g_scratch_lock);
 }
 
-UiGpu *ui_gpu_create(const UiWinSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale) {
+UiGpu *ui_gpu_prepare(const UiWinSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale) {
     UiGpu *g = calloc(1, sizeof(UiGpu));
     if (!g) return NULL;
     if (surf) g->surf = *surf;
@@ -1394,13 +1400,24 @@ UiGpu *ui_gpu_create(const UiWinSurface *surf, uint32_t width_pt, uint32_t heigh
 
     g->fence_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
     g->text     = ui_text_create(g->scale);
-    g->shared   = shared_acquire(g->surf.prefer_warp);
-
-    if (!g->fence_ev || !g->text || !g->shared) {
+    if (!g->fence_ev || !g->text) {
         ui_gpu_destroy(g);
         return NULL;
     }
-    if (!create_gpu_objects(g)) {
+    return g;
+}
+
+bool ui_gpu_start(UiGpu *g, UiWinSurfaceKind kind) {
+    // A second attempt uses the HWND instead of DirectComposition. Keep the registered fonts.
+    if (g->shared) release_gpu_objects(g, false);
+    else g->shared = shared_acquire(g->surf.prefer_warp);
+    g->surf.kind = kind;
+    return g->shared && create_gpu_objects(g);
+}
+
+UiGpu *ui_gpu_create(const UiWinSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale) {
+    UiGpu *g = ui_gpu_prepare(surf, width_pt, height_pt, scale);
+    if (g && !ui_gpu_start(g, g->surf.kind)) {
         ui_gpu_destroy(g);
         return NULL;
     }
@@ -1433,7 +1450,7 @@ bool ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale)
         g->scale = scale;
         ui_text_set_scale(g->text, scale);
     }
-    return configure_targets(g);
+    return !g->shared || configure_targets(g);
 }
 
 #define RECOVER_BACKOFF_MIN_US   50000uLL   // 50 ms
@@ -1932,11 +1949,15 @@ uint64_t ui_gpu_render(
     }
     g->prev_clip_count = cn;
 
-    // 7. Acquire ring slot (wait for GPU to finish with this slot's previous submission).
+    // Prefer a completed slot. Recording even a small frame makes the driver commit
+    // memory for its allocator. Use another only while the GPU is still busy.
     uint64_t t0 = now_us();
-    uint32_t ri = g->ring_ix;
-    g->ring_ix = (g->ring_ix + 1u) % RING_COUNT;
-    wait_fence_value(g, g->ring_fence[ri]);
+    uint64_t completed = ID3D12Fence_GetCompletedValue(g->fence);
+    uint32_t ri = 0u;
+    for (uint32_t i = 1u; i < RING_COUNT && g->ring_fence[ri] > completed; i++) {
+        if (g->ring_fence[i] < g->ring_fence[ri]) ri = i;
+    }
+    if (g->ring_fence[ri] > completed) wait_fence_value(g, g->ring_fence[ri]);
 
     // Copy frame data directly into the persistently mapped UPLOAD ring slot.
     const uint32_t counts[] = { qn, tn, gn, upload_cn, sn, in_n };

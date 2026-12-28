@@ -33,6 +33,9 @@ pub enum Lane {
 
 const LANES: [Lane; 10] = [Lane.Click, Lane.Reading, Lane.Here, Lane.Page, Lane.Drawn, Lane.Picture, Lane.Quiet, Lane.Long, Lane.Person, Lane.Newest]
 
+/// Priority order when a free worker looks for the next eligible lane: short interactive work first.
+const PRIORITY: [Lane; 10] = [Lane.Click, Lane.Reading, Lane.Here, Lane.Drawn, Lane.Page, Lane.Picture, Lane.Newest, Lane.Quiet, Lane.Long, Lane.Person]
+
 fn Lane.index(l: Lane) -> u64 { match l { .Click => 0, .Reading => 1, .Here => 2, .Page => 3, .Drawn => 4, .Picture => 5, .Quiet => 6, .Long => 7, .Person => 8, .Newest => 9 } }
 
 // ---- which work goes where ----
@@ -112,8 +115,8 @@ priv fn settings_lane(job: teams.settings_shell.Job) -> Lane {
 
 // ---- the workers ----
 
-/// A job for a worker, and since when it waits.
-struct Waiting { job: Job, since: u64 }
+/// A job for a worker, and since when it waits. `wake` only wakes the supervisor without queueing a job.
+struct Waiting { job: Job, since: u64, wake: bool = false }
 
 /// How long a job waited for a worker.
 struct Waited { lane: Lane, ms: u64, kind: str }
@@ -130,62 +133,84 @@ pub bundle WorkerIo = { ui.Waker, Work, teams.state.Diagnostics, std.tasks.Tasks
 /// still be at the chat before, and one is free to read long messages.
 fn Lane.most(l: Lane) -> u64 { match l { .Click => 8, .Here | .Drawn => 2, .Newest => 16, _ => 4 } }
 
-/// How long a worker without a job stays.
-const WORKER_IDLE_NS: u64 = 10_000_000_000
+/// The jobs of one lane that wait, and how many of that lane are running right now.
+struct LaneQueue { jobs: std.VecDeque<Waiting> = std.VecDeque.new<Waiting>(), active: u64 = 0 }
 
-/// The jobs of one lane that wait, and its workers: all of them, and those that wait for a job.
-struct Crew { jobs: std.VecDeque<Waiting> = std.VecDeque.new<Waiting>(), hands: u64 = 0, idle: u64 = 0, closed: bool = false }
+/// All lanes share on-demand workers while preserving each lane's concurrency cap, priority order
+/// and `Lane.Newest` LIFO order. Workers exit as soon as no eligible job waits so their Blood
+/// carrier thread returns immediately to the runtime pool instead of parking idle.
+struct Crews {
+    lanes: Vec<LaneQueue>
+    workers: u64 = 0
+    closed: bool = false
+}
 
 /// Every lane, by `Lane.index`.
-fn new_crews() -> std.sync.Shared<std.sync.Mutex<Vec<Crew>>> { std.sync.Shared.new_mutex([Crew {} for _ in LANES]) }
+fn new_crews() -> std.sync.Shared<std.sync.Mutex<Crews>> {
+    std.sync.Shared.new_mutex(Crews { lanes: [LaneQueue {} for _ in LANES] })
+}
 
-/// Queues a job. True when it needs one more worker, which counts from now on.
-fn give(crews: std.sync.Shared<std.sync.Mutex<Vec<Crew>>>, lane: Lane, move one: Waiting) -> bool {
+/// How many additional concurrent jobs are eligible across all lanes right now, and how many are active.
+priv fn demand_and_active(c: Crews) -> (u64, u64) {
+    let demand: u64 = 0
+    let active: u64 = 0
+    for lane in LANES {
+        let ix = lane.index()
+        let q = c.lanes[ix]
+        active += q.active
+        let room = if q.active < lane.most() { lane.most() - q.active } else { 0 }
+        demand += std.num.min(q.jobs.len(), room)
+    }
+    (demand, active)
+}
+
+/// Queues a job. True when another worker must be forked so no eligible job waits behind slower lanes.
+fn give(crews: std.sync.Shared<std.sync.Mutex<Crews>>, lane: Lane, move one: Waiting) -> bool {
     let given = Option<Waiting>.Some(move one)
-    std.sync.Shared.with_mutex(crews, { mut all =>
+    std.sync.Shared.with_mutex(crews, { mut c =>
         let ix = lane.index()
         // Moved, not copied: an upload carries its bytes.
-        if std.mem.replace(mut given, Option<Waiting>.None) is .Some(job) { all[ix].jobs.push_back(move job) }
-        // Who is counted as idle takes a job before it leaves, so only what is beyond them needs another.
-        let more = all[ix].jobs.len() > all[ix].idle && all[ix].hands < lane.most()
-        if more { all[ix].hands += 1 }
+        if std.mem.replace(mut given, Option<Waiting>.None) is .Some(job) { c.lanes[ix].jobs.push_back(move job) }
+        let (demand, active) = demand_and_active(c)
+        let more = !c.closed && c.workers - active < demand
+        if more { c.workers += 1 }
         more
     })
 }
 
-/// The next job of a lane, or `.None` when its worker has to leave: it is not counted any more then. `ready` holds as many entries as the lane has workers
-/// at most: when it is full, everyone who waits wakes up anyway.
-fn next_job(crews: std.sync.Shared<std.sync.Mutex<Vec<Crew>>>, ready: std.sync.Channel<()>, lane: Lane, idle_ns: u64) -> Option<Waiting> {
-    let ix = lane.index()
-    loop {
-        let (job, closed) = std.sync.Shared.with_mutex(crews, { mut all =>
-            let job: Option<Waiting> = .None
-            // In [[Lane.Newest]] the one asked for last comes first.
-            if !all[ix].jobs.is_empty() { job = if lane is .Newest { all[ix].jobs.pop_back() } else { all[ix].jobs.pop_front() } }
-            else if all[ix].closed { all[ix].hands -= 1 }
-            else { all[ix].idle += 1 }
-            (job, all[ix].closed)
-        })
-        if job.is_some() || closed { return job }
-        let late = ready.recv_timeout(idle_ns) is .Err(.Timeout)
-        let leaves = std.sync.Shared.with_mutex(crews, { mut all =>
-            all[ix].idle -= 1
-            let leaves = late && all[ix].jobs.is_empty()
-            if leaves { all[ix].hands -= 1 }
-            leaves
-        })
-        if leaves { return .None }
+/// Finishes `previous` (if any) and pops the next eligible job across all lanes in [[PRIORITY]] order.
+/// Returns `.None` and decrements `workers` when closed or no eligible job waits.
+fn take_next(crews: std.sync.Shared<std.sync.Mutex<Crews>>, previous: Option<Lane>) -> Option<(Lane, Waiting)> {
+    std.sync.Shared.with_mutex(crews, { mut c =>
+        if previous is .Some(done_lane) { c.lanes[done_lane.index()].active -= 1 }
+        if !c.closed {
+            for lane in PRIORITY {
+                let ix = lane.index()
+                if !c.lanes[ix].jobs.is_empty() && c.lanes[ix].active < lane.most() {
+                    let job = if lane is .Newest { c.lanes[ix].jobs.pop_back() } else { c.lanes[ix].jobs.pop_front() }
+                    if move job is .Some(found) {
+                        c.lanes[ix].active += 1
+                        return .Some((lane, move found))
+                    }
+                }
+            }
+        }
+        c.workers -= 1
+        .None
+    })
+}
+
+/// Jobs that still wait are dropped, and no worker starts another.
+fn close_crews(crews: std.sync.Shared<std.sync.Mutex<Crews>>) {
+    std.sync.Shared.with_mutex(crews) { mut c =>
+        for i in 0..c.lanes.len() { c.lanes[i].jobs.clear() }
+        c.closed = true
     }
 }
 
-/// Jobs that still wait are dropped, and nobody waits for another.
-fn close_crews(crews: std.sync.Shared<std.sync.Mutex<Vec<Crew>>>) { std.sync.Shared.with_mutex(crews) { mut all => for i in 0..all.len() { all[i].jobs.clear(); all[i].closed = true } } }
-
-/// Hands every job from `work` to the workers of its lane. When `work` closes, each worker ends after the job it is on, and jobs still waiting are dropped.
+/// Hands every job from `work` to on-demand workers. When `work` closes, each worker ends after the job it is on, and jobs still waiting are dropped.
 fn serve_lanes(work: std.sync.Channel<Waiting>, done: std.sync.Channel<Msg>, waited: std.sync.Channel<Waited>, store: teams.store.Store) needs { WorkerIo } {
     let crews = new_crews()
-    let readies = Vec.new_linear<std.sync.Channel<()>>()
-    for lane in LANES { readies.push_linear(std.sync.Channel.new<()>(lane.most())) }
     let left = std.sync.Channel.unbounded<u64>()
     scope {
         let running = Vec.new_linear<Worker>()
@@ -194,25 +219,21 @@ fn serve_lanes(work: std.sync.Channel<Waiting>, done: std.sync.Channel<Msg>, wai
             let next = work.recv() catch { std.sync.ChannelClosed { .. } => break }
             while left.try_recv() is .Ok(id) { join_worker(mut running, id) }
             let one = move next
+            if one.wake { continue }
             let lane = lane_of(one.job)
-            let ix = lane.index()
-            let more = give(crews, lane, move one)
-            let _ = readies.view_linear()[ix].try_send(())
-            if more {
+            if give(crews, lane, move one) {
                 last_id += 1
                 let id = last_id
-                let task = fork { take_jobs(crews, readies, ix, done, waited, store, left, id) }
+                let task = fork { take_jobs(crews, done, waited, store, left, id) }
                 running.push_linear(Worker { id, task })
             }
         }
         close_crews(crews)
-        for ready in readies.view_linear() { ready.close() }
         for one in move running {
             let Worker { task, .. } = one
             let _ = std.tasks.Task.join_ok(move task)
         }
     }
-    for ready in move readies { ready.release() }
     left.release()
     std.sync.Shared.release_mutex(move crews)
 }
@@ -237,14 +258,16 @@ fn drop_waiting(queue: std.sync.Channel<Waiting>) {
     queue.close()
 }
 
-/// The body of one worker, of the lane `LANES[ix]`.
-priv fn take_jobs(crews: std.sync.Shared<std.sync.Mutex<Vec<Crew>>>, readies: Vec<std.sync.Channel<()>>, ix: u64, done: std.sync.Channel<Msg>, waited: std.sync.Channel<Waited>, store: teams.store.Store, left: std.sync.Channel<u64>, id: u64) needs { WorkerIo } {
-    let lane = LANES[ix]
-    while move next_job(crews, readies.view_linear()[ix], lane, WORKER_IDLE_NS) is .Some(next) {
-        let Waiting { job, since } = move next
+/// The body of one shared worker: drains eligible jobs across lanes until none remain, then exits at once.
+priv fn take_jobs(crews: std.sync.Shared<std.sync.Mutex<Crews>>, done: std.sync.Channel<Msg>, waited: std.sync.Channel<Waited>, store: teams.store.Store, left: std.sync.Channel<u64>, id: u64) needs { WorkerIo } {
+    let previous: Option<Lane> = .None
+    while move take_next(crews, previous) is .Some(picked) {
+        let (lane, next) = move picked
+        let Waiting { job, since, .. } = move next
         job_begins(waited, lane, job, since)
         let _ = done.send(run(move job, store))
         let _ = ui.Waker.wake()
+        previous = .Some(lane)
     }
     let _ = left.try_send(id)
 }
@@ -283,7 +306,7 @@ fn Gate.pass_agents(mut g: Gate, move jobs: Vec<teams.agents_state.AgentsJob>) -
         return all
     }
     let now: Vec<teams.agents_state.AgentsJob> = []
-    for job in move jobs { if job is .Serve { .. } || job is .Reinstall { .. } { g.held_agents.push(move job) } else { now.push(move job) } }
+    for job in move jobs { if job is .Serve { .. } || job is .Reinstall { .. } || job is .ConnectBridge { g.held_agents.push(move job) } else { now.push(move job) } }
     now
 }
 

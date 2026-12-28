@@ -80,6 +80,29 @@ driver, the screen and what else runs. On 2026-12-28, Ryzen 9 9950X, Windows 11 
 Both were programs with windows here. A plain build is a console program: started through the shell, Windows opens a console for it first, which takes about
 75 ms that the package never needs. The scripts start programs without the shell for that reason.
 
+A second round, also on 2026-12-28, both as finished packages in turns:
+
+| | Package of the first round | Package of the second |
+|---|---|---|
+| Cached account: start until the window is there (14 starts) | 255 ms (222 to 283) | 203 ms (193 to 224) |
+| Cached account: start until 95 % of the picture is there | 589 ms (482 to 633) | 409 ms (380 to 551) |
+| `--demo`: content is there (12 starts) | 340 ms (302 to 1355) | 334 ms (298 to 628), no clear difference |
+| `--demo`: private memory, threads | 185 MB, 42 | 157 MB, 34 |
+| An empty account, one window: private memory, threads | 136 MB, 44 | 119 MB, 32 |
+| Program | 39.2 MB | 38.4 MB |
+
+On a MacBook (Apple silicon, macOS 27.3) in use, packages in turns. The older one is 3ad438d, which has neither of the two rounds:
+
+| macOS | 3ad438d | Package of the second |
+|---|---|---|
+| Scripted account with a cache: start until the window and its chats are there (7 starts) | 213 ms (198 to 236) | 153 ms (143 to 160) |
+| The same: memory footprint, threads | 189 MB, about 110 | 176 MB, about 43 |
+| `--demo`: window is there (8 starts) | 387 ms (378 to 523) | 360 ms (339 to 365) |
+| `--demo`: memory footprint, threads | 399 MB, 83 | 357 MB, 21 |
+| First start without a cache: chats are there (9 starts) | | 448 ms (445 to 456), 687 ms (448 to 715) before the splash went on time |
+
+A window with a graphics device and nothing else takes 38 MB and 10 threads here: that is the driver, and the floor of the memory.
+
 What keeps it so:
 
 - A window shows with its first finished frame (`present_slot` in `vendor/ui/app/runner.blood`). A list learns its height and its rows learn theirs from the
@@ -88,6 +111,13 @@ What keeps it so:
   seconds without one (`teams/app/lanes.blood`). Do not start a worker that only waits.
 - The queues of an organization and of the calls have one waiter each, and a task only for work that is there (`teams/state/dispatch.blood`).
 - Until the window shows it cannot have the focus. What depends on the focus asks `State.main_comes` too, or a start behaves as if nobody looked.
+- A hidden window measures and lays out its text while the graphics device still opens, and waits for the device only when it draws (`start_renderer`).
+- What wakes the loop is remembered until the loop looks (`g_woken`, on Windows and macOS). A message alone gets lost between two sleeps, and an answer then waits up to 250 ms.
+- The splash of a first start stays 400 ms and goes in the turn in which it may (`Splash.next_look_ms`), not at the next look of the clock.
+- One task hands out the jobs of all lanes and starts the player, the previews, the watch of the themes and the agents when they are first needed
+  (`serve_background`). A task that ends reports its own number, because tasks may start in another order than asked for.
+- `Task.cancel` cancels the whole scope. What signs off at the server when the app quits needs a scope in which nothing is cancelled (`run_org`).
+- Fonts, icons and tables are packed (`tools/pack-ui-assets.py`): run it after a change in `teams/ui_kit/assets`. A test compares every file.
 - Each window has a renderer of its own. Its buffers begin small and grow; the arrays a frame is put together in are borrowed for it.
 - Of the Noto font the program holds only the flags and keycaps (`tools/pack-noto-flags.py`), and translations are compressed (`tools/pack-locales.py`).
   Run these after a change of the font or of `teams/base/locales`; tests compare the translations.

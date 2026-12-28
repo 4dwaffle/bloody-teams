@@ -246,6 +246,9 @@ static void sync_close_menu_for_key_window(NSWindow *ignoring);
 static bool            g_app_inited = false;
 static int32_t         g_launch_prev_pid = 0;
 static UiShellWake     g_wake_pending = UI_SHELL_WAKE_INIT;
+// Set by blood_ui_wake until the loop is about to sleep or has slept. The event alone gets lost: whatever empties the queue
+// between two sleeps takes it, and the loop would sleep to the end with an answer waiting.
+static atomic_bool     g_woken = false;
 
 _Static_assert((UI_COMMIT_COMPOSED & UI_MOD_REPEAT) == 0u, "UI_COMMIT_COMPOSED/UI_MOD_REPEAT overlap");
 
@@ -3338,6 +3341,7 @@ static uint64_t blood_ui_poll_impl(
     // Check all live shell inboxes before blocking on NSApp; wait_ms == 0 is strictly non-blocking.
     bool has_pending = any_live_inbox_pending();
     if (wake_pending) has_pending = true;
+    if (wait_ms > 0uLL && atomic_exchange(&g_woken, false)) has_pending = true;
     // Release the slot borrow before pumping NSApp so modal callbacks can present or close
     // any shell cleanly without deferring teardown on UiHostTable's in-flight drain.
     end_shell_borrow(s);
@@ -3358,6 +3362,8 @@ static uint64_t blood_ui_poll_impl(
             : [NSDate dateWithTimeIntervalSinceNow:(double)wait_ms / 1000.0];
 
         NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES];
+        // Who asked for the loop has it now.
+        if (wait_ms > 0uLL) atomic_store(&g_woken, false);
         while (e) {
             NSEventType t = e.type;
             if (t != NSEventTypeApplicationDefined) {
@@ -3711,6 +3717,7 @@ void blood_ui_wait(uint64_t wait_ms) {
         any_headless_inbox_pending()) {
         return;
     }
+    if (atomic_exchange(&g_woken, false)) return;
     uint64_t capped = wait_ms > 2000uLL ? 2000uLL : wait_ms;
     if ([NSThread isMainThread] && NSApp != nil && !tl_live_poll.in_appkit_send && !any_live_windowed_shell()) {
         @autoreleasepool {
@@ -5463,6 +5470,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
 
 // Any thread may call it.
 uint64_t blood_ui_wake(void) {
+    atomic_store(&g_woken, true);
     if (!any_live_windowed_shell()) return 0uLL;
     post_wakeup_event();
     return 1uLL;

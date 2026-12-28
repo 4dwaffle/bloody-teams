@@ -83,6 +83,7 @@ What the Windows table asks for is there too, unless this says otherwise. `shade
 | 1024 images. New pixels for one already went into a free texture of its own | `metal_mac.m` |
 | Colors mix as sRGB values; letters mix by their coverage alone, as CoreGraphics does | `shaders.metal.inc` (`to_target`), `metal_mac.m` |
 | `BLOOD_UI_NO_VSYNC` | `metal_mac.m` |
+| The cursor changes at once under a pointer that stays in the view, as from a text to a link in it | `shell_mac.m` (`show_cursor_under_pointer`) |
 | A panel that takes no keyboard stays when the app is hidden. macOS does not restore windows by itself. A click on the icon in the Dock brings back a window the app has hidden | `shell_mac.m` |
 
 Already there in Blood: color emoji, text in both directions, caret stops, cursors, key releases, screenshots (the first call saves one).

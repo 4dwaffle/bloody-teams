@@ -4425,6 +4425,28 @@ uint64_t blood_ui_set_min_size(uint64_t host, float min_w_pt, float min_h_pt) {
     return 1u;
 }
 
+// Shows a changed cursor at once. New cursor rects alone do not always do it: between two shapes, such as the I-beam of a text
+// and the hand of a link in it, the rect stays the same and the pointer never enters it.
+static void show_cursor_under_pointer(uint64_t host) {
+    BORROW_SHELL(s, host);
+    if (!s || s->headless || !s->window || !s->metal_view) return;
+    NSPoint on_screen = [NSEvent mouseLocation];
+    // Another window, a menu or a sheet may lie over this one.
+    if ([NSWindow windowNumberAtPoint:on_screen belowWindowWithWindowNumber:0] != s->window.windowNumber) return;
+    NSPoint in_window = [s->window convertPointFromScreen:on_screen];
+    NSPoint pt = [s->metal_view convertPoint:in_window fromView:nil];
+    NSRect inside = s->metal_view.bounds;
+    // At the edges AppKit shows the arrows for resizing.
+    if ((s->window.styleMask & NSWindowStyleMaskResizable) != 0 && (s->window.styleMask & NSWindowStyleMaskFullScreen) == 0) {
+        inside = NSInsetRect(inside, 4.0, 4.0);
+    }
+    if (!NSPointInRect(pt, inside)) return;
+    // Hosted views and the traffic lights have cursors of their own.
+    NSView *hit = shell_hit_view(s, in_window);
+    if (!hit || (hit != s->metal_view && hit != s->overlay_metal_view)) return;
+    [ns_cursor_for(atomic_load_explicit(&s->cursor_kind, memory_order_acquire)) set];
+}
+
 static void apply_cursor_invalidation(uint64_t host) {
     NSWindow *win = nil;
     NSView *mv = nil;
@@ -4448,6 +4470,7 @@ static void apply_cursor_invalidation(uint64_t host) {
         if (mv) [win invalidateCursorRectsForView:mv];
         if (ov) [win invalidateCursorRectsForView:ov];
     }
+    show_cursor_under_pointer(host);
     if (wake) post_wakeup_event();
 }
 

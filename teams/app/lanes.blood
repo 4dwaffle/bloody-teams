@@ -1,7 +1,8 @@
 /// The workers beside the window. Each kind of work has a queue and workers of its own, so what takes long never holds up what is short:
 /// a dialog waits for the user, an upload for the network, a sign-in at Google for minutes, and a click still gets its answer.
 ///
-/// A worker that waits only sleeps, so there are many of them. What the app reads by itself after a sign-in ([[Lane.Quiet]]) also waits
+/// A thread that waits holds more than a megabyte, so a worker starts when a job finds none free, and leaves when it had nothing to do for a while
+/// ([[WORKER_IDLE_NS]]). What the app reads by itself after a sign-in ([[Lane.Quiet]]) also waits
 /// until the list is on screen: see [[Gate]].
 namespace teams.app
 
@@ -125,73 +126,109 @@ fn job_begins(waited: std.sync.Channel<Waited>, lane: Lane, job: Job, since: u64
 /// What a worker stands on.
 pub bundle WorkerIo = { ui.Waker, Work, teams.state.Diagnostics, std.tasks.Tasks }
 
-/// Hands every job from `work` to the workers of its lane: eight for clicks, two for the store and for pictures of this computer, sixteen for the pictures in messages, four for each other lane, so that one slow service
-/// does not stop the rest. When `work` closes, each worker ends after the job it is on, and jobs still waiting are dropped.
+/// How many workers a lane has at most, so that one slow service does not stop the rest: one of the readers may fetch the newest chats ahead, one
+/// still be at the chat before, and one is free to read long messages.
+fn Lane.most(l: Lane) -> u64 { match l { .Click => 8, .Here | .Drawn => 2, .Newest => 16, _ => 4 } }
+
+/// How long a worker without a job stays.
+const WORKER_IDLE_NS: u64 = 10_000_000_000
+
+/// The jobs of one lane that wait, and its workers: all of them, and those that wait for a job.
+struct Crew { jobs: std.VecDeque<Waiting> = std.VecDeque.new<Waiting>(), hands: u64 = 0, idle: u64 = 0, closed: bool = false }
+
+/// Every lane, by `Lane.index`.
+fn new_crews() -> std.sync.Shared<std.sync.Mutex<Vec<Crew>>> { std.sync.Shared.new_mutex([Crew {} for _ in LANES]) }
+
+/// Queues a job. True when it needs one more worker, which counts from now on.
+fn give(crews: std.sync.Shared<std.sync.Mutex<Vec<Crew>>>, lane: Lane, move one: Waiting) -> bool {
+    let given = Option<Waiting>.Some(move one)
+    std.sync.Shared.with_mutex(crews, { mut all =>
+        let ix = lane.index()
+        // Moved, not copied: an upload carries its bytes.
+        if std.mem.replace(mut given, Option<Waiting>.None) is .Some(job) { all[ix].jobs.push_back(move job) }
+        // Who is counted as idle takes a job before it leaves, so only what is beyond them needs another.
+        let more = all[ix].jobs.len() > all[ix].idle && all[ix].hands < lane.most()
+        if more { all[ix].hands += 1 }
+        more
+    })
+}
+
+/// The next job of a lane, or `.None` when its worker has to leave: it is not counted any more then. `ready` holds as many entries as the lane has workers
+/// at most: when it is full, everyone who waits wakes up anyway.
+fn next_job(crews: std.sync.Shared<std.sync.Mutex<Vec<Crew>>>, ready: std.sync.Channel<()>, lane: Lane, idle_ns: u64) -> Option<Waiting> {
+    let ix = lane.index()
+    loop {
+        let (job, closed) = std.sync.Shared.with_mutex(crews, { mut all =>
+            let job: Option<Waiting> = .None
+            // In [[Lane.Newest]] the one asked for last comes first.
+            if !all[ix].jobs.is_empty() { job = if lane is .Newest { all[ix].jobs.pop_back() } else { all[ix].jobs.pop_front() } }
+            else if all[ix].closed { all[ix].hands -= 1 }
+            else { all[ix].idle += 1 }
+            (job, all[ix].closed)
+        })
+        if job.is_some() || closed { return job }
+        let late = ready.recv_timeout(idle_ns) is .Err(.Timeout)
+        let leaves = std.sync.Shared.with_mutex(crews, { mut all =>
+            all[ix].idle -= 1
+            let leaves = late && all[ix].jobs.is_empty()
+            if leaves { all[ix].hands -= 1 }
+            leaves
+        })
+        if leaves { return .None }
+    }
+}
+
+/// Jobs that still wait are dropped, and nobody waits for another.
+fn close_crews(crews: std.sync.Shared<std.sync.Mutex<Vec<Crew>>>) { std.sync.Shared.with_mutex(crews) { mut all => for i in 0..all.len() { all[i].jobs.clear(); all[i].closed = true } } }
+
+/// Hands every job from `work` to the workers of its lane. When `work` closes, each worker ends after the job it is on, and jobs still waiting are dropped.
 fn serve_lanes(work: std.sync.Channel<Waiting>, done: std.sync.Channel<Msg>, waited: std.sync.Channel<Waited>, store: teams.store.Store) needs { WorkerIo } {
-    let click = std.sync.Channel.unbounded<Waiting>()
-    let reading = std.sync.Channel.unbounded<Waiting>()
-    let here = std.sync.Channel.unbounded<Waiting>()
-    let page = std.sync.Channel.unbounded<Waiting>()
-    let drawn = std.sync.Channel.unbounded<Waiting>()
-    let picture = std.sync.Channel.unbounded<Waiting>()
-    let newest = std.sync.Shared.new_mutex(Vec.new<Waiting>())
-    let newest_ready = std.sync.Channel.unbounded<()>()
-    let quiet = std.sync.Channel.unbounded<Waiting>()
-    let long = std.sync.Channel.unbounded<Waiting>()
-    let person = std.sync.Channel.unbounded<Waiting>()
+    let crews = new_crews()
+    let readies = Vec.new_linear<std.sync.Channel<()>>()
+    for lane in LANES { readies.push_linear(std.sync.Channel.new<()>(lane.most())) }
+    let left = std.sync.Channel.unbounded<u64>()
     scope {
-        let clicks = fork { eight(click, .Click, done, waited, store) }
-        // One may fetch the newest chats ahead, one still be at the chat before, and one is free to read long messages.
-        let readers = fork { four(reading, .Reading, done, waited, store) }
-        let files = fork { two(here, .Here, done, waited, store) }
-        let pages = fork { four(page, .Page, done, waited, store) }
-        let drawns = fork { two(drawn, .Drawn, done, waited, store) }
-        let pictures = fork { four(picture, .Picture, done, waited, store) }
-        let newests = fork { sixteen(newest, newest_ready, done, waited, store) }
-        let quiets = fork { four(quiet, .Quiet, done, waited, store) }
-        let longs = fork { four(long, .Long, done, waited, store) }
-        let persons = fork { four(person, .Person, done, waited, store) }
+        let running = Vec.new_linear<Worker>()
+        let last_id: u64 = 0
         loop {
             let next = work.recv() catch { std.sync.ChannelClosed { .. } => break }
+            while left.try_recv() is .Ok(id) { join_worker(mut running, id) }
             let one = move next
-            let _ = match lane_of(one.job) {
-                .Click => click.send(move one), .Reading => reading.send(move one), .Here => here.send(move one), .Page => page.send(move one), .Drawn => drawn.send(move one), .Picture => picture.send(move one)
-                .Newest => { put_last(newest, newest_ready, move one); continue }
-                .Quiet => quiet.send(move one), .Long => long.send(move one), .Person => person.send(move one)
+            let lane = lane_of(one.job)
+            let ix = lane.index()
+            let more = give(crews, lane, move one)
+            let _ = readies.view_linear()[ix].try_send(())
+            if more {
+                last_id += 1
+                let id = last_id
+                let task = fork { take_jobs(crews, readies, ix, done, waited, store, left, id) }
+                running.push_linear(Worker { id, task })
             }
         }
-        drop_waiting(click)
-        drop_waiting(reading)
-        drop_waiting(here)
-        drop_waiting(page)
-        drop_waiting(drawn)
-        drop_waiting(picture)
-        end_last(newest, newest_ready)
-        drop_waiting(quiet)
-        drop_waiting(long)
-        drop_waiting(person)
-        let _ = clicks.join_ok()
-        let _ = readers.join_ok()
-        let _ = files.join_ok()
-        let _ = pages.join_ok()
-        let _ = drawns.join_ok()
-        let _ = pictures.join_ok()
-        let _ = newests.join_ok()
-        let _ = quiets.join_ok()
-        let _ = longs.join_ok()
-        let _ = persons.join_ok()
+        close_crews(crews)
+        for ready in readies.view_linear() { ready.close() }
+        for one in move running {
+            let Worker { task, .. } = one
+            let _ = std.tasks.Task.join_ok(move task)
+        }
     }
-    click.release()
-    reading.release()
-    here.release()
-    page.release()
-    drawn.release()
-    picture.release()
-    std.sync.Shared.release_mutex(move newest)
-    newest_ready.release()
-    quiet.release()
-    long.release()
-    person.release()
+    for ready in move readies { ready.release() }
+    left.release()
+    std.sync.Shared.release_mutex(move crews)
+}
+
+linear struct Worker { id: u64, task: std.tasks.Task<(), std.tasks.NoError> }
+
+/// Gives back what a worker that left still holds.
+priv fn join_worker(mut running: Vec<Worker>, id: u64) needs { std.tasks.Tasks } {
+    let at: Option<u64> = .None
+    for i in 0..running.len_linear() { if running.view_linear()[i].id == id { at = .Some(i) } }
+    let .Some(found) = at else { return }
+    let removed: Result<Worker, std.NotFound> = try running.swap_remove(found)
+    if move removed is .Ok(gone) {
+        let Worker { task, .. } = gone
+        let _ = std.tasks.Task.join_ok(move task)
+    }
 }
 
 fn drop_waiting(queue: std.sync.Channel<Waiting>) {
@@ -200,94 +237,16 @@ fn drop_waiting(queue: std.sync.Channel<Waiting>) {
     queue.close()
 }
 
-// Jobs of which the last comes first. `ready` has one entry for each of them.
-
-fn put_last(jobs: std.sync.Shared<std.sync.Mutex<Vec<Waiting>>>, ready: std.sync.Channel<()>, move one: Waiting) {
-    let given = move one
-    std.sync.Shared.with_mutex(jobs) { mut all => all.push(given.clone()) }
-    let _ = ready.send(())
-}
-
-/// The job asked for last, or `.None` when there will be no more.
-fn take_last(jobs: std.sync.Shared<std.sync.Mutex<Vec<Waiting>>>, ready: std.sync.Channel<()>) -> Option<Waiting> {
-    ready.recv() catch { std.sync.ChannelClosed { .. } => return .None }
-    std.sync.Shared.with_mutex(jobs, { mut all => if all.is_empty() { Option<Waiting>.None } else { all.try_remove(all.len() - 1) } })
-}
-
-/// Jobs that still wait are dropped.
-fn end_last(jobs: std.sync.Shared<std.sync.Mutex<Vec<Waiting>>>, ready: std.sync.Channel<()>) {
-    std.sync.Shared.with_mutex(jobs) { mut all => all.clear() }
-    ready.close()
-}
-
-// The workers of one lane: `std.tasks.run_workers` takes no `std.sys.Env`, which some jobs read, and Blood 0.0.19 does not link a function
-// that forks itself with these services.
-
-priv fn two(queue: std.sync.Channel<Waiting>, lane: Lane, done: std.sync.Channel<Msg>, waited: std.sync.Channel<Waited>, store: teams.store.Store) needs { WorkerIo } {
-    scope {
-        let other = fork { take_jobs(queue, lane, done, waited, store) }
-        take_jobs(queue, lane, done, waited, store)
-        let _ = other.join_ok()
-    }
-}
-
-priv fn four(queue: std.sync.Channel<Waiting>, lane: Lane, done: std.sync.Channel<Msg>, waited: std.sync.Channel<Waited>, store: teams.store.Store) needs { WorkerIo } {
-    scope {
-        let others = fork { two(queue, lane, done, waited, store) }
-        two(queue, lane, done, waited, store)
-        let _ = others.join_ok()
-    }
-}
-
-priv fn eight(queue: std.sync.Channel<Waiting>, lane: Lane, done: std.sync.Channel<Msg>, waited: std.sync.Channel<Waited>, store: teams.store.Store) needs { WorkerIo } {
-    scope {
-        let others = fork { four(queue, lane, done, waited, store) }
-        four(queue, lane, done, waited, store)
-        let _ = others.join_ok()
-    }
-}
-
-priv fn sixteen(jobs: std.sync.Shared<std.sync.Mutex<Vec<Waiting>>>, ready: std.sync.Channel<()>, done: std.sync.Channel<Msg>, waited: std.sync.Channel<Waited>, store: teams.store.Store) needs { WorkerIo } {
-    scope {
-        let a = fork { four_newest(jobs, ready, done, waited, store) }
-        let b = fork { four_newest(jobs, ready, done, waited, store) }
-        let c = fork { four_newest(jobs, ready, done, waited, store) }
-        four_newest(jobs, ready, done, waited, store)
-        let _ = a.join_ok()
-        let _ = b.join_ok()
-        let _ = c.join_ok()
-    }
-}
-
-priv fn four_newest(jobs: std.sync.Shared<std.sync.Mutex<Vec<Waiting>>>, ready: std.sync.Channel<()>, done: std.sync.Channel<Msg>, waited: std.sync.Channel<Waited>, store: teams.store.Store) needs { WorkerIo } {
-    scope {
-        let a = fork { take_newest(jobs, ready, done, waited, store) }
-        let b = fork { take_newest(jobs, ready, done, waited, store) }
-        let c = fork { take_newest(jobs, ready, done, waited, store) }
-        take_newest(jobs, ready, done, waited, store)
-        let _ = a.join_ok()
-        let _ = b.join_ok()
-        let _ = c.join_ok()
-    }
-}
-
-priv fn take_newest(jobs: std.sync.Shared<std.sync.Mutex<Vec<Waiting>>>, ready: std.sync.Channel<()>, done: std.sync.Channel<Msg>, waited: std.sync.Channel<Waited>, store: teams.store.Store) needs { WorkerIo } {
-    while take_last(jobs, ready) is .Some(next) {
-        job_begins(waited, .Newest, next.job, next.since)
-        let _ = done.send(run(next.job.clone(), store))
-        let _ = ui.Waker.wake()
-    }
-}
-
-/// The body of one worker.
-priv fn take_jobs(queue: std.sync.Channel<Waiting>, lane: Lane, done: std.sync.Channel<Msg>, waited: std.sync.Channel<Waited>, store: teams.store.Store) needs { WorkerIo } {
-    loop {
-        let next = queue.recv() catch { std.sync.ChannelClosed { .. } => break }
+/// The body of one worker, of the lane `LANES[ix]`.
+priv fn take_jobs(crews: std.sync.Shared<std.sync.Mutex<Vec<Crew>>>, readies: Vec<std.sync.Channel<()>>, ix: u64, done: std.sync.Channel<Msg>, waited: std.sync.Channel<Waited>, store: teams.store.Store, left: std.sync.Channel<u64>, id: u64) needs { WorkerIo } {
+    let lane = LANES[ix]
+    while move next_job(crews, readies.view_linear()[ix], lane, WORKER_IDLE_NS) is .Some(next) {
         let Waiting { job, since } = move next
         job_begins(waited, lane, job, since)
         let _ = done.send(run(move job, store))
         let _ = ui.Waker.wake()
     }
+    let _ = left.try_send(id)
 }
 
 // ---- the order at a start ----

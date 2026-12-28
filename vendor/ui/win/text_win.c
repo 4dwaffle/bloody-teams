@@ -148,6 +148,7 @@ struct UiText {
     uint16_t               next_face_id;
     GlyphEntry             glyphs[GLYPH_CAP];
     uint8_t               *atlas;
+    uint32_t               atlas_rows;
     bool                   lcd;     // Windows smooths letters for the stripes of the screen
     uint8_t               *scratch; // GLYPH_MAX_PX * GLYPH_MAX_PX, three times for lcd
     uint32_t               shelf_x, shelf_y, shelf_h;
@@ -157,6 +158,7 @@ struct UiText {
 
     ColorEntry            *color_entries;
     ColorLayer            *color_layers;
+    uint32_t               color_layer_cap;
     uint32_t               color_layer_n;
     ShapedGlyph           *visual; // SHAPE_CAP: reordering scratch for right-to-left text
 
@@ -176,6 +178,7 @@ struct UiText {
     ShapeCacheEntry       *sc_entries;
     ShapedGlyph           *sc_glyphs;
     uint8_t               *sc_text;
+    uint32_t               sc_glyph_cap;
     uint32_t               sc_glyph_used;
     uint32_t               sc_text_used;
     uint64_t               shape_cache_hits;
@@ -435,12 +438,12 @@ static void forget_glyphs(UiText *t) {
     memset(t->color_entries, 0, sizeof(ColorEntry) * COLOR_CAP);
     t->color_layer_n = 0u;
     memset(t->glyphs, 0, sizeof(t->glyphs));
-    memset(t->atlas, 0, (size_t)UI_ATLAS_DIM * UI_ATLAS_DIM);
+    memset(t->atlas, 0, (size_t)t->atlas_rows * UI_ATLAS_DIM);
     t->shelf_x = 1u;
     t->shelf_y = 1u;
     t->shelf_h = 0u;
     t->dirty_y0 = 0u;
-    t->dirty_y1 = UI_ATLAS_DIM;
+    t->dirty_y1 = t->atlas_rows;
     t->atlas_full = false;
     clear_face_cache(t);
     for (uint32_t i = 0u; i < UI_FACE_SLOTS; i++) {
@@ -757,17 +760,20 @@ static bool init_default_slot(UiText *t, uint32_t slot, const WCHAR *primary, co
 UiText *ui_text_create(float scale) {
     UiText *t = calloc(1, sizeof(UiText));
     if (!t) return NULL;
-    t->atlas = calloc((size_t)UI_ATLAS_DIM * UI_ATLAS_DIM, 1u);
+    t->atlas_rows = 128u;
+    t->atlas = calloc(t->atlas_rows, UI_ATLAS_DIM);
     t->scratch = calloc((size_t)GLYPH_MAX_PX * GLYPH_MAX_PX * 3u, 1u);
     BOOL smooth = FALSE;
     UINT kind = 0u;
     t->lcd = SystemParametersInfoW(SPI_GETFONTSMOOTHING, 0u, &smooth, 0u) && smooth
         && SystemParametersInfoW(SPI_GETFONTSMOOTHINGTYPE, 0u, &kind, 0u) && kind == FE_FONTSMOOTHINGCLEARTYPE;
     t->sc_entries = calloc(SHAPE_CACHE_SLOTS, sizeof(ShapeCacheEntry));
-    t->sc_glyphs = malloc((size_t)SHAPE_CACHE_GLYPH_CAP * sizeof(ShapedGlyph));
+    t->sc_glyph_cap = SHAPE_CAP;
+    t->sc_glyphs = malloc((size_t)t->sc_glyph_cap * sizeof(ShapedGlyph));
     t->sc_text = malloc(SHAPE_CACHE_TEXT_CAP);
     t->color_entries = calloc(COLOR_CAP, sizeof(ColorEntry));
-    t->color_layers = malloc((size_t)COLOR_LAYER_CAP * sizeof(ColorLayer));
+    t->color_layer_cap = 256u;
+    t->color_layers = malloc((size_t)t->color_layer_cap * sizeof(ColorLayer));
     t->visual = malloc((size_t)SHAPE_CAP * sizeof(ShapedGlyph));
     if (!t->color_entries || !t->color_layers || !t->visual || !t->atlas || !t->scratch || !t->sc_entries || !t->sc_glyphs || !t->sc_text) {
         ui_text_destroy(t);
@@ -1047,6 +1053,19 @@ static bool atlas_put(UiText *t, GlyphEntry *e, uint64_t key, uint32_t gw, uint3
         t->atlas_full = true;
         return false;
     }
+    // Keep the full texture coordinates, but back only shelves that have glyphs.
+    if (t->shelf_y + gh + 1u > t->atlas_rows) {
+        uint32_t rows = t->atlas_rows;
+        while (rows < t->shelf_y + gh + 1u) rows *= 2u;
+        uint8_t *atlas = realloc(t->atlas, (size_t)rows * UI_ATLAS_DIM);
+        if (!atlas) {
+            t->atlas_full = true;
+            return false;
+        }
+        memset(atlas + (size_t)t->atlas_rows * UI_ATLAS_DIM, 0, (size_t)(rows - t->atlas_rows) * UI_ATLAS_DIM);
+        t->atlas = atlas;
+        t->atlas_rows = rows;
+    }
     uint32_t ax = t->shelf_x, ay = t->shelf_y;
     for (uint32_t r = 0u; r < gh; r++) {
         memcpy(t->atlas + (size_t)(ay + r) * UI_ATLAS_DIM + ax, t->scratch + (size_t)r * gw, gw);
@@ -1120,6 +1139,18 @@ static uint32_t color_layers_of(UiText *t, IDWriteFontFace *face, uint16_t face_
             const DWRITE_COLOR_GLYPH_RUN *run = NULL;
             if (FAILED(en->lpVtbl->GetCurrentRun(en, &run)) || !run) break;
             for (UINT32 i = 0u; i < run->glyphRun.glyphCount && t->color_layer_n < COLOR_LAYER_CAP; i++) {
+                if (t->color_layer_n == t->color_layer_cap) {
+                    uint32_t cap = t->color_layer_cap * 2u;
+                    ColorLayer *layers = realloc(t->color_layers, (size_t)cap * sizeof(ColorLayer));
+                    if (!layers) {
+                        DW_RELEASE(en);
+                        t->color_layer_n = from;
+                        t->atlas_full = true;
+                        return 0u;
+                    }
+                    t->color_layers = layers;
+                    t->color_layer_cap = cap;
+                }
                 ColorLayer *l = &t->color_layers[t->color_layer_n++];
                 l->gid = run->glyphRun.glyphIndices[i];
                 l->ink = run->paletteIndex == 0xFFFFu;
@@ -1443,6 +1474,16 @@ static uint32_t shape_cached(
             || t->sc_text_used + utf8_len > SHAPE_CACHE_TEXT_CAP) {
             clear_shape_cache(t);
             empty_ix = home & (SHAPE_CACHE_SLOTS - 1u);
+        }
+        // Entries store offsets. If growth fails, return the shaped run without caching it.
+        if (t->sc_glyph_used + n > t->sc_glyph_cap) {
+            uint32_t cap = t->sc_glyph_cap;
+            while (cap < t->sc_glyph_used + n) cap *= 2u;
+            if (cap > SHAPE_CACHE_GLYPH_CAP) cap = SHAPE_CACHE_GLYPH_CAP;
+            ShapedGlyph *glyphs = realloc(t->sc_glyphs, (size_t)cap * sizeof(ShapedGlyph));
+            if (!glyphs) return n;
+            t->sc_glyphs = glyphs;
+            t->sc_glyph_cap = cap;
         }
         uint32_t t_off = t->sc_text_used;
         uint32_t g_off = t->sc_glyph_used;
@@ -1827,6 +1868,10 @@ bool ui_text_take_dirty(UiText *t, uint32_t *y0, uint32_t *y1) {
     return true;
 }
 
+uint32_t ui_text_atlas_rows(const UiText *t) {
+    return t->atlas_rows;
+}
+
 const uint8_t *ui_text_atlas(const UiText *t) {
     return t ? t->atlas : NULL;
 }
@@ -1834,12 +1879,12 @@ const uint8_t *ui_text_atlas(const UiText *t) {
 void ui_text_mark_all_dirty(UiText *t) {
     if (!t) return;
     t->dirty_y0 = 0u;
-    t->dirty_y1 = UI_ATLAS_DIM;
+    t->dirty_y1 = t->atlas_rows;
 }
 
 void ui_text_mark_dirty_range(UiText *t, uint32_t y0, uint32_t y1) {
     if (!t || y1 <= y0) return;
-    if (y1 > UI_ATLAS_DIM) y1 = UI_ATLAS_DIM;
+    if (y1 > t->atlas_rows) y1 = t->atlas_rows;
     if (y0 < t->dirty_y0) t->dirty_y0 = y0;
     if (y1 > t->dirty_y1) t->dirty_y1 = y1;
 }

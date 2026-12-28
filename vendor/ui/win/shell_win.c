@@ -339,6 +339,7 @@ typedef struct WinShell {
     bool              custom_headless;
     bool              prefer_warp;
     bool              hidden;
+    bool              placing_hidden;
     bool              is_panel;
     // Custom title bar: the client area covers the caption; areas below drive WM_NCHITTEST.
     bool              borderless;
@@ -1319,6 +1320,16 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             if (s->ignores_mouse) return HTTRANSPARENT;
             if (has_areas(s)) return borderless_hit(s, hwnd, wp, lp);
             return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+
+        case WM_WINDOWPOSCHANGING: {
+            // Let Windows maximize the hidden window and keep its restore bounds.
+            // Only the reveal after the first completed frame may show or activate it.
+            if (s->placing_hidden) {
+                WINDOWPOS *pos = (WINDOWPOS *)lp;
+                pos->flags = (pos->flags & ~SWP_SHOWWINDOW) | SWP_NOACTIVATE | SWP_NOZORDER;
+            }
+            return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+        }
 
         case WM_NCCALCSIZE: {
             if (!s->borderless || !wp) return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
@@ -3783,7 +3794,7 @@ uint64_t blood_ui_present_frame(
     BORROW_SHELL(s, host);
     if (!s || !s->gpu) return 0uLL;
     bool offscreen_only = (flags & UI_PRESENT_OFFSCREEN) != 0uLL;
-    if (s->hidden && !s->headless && !offscreen_only) {
+    if (s->hidden && !s->headless && !offscreen_only && (flags & UI_PRESENT_REVEAL) == 0uLL) {
         if ((flags & 1uLL) == 0uLL) s->animating = false;
         return 0uLL;
     }
@@ -4428,11 +4439,9 @@ uint64_t blood_ui_set_window_placement(uint64_t host, int32_t x, int32_t y, int3
     WINDOWPLACEMENT wp = { .length = sizeof(wp) };
     if (!GetWindowPlacement(s->hwnd, &wp)) return 0uLL;
     wp.rcNormalPosition = want;
-    if (s->hidden) {
-        wp.showCmd = SW_HIDE;
-        wp.flags = maximized ? WPF_RESTORETOMAXIMIZED : 0u;
-    } else {
-        wp.showCmd = maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
-    }
-    return SetWindowPlacement(s->hwnd, &wp) ? 1uLL : 0uLL;
+    wp.showCmd = maximized ? SW_SHOWMAXIMIZED : s->hidden ? SW_HIDE : SW_SHOWNORMAL;
+    s->placing_hidden = s->hidden;
+    BOOL placed = SetWindowPlacement(s->hwnd, &wp);
+    s->placing_hidden = false;
+    return placed ? 1uLL : 0uLL;
 }

@@ -244,8 +244,8 @@ fn serve_calls(e: EngineRun, realtime: teams.chatsvc.Realtime, ringable: bool) n
     id.desk({ mut d => d.ready = .Some(e.sessions.clone()) })
     scope {
         let pump = fork { teams.calling.pump_calling_socket(realtime, ringable) }
-        let rings = fork { let _ = std.tasks.run_workers(RING_WORKERS) { _ix => ring_worker(e) } }
-        let calls = fork { let _ = std.tasks.run_workers(CALL_WORKERS) { _ix => call_worker(e) } }
+        let rings = fork { dispatch_rings(e) }
+        let calls = fork { dispatch_calls(e) }
         let questions = fork { meeting_worker(e) }
         let media_log = fork { keep_webrtc_log(id) }
         scope {
@@ -294,16 +294,30 @@ fn watch_socket(id: BackendId) needs { Backends, Diagnostics, teams.calling.Ring
     }
 }
 
-/// Attaches to one ring after the other and keeps the call when the user answers it.
-fn ring_worker(e: EngineRun) needs { EngineTask } {
-    loop {
-        let next: Option<WaitingRing> = .None
-        let ended = e.id.wait_until(DESK_WAIT) { mut s =>
-            next = s.desk.rings.try_remove(0)
-            next.is_some()
+fn dispatch_rings(e: EngineRun) needs { EngineTask } {
+    let handed = std.sync.Channel.new<WaitingRing>(RING_WORKERS)
+    let finished = std.sync.Channel.new<u64>(RING_WORKERS)
+    scope {
+        let running = Vec.new_linear<ActiveJob>()
+        let serial: u64 = 0
+        while dispatch_next(e.id, RING_WORKERS, mut running, finished, handed, { mut s => s.desk.rings.try_remove(0) }) {
+            serial += 1
+            let number = serial
+            let task = fork {
+                if handed.try_recv() is .Ok(job) { attach_ring(e, job) }
+                let _ = finished.try_send(number)
+            }
+            running.push_linear(ActiveJob { number, task })
         }
-        if ended is .Stopped { return }
-        if next is .Some(ring) && teams.calling.ring_task(e.identity, ring.notification, ring.ring_id, e.signaling()) is .Some(call) { e.id.desk({ mut d => d.accepted.push(AcceptedRing { ring_id: ring.ring_id, call: call.clone() }) }) }
+        finish_active(move running)
+    }
+    finished.release()
+    handed.release()
+}
+
+fn attach_ring(e: EngineRun, ring: WaitingRing) needs { EngineTask } {
+    if teams.calling.ring_task(e.identity, ring.notification, ring.ring_id, e.signaling()) is .Some(call) {
+        e.id.desk({ mut d => d.accepted.push(AcceptedRing { ring_id: ring.ring_id, call: call.clone() }) })
     }
 }
 
@@ -326,19 +340,25 @@ fn meeting_worker(e: EngineRun) needs { EngineTask } {
     }
 }
 
-fn call_worker(e: EngineRun) needs { EngineTask, CallMediaNeeds } {
-    loop {
-        let next: Option<QueuedCall> = .None
-        let ended = e.id.wait_until(DESK_WAIT) { mut s =>
-            next = s.desk.take_call()
-            next.is_some()
+fn dispatch_calls(e: EngineRun) needs { EngineTask, CallMediaNeeds } {
+    let handed = std.sync.Channel.new<QueuedCall>(CALL_WORKERS)
+    let finished = std.sync.Channel.new<u64>(CALL_WORKERS)
+    scope {
+        let running = Vec.new_linear<ActiveJob>()
+        let serial: u64 = 0
+        while dispatch_next(e.id, CALL_WORKERS, mut running, finished, handed, { mut s => s.desk.take_call() }) {
+            serial += 1
+            let number = serial
+            let task = fork {
+                if handed.try_recv() is .Ok(job) { run_one_call(e, job); finish_line(job) }
+                let _ = finished.try_send(number)
+            }
+            running.push_linear(ActiveJob { number, task })
         }
-        if ended is .Stopped { return }
-        if next is .Some(call) {
-            run_one_call(e, call)
-            finish_line(call)
-        }
+        finish_active(move running)
     }
+    finished.release()
+    handed.release()
 }
 
 fn run_one_call(e: EngineRun, call: QueuedCall) needs { EngineTask, CallMediaNeeds } {
@@ -406,29 +426,32 @@ fn run_demo_line(call: QueuedCall, script: teams.call_model.DemoCall, scene: tea
 
 /// Runs the invented calls of the demo for a home organization that `run_home` does not run, until it stops.
 pub fn run_demo_calls(id: BackendId) needs { Backends, std.sys.Clock, std.tasks.Tasks } {
+    let handed = std.sync.Channel.new<QueuedCall>(CALL_WORKERS)
+    let finished = std.sync.Channel.new<u64>(CALL_WORKERS)
     scope {
-        let workers = fork { let _ = std.tasks.run_workers(CALL_WORKERS) { _ix => demo_worker(id) } }
-        while id.pause(DESK_WAIT) {}
+        let running = Vec.new_linear<ActiveJob>()
+        let serial: u64 = 0
+        while dispatch_next(id, CALL_WORKERS, mut running, finished, handed, { mut s => s.desk.queued.try_remove(0) }) {
+            serial += 1
+            let number = serial
+            let task = fork {
+                if handed.try_recv() is .Ok(job) { play_demo_call(job) }
+                let _ = finished.try_send(number)
+            }
+            running.push_linear(ActiveJob { number, task })
+        }
         id.desk({ mut d => d.hang_up_all() })
-        std.tasks.Task.join_ok(move workers)
+        finish_active(move running)
     }
+    finished.release()
+    handed.release()
 }
 
-fn demo_worker(id: BackendId) needs { Backends, std.sys.Clock, std.tasks.Tasks } {
-    loop {
-        let next: Option<QueuedCall> = .None
-        let ended = id.wait_until(DESK_WAIT) { mut s =>
-            next = s.desk.queued.try_remove(0)
-            next.is_some()
-        }
-        if ended is .Stopped { return }
-        if next is .Some(call) {
-            match call.start {
-                .Demo { script } => run_demo_line(call, script, .Plain),
-                .DemoScene { script, scene } => run_demo_line(call, script, scene),
-                .Place { .. } | .Ring { .. } => {}
-            }
-            finish_line(call)
-        }
+fn play_demo_call(call: QueuedCall) needs { Backends, std.sys.Clock, std.tasks.Tasks } {
+    match call.start {
+        .Demo { script } => run_demo_line(call, script, .Plain),
+        .DemoScene { script, scene } => run_demo_line(call, script, scene),
+        .Place { .. } | .Ring { .. } => {}
     }
+    finish_line(call)
 }

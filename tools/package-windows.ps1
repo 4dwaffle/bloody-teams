@@ -24,6 +24,8 @@ param(
     [string] $Program,
     # Leave the libwebrtc library out: the app starts, and calls say that it is missing.
     [switch] $WithoutCalls,
+    # Build once and without a profile: minutes faster, but the program is 5 MB larger.
+    [switch] $WithoutProfile,
     [switch] $SkipCheck,
     # How often the program is started to measure it.
     [int] $Starts = 5
@@ -39,6 +41,39 @@ $onnxSha256 = '6CD66092DBC72D681ED2C240C08AC6ADC9A5DC86D6FE96FD46C47D1F8ED57C70'
 
 function Step([string] $Text) { Write-Host "== $Text" }
 function Get-Sha256([string] $Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash }
+
+# Builds the app and the scripted Teams with counters, uses both, and gives the file that says what runs often. With it the compiler makes that code
+# fast and all other code small. Nothing leaves this computer, and the demo opens its windows for a minute.
+function New-Profile([string] $Folder) {
+    $merge = @((Join-Path $env:ProgramFiles 'LLVM\bin\llvm-profdata.exe')) + @(Get-Command llvm-profdata -ErrorAction Ignore | ForEach-Object Source) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if (-not $merge) { throw 'llvm-profdata.exe is missing: install LLVM, or pass -WithoutProfile' }
+    $counts = Join-Path $Folder 'counts'
+    $trialHome = Join-Path $Folder 'home'
+    New-Item -ItemType Directory -Force $counts, $trialHome | Out-Null
+    foreach ($entry in 'app', 'bench') {
+        & blood build "teams.$entry.main" --opt s --pgo "generate=$counts" -o (Join-Path $Folder "$entry.exe") | Out-Host
+        if ($LASTEXITCODE) { throw 'the build for the profile failed' }
+    }
+    $before = @{}
+    foreach ($name in 'BLOODY_TEAMS_HOME', 'BLOOD_UI_NO_VSYNC', 'TEAMS_DEMO_MEASURE') { $before[$name] = [Environment]::GetEnvironmentVariable($name) }
+    function Invoke-Training([string] $Entry, [string[]] $Arguments) {
+        $process = Start-Process -FilePath (Join-Path $Folder "$Entry.exe") -ArgumentList $Arguments -WorkingDirectory $Folder -PassThru -RedirectStandardOutput (Join-Path $Folder 'out.txt') -RedirectStandardError (Join-Path $Folder 'err.txt')
+        if (-not $process.WaitForExit(600000)) { $process.Kill($true); throw 'the training did not end within ten minutes' }
+        if ($process.ExitCode -ne 0) { throw "the training ended with $($process.ExitCode)" }
+    }
+    try {
+        $env:BLOODY_TEAMS_HOME = $trialHome
+        Invoke-Training 'app' @('--demo', '--shot', "`"$(Join-Path $Folder 'demo.png')`"")
+        Invoke-Training 'bench' @('--pace', '0', '--runs', '1')
+        $env:BLOOD_UI_NO_VSYNC = '1'
+        $env:TEAMS_DEMO_MEASURE = Join-Path $Folder 'turns.txt'
+        Invoke-Training 'app' @('--demo')
+    } finally { foreach ($name in $before.Keys) { [Environment]::SetEnvironmentVariable($name, $before[$name]) } }
+    $file = Join-Path $Folder 'app.profdata'
+    & $merge merge -o $file (Get-ChildItem -LiteralPath $counts -Filter '*.profraw').FullName | Out-Host
+    if ($LASTEXITCODE) { throw 'the profile could not be put together' }
+    $file
+}
 
 if (-not $Out) { $Out = Join-Path $repo 'dist\windows' }
 $Out = [IO.Path]::GetFullPath($Out, (Get-Location).Path)
@@ -66,8 +101,20 @@ $exe = Join-Path $work "$name.exe"
 if ($Program) { Copy-Item -LiteralPath $Program $exe } else {
     # The same limit as in toolslood-slot.sh.
     if (-not $env:BLOOD_CACHE_MAX_GB) { $env:BLOOD_CACHE_MAX_GB = '20' }
+    $how = @('--release')
+    $training = $null
     Push-Location $repo
-    try { & blood build teams.app.main --release -o $exe; if ($LASTEXITCODE) { throw 'the build failed' } } finally { Pop-Location }
+    try {
+        if (-not $WithoutProfile) {
+            $training = Join-Path ([IO.Path]::GetTempPath()) "bloody-teams-training-$([guid]::NewGuid().ToString('N'))"
+            $how = @('--opt', 's', '--pgo', "use=$(New-Profile $training)")
+        }
+        & blood build teams.app.main @how -o $exe
+        if ($LASTEXITCODE) { throw 'the build failed' }
+    } finally {
+        Pop-Location
+        if ($training) { Remove-Item -LiteralPath $training -Recurse -Force -ErrorAction Ignore }
+    }
 }
 
 Add-Type -TypeDefinition @'

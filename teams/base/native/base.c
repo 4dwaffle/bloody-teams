@@ -23,53 +23,54 @@ static const uint8_t f_icon[] = {
 static const uint8_t f_host_page[] = {
 #embed "host_page.html"
 };
+// Regenerate the compressed catalogs with tools/pack-locales.py.
 static const uint8_t f_ar[] = {
-#embed "../locales/ar.yml"
+#embed "catalogs/ar.yml.gz"
 };
 static const uint8_t f_de[] = {
-#embed "../locales/de.yml"
+#embed "catalogs/de.yml.gz"
 };
 static const uint8_t f_en[] = {
 #embed "../locales/en.yml"
 };
 static const uint8_t f_es[] = {
-#embed "../locales/es.yml"
+#embed "catalogs/es.yml.gz"
 };
 static const uint8_t f_fr[] = {
-#embed "../locales/fr.yml"
+#embed "catalogs/fr.yml.gz"
 };
 static const uint8_t f_it[] = {
-#embed "../locales/it.yml"
+#embed "catalogs/it.yml.gz"
 };
 static const uint8_t f_ja[] = {
-#embed "../locales/ja.yml"
+#embed "catalogs/ja.yml.gz"
 };
 static const uint8_t f_ko[] = {
-#embed "../locales/ko.yml"
+#embed "catalogs/ko.yml.gz"
 };
 static const uint8_t f_nl[] = {
-#embed "../locales/nl.yml"
+#embed "catalogs/nl.yml.gz"
 };
 static const uint8_t f_pl[] = {
-#embed "../locales/pl.yml"
+#embed "catalogs/pl.yml.gz"
 };
 static const uint8_t f_pt_br[] = {
-#embed "../locales/pt-BR.yml"
+#embed "catalogs/pt-BR.yml.gz"
 };
 static const uint8_t f_sk[] = {
-#embed "../locales/sk.yml"
+#embed "catalogs/sk.yml.gz"
 };
 static const uint8_t f_tr[] = {
-#embed "../locales/tr.yml"
+#embed "catalogs/tr.yml.gz"
 };
 static const uint8_t f_uk[] = {
-#embed "../locales/uk.yml"
+#embed "catalogs/uk.yml.gz"
 };
 static const uint8_t f_zh_cn[] = {
-#embed "../locales/zh-CN.yml"
+#embed "catalogs/zh-CN.yml.gz"
 };
 static const uint8_t f_zh_tw[] = {
-#embed "../locales/zh-TW.yml"
+#embed "catalogs/zh-TW.yml.gz"
 };
 
 typedef struct {

@@ -75,6 +75,10 @@
 #ifndef UI_PRESENT_SYNC_TX
 #define UI_PRESENT_SYNC_TX        0x10u
 #endif
+// The frame a hidden window is shown with: Windows draws none for a hidden window otherwise (bloody-teams patch).
+#ifndef UI_PRESENT_REVEAL
+#define UI_PRESENT_REVEAL         0x20u
+#endif
 #ifndef UI_PRESENT_OFFSCREEN
 #define UI_PRESENT_OFFSCREEN      0x8u
 #endif

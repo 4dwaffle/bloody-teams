@@ -61,6 +61,41 @@ Windows 11, over Remote Desktop, window of 2506 x 1653 pixels, with other progra
 - Memory depends on the graphics driver and the size of the window: compare only numbers of one run.
 - Not compared: sync, scrolling, calls, macOS and Linux. The start with a scripted Teams above has no counterpart in Rusty Teams.
 
+## Size, memory and the first picture
+
+`tools/compare-builds.ps1 -Programs <a.exe>,<b.exe>` starts builds in turns and prints a table. Only numbers of one table compare: memory depends on the
+driver, the screen and what else runs. On 2026-12-28, Ryzen 9 9950X, Windows 11 over Remote Desktop, while other builds ran:
+
+| `--demo`, the window and its cards, middle of 12 starts (lowest to highest) | f329ef8 with Blood 0.0.25 | Package of this change |
+|---|---|---|
+| Program | 54.9 MB | 39.2 MB |
+| Start until the window is there | 169 ms (152 to 190), unfinished | 236 ms (195 to 282), finished |
+| Start until its content is there | 404 ms (318 to 454) | 296 ms (258 to 334) |
+| Private memory | 351 MB (346 to 354) | 212 MB (210 to 215) |
+| Working set | 253 MB (246 to 256) | 176 MB (174 to 178) |
+| Threads | 94 | 42 |
+| Processor time in a second, untouched, over 10 s | 29 ms (23 to 51) | 12 ms (5 to 25) |
+| **An empty account, one window** (another run): private memory, working set | 217 MB, 151 MB | 136 MB, 128 MB |
+
+Both were programs with windows here. A plain build is a console program: started through the shell, Windows opens a console for it first, which takes about
+75 ms that the package never needs. The scripts start programs without the shell for that reason.
+
+What keeps it so:
+
+- A window shows with its first finished frame (`present_slot` in `vendor/ui/app/runner.blood`). A list learns its height and its rows learn theirs from the
+  frame before, so the first two or three frames are not right yet, and nobody sees them.
+- A thread costs about 1.5 MB, because Blood gives each an arena of 1 MB. The workers beside the window start when a job finds none free and leave after ten
+  seconds without one (`teams/app/lanes.blood`). Do not start a worker that only waits.
+- The queues of an organization and of the calls have one waiter each, and a task only for work that is there (`teams/state/dispatch.blood`).
+- Until the window shows it cannot have the focus. What depends on the focus asks `State.main_comes` too, or a start behaves as if nobody looked.
+- Each window has a renderer of its own. Its buffers begin small and grow; the arrays a frame is put together in are borrowed for it.
+- Of the Noto font the program holds only the flags and keycaps (`tools/pack-noto-flags.py`), and translations are compressed (`tools/pack-locales.py`).
+  Run these after a change of the font or of `teams/base/locales`; tests compare the translations.
+- The Windows package is built for size with a profile that the script makes while it builds. Without a profile `--opt s` makes turns slower.
+
+The floor: the driver takes 70 to 85 ms to open a graphics device and Windows another 10. The program asks for it after 15 ms, so no window can show before
+about 100 ms, and with an account and a cache the first turn is done after about 115.
+
 ## Rules
 
 - Measure first, change then, measure again. Give both numbers. A guess is not a finding.
@@ -82,7 +117,8 @@ Measured with `teams.picture_times` and with `--demo`, on a computer where five 
 | Memory in an hour of that (7,200 steps before, 3,600 after) | at most 281 MB | at most 228 MB |
 | The texts of a German window | 16.4 ms | 2.7 ms |
 
-- A release build has `-O3` for Blood and for every C file, and AVX2 in both; a `c_flags` without `-O2` loses nothing. `blood build` without a flag is a
+- A release build defaults to `-O3` and AVX2 for Blood and C. The C files in `teams.store` use `-Os` on all three systems.
+  That took the Windows executable from 57,957,888 to 57,390,592 bytes. `blood build` without a flag is a
   release build too, `--dev` is the slow one: 2 to 4 times for what is written in Blood.
 - `--lto thin` made nothing measurably faster and the program 4 MB larger, so the package is built without it.
 - `package-info.txt` holds size, start time and memory. `tools/package-windows.ps1` warns when a new package is clearly worse than the one it replaces.

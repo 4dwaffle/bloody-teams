@@ -290,6 +290,12 @@ int32_t rt_desktop_window_set_icon(int64_t handle, const uint8_t *bgra, size_t l
     return 1;
 }
 
+// Nothing here waits for the main thread: the web views have one of their own.
+int32_t rt_desktop_main_turn(uint32_t ms) {
+    (void)ms;
+    return 0;
+}
+
 int32_t rt_desktop_animations_enabled(void) {
     BOOL enabled = TRUE;
     BOOL read = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0);

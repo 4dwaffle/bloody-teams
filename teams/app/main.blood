@@ -159,6 +159,7 @@ enum LazyTask {
     Player
     Previews
     Themes { watch: teams.ui_kit.theme.Watch }
+    Agents
 }
 
 /// One task forked by `serve_background`: either a lane worker or an optional subsystem started on demand.
@@ -167,6 +168,7 @@ enum BgTask {
     Player
     Previews
     Themes { watch: teams.ui_kit.theme.Watch }
+    Agents
 }
 
 priv fn run_bg_task(
@@ -178,13 +180,17 @@ priv fn run_bg_task(
     waited: std.sync.Channel<Waited>,
     store: teams.store.Store,
     left: std.sync.Channel<u64>,
-) needs { WorkerIo, teams.ui_kit.theme.FolderWatch, teams.call_shell.PreviewIo, teams.viewers.Mpv, std.sys.Env } {
+    hub: Option<teams.mcp.AgentHub>,
+    agent_jobs: std.sync.Channel<teams.agents_state.AgentsJob>,
+    agents_found: std.sync.Channel<teams.agents_state.AgentsDone>,
+) needs { WorkerIo, teams.agents_shell.ServeIo, teams.ui_kit.theme.FolderWatch, teams.call_shell.PreviewIo, teams.viewers.Mpv, std.sys.Env } {
     if tasks.try_recv() is .Ok(one) {
         match one {
             .Lane { ix, id } => take_jobs(crews, readies, ix, done, waited, store, left, id),
             .Player => serve_player(plays, done),
             .Previews => teams.call_shell.serve_previews(),
             .Themes { watch } => follow_themes(watch, done),
+            .Agents => serve_agents(hub, store, agent_jobs, agents_found),
         }
     }
 }
@@ -197,7 +203,10 @@ priv fn serve_background(
     done: std.sync.Channel<Msg>,
     waited: std.sync.Channel<Waited>,
     store: teams.store.Store,
-) needs { WorkerIo, teams.ui_kit.theme.FolderWatch, teams.call_shell.PreviewIo, teams.viewers.Mpv, std.sys.Env } {
+    hub: Option<teams.mcp.AgentHub>,
+    agent_jobs: std.sync.Channel<teams.agents_state.AgentsJob>,
+    agents_found: std.sync.Channel<teams.agents_state.AgentsDone>,
+) needs { WorkerIo, teams.agents_shell.ServeIo, teams.ui_kit.theme.FolderWatch, teams.call_shell.PreviewIo, teams.viewers.Mpv, std.sys.Env } {
     let crews = new_crews()
     let readies = Vec.new_linear<std.sync.Channel<()>>()
     for lane in LANES { readies.push_linear(std.sync.Channel.new<()>(lane.most())) }
@@ -208,6 +217,7 @@ priv fn serve_background(
         let has_player = false
         let has_previews = false
         let has_themes = false
+        let has_agents = false
         let last_id: u64 = 0
         loop {
             let spawn: Vec<BgTask> = []
@@ -216,6 +226,7 @@ priv fn serve_background(
                     .Player => if !has_player { has_player = true; spawn.push(.Player) },
                     .Previews => if !has_previews { has_previews = true; spawn.push(.Previews) },
                     .Themes { watch } => if !has_themes { has_themes = true; spawn.push(.Themes { watch }) },
+                    .Agents => if !has_agents { has_agents = true; spawn.push(.Agents) },
                 }
             }
             if spawn.is_empty() {
@@ -236,7 +247,7 @@ priv fn serve_background(
             for bg in move spawn {
                 let id = match bg { .Lane { id, .. } => id, _ => { last_id += 1; last_id } }
                 let _ = tasks.try_send(bg)
-                let task = fork { run_bg_task(tasks, crews, readies, plays, done, waited, store, left) }
+                let task = fork { run_bg_task(tasks, crews, readies, plays, done, waited, store, left, hub, agent_jobs, agents_found) }
                 running.push_linear(Worker { id, task })
             }
         }
@@ -293,11 +304,15 @@ pub fn run_app(mut s: State, store: teams.store.Store, opts: Run, guests: std.sy
     }
     let player_started = false
     let previews_started = false
+    let agents_started = false
+    if s.agents.needs_service() {
+        agents_started = true
+        ask_lazy(lazy, work, .Agents)
+    }
     let settings_was_open = false
     // The tasks may read only a copy of the environment.
     provide { std.sys.Env = std.sys.Env.Snapshot } { scope {
-        let workers = fork { serve_background(work, lazy, plays, done, waited, store) }
-        let agents = fork { serve_agents(hub, store, agent_jobs, agents_found) }
+        let workers = fork { serve_background(work, lazy, plays, done, waited, store, hub, agent_jobs, agents_found) }
         // Without a screen there is nothing to put into the tray or to hear.
         let desk = teams.notify_shell.Desk.open(s.app.mode.demo || opts.headless, s.look.settings.app_icon)
         mark("tray and sounds")
@@ -344,7 +359,12 @@ pub fn run_app(mut s: State, store: teams.store.Store, opts: Run, guests: std.sy
             trace.drawn(s)
             s.take_done(done)
             gate.look(s.is_settled(), wall_ms())
-            for job in move gate.pass_agents(s.agents.take_jobs()) { let _ = agent_jobs.try_send(move job) }
+            let passed_agents = gate.pass_agents(s.agents.take_jobs())
+            if (!passed_agents.is_empty() || s.agents.needs_service()) && !agents_started {
+                agents_started = true
+                ask_lazy(lazy, work, .Agents)
+            }
+            for job in move passed_agents { let _ = agent_jobs.try_send(move job) }
             loop { match agents_found.try_recv() { .Ok(found) => s.waiting.push(Msg.AgentsFound { done: found }), .Err(_) => break } }
             s.now_ms = wall_ms()
             teams.base.native_dumps.heartbeat()
@@ -493,7 +513,6 @@ pub fn run_app(mut s: State, store: teams.store.Store, opts: Run, guests: std.sy
         if previews_started { teams.call_shell.close_previews() }
         teams.agents_state.LiveWork.want_server(.None)
         agent_jobs.close()
-        std.tasks.Task.cancel(move agents)
         if opts.keeps_place && moved_at > 0 { save_place(store, place) }
         s.save_view_now(s.app.store)
         s.stop_players()

@@ -1,6 +1,19 @@
 /// Doing the jobs of the agents: the processes, the requests to a chat API and the server.
 namespace teams.agents_state
 
+/// Wakes the UI loop when an agent task or the hub delivers an `AgentsDone`.
+pub shareable service DoneWake default DoneWake.Quiet {
+    fn wake() -> ()
+}
+
+pub layer DoneWake.Quiet: DoneWake { fn wake() -> () {} }
+
+priv fn send_done(out: std.sync.Sink<AgentsDone>, move item: AgentsDone) -> bool needs { DoneWake } {
+    if out.try_send(move item).is_err() { return false }
+    DoneWake.wake()
+    true
+}
+
 /// What the window wants of work that goes on, for the worker that does it.
 pub shareable service LiveWork {
     fn stop_run(run_id: u64) -> ()
@@ -13,16 +26,32 @@ pub shareable service LiveWork {
     /// True when no other server runs, and then this one does until `leave_server`.
     fn enter_server() -> bool
     fn leave_server() -> ()
+    /// Registers the running server's cancel source so `want_server` ends it at once.
+    fn set_server_stop(generation: u64, move stop: std.tasks.CancelSource) -> ()
+    fn clear_server_stop() -> ()
 }
 
-priv struct Live { stopped: Vec<u64> = [], server: Option<u64> = .None, serving: bool = false }
+priv linear struct Live { stopped: Vec<u64> = [], server: Option<u64> = .None, serving: bool = false, server_stop: Option<std.tasks.CancelSource> = .None }
+
+priv fn close_live(move cell: std.sync.Shared<std.sync.Mutex<Live>>) {
+    std.sync.Shared.release_mutex_with(move cell) { move last =>
+        let Live { server_stop, .. } = move last
+        if move server_stop is .Some(stop) { std.tasks.CancelSource.close(move stop) }
+    }
+}
 
 pub layer LiveWork.Live(): LiveWork {
     let cell: std.sync.Shared<std.sync.Mutex<Live>> = std.sync.Shared.new_mutex(Live {})
+    defer close_live(move cell)
     fn stop_run(run_id: u64) -> () { std.sync.Shared.with_mutex(cell) { mut s => s.stopped.push(run_id) } }
     fn is_stopped(run_id: u64) -> bool { std.sync.Shared.with_mutex(cell) { mut s => s.stopped.contains(run_id) } }
     fn forget_run(run_id: u64) -> () { std.sync.Shared.with_mutex(cell) { mut s => s.stopped = without(s.stopped, run_id) } }
-    fn want_server(generation: Option<u64>) -> () { std.sync.Shared.with_mutex(cell) { mut s => s.server = generation } }
+    fn want_server(generation: Option<u64>) -> () {
+        std.sync.Shared.with_mutex(cell) { mut s =>
+            s.server = generation
+            if s.server_stop is .Some(stop) { stop.cancel() }
+        }
+    }
     fn wants_server(generation: u64) -> bool { std.sync.Shared.with_mutex(cell) { mut s => s.server == .Some(generation) } }
     fn enter_server() -> bool {
         std.sync.Shared.with_mutex(cell) { mut s =>
@@ -32,13 +61,29 @@ pub layer LiveWork.Live(): LiveWork {
         }
     }
     fn leave_server() -> () { std.sync.Shared.with_mutex(cell) { mut s => s.serving = false } }
+    fn set_server_stop(generation: u64, move stop: std.tasks.CancelSource) -> () {
+        let handed: Option<std.tasks.CancelSource> = .Some(move stop)
+        let old: Option<std.tasks.CancelSource> = std.sync.Shared.with_mutex(cell) { mut s =>
+            let incoming = std.mem.replace(mut handed, .None)
+            if move incoming is .Some(next) {
+                if s.server != .Some(generation) { next.cancel() }
+                std.mem.replace(mut s.server_stop, .Some(move next))
+            } else { .None }
+        }
+        if move handed is .Some(left) { std.tasks.CancelSource.close(move left) }
+        if move old is .Some(prev) { std.tasks.CancelSource.close(move prev) }
+    }
+    fn clear_server_stop() -> () {
+        let old: Option<std.tasks.CancelSource> = std.sync.Shared.with_mutex(cell) { mut s => std.mem.replace(mut s.server_stop, .None) }
+        if move old is .Some(prev) { std.tasks.CancelSource.close(move prev) }
+    }
 }
 
 priv const CHECK: std.time.Duration = std.time.Duration { ns: 50_000_000 }
 
 /// Everything a job may need. `teams.mcp.McpApp` are the tools the server offers.
 pub bundle JobIo = {
-    LiveWork, PictureIo, teams.agents.ChildSys, teams.base.Locale, teams.mcp.McpApp, teams.mcp.Sessions, teams.mcp.HubIo,
+    DoneWake, LiveWork, PictureIo, teams.agents.ChildSys, teams.base.Locale, teams.mcp.McpApp, teams.mcp.Sessions, teams.mcp.HubIo,
     teams.mcp.TeamsSource, teams.mcp.install.WslSys, teams.net.Http, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
 }
 
@@ -49,19 +94,19 @@ pub fn run_job(job: AgentsJob, out: std.sync.Sink<AgentsDone>) needs { JobIo } {
         .Run { run_id, plan, format } => run_process(run_id, plan, format, out),
         .Chat { run_id, profile, session_id, prompt, endpoint } => {
             let outcome = run_chat(run_id, profile, session_id, prompt, endpoint, out)
-            let _ = out.try_send(.Ended { run_id, outcome: .Some(outcome) })
+            let _ = send_done(out, .Ended { run_id, outcome: .Some(outcome) })
         }
         .Kill { session_id, kill, run_id } => {
             teams.agents.run_stop_invocation(kill)
-            let _ = out.try_send(.Killed { session_id: session_id.clone(), run_id })
+            let _ = send_done(out, .Killed { session_id: session_id.clone(), run_id })
         }
         .Deliver { run_id, session_name, environment, inbox, prompt } => {
             let sent: Result<(), teams.agents.DeliveryError> = try teams.agents.deliver(environment, inbox.sessions_dir, inbox.session, prompt)
-            let _ = out.try_send(.Delivered { run_id, session_name: session_name.clone(), prompt: prompt.clone(), error: sent.err() })
+            let _ = send_done(out, .Delivered { run_id, session_name: session_name.clone(), prompt: prompt.clone(), error: sent.err() })
         }
         .OpenSession(invocation) => {
             let opened: Result<(), teams.agents.StartError> = try teams.agents.start_detached(invocation)
-            if opened is .Err(error) { let _ = out.try_send(.CouldNotOpen(error.message.clone())) }
+            if opened is .Err(error) { let _ = send_done(out, .CouldNotOpen(error.message.clone())) }
         }
         .Serve { generation, port, token } => serve(generation, port, token, out),
         .Reinstall { endpoint, homes } => {
@@ -69,7 +114,7 @@ pub fn run_job(job: AgentsJob, out: std.sync.Sink<AgentsDone>) needs { JobIo } {
             for done in teams.mcp.install.reinstall_all(endpoint, homes.found()) {
                 if problem.is_none() && done.error is .Some(error) { problem = .Some(FailedInstall { target: done.target, error: error.clone() }) }
             }
-            let _ = out.try_send(.Reinstalled(problem))
+            let _ = send_done(out, .Reinstalled(problem))
         }
         .CreateMeeting(proposal) => {
             let made: Result<teams.mcp.CreatedMeeting, teams.mcp.SourceError> = try teams.mcp.TeamsSource.create_meeting(proposal.draft)
@@ -77,8 +122,9 @@ pub fn run_job(job: AgentsJob, out: std.sync.Sink<AgentsDone>) needs { JobIo } {
                 .Ok(created) => .MeetingCreated { proposal: proposal.clone(), join_url: created.join_url.clone() },
                 .Err(error) => .MeetingFailed { proposal: proposal.clone(), error: "$error" },
             }
-            let _ = out.try_send(done)
+            let _ = send_done(out, done)
         }
+        .ConnectBridge => ()
     }
 }
 
@@ -151,13 +197,13 @@ priv fn run_process(run_id: u64, plan: teams.agents.RunPlan, format: teams.agent
     }
     std.sync.Sink.release(move sink)
     std.sync.Channel.release(move updates)
-    let _ = out.try_send(.Ended { run_id, outcome: .Some(outcome) })
+    let _ = send_done(out, .Ended { run_id, outcome: .Some(outcome) })
 }
 
-priv fn pass_updates(run_id: u64, updates: std.sync.Channel<teams.agents.RunUpdate>, out: std.sync.Sink<AgentsDone>) {
+priv fn pass_updates(run_id: u64, updates: std.sync.Channel<teams.agents.RunUpdate>, out: std.sync.Sink<AgentsDone>) needs { DoneWake } {
     loop {
         let update = updates.recv() catch { std.sync.ChannelClosed { .. } => break }
-        let _ = out.try_send(.Update { run_id, update })
+        let _ = send_done(out, .Update { run_id, update })
     }
 }
 
@@ -172,12 +218,15 @@ priv fn serve(generation: u64, port: u16, token: str, out: std.sync.Sink<AgentsD
     let bound: Result<teams.mcp.Server, teams.mcp.ServerError> = try teams.mcp.Server.start(port, token)
     match move bound {
         .Ok(server) => {
-            let _ = out.try_send(.Serving { generation, port: server.port() })
-            teams.mcp.Server.serve_during(move server) {
-                while LiveWork.wants_server(generation) && !teams.net.cancelled() { std.sys.Clock.sleep(CHECK) }
-            }
+            let stop = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move stop)
+            let shared = stop.share()
+            LiveWork.set_server_stop(generation, move shared)
+            defer LiveWork.clear_server_stop()
+            let _ = send_done(out, .Serving { generation, port: server.port() })
+            teams.mcp.Server.serve_until_cancelled(move server, stop)
         }
-        .Err(error) => { let _ = out.try_send(.NotServing { generation, error }) }
+        .Err(error) => { let _ = send_done(out, .NotServing { generation, error }) }
     }
 }
 
@@ -192,10 +241,10 @@ pub fn hub_found(event: teams.mcp.UiEvent) -> AgentsDone needs { PictureIo } {
 }
 
 /// Hands on what the hub has to show, with thumbnails, until the scope is cancelled. Fork it once per hub.
-pub fn watch_hub(hub: teams.mcp.AgentHub, out: std.sync.Sink<AgentsDone>) needs { PictureIo, teams.mcp.Hubs, std.sys.Clock, std.tasks.Tasks } {
+pub fn watch_hub(hub: teams.mcp.AgentHub, out: std.sync.Sink<AgentsDone>) needs { DoneWake, PictureIo, teams.mcp.Hubs, std.sys.Clock, std.tasks.Tasks } {
     while !teams.net.cancelled() {
         let .Some(event) = hub.wait_ui_event(std.time.seconds(1)) else { continue }
-        if out.try_send(hub_found(event)).is_err() { return }
+        if !send_done(out, hub_found(event)) { return }
     }
 }
 
@@ -208,13 +257,13 @@ priv fn failed_chat(message: str) -> teams.agents.RunOutcome { teams.agents.RunO
 
 /// Talks to the model until it answers with text, and runs the tools it asks for. A stop is noticed between two
 /// requests.
-priv fn run_chat(run_id: u64, profile: teams.agents.AgentProfile, session_id: str, prompt: str, endpoint: Option<teams.agents.McpEndpoint>, out: std.sync.Sink<AgentsDone>) -> teams.agents.RunOutcome needs { LiveWork, teams.base.Locale, teams.net.Http, std.sys.Random } {
+priv fn run_chat(run_id: u64, profile: teams.agents.AgentProfile, session_id: str, prompt: str, endpoint: Option<teams.agents.McpEndpoint>, out: std.sync.Sink<AgentsDone>) -> teams.agents.RunOutcome needs { DoneWake, LiveWork, teams.base.Locale, teams.net.Http, std.sys.Random } {
     let session: Option<teams.mcp.ToolSession> = .None
     if endpoint is .Some(address) {
         let opened: Result<teams.mcp.ToolSession, teams.mcp.RemoteError> = try teams.mcp.ToolSession.connect(teams.mcp.McpEndpoint { url: address.url.clone(), token: address.token.clone() })
         match move opened {
             .Ok(connected) => session = .Some(connected),
-            .Err(error) => { let _ = out.try_send(.Update { run_id, update: .Event(.Step(teams.base.ui_locale.tr_with("agent_run.mcp_tools_unavailable", [("error", "$error")]))) }) }
+            .Err(error) => { let _ = send_done(out, .Update { run_id, update: .Event(.Step(teams.base.ui_locale.tr_with("agent_run.mcp_tools_unavailable", [("error", "$error")]))) }) }
         }
     }
     let specs: Vec<teams.agents.ToolSpec> = []
@@ -229,7 +278,7 @@ priv fn run_chat(run_id: u64, profile: teams.agents.AgentProfile, session_id: st
     outcome
 }
 
-priv fn chat_rounds(run_id: u64, profile: teams.agents.AgentProfile, session_id: str, mut messages: Vec<teams.agents.ChatMessage>, specs: Vec<teams.agents.ToolSpec>, mut session: Option<teams.mcp.ToolSession>, out: std.sync.Sink<AgentsDone>) -> teams.agents.RunOutcome needs { LiveWork, teams.net.Http, std.sys.Random } {
+priv fn chat_rounds(run_id: u64, profile: teams.agents.AgentProfile, session_id: str, mut messages: Vec<teams.agents.ChatMessage>, specs: Vec<teams.agents.ToolSpec>, mut session: Option<teams.mcp.ToolSession>, out: std.sync.Sink<AgentsDone>) -> teams.agents.RunOutcome needs { DoneWake, LiveWork, teams.net.Http, std.sys.Random } {
     for _ in 0..CHAT_ROUNDS {
         if LiveWork.is_stopped(run_id) { return teams.agents.RunOutcome { status: .Stopped, exit_code: .None } }
         let turn = teams.agents.next_turn(profile, CHAT_SYSTEM, messages, specs, .Some(session_id.clone()))
@@ -238,13 +287,13 @@ priv fn chat_rounds(run_id: u64, profile: teams.agents.AgentProfile, session_id:
             .Err(message) => return failed_chat(message),
             .Ok(reply) => match reply {
                 .Text(text) => {
-                    let _ = out.try_send(.Update { run_id, update: .Event(.Text(text.clone())) })
+                    let _ = send_done(out, .Update { run_id, update: .Event(.Text(text.clone())) })
                     return teams.agents.RunOutcome { status: .Completed(text.clone()), exit_code: .None }
                 }
                 .Tools { text, calls } => {
                     messages.push(teams.agents.ChatMessage.assistant(text, calls.clone()))
                     for call in calls {
-                        let _ = out.try_send(.Update { run_id, update: .Event(.Step(call.name.clone())) })
+                        let _ = send_done(out, .Update { run_id, update: .Event(.Step(call.name.clone())) })
                         let answer = "tools are not available"
                         if std.mem.replace(mut session, .None) is .Some(connected) {
                             let said: Result<str, teams.mcp.RemoteError> = try connected.call(call.name, call.arguments)

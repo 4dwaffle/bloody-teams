@@ -1,8 +1,6 @@
 /// The tasks behind the agents: their runs, the MCP server with its tools, and what happens in Teams for agents that wait.
 namespace teams.agents_shell
 
-priv const LOOK_NS: u64 = 100_000_000
-
 /// Wakes the loop of the window, so that it takes what a task found.
 pub shareable service Nudge { fn now() -> () }
 
@@ -11,38 +9,102 @@ pub layer Nudge.Window(): Nudge needs { ui.Waker } { fn now() -> () { let _ = ui
 /// For a program without a window, and for tests.
 pub layer Nudge.Nobody(): Nudge { fn now() -> () { } }
 
+priv layer NudgeWake: teams.agents_state.DoneWake needs { Nudge } { fn wake() -> () { Nudge.now() } }
+
 /// What [[serve]] stands on. `std.sys.Env` has to be `std.sys.Env.Snapshot`, because other tasks read it.
 pub bundle ServeIo = {
     Nudge, teams.agents_state.BridgeIo, teams.agents_state.PictureIo, teams.agents_state.LiveWork, teams.agents.ChildSys, teams.base.Locale, teams.chatsvc.SessionCache,
     teams.mcp.Sessions, teams.mcp.HubIo, teams.mcp.install.WslSys, teams.net.Http, teams.session.Io, teams.state.Engines, std.Log, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random
 }
 
-/// Runs until the scope is cancelled. `jobs` gets what [[State.take_jobs]] gives, and [[State.apply]] takes what comes out of `done`.
+priv linear struct ActiveChild { id: u64, task: std.tasks.Task<(), std.tasks.NoError> }
+
+priv enum ServeChild {
+    Job { job: teams.agents_state.AgentsJob, id: u64 }
+    Bridge { id: u64 }
+}
+
+priv fn join_child(mut running: Vec<ActiveChild>, id: u64) needs { std.tasks.Tasks } {
+    let at: Option<u64> = .None
+    for i in 0..running.len_linear() { if running.view_linear()[i].id == id { at = .Some(i) } }
+    let .Some(found) = at else { return }
+    let removed: Result<ActiveChild, std.NotFound> = try running.swap_remove(found)
+    if move removed is .Ok(done) {
+        let ActiveChild { task, .. } = done
+        std.tasks.Task.join_ok(move task)
+    }
+}
+
+priv fn run_serve_child(
+    handed: std.sync.Channel<ServeChild>,
+    hub: teams.mcp.AgentHub,
+    store: teams.store.Store,
+    done: std.sync.Sink<teams.agents_state.AgentsDone>,
+    bridge_stop: std.tasks.CancelSource,
+    finished: std.sync.Channel<u64>,
+) needs { ServeIo, teams.agents_state.DoneWake, teams.agents_state.MessageEngine, teams.mcp.TeamsSource, teams.mcp.McpApp } {
+    if handed.try_recv() is .Ok(one) {
+        match one {
+            .Job { job, id } => {
+                teams.agents_state.run_job(job, done)
+                let _ = finished.try_send(id)
+            }
+            .Bridge { id } => {
+                teams.agents_state.serve_bridge_until(hub, store, bridge_stop)
+                let _ = finished.try_send(id)
+            }
+        }
+    }
+}
+
+/// Runs until `jobs` closes or the scope is cancelled. `jobs` gets what [[State.take_jobs]] gives, and [[State.apply]] takes what comes out of `done`.
+/// Sends directly to `done` and calls [[Nudge.now]] without a relay thread, and starts the sync-engine bridge only once requested.
 pub fn serve(hub: teams.mcp.AgentHub, store: teams.store.Store, jobs: std.sync.Channel<teams.agents_state.AgentsJob>, done: std.sync.Sink<teams.agents_state.AgentsDone>) needs { ServeIo } {
-    let found = std.sync.Channel.new<teams.agents_state.AgentsDone>(0)
-    let out = found.sink()
-    provide { teams.agents_state.MessageEngine.Open } {
-        provide { teams.mcp.TeamsSource = teams.agents_state.TeamsSource.App(store) } {
-            provide { teams.mcp.McpApp.Teams(hub) } {
-                scope {
-                    let work = fork { teams.agents_state.serve_jobs(jobs, out) }
-                    let watch = fork { teams.agents_state.watch_hub(hub, out) }
-                    let bridge = fork { teams.agents_state.serve_bridge(hub, store) }
-                    // Waiting on a channel does not end with the scope, so it wakes to look.
-                    while !teams.net.cancelled() {
-                        let next = found.recv_timeout(LOOK_NS)
-                        if move next is .Ok(one) {
-                            if done.try_send(move one).is_err() { break }
-                            Nudge.now()
+    let handed = std.sync.Channel.new<ServeChild>(0)
+    defer std.sync.Channel.release(move handed)
+    let finished = std.sync.Channel.new<u64>(0)
+    defer std.sync.Channel.release(move finished)
+    let bridge_stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move bridge_stop)
+    provide { NudgeWake } {
+        provide { teams.agents_state.MessageEngine.Open } {
+            provide { teams.mcp.TeamsSource = teams.agents_state.TeamsSource.App(store) } {
+                provide { teams.mcp.McpApp.Teams(hub) } {
+                    scope {
+                        let watch = fork { teams.agents_state.watch_hub(hub, done) }
+                        let running = Vec.new_linear<ActiveChild>()
+                        let has_bridge = false
+                        let next_id: u64 = 0
+                        loop {
+                            let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => break }
+                            while finished.try_recv() is .Ok(id) { join_child(mut running, id) }
+                            let child: Option<ServeChild> = match move job {
+                                .ConnectBridge => if !has_bridge {
+                                    has_bridge = true
+                                    next_id += 1
+                                    .Some(.Bridge { id: next_id })
+                                } else { .None },
+                                other => {
+                                    next_id += 1
+                                    .Some(.Job { job: other, id: next_id })
+                                }
+                            }
+                            if move child is .Some(one) {
+                                let id = match one { .Job { id, .. } | .Bridge { id } => id }
+                                let _ = handed.try_send(move one)
+                                let task = fork { run_serve_child(handed, hub, store, done, bridge_stop, finished) }
+                                running.push_linear(ActiveChild { id, task })
+                            }
+                        }
+                        bridge_stop.cancel()
+                        std.tasks.Task.cancel(move watch)
+                        for last in move running {
+                            let ActiveChild { task, .. } = last
+                            std.tasks.Task.join_ok(move task)
                         }
                     }
-                    std.tasks.Task.cancel(move bridge)
-                    std.tasks.Task.cancel(move watch)
-                    std.tasks.Task.cancel(move work)
                 }
             }
         }
     }
-    std.sync.Sink.release(move out)
-    std.sync.Channel.release(move found)
 }

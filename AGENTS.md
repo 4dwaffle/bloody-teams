@@ -40,5 +40,7 @@ Run from the top folder. `tools/blood-slot.sh <verb> ..` runs `blood` with the r
 - In Blood, ask `std.os.target()` only where the systems really differ, and keep the answer in one place.
 - Whatever depends on `teams.net` says `allow_ffi: true`, or the whole workspace is refused.
 - IO, clock and network are services with a `Live` layer and one for tests.
+- Translations, icons, fonts and tables are packed in Git: after a change in `teams/base/locales` run `python tools/pack-locales.py`, after one in
+  `teams/ui_kit/assets` run `python tools/pack-ui-assets.py`, and commit what they write. Tests of both packages compare them.
 - Control characters in strings are escapes: Git changes real line endings.
 - Screens: [docs/ui.md](docs/ui.md).

@@ -80,6 +80,20 @@ driver, the screen and what else runs. On 2026-12-28, Ryzen 9 9950X, Windows 11 
 Both were programs with windows here. A plain build is a console program: started through the shell, Windows opens a console for it first, which takes about
 75 ms that the package never needs. The scripts start programs without the shell for that reason.
 
+A second round, also on 2026-12-28, plain builds as programs with windows beside each other. The first two rows are the start with a cached account and were
+measured with the change of the start alone:
+
+| | Before | After |
+|---|---|---|
+| Cached account: start until the window is there (14 starts) | 247 ms (236 to 263) | 173 ms (154 to 185) |
+| Cached account: start until 95 % of the picture is there | 385 ms | 309 ms |
+| `--demo`: content is there (14 starts) | 289 ms (258 to 436) | 302 ms (250 to 325), no clear difference |
+| `--demo`: private memory, threads | 212 MB, 42 | 177 MB, 34 |
+| An empty account, one window: private memory, threads | 136 MB, 44 | 118 MB, 33 |
+| Program | 43.9 MB | 42.9 MB |
+
+A window with a graphics device and nothing else takes 38 MB and 10 threads here: that is the driver, and the floor of the memory.
+
 What keeps it so:
 
 - A window shows with its first finished frame (`present_slot` in `vendor/ui/app/runner.blood`). A list learns its height and its rows learn theirs from the
@@ -88,6 +102,12 @@ What keeps it so:
   seconds without one (`teams/app/lanes.blood`). Do not start a worker that only waits.
 - The queues of an organization and of the calls have one waiter each, and a task only for work that is there (`teams/state/dispatch.blood`).
 - Until the window shows it cannot have the focus. What depends on the focus asks `State.main_comes` too, or a start behaves as if nobody looked.
+- A hidden window measures and lays out its text while the graphics device still opens, and waits for the device only when it draws (`start_renderer`).
+- What wakes the loop is remembered until the loop looks (`g_woken`). A message alone gets lost between two sleeps, and an answer then waits up to 250 ms.
+- One task hands out the jobs of all lanes and starts the player, the previews, the watch of the themes and the agents when they are first needed
+  (`serve_background`). A task that ends reports its own number, because tasks may start in another order than asked for.
+- `Task.cancel` cancels the whole scope. What signs off at the server when the app quits needs a scope in which nothing is cancelled (`run_org`).
+- Fonts, icons and tables are packed (`tools/pack-ui-assets.py`): run it after a change in `teams/ui_kit/assets`. A test compares every file.
 - Each window has a renderer of its own. Its buffers begin small and grow; the arrays a frame is put together in are borrowed for it.
 - Of the Noto font the program holds only the flags and keycaps (`tools/pack-noto-flags.py`), and translations are compressed (`tools/pack-locales.py`).
   Run these after a change of the font or of `teams/base/locales`; tests compare the translations.

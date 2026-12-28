@@ -359,6 +359,7 @@ typedef struct WinShell {
     bool              no_key;
     bool              ignores_mouse;
     bool              uses_dcomp;
+    bool              gpu_pending;
     uint32_t          resizing_programmatic_depth;
     bool              fullscreen;
     bool              in_fullscreen_toggle;
@@ -2316,7 +2317,9 @@ static bool init_windowed_surface(WinShell *s) {
                     .hwnd = hwnd,
                     .prefer_warp = s->prefer_warp,
                 };
-                UiGpu *gpu = ui_gpu_create(&surf, s->w_pt, s->h_pt, effective_scale(s));
+                bool defer = s->hidden && !s->is_panel && !s->prefer_warp && ui_gpu_warming();
+                UiGpu *gpu = defer ? ui_gpu_prepare(&surf, s->w_pt, s->h_pt, effective_scale(s))
+                                   : ui_gpu_create(&surf, s->w_pt, s->h_pt, effective_scale(s));
                 if (gpu) {
                     s->gpu = gpu;
                     s->dcomp_dev = dcomp_dev;
@@ -2324,7 +2327,8 @@ static bool init_windowed_surface(WinShell *s) {
                     s->dcomp_visual = visual;
                     s->uses_dcomp = true;
                     dcomp_dev = NULL;
-                    if (sync_dcomp_swapchain(s)) {
+                    s->gpu_pending = defer;
+                    if (defer || sync_dcomp_swapchain(s)) {
                         return true;
                     }
                     ui_gpu_destroy(s->gpu);
@@ -2364,6 +2368,27 @@ static bool init_windowed_surface(WinShell *s) {
     if (dcomp_dev) (void)dcomp_dev->lpVtbl->Release(dcomp_dev);
     if (!s->hwnd) win_wndclass_release();
     return false;
+}
+
+// The hidden window has its final size and scale by the first upload or present. Only now
+// wait for the device. Keep the same HWND if the composition swap chain cannot be bound.
+static bool start_renderer(WinShell *s) {
+    if (!s->gpu_pending) return true;
+    if (s->uses_dcomp) {
+        if (ui_gpu_start(s->gpu, UI_WIN_SURFACE_DCOMP) && sync_dcomp_swapchain(s)) {
+            s->gpu_pending = false;
+            return true;
+        }
+        release_dcomp(s);
+        LONG_PTR style = GetWindowLongPtrW(s->hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(s->hwnd, GWL_EXSTYLE, style & ~(LONG_PTR)WS_EX_NOREDIRECTIONBITMAP);
+    }
+    if (!ui_gpu_start(s->gpu, UI_WIN_SURFACE_HWND)) {
+        (void)push_event_shell(s, (HostEvent){ .kind = EV_QUIT, .t_ns = mono_ns() });
+        return false;
+    }
+    s->gpu_pending = false;
+    return true;
 }
 
 static int cmp_u64(const void *a, const void *b) {
@@ -2950,6 +2975,7 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
     if (!s || s->headless || !s->hwnd) return 0uLL;
     bool want_hidden = (visible == 0uLL);
     if (s->hidden == want_hidden) return 0uLL;
+    if (!want_hidden && !start_renderer(s)) return 0uLL;
     s->hidden = want_hidden;
     if (want_hidden) {
         ShowWindow(s->hwnd, SW_HIDE);
@@ -3789,6 +3815,7 @@ uint64_t blood_ui_present_frame(
         if ((flags & 1uLL) == 0uLL) s->animating = false;
         return 0uLL;
     }
+    if (!start_renderer(s)) return 0uLL;
     if (!offscreen_only) {
         bool active = (flags & 1uLL) != 0uLL;
         if (active && !s->animating) s->next_tick_ns = mono_ns() + TICK_NS;
@@ -3921,6 +3948,7 @@ uint64_t blood_ui_font_metrics(uint64_t host, float size_pt, uint64_t face, floa
 uint64_t blood_ui_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint64_t rgba_len, uint64_t w, uint64_t h) {
     BORROW_SHELL(s, host);
     if (!s || !s->gpu || image > UINT32_MAX || w > UINT32_MAX || h > UINT32_MAX) return 0uLL;
+    if (!start_renderer(s)) return 0uLL;
     return (uint64_t)ui_gpu_upload_image(s->gpu, (uint32_t)image, rgba, rgba_len, (uint32_t)w, (uint32_t)h);
 }
 
@@ -3947,6 +3975,7 @@ uint64_t blood_ui_screenshot(uint64_t host, const uint8_t *path, uint64_t path_l
 uint64_t blood_ui_read_pixels(uint64_t host, uint8_t *dst, uint64_t dst_cap) {
     BORROW_SHELL(s, host);
     if (!s || !s->gpu) return 0uLL;
+    if (!start_renderer(s)) return 0uLL;
     return ui_gpu_read_pixels(s->gpu, dst, dst_cap);
 }
 
@@ -4071,6 +4100,7 @@ uint64_t blood_ui_upload_external_pixels(
         || w > UINT32_MAX || h > UINT32_MAX || row_bytes > UINT32_MAX || order > UINT32_MAX) {
         return 0uLL;
     }
+    if (!start_renderer(s)) return 0uLL;
     return ui_gpu_upload_external_pixels(
         s->gpu, (uint32_t)slot, pixels, pixels_len,
         (uint32_t)w, (uint32_t)h, (uint32_t)row_bytes, (uint32_t)order
@@ -4359,6 +4389,7 @@ uint64_t blood_ui_window_op(uint64_t host, uint64_t op) {
             return 1uLL;
         case UI_OP_CLOSE: (void)PostMessageW(s->hwnd, WM_CLOSE, 0, 0); return 1uLL;
         case UI_OP_ACTIVATE:
+            if (!start_renderer(s)) return 0uLL;
             s->hidden = false;
             ShowWindow(s->hwnd, IsIconic(s->hwnd) ? SW_RESTORE : s->show_maximized ? SW_SHOWMAXIMIZED : SW_SHOW);
             s->show_maximized = false;

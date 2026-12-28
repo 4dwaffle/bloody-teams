@@ -282,6 +282,16 @@ int32_t rt_desktop_window_set_icon(int64_t handle, const uint8_t *bgra, size_t l
     return 1;
 }
 
+// Does what waits for the main thread, for `ms` or until something was done. 0 on any other thread.
+int32_t rt_desktop_main_turn(uint32_t ms) {
+    if (![NSThread isMainThread]) return 0;
+    @autoreleasepool {
+        // Without anything to wait for the loop ends at once.
+        if (CFRunLoopRunInMode(kCFRunLoopDefaultMode, ms / 1000.0, true) == kCFRunLoopRunFinished) [NSThread sleepForTimeInterval:ms / 1000.0];
+    }
+    return 1;
+}
+
 int32_t rt_desktop_animations_enabled(void) {
     @autoreleasepool { return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion ? 0 : 1; }
 }

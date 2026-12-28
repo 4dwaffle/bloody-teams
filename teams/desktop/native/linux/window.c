@@ -236,6 +236,12 @@ int32_t rt_desktop_system_quiet(void) {
 
 static int32_t read_animations(void) { return desktop_setting("org.gnome.desktop.interface", "enable-animations", true) ? 1 : 0; }
 
+// Nothing here waits for the main thread: the web views have one of their own.
+int32_t rt_desktop_main_turn(uint32_t ms) {
+    (void)ms;
+    return 0;
+}
+
 int32_t rt_desktop_animations_enabled(void) {
     static cached_t slot = { .lock = PTHREAD_MUTEX_INITIALIZER };
     return cached(&slot, read_animations);

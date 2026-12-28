@@ -121,8 +121,13 @@ function Save-Picture($Picture, [string] $Path) {
 function Get-Sum($Processes, [scriptblock] $Of) { ($Processes | ForEach-Object $Of | Measure-Object -Sum).Sum }
 
 function Measure-Start($App, [string] $Folder, [bool] $Last) {
+    # Not through the shell: that opens a console window for a plain build, which takes 75 ms that the package, a program with windows, never needs.
+    $how = [Diagnostics.ProcessStartInfo]::new($App.Path)
+    $how.UseShellExecute = $false
+    $how.WorkingDirectory = $Folder
+    foreach ($argument in $App.Arguments) { $how.ArgumentList.Add($argument) }
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    $process = Start-Process -FilePath $App.Path -ArgumentList $App.Arguments -WorkingDirectory $Folder -PassThru
+    $process = [Diagnostics.Process]::Start($how)
     try {
         while (($window = [Watched]::Window($process.Id)) -eq [IntPtr]::Zero) {
             if ($process.HasExited -or $watch.ElapsedMilliseconds -gt 60000) { throw "$($App.Name) showed no window" }

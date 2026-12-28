@@ -64,18 +64,21 @@ Windows 11, over Remote Desktop, window of 2506 x 1653 pixels, with other progra
 ## Size, memory and the first picture
 
 `tools/compare-builds.ps1 -Programs <a.exe>,<b.exe>` starts builds in turns and prints a table. Only numbers of one table compare: memory depends on the
-driver, the screen and what else runs. On 2026-12-27, Ryzen 9 9950X, Windows 11 over Remote Desktop:
+driver, the screen and what else runs. On 2026-12-28, Ryzen 9 9950X, Windows 11 over Remote Desktop, while other builds ran:
 
-| `--demo`, the window and its cards, middle of 10 starts (lowest to highest) | f329ef8 with Blood 0.0.25 | Package of this change |
+| `--demo`, the window and its cards, middle of 12 starts (lowest to highest) | f329ef8 with Blood 0.0.25 | Package of this change |
 |---|---|---|
 | Program | 54.9 MB | 39.2 MB |
-| Start until the window is there | 250 ms (233 to 293) | 224 ms (203 to 268) |
-| Start until its content is there | 414 ms (374 to 470) | 271 ms (252 to 327) |
-| Private memory | 267 MB (266 to 271) | 184 MB (182 to 186) |
-| Working set | 185 MB (185 to 187) | 149 MB (148 to 150) |
-| Threads | 100 | 42 |
-| Processor time in a second, untouched, over 30 s | 8 to 10 ms | 6 to 10 ms |
-| **An empty account, one window:** private memory, working set | 217 MB, 151 MB | 136 MB, 128 MB |
+| Start until the window is there | 169 ms (152 to 190), unfinished | 236 ms (195 to 282), finished |
+| Start until its content is there | 404 ms (318 to 454) | 296 ms (258 to 334) |
+| Private memory | 351 MB (346 to 354) | 212 MB (210 to 215) |
+| Working set | 253 MB (246 to 256) | 176 MB (174 to 178) |
+| Threads | 94 | 42 |
+| Processor time in a second, untouched, over 10 s | 29 ms (23 to 51) | 12 ms (5 to 25) |
+| **An empty account, one window** (another run): private memory, working set | 217 MB, 151 MB | 136 MB, 128 MB |
+
+Both were programs with windows here. A plain build is a console program: started through the shell, Windows opens a console for it first, which takes about
+75 ms that the package never needs. The scripts start programs without the shell for that reason.
 
 What keeps it so:
 

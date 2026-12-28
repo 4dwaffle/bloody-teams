@@ -63,7 +63,7 @@ $defines = foreach ($ninja in 'webrtc.ninja', 'desktop_capture.ninja') {
     }
 }
 $inc = Join-Path $webrtc 'include'
-$flags = @('/nologo', '/c', '/std:c++20', '/EHsc', '/O2', '/MT', '/Gy', '/w', '/clang:-fno-delayed-template-parsing') +
+$flags = @('/nologo', '/c', '/std:c++20', '/EHsc', '/Os', '/MT', '/Gy', '/Gw', '/w', '/clang:-fno-delayed-template-parsing') +
     ($defines | Select-Object -Unique) +
     # The MSVC 14.52 headers ask for Clang 22, LLVM 21 is the one Blood supports; this is their switch
     # for it. What it risks is a compile error, not a wrong build.

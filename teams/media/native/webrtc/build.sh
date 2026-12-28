@@ -81,7 +81,7 @@ inc=$webrtc/include
 cxx=${CXX:-clang++}
 # The defines of the libwebrtc build itself, written down in its ninja files: another set would change class layouts.
 defines=$(for ninja in webrtc.ninja desktop_capture.ninja; do head -1 "$webrtc/$ninja"; done | tr ' ' '\n' | grep '^-D' | grep -v '^-DCR_' | sort -u)
-flags="-c -std=c++20 -O2 -fPIC -fvisibility=hidden -fvisibility-inlines-hidden -ffunction-sections -w -Wno-builtin-macro-redefined -U_FORTIFY_SOURCE
+flags="-c -std=c++20 -Os -fPIC -fvisibility=hidden -fvisibility-inlines-hidden -ffunction-sections -fdata-sections -w -Wno-builtin-macro-redefined -U_FORTIFY_SOURCE
 $defines -DWEBRTC_APM_DEBUG_DUMP=0 -DRT_MEDIA_WEBRTC_DLL=1"
 includes="compat .. webrtc-sys/include webrtc-sys/src"
 cd "$here"

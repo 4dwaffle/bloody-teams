@@ -29,7 +29,7 @@ Only the start and an open window are compared, not syncing, scrolling or calls.
 
 ## Build and run
 
-Needs Blood 0.0.23, and `export SOURCE_DATE_EPOCH=1767225600` (otherwise every build compiles all C files again). Then `blood pkg fetch`, and:
+Needs Blood 0.0.25. First `blood pkg fetch`, then:
 
 ### Windows x64
 

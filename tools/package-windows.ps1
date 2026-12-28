@@ -64,10 +64,8 @@ Write-Host "   $version"
 Step 'program'
 $exe = Join-Path $work "$name.exe"
 if ($Program) { Copy-Item -LiteralPath $Program $exe } else {
-    # With a fixed date the C files keep the same hash, so Blood does not compile them again.
-    if (-not $env:SOURCE_DATE_EPOCH) { $env:SOURCE_DATE_EPOCH = '1767225600' }
-    # At its own limit of 10 GB, Blood 0.0.23 also deletes packages in use (anomalyco/blood#3857).
-    if (-not $env:BLOOD_CACHE_MAX_GB) { $env:BLOOD_CACHE_MAX_GB = '80' }
+    # The same limit as in toolslood-slot.sh.
+    if (-not $env:BLOOD_CACHE_MAX_GB) { $env:BLOOD_CACHE_MAX_GB = '20' }
     Push-Location $repo
     try { & blood build teams.app.main --release -o $exe; if ($LASTEXITCODE) { throw 'the build failed' } } finally { Pop-Location }
 }

@@ -3,6 +3,9 @@
 Source: Blood 0.0.23, tag `v0.0.23`, folders `pkg/ui`, `pkg/abi` and `pkg/verify`. Licence: `LICENSE`,
 `THIRD-PARTY-NOTICES.md` and `UNICODE-LICENSE.txt` in this folder, unchanged.
 
+The compiler and all other packages are 0.0.25. This copy is not: 0.0.24 brought letters for the stripes of the screen, icons and growing buffers of its
+own to `ui`, where the patches below have others, so taking it over means to choose between them, file by file.
+
 The unmodified copy is commit `9522dbc1`. To read every patch as a diff:
 
 ```

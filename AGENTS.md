@@ -14,9 +14,9 @@ Run from the top folder. `tools/blood-slot.sh <verb> ..` runs `blood` with the r
 | Measure | `tools/bench.sh --pace 150` ([docs/performance.md](docs/performance.md)) |
 | Package | `pwsh -File tools/package-windows.ps1`, `tools/package-macos.sh`, `tools/package-linux.sh` |
 
-- Blood 0.0.23. Look things up with `blood guide`, `blood map --sig 'std.text.*'` and `blood show --docs`. Do not guess an API.
+- Blood 0.0.25, which `workspace.blood` pins. Look things up with `blood guide`, `blood map --sig 'std.text.*'` and `blood show --docs`. Do not guess an API.
 - One `blood` command at a time in a checkout: a second one ends the first.
-- Set `SOURCE_DATE_EPOCH=1767225600`, or all C files compile again (anomalyco/blood#2071, fixed after 0.0.23). The script does it.
+- The cache of Blood stays under 20 GB for all checkouts together (`BLOOD_CACHE_MAX_GB`, set by the script). Do not raise it.
 - `teams.media` needs its library once in each checkout: `pwsh -File teams/media/native/webrtc/build.ps1`, or `build.sh` on macOS and Linux.
 - Linux needs wgpu-native once in each checkout: `tools/fetch-linux-deps.sh`.
 - `blood check` accepts things `blood build` refuses, so build the app before you hand over: code that uses something from a `*_tests.blood` file, and a

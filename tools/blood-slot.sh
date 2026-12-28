@@ -8,10 +8,10 @@ else
   temp="${BLOOD_TEMP:-${TMPDIR:-/tmp}}"; temp="${temp%/}"
 fi
 mkdir -p "$temp"
-export SOURCE_DATE_EPOCH=1767225600 TMPDIR="$temp"
-# At its own limit of 10 GB, 0.0.23 also deletes packages in use (anomalyco/blood#3857). When the cache folder in %LOCALAPPDATA% is a link, set
-# BLOOD_CACHE_DIR to the real folder (anomalyco/blood#3080).
-export BLOOD_CACHE_MAX_GB="${BLOOD_CACHE_MAX_GB:-80}"
+export TMPDIR="$temp"
+# The limit holds for everything in the cache, the stores of all checkouts together. At Blood's own 10 GB, checkouts that are in use at the same time
+# would throw out each other's (anomalyco/blood#4090).
+export BLOOD_CACHE_MAX_GB="${BLOOD_CACHE_MAX_GB:-20}"
 root="$temp/blood-slots"; mine=
 trap '[ -n "$mine" ] && rm -rf "$mine"' EXIT; trap 'exit 130' INT TERM HUP
 while [ -z "$mine" ]; do

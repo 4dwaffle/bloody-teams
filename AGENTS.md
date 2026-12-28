@@ -25,6 +25,7 @@ Run from the top folder. `tools/blood-slot.sh <verb> ..` runs `blood` with the r
 ## Behaviour
 
 - Contents, texts, click paths, shortcuts, defaults and everything other people see are those of Teams. Look, speed and local storage may differ.
+  One default differs on purpose: chats and channels are separate until the user chooses the combined view.
 - No button for something that does not work. No own properties or message formats on the server.
 - Not more requests than needed: `teams/app/request_tests.blood` and `teams/state/request_rate_tests.blood` hold the number.
 - `--read-only` changes nothing on the server.

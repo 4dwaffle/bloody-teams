@@ -136,6 +136,7 @@ Not there: the accessibility tree (AT-SPI stays off, as in Blood).
 | `View.text_line`: text at least as high as asked; `View.time_ns` | `view.blood` |
 | `View.note`, `View.hint`, `Scene.hint`, `View.ime_caret`, `View.closed_id` | `text/stops.blood`, `slab/slab.blood`, `slab/field.blood` |
 | `Scene.take_key_releases`, `Runner.slot_key_releases`: the keys and modifiers let go in a window, wherever the focus is. For what lasts as long as a key is held | `text/stops.blood`, `step.blood`, `window/core.blood`, `app/runner.blood` |
+| Quitting the app (Cmd+Q, the Dock, an Apple Event) is not closing its windows: `Shell.on_quit` hears it once, and no `Shell.on_close` does | `app/runner.blood` |
 | `Runner.post`, `slot_notes`, `slot_hint`, `slot_image`, `slot_release_image`, `slot_handle`, `slot_typing` | `app/runner.blood` |
 | 16384 measured texts instead of 1024, 4096 new ones per pass instead of 256: a chat has more words than that | `text/measure_cache.blood` |
 

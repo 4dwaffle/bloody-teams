@@ -360,6 +360,7 @@ typedef struct WinShell {
     bool              ignores_mouse;
     bool              uses_dcomp;
     bool              gpu_pending;
+    bool              gpu_failed;  // asked for the end of the program already
     uint32_t          resizing_programmatic_depth;
     bool              fullscreen;
     bool              in_fullscreen_toggle;
@@ -2383,17 +2384,18 @@ static bool init_windowed_surface(WinShell *s) {
 // The hidden window has its final size and scale by the first upload or present. Only now
 // wait for the device. Keep the same HWND if the composition swap chain cannot be bound.
 static bool start_renderer(WinShell *s) {
+    if (s->gpu_failed) return false;
     if (!s->gpu_pending) return true;
     if (s->uses_dcomp) {
         if (ui_gpu_start(s->gpu, UI_WIN_SURFACE_DCOMP) && sync_dcomp_swapchain(s)) {
             s->gpu_pending = false;
             return true;
         }
+        // A flip chain of the HWND also shows in a window without a redirection bitmap, a style that cannot be taken back.
         release_dcomp(s);
-        LONG_PTR style = GetWindowLongPtrW(s->hwnd, GWL_EXSTYLE);
-        SetWindowLongPtrW(s->hwnd, GWL_EXSTYLE, style & ~(LONG_PTR)WS_EX_NOREDIRECTIONBITMAP);
     }
     if (!ui_gpu_start(s->gpu, UI_WIN_SURFACE_HWND)) {
+        s->gpu_failed = true;
         (void)push_event_shell(s, (HostEvent){ .kind = EV_QUIT, .t_ns = mono_ns() });
         return false;
     }

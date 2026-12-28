@@ -222,7 +222,7 @@ fn run_org(run: OrgRun, opens: bool) needs { BackendNeeds } {
             std.tasks.Task.cancel(move arrivals)
             std.tasks.Task.cancel(move long)
             std.tasks.Task.cancel(move resubscribe)
-            std.tasks.Task.cancel(move reconnect)
+            std.tasks.Task.join_ok(move reconnect)
             std.tasks.Task.cancel(move core)
         }
         std.tasks.Task.join_ok(move live)
@@ -309,24 +309,45 @@ fn follow_personal_account(id: BackendId, ask: |std.time.Duration| -> Option<str
     false
 }
 
-/// Runs a reconnect asked for by the user: token waits may start again at once, the chat list
-/// refreshes now and live updates connect again.
-fn reconnect_loop(run: OrgRun) needs { Backends, teams.session.State, std.sys.Clock, std.tasks.Tasks } {
-    loop {
-        match run.id.wait_until(REQUEST_COUNT_INTERVAL, { mut s => std.mem.replace(mut s.reconnect, false) }) {
-            .Stopped => return,
-            .Resumed | .TimedOut => {}
-            .Ready => {
-                run.home_session.end_token_cooldowns()
-                run.session.end_token_cooldowns()
-                // After a sign-in pushes may have been missed: chat list and folders, as on the interval.
-                Backends.with(run.id) { mut s =>
-                    s.nudge(.Full)
-                    s.live_retry = true
+/// Runs a reconnect asked for by the user, and starts any guest organizations opened under this home organization.
+/// Joined (not cancelled) at shutdown so every guest finishes signing off before the home engine and session close.
+fn reconnect_loop(run: OrgRun) needs { BackendNeeds } {
+    let handed_guests = std.sync.Channel.unbounded<GuestStart>()
+    scope {
+        let guest_tasks = Vec.new_linear<ActiveJob>()
+        loop {
+            let reconnect = false
+            let guest: Option<GuestStart> = .None
+            let ended = run.id.wait_until(REQUEST_COUNT_INTERVAL) { mut s =>
+                reconnect = std.mem.replace(mut s.reconnect, false)
+                if !reconnect { guest = s.pending_guests.try_remove(0) }
+                reconnect || guest.is_some()
+            }
+            match ended {
+                .Stopped => break,
+                .Resumed | .TimedOut => {}
+                .Ready => {
+                    if reconnect {
+                        run.home_session.end_token_cooldowns()
+                        run.session.end_token_cooldowns()
+                        // After a sign-in pushes may have been missed: chat list and folders, as on the interval.
+                        Backends.with(run.id) { mut s =>
+                            s.nudge(.Full)
+                            s.live_retry = true
+                        }
+                    }
+                    if guest is .Some(next) {
+                        let number = next.id.raw
+                        let _ = handed_guests.try_send(next.clone())
+                        let task = fork { if handed_guests.try_recv() is .Ok(one) { run_guest(one.id, one.org, one.store) } }
+                        guest_tasks.push_linear(ActiveJob { number, task })
+                    }
                 }
             }
         }
+        finish_active(move guest_tasks)
     }
+    handed_guests.release()
 }
 
 /// Gives the MSAL cache key an expiry once the page is signed in, so the next start can read the

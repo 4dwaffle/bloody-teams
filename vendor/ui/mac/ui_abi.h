@@ -133,6 +133,8 @@ void     ui_metal_trace_sync_tx(UiMetal *m, uint32_t reason_mask, bool flushed, 
 bool     ui_metal_save_png(UiMetal *m, const char *path);
 bool     ui_metal_screenshot(UiMetal *m, const char *path);
 uint64_t ui_metal_read_pixels(UiMetal *m, uint8_t *dst, uint64_t dst_cap);
+// Frees what a frame beside the screen needed, when nobody reads it.
+void     ui_metal_drop_offscreen(UiMetal *m);
 void     ui_metal_destroy(UiMetal *m);
 
 #ifdef __cplusplus

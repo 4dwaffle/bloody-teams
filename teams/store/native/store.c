@@ -21,6 +21,7 @@
 #include "sqlite3.h"
 
 #define RT_READERS 3
+#define RT_EAGER_READERS 1
 #define RT_READERS_MAX 12
 // Frames of the WAL (4 KB each) after which it is copied into the database. From the second number on, the WAL could not
 // start again for so long that the copy makes the writer and the readers wait for it once, 200 ms at most.
@@ -472,13 +473,13 @@ static int reader_open(Store *s, Conn *c) {
     return rc;
 }
 
-// Opens the read-only pool. Call it before the store is shared.
+// Opens the read-only pool with one eager reader; additional readers open lazily in `take_reader`. Call it before the store is shared.
 int32_t rt_store_add_readers(uint64_t handle) {
     Store *s = store_enter(handle);
     if (!s) return RT_CLOSED;
     int rc = s->path ? SQLITE_OK : SQLITE_CANTOPEN;
     AcquireSRWLockExclusive(&s->pool_lock);
-    while (rc == SQLITE_OK && s->reader_count < RT_READERS) {
+    while (rc == SQLITE_OK && s->reader_count < RT_EAGER_READERS) {
         Conn *c = &s->readers[s->reader_count++];
         rc = reader_open(s, c);
         if (rc == SQLITE_OK) s->idle[s->idle_count++] = c;

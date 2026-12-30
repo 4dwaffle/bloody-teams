@@ -879,6 +879,7 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
     }
     destroy_toplevel(s);
     wayland_drop_frame(s);
+    if (s->picture_buf) { wl_buffer_destroy(s->picture_buf); s->picture_buf = NULL; }
     if (s->frac) { wp_fractional_scale_v1_destroy(s->frac); s->frac = NULL; }
     if (s->viewport) { wp_viewport_destroy(s->viewport); s->viewport = NULL; }
     if (s->wl_surf) { wl_surface_destroy(s->wl_surf); s->wl_surf = NULL; }
@@ -917,6 +918,66 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
     if (s->xkb_map) { xkb_keymap_unref(s->xkb_map); s->xkb_map = NULL; }
     s->configured = false;
     s->rep_active = false;
+}
+
+UI_LINUX_INTERNAL bool wayland_attach_renderer(LinuxShell *s) {
+    UiSurface sd = { .kind = UI_SURFACE_WAYLAND, .display = s->wl_dpy, .wl_surface = s->wl_surf };
+    s->gpu = ui_gpu_create(&sd, s->w_pt, s->h_pt, effective_scale(s));
+    if (!s->gpu) return false;
+    resize_gpu_for_shell(s);
+    return true;
+}
+
+// The compositor has read the picture for the last time.
+static void picture_released(void *d, struct wl_buffer *buffer) {
+    LinuxShell *s = d;
+    if (s->picture_buf == buffer) s->picture_buf = NULL;
+    wl_buffer_destroy(buffer);
+}
+static const struct wl_buffer_listener picture_l = { .release = picture_released };
+
+// The first picture (bloody-teams patch, see ui_first_picture.h) goes to the compositor in shared memory. The renderer's first frame replaces it.
+UI_LINUX_INTERNAL bool wayland_show_picture(LinuxShell *s, const UiPicture *p) {
+    uint32_t w = p->head.px_w, h = p->head.px_h;
+    if (!s->wl_shm || !s->configured || (uint32_t)lroundf(s->scale * 1000.0f) != p->head.scale_milli
+        || (uint32_t)floor((double)s->surf_w * (double)s->scale + 0.5) != w || (uint32_t)floor((double)s->surf_h * (double)s->scale + 0.5) != h) return false;
+    size_t size = (size_t)w * h * 4u;
+    if (size > (size_t)INT32_MAX) return false;
+    // Nobody else can open it: only the user may, and the name is gone at once.
+    char name[64];
+    snprintf(name, sizeof(name), "/blood-ui-%ld-%llu", (long)getpid(), (unsigned long long)mono_ns());
+    int fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    (void)shm_unlink(name);
+    struct wl_buffer *buffer = NULL;
+    void *to = ftruncate(fd, (off_t)size) == 0 ? mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    if (to != MAP_FAILED) {
+        memcpy(to, p->pixels, size);
+        munmap(to, size);
+        struct wl_shm_pool *pool = wl_shm_create_pool(s->wl_shm, fd, (int32_t)size);
+        if (pool) {
+            buffer = wl_shm_pool_create_buffer(pool, 0, (int32_t)w, (int32_t)h, (int32_t)(w * 4u), WL_SHM_FORMAT_XRGB8888);
+            wl_shm_pool_destroy(pool);
+        }
+    }
+    close(fd);
+    if (!buffer) return false;
+    s->picture_buf = buffer;
+    wl_buffer_add_listener(buffer, &picture_l, s);
+    wayland_apply_size(s);
+    s->wl_scale_pending = false;
+    wl_surface_attach(s->wl_surf, buffer, 0, 0);
+    wl_surface_damage(s->wl_surf, 0, 0, INT32_MAX, INT32_MAX);
+    wl_surface_commit(s->wl_surf);
+    // Some compositors, sway among them, tell a window its state once more when it appears, and show it only when it has answered. The program
+    // is about to do other work, so this happens here. The answer to the second round trip comes after what the first one has set off.
+    for (int i = 0; i < 2; i++) {
+        if (wl_display_roundtrip(s->wl_dpy) < 0) return false;
+        // The picture may not fit a new scale, and to commit that would end the connection. The first frame brings both.
+        if (s->wl_scale_pending) break;
+        wl_surface_commit(s->wl_surf);
+    }
+    return wl_display_flush(s->wl_dpy) >= 0 || errno == EAGAIN;
 }
 
 UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
@@ -979,15 +1040,15 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
             wl_region_destroy(empty);
         }
     }
+    if (g_opening_picture && g_opening_picture->head.place[4] != 0 && s->xdg_top) xdg_toplevel_set_maximized(s->xdg_top);
     wl_surface_commit(s->wl_surf);
     for (int i = 0; i < 50 && !s->configured; i++) {
         if (wl_display_roundtrip(s->wl_dpy) < 0 || reg->closed) goto fail;
     }
     if (!s->configured) goto fail;
-    UiSurface sd = { .kind = UI_SURFACE_WAYLAND, .display = s->wl_dpy, .wl_surface = s->wl_surf };
-    s->gpu = ui_gpu_create(&sd, s->w_pt, s->h_pt, effective_scale(s));
-    if (!s->gpu) goto fail;
-    resize_gpu_for_shell(s);
+    // With a first picture the device may still open: take_early_window attaches the renderer then.
+    if (g_opening_picture) return true;
+    if (!wayland_attach_renderer(s)) goto fail;
     return true;
 fail:
     teardown_wayland(s);

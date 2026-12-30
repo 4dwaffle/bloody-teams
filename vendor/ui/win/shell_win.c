@@ -36,6 +36,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "../ui_first_picture.h"
 #include "../ui_host_abi.h"
 #include "../ui_host_table.h"
 #include "../ui_shell_core.h"
@@ -340,6 +341,14 @@ typedef struct WinShell {
     bool              prefer_warp;
     bool              hidden;
     bool              placing_hidden;
+    // The first picture (bloody-teams patch): shown by GDI under the DirectComposition visual, which covers it with the first frame.
+    UiPicture        *picture;
+    bool              gdi_below;   // the window has a surface of GDI, so it was opened for a picture
+    HANDLE            starter;     // makes what the first frame needs from the device, for the size below, while the program does other work
+    bool              started;
+    uint32_t          start_w, start_h;
+    float             start_scale;
+    COLORREF          below_color; // what GDI fills it with afterwards: seen where the window grows until the next frame
     bool              is_panel;
     // Custom title bar: the client area covers the caption; areas below drive WM_NCHITTEST.
     bool              borderless;
@@ -1161,10 +1170,27 @@ static uint64_t toggle_fullscreen_shell(WinShell *s) {
     return 1uLL;
 }
 
+static DWORD WINAPI starter_main(void *arg) {
+    WinShell *s = arg;
+    s->started = ui_gpu_start(s->gpu, UI_WIN_SURFACE_DCOMP);
+    return 0u;
+}
+
+// Until this returns, only the text side of `s->gpu` may be used.
+static void wait_for_starter(WinShell *s) {
+    if (!s->starter) return;
+    (void)WaitForSingleObject(s->starter, INFINITE);
+    CloseHandle(s->starter);
+    s->starter = NULL;
+}
+
 static void resize_gpu_for_shell(WinShell *s) {
     if (!s || !s->gpu) return;
+    if (s->starter && s->start_w == s->w_pt && s->start_h == s->h_pt && s->start_scale == effective_scale(s)) return;
+    wait_for_starter(s);
     (void)ui_gpu_resize(s->gpu, s->w_pt, s->h_pt, effective_scale(s));
-    (void)sync_dcomp_swapchain(s);
+    // Nothing is drawn yet, and an empty swap chain would cover the first picture.
+    if (!s->gpu_pending) (void)sync_dcomp_swapchain(s);
 }
 
 static void resize_hwnd_for_shell(WinShell *s) {
@@ -1284,6 +1310,23 @@ static LRESULT borderless_hit(WinShell *s, HWND hwnd, WPARAM wp, LPARAM lp) {
     return hit;
 }
 
+static void paint_below(WinShell *s, HDC dc, const RECT *area) {
+    if (s->picture) {
+        const UiPictureHead *h = &s->picture->head;
+        BITMAPINFO info = { .bmiHeader = {
+            .biSize = sizeof(BITMAPINFOHEADER), .biWidth = (LONG)h->px_w, .biHeight = -(LONG)h->px_h,
+            .biPlanes = 1, .biBitCount = 32, .biCompression = BI_RGB,
+        } };
+        (void)SetDIBitsToDevice(dc, 0, 0, h->px_w, h->px_h, 0, 0, 0u, h->px_h, s->picture->pixels, &info, DIB_RGB_COLORS);
+        return;
+    }
+    HBRUSH brush = CreateSolidBrush(s->below_color);
+    if (brush) {
+        (void)FillRect(dc, area, brush);
+        (void)DeleteObject(brush);
+    }
+}
+
 static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     UiHostBorrow wb __attribute__((cleanup(ui_host_borrow_end))) = { &g_shells, 0uLL, NULL };
     if (msg == WM_NCCREATE) {
@@ -1317,6 +1360,15 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         case WM_CLOSE:
             (void)push_event_shell(s, (HostEvent){ .kind = EV_QUIT, .t_ns = mono_ns() });
             return 0;
+
+        case WM_PAINT: {
+            if (!s->gdi_below) return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hwnd, &ps);
+            if (dc) paint_below(s, dc, &ps.rcPaint);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
 
         case WM_NCHITTEST:
             if (s->ignores_mouse) return HTTRANSPARENT;
@@ -2267,7 +2319,7 @@ static bool init_windowed_surface(WinShell *s) {
 
     for (int attempt = 0; attempt < 2; attempt++) {
         bool use_dcomp = (attempt == 0) && try_dcomp;
-        DWORD ex_style = ex_base | (use_dcomp ? (DWORD)WS_EX_NOREDIRECTIONBITMAP : 0u);
+        DWORD ex_style = ex_base | (use_dcomp && !s->gdi_below ? (DWORD)WS_EX_NOREDIRECTIONBITMAP : 0u);
 
         RECT wr = { 0, 0, (LONG)s->w_pt, (LONG)s->h_pt };
         adjust_window_rect(s, &wr, style, ex_style, 96u);
@@ -2328,7 +2380,7 @@ static bool init_windowed_surface(WinShell *s) {
                     .hwnd = hwnd,
                     .prefer_warp = s->prefer_warp,
                 };
-                bool defer = s->hidden && !s->is_panel && !s->prefer_warp && ui_gpu_warming();
+                bool defer = s->hidden && !s->is_panel && !s->prefer_warp && (s->gdi_below || ui_gpu_warming());
                 UiGpu *gpu = defer ? ui_gpu_prepare(&surf, s->w_pt, s->h_pt, effective_scale(s))
                                    : ui_gpu_create(&surf, s->w_pt, s->h_pt, effective_scale(s));
                 if (gpu) {
@@ -2387,7 +2439,8 @@ static bool start_renderer(WinShell *s) {
     if (s->gpu_failed) return false;
     if (!s->gpu_pending) return true;
     if (s->uses_dcomp) {
-        if (ui_gpu_start(s->gpu, UI_WIN_SURFACE_DCOMP) && sync_dcomp_swapchain(s)) {
+        wait_for_starter(s);
+        if ((s->started || ui_gpu_start(s->gpu, UI_WIN_SURFACE_DCOMP)) && sync_dcomp_swapchain(s)) {
             s->gpu_pending = false;
             return true;
         }
@@ -2411,6 +2464,8 @@ static int cmp_u64(const void *a, const void *b) {
 
 static void destroy_shell(WinShell *s, bool save_png) {
     if (!s) return;
+    ui_picture_free(s->picture);
+    s->picture = NULL;
     if (save_png && s->headless && s->gpu && !s->headless_daemon && s->png_path) {
         bool ok = ui_gpu_save_png(s->gpu, s->png_path);
         printf("saved PNG: %s (%s)\n", s->png_path, ok ? "ok" : "FAILED");
@@ -2446,6 +2501,7 @@ static void destroy_shell(WinShell *s, bool save_png) {
 
     release_dcomp(s);
 
+    wait_for_starter(s);
     if (s->gpu) {
         ui_gpu_destroy(s->gpu);
         s->gpu = NULL;
@@ -2716,7 +2772,32 @@ uint64_t blood_ui_wake(void) {
     return tid != 0 && PostThreadMessageW((DWORD)tid, WM_NULL, 0, 0) ? 1uLL : 0uLL;
 }
 
+// The window that shows the first picture and waits for the program to open its own, which then is this one. Only the thread of the window
+// uses them.
+static uint64_t g_early_host = 0uLL;
+static bool g_opening_early = false;
+
+static uint64_t take_early_window(const uint8_t *title, uint64_t title_len, uint64_t kind) {
+    uint64_t host = g_early_host;
+    if (host == 0uLL || (kind & UI_WINDOW_KIND_MASK) != UI_WINDOW_STANDARD || (kind & UI_WINDOW_HEADLESS_DAEMON) != 0uLL
+        || (kind & UI_WINDOW_BORDERLESS) == 0uLL || (kind & UI_WINDOW_START_HIDDEN) == 0uLL) return 0uLL;
+    g_early_host = 0uLL;
+    (void)blood_ui_set_title(host, title, title_len);
+    (void)blood_ui_set_theme(host, (kind & UI_WINDOW_LIGHT) != 0uLL ? 1uLL : 0uLL);
+    BORROW_SHELL(s, host);
+    if (!s || !win_shell_alive(s)) return 0uLL;
+    // The program lays out for the size it asked for until it hears of the one there is.
+    (void)push_event_shell(s, (HostEvent){
+        .kind = EV_RESIZE, .a = (int32_t)(s->w_pt * 16u), .b = (int32_t)(s->h_pt * 16u), .t_ns = mono_ns(),
+    });
+    return host;
+}
+
 uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
+    if (!g_opening_early) {
+        uint64_t early = take_early_window(title, title_len, kind);
+        if (early != 0uLL) return early;
+    }
     ensure_win_init();
     WinShell *s = calloc(1u, sizeof(WinShell));
     if (!s) return 0uLL;
@@ -2746,6 +2827,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
     s->script_len = 240;
     s->hcursor = LoadCursorW(NULL, IDC_ARROW);
     s->prefer_warp = env_flag_set(L"BLOOD_UI_PREFER_WARP");
+    s->gdi_below = g_opening_early;
 
     size_t tl = 0u;
     if (title && title_len > 0uLL) {
@@ -2790,7 +2872,8 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         tl_win_creating_shell = s;
         tl_win_creating_hwnd = NULL;
         ok = init_windowed_surface(s);
-        if (ok) register_drop_target(s);
+        // Files can be dropped once there is something to drop them on.
+        if (ok && !s->gdi_below) register_drop_target(s);
         if (ok && s->a11y) {
             ui_win_a11y_set_hwnd(s->a11y, s->hwnd);
             ui_win_a11y_set_scale(s->a11y, s->scale, ui_scale_of(s));
@@ -2985,12 +3068,25 @@ uint64_t blood_ui_adopt(uint64_t host) {
     return host;
 }
 
+// The first picture has done its work. What had to wait for it follows.
+static void end_picture(WinShell *s) {
+    if (s->picture) {
+        BOOL still = FALSE;
+        (void)DwmSetWindowAttribute(s->hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &still, sizeof(still));
+        ui_picture_free(s->picture);
+        s->picture = NULL;
+    }
+    if (s->gdi_below && !s->drop_target) register_drop_target(s);
+}
+
 // 4. blood_ui_set_visible
 uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
     BORROW_SHELL(s, host);
     if (!s || s->headless || !s->hwnd) return 0uLL;
     bool want_hidden = (visible == 0uLL);
-    if (s->hidden == want_hidden) return 0uLL;
+    // With its first picture the window is on screen before the program shows it.
+    bool pictured = s->picture != NULL;
+    if (s->hidden == want_hidden && !pictured) return 0uLL;
     if (!want_hidden && !start_renderer(s)) return 0uLL;
     s->hidden = want_hidden;
     if (want_hidden) {
@@ -2999,6 +3095,8 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
         ShowWindow(s->hwnd, s->no_key ? SW_SHOWNOACTIVATE : SW_SHOW);
         UpdateWindow(s->hwnd);
     }
+    // When the window shows, the frame before this call covers the picture. GDI keeps what it has painted, so nothing changes on screen.
+    end_picture(s);
     return 1uLL;
 }
 
@@ -3160,10 +3258,15 @@ static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf
         ReleaseSRWLockExclusive(&s->mu);
         if (!custom) return headless_next_event(s, ev_buf);
         if (ui_shell_core_is_closing(&s->core)) return 0uLL;
-        if (empty && !explicit_wake && wait_ms > 0uLL && s->wake_event) {
+        // blood_ui_wake ends this wait too, as it does for a window on screen.
+        (void)InterlockedExchange(&g_ui_tid, (LONG)GetCurrentThreadId());
+        bool asked = wait_ms > 0uLL && InterlockedExchange(&g_woken, 0) != 0;
+        if (empty && !explicit_wake && !asked && wait_ms > 0uLL && s->wake_event) {
             DWORD timeout = wait_ms > 2000uLL ? 2000u : (DWORD)wait_ms;
-            (void)WaitForSingleObject(s->wake_event, timeout);
+            (void)MsgWaitForMultipleObjectsEx(1u, &s->wake_event, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            (void)InterlockedExchange(&g_woken, 0);
         }
+        pump_win_messages();
         return drain_inbox(s, ev_buf, ev_cap);
     }
 
@@ -3190,7 +3293,7 @@ static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf
         HANDLE frame_ev = NULL;
         if (drive_ticks) {
             if (!s->hidden && (!s->hwnd || !IsIconic(s->hwnd))) {
-                frame_ev = (HANDLE)ui_gpu_frame_latency_handle(s->gpu);
+                frame_ev = s->starter ? NULL : (HANDLE)ui_gpu_frame_latency_handle(s->gpu);
             }
             if (frame_ev) {
                 if (timeout > FRAME_LATENCY_POLL_CAP_MS) timeout = FRAME_LATENCY_POLL_CAP_MS;
@@ -3304,7 +3407,7 @@ uint64_t blood_ui_poll_live(
 
 uint64_t blood_ui_gpu_fence(uint64_t host, uint64_t token) {
     BORROW_SHELL(s, host);
-    return s ? ui_gpu_pending_fence(s->gpu, token) : 0;
+    return s && !s->starter ? ui_gpu_pending_fence(s->gpu, token) : 0;
 }
 
 // Lower `IconRun` entries into centered DirectWrite `TextRun`s reusing per-shell scratch buffers.
@@ -3974,6 +4077,7 @@ uint64_t blood_ui_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint
 uint64_t blood_ui_image_release(uint64_t host, uint64_t image) {
     BORROW_SHELL(s, host);
     if (!s || !s->gpu || image == 0uLL || image > UINT32_MAX) return 0uLL;
+    wait_for_starter(s);
     ui_gpu_release_image(s->gpu, (uint32_t)image);
     return 1uLL;
 }
@@ -3986,6 +4090,7 @@ uint64_t blood_ui_screenshot(uint64_t host, const uint8_t *path, uint64_t path_l
     char cpath[4096];
     memcpy(cpath, path, (size_t)path_len);
     cpath[path_len] = '\0';
+    wait_for_starter(s);
     return ui_gpu_save_png(s->gpu, cpath) ? 1uLL : 0uLL;
 }
 
@@ -4129,6 +4234,7 @@ uint64_t blood_ui_upload_external_pixels(
 uint64_t blood_ui_clear_external_texture(uint64_t host, uint64_t slot) {
     BORROW_SHELL(s, host);
     if (!s || !s->gpu || slot == 0uLL || slot > UI_MAX_EXTERNAL) return 0uLL;
+    wait_for_starter(s);
     return ui_gpu_clear_external_texture(s->gpu, (uint32_t)slot) ? 1uLL : 0uLL;
 }
 
@@ -4409,6 +4515,12 @@ uint64_t blood_ui_window_op(uint64_t host, uint64_t op) {
             return 1uLL;
         case UI_OP_CLOSE: (void)PostMessageW(s->hwnd, WM_CLOSE, 0, 0); return 1uLL;
         case UI_OP_ACTIVATE:
+            if (s->picture) {
+                // It is on screen. The first frame shows it for good, and must not find that done.
+                if (IsIconic(s->hwnd)) ShowWindow(s->hwnd, SW_RESTORE);
+                (void)SetForegroundWindow(s->hwnd);
+                return 1uLL;
+            }
             if (!start_renderer(s)) return 0uLL;
             s->hidden = false;
             ShowWindow(s->hwnd, IsIconic(s->hwnd) ? SW_RESTORE : SW_SHOW);
@@ -4480,10 +4592,151 @@ uint64_t blood_ui_set_window_placement(uint64_t host, int32_t x, int32_t y, int3
     if (!MonitorFromRect(&want, MONITOR_DEFAULTTONULL)) return 0uLL;
     WINDOWPLACEMENT wp = { .length = sizeof(wp) };
     if (!GetWindowPlacement(s->hwnd, &wp)) return 0uLL;
+    // The first picture stands at this place already, and moving the window would show. The program keeps places in whole points.
+    if (s->picture && (IsZoomed(s->hwnd) != 0) == (maximized != 0uLL)) {
+        const RECT *at = &wp.rcNormalPosition;
+        LONG most = (LONG)ceilf(s->scale);
+        if (labs(at->left - want.left) <= most && labs(at->top - want.top) <= most && labs(at->right - want.right) <= most
+            && labs(at->bottom - want.bottom) <= most) return 1uLL;
+    }
+    bool hidden = s->hidden && !IsWindowVisible(s->hwnd);
     wp.rcNormalPosition = want;
-    wp.showCmd = maximized ? SW_SHOWMAXIMIZED : s->hidden ? SW_HIDE : SW_SHOWNORMAL;
-    s->placing_hidden = s->hidden;
+    wp.showCmd = maximized ? SW_SHOWMAXIMIZED : hidden ? SW_HIDE : SW_SHOWNORMAL;
+    s->placing_hidden = hidden;
     BOOL placed = SetWindowPlacement(s->hwnd, &wp);
     s->placing_hidden = false;
     return placed ? 1uLL : 0uLL;
+}
+
+// -----------------------------------------------------------------------------
+// The first picture (bloody-teams patch, see ui_first_picture.h)
+// -----------------------------------------------------------------------------
+static bool picture_path(wchar_t out[1024], const uint8_t *path, uint64_t len, const wchar_t *end) {
+    if (!path || len == 0uLL || len > 900uLL || memchr(path, 0, (size_t)len)) return false;
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)path, (int)len, out, 1000);
+    if (n <= 0) return false;
+    out[n] = L'\0';
+    return wcscat_s(out, 1024u, end) == 0;
+}
+
+static UiPicture *load_picture(const wchar_t *path, const uint8_t *key, uint64_t key_len) {
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (f == INVALID_HANDLE_VALUE) return NULL;
+    UiPicture *p = NULL;
+    LARGE_INTEGER size;
+    if (GetFileSizeEx(f, &size) && size.QuadPart > 0 && size.QuadPart < (LONGLONG)256 * 1024 * 1024) {
+        uint8_t *data = malloc((size_t)size.QuadPart);
+        DWORD got = 0u;
+        if (data && ReadFile(f, data, (DWORD)size.QuadPart, &got, NULL) && (LONGLONG)got == size.QuadPart) {
+            p = ui_picture_read(data, got, key, key_len);
+        }
+        free(data);
+    }
+    CloseHandle(f);
+    return p;
+}
+
+// Opens the window the program will open later, where it was last, with the picture kept in `path`. 1 when it is on screen. Whatever does
+// not fit any more, a screen or its scale, means no picture, and the start goes on as without one.
+uint64_t blood_ui_first_picture_show(const uint8_t *path, uint64_t path_len, const uint8_t *key, uint64_t key_len, const uint8_t *title, uint64_t title_len) {
+    wchar_t file[1024];
+    if (g_early_host != 0uLL || !picture_path(file, path, path_len, L"")) return 0uLL;
+    ensure_win_init();
+    UiPicture *p = load_picture(file, key, key_len);
+    if (!p) return 0uLL;
+    const UiPictureHead h = p->head;
+    RECT want = { h.place[0], h.place[1], h.place[0] + h.place[2], h.place[1] + h.place[3] };
+    if (!MonitorFromRect(&want, MONITOR_DEFAULTTONULL)) {
+        ui_picture_free(p);
+        return 0uLL;
+    }
+    double es = (double)h.scale_milli * (double)h.ui_scale_milli / 1e6;
+    g_opening_early = true;
+    uint64_t host = blood_ui_open((uint64_t)(h.px_w / es + 0.5), (uint64_t)(h.px_h / es + 0.5), title, title_len,
+                                  UI_WINDOW_STANDARD | UI_WINDOW_BORDERLESS | UI_WINDOW_START_HIDDEN);
+    g_opening_early = false;
+    if (host == 0uLL) {
+        ui_picture_free(p);
+        return 0uLL;
+    }
+    g_early_host = host;
+    (void)blood_ui_set_window_placement(host, h.place[0], h.place[1], h.place[2], h.place[3], h.place[4] != 0 ? 1uLL : 0uLL);
+    (void)blood_ui_set_ui_scale(host, h.ui_scale_milli);
+    BORROW_SHELL(s, host);
+    RECT cr = { 0 };
+    if (!s || !s->uses_dcomp || !GetClientRect(s->hwnd, &cr) || (uint32_t)cr.right != h.px_w || (uint32_t)cr.bottom != h.px_h
+        || (uint32_t)lroundf(s->scale * 1000.0f) != h.scale_milli) {
+        // The window stays hidden and is an ordinary one from here on.
+        ui_picture_free(p);
+        return 0uLL;
+    }
+    s->picture = p;
+    const uint32_t corner = p->pixels[(size_t)h.px_w * h.px_h - 1u];
+    s->below_color = RGB((corner >> 16) & 0xFFu, (corner >> 8) & 0xFFu, corner & 0xFFu);
+    s->start_w = s->w_pt;
+    s->start_h = s->h_pt;
+    s->start_scale = effective_scale(s);
+    if (s->gpu_pending) s->starter = CreateThread(NULL, 0, starter_main, s, 0, NULL);
+    // Without the fade of an opening window, which lasts longer than all of this.
+    BOOL still = TRUE;
+    (void)DwmSetWindowAttribute(s->hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &still, sizeof(still));
+    // Nothing of an unpainted window reaches the screen.
+    BOOL cloak = TRUE;
+    (void)DwmSetWindowAttribute(s->hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+    ShowWindow(s->hwnd, SW_SHOWNA);
+    (void)InvalidateRect(s->hwnd, NULL, FALSE);
+    UpdateWindow(s->hwnd);
+    (void)GdiFlush();
+    cloak = FALSE;
+    (void)DwmSetWindowAttribute(s->hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+    // Taking the focus loads the input methods, which the picture need not wait for.
+    (void)SetForegroundWindow(s->hwnd);
+    return 1uLL;
+}
+
+// Keeps what the last frame with UI_PRESENT_OFFSCREEN has drawn, for blood_ui_first_picture_show of the next start.
+static uint64_t keep_picture(uint64_t host, const uint8_t *path, uint64_t path_len, const uint8_t *key, uint64_t key_len) {
+    wchar_t file[1024], part[1024];
+    UiPictureHead h = { 0 };
+    if (!picture_path(file, path, path_len, L"") || !picture_path(part, path, path_len, L".part")
+        || !ui_picture_key(h.key, key, key_len)) return 0uLL;
+    if (blood_ui_window_placement(host, h.place, 5uLL) != 1uLL) return 0uLL;
+    BORROW_SHELL(s, host);
+    if (!s || s->headless || !s->gpu || s->gpu_pending || s->fullscreen || IsIconic(s->hwnd)) return 0uLL;
+    uint64_t size = ui_gpu_read_pixels(s->gpu, NULL, 0uLL);
+    h.px_w = (uint32_t)(size >> 32);
+    h.px_h = (uint32_t)size;
+    h.scale_milli = (uint32_t)lroundf(s->scale * 1000.0f);
+    h.ui_scale_milli = (uint32_t)lroundf(ui_scale_of(s) * 1000.0f);
+    size_t bytes = (size_t)h.px_w * h.px_h * 4u, len = 0u;
+    bool ok = false;
+    uint32_t *px = bytes ? malloc(bytes) : NULL;
+    if (px && ui_gpu_read_pixels(s->gpu, (uint8_t *)px, bytes) == bytes) {
+        uint8_t *data = ui_picture_write(h, px, &len);
+        HANDLE f = data ? CreateFileW(part, GENERIC_WRITE, 0u, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL) : INVALID_HANDLE_VALUE;
+        if (f != INVALID_HANDLE_VALUE) {
+            DWORD wrote = 0u;
+            ok = WriteFile(f, data, (DWORD)len, &wrote, NULL) && wrote == len;
+            CloseHandle(f);
+            ok = ok && MoveFileExW(part, file, MOVEFILE_REPLACE_EXISTING);
+            if (!ok) (void)DeleteFileW(part);
+        }
+        free(data);
+    }
+    free(px);
+    return ok ? 1uLL : 0uLL;
+}
+
+uint64_t blood_ui_first_picture_keep(uint64_t host, const uint8_t *path, uint64_t path_len, const uint8_t *key, uint64_t key_len) {
+    uint64_t kept = keep_picture(host, path, path_len, key, key_len);
+    // Also when it did not keep it: the frame beside the screen was drawn before anyone asked.
+    BORROW_SHELL(s, host);
+    if (s && !s->headless && s->gpu && !s->gpu_pending) ui_gpu_drop_offscreen(s->gpu);
+    return kept;
+}
+
+void blood_ui_first_picture_discard(void) {
+    uint64_t host = g_early_host;
+    g_early_host = 0uLL;
+    if (host != 0uLL) (void)blood_ui_close(host);
 }

@@ -143,6 +143,7 @@ struct UiText {
     float                  scale;
     FaceSlot               slots[UI_FACE_SLOTS];
     uint32_t               slot_rev[UI_FACE_SLOTS];
+    bool                   default_tried[8];
     FaceCacheEntry         face_cache[FACE_ID_CAP];
     uint32_t               face_cache_n;
     uint16_t               next_face_id;
@@ -757,6 +758,106 @@ static bool init_default_slot(UiText *t, uint32_t slot, const WCHAR *primary, co
     return false;
 }
 
+static SRWLOCK                g_dw_lock = SRWLOCK_INIT;
+static IDWriteFactory3       *g_dw_factory = NULL;
+static IDWriteFontCollection *g_dw_sys_col = NULL;
+static IDWriteFontFallback   *g_dw_fallback = NULL;
+
+static bool acquire_dw_shared(IDWriteFactory3 **out_fac, IDWriteFontCollection **out_col, IDWriteFontFallback **out_fb) {
+    AcquireSRWLockExclusive(&g_dw_lock);
+    if (!g_dw_factory) {
+        IDWriteFactory3 *fac = NULL;
+        IDWriteFontCollection *col = NULL;
+        IDWriteFontFallback *fb = NULL;
+        HRESULT hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, &UI_IID_IDWriteFactory3, (IUnknown **)&fac);
+        if (SUCCEEDED(hr) && fac) {
+            hr = fac->lpVtbl->GetSystemFontCollection(fac, &col, FALSE);
+            if (SUCCEEDED(hr) && col) {
+                hr = fac->lpVtbl->GetSystemFontFallback(fac, &fb);
+                if (SUCCEEDED(hr) && fb) {
+                    g_dw_factory = fac;
+                    g_dw_sys_col = col;
+                    g_dw_fallback = fb;
+                } else {
+                    DW_RELEASE(col);
+                    DW_RELEASE(fac);
+                }
+            } else {
+                DW_RELEASE(fac);
+            }
+        }
+    }
+    bool ok = g_dw_factory && g_dw_sys_col && g_dw_fallback;
+    if (ok && out_fac && out_col && out_fb) {
+        g_dw_factory->lpVtbl->AddRef(g_dw_factory);
+        g_dw_sys_col->lpVtbl->AddRef(g_dw_sys_col);
+        g_dw_fallback->lpVtbl->AddRef(g_dw_fallback);
+        *out_fac = g_dw_factory;
+        *out_col = g_dw_sys_col;
+        *out_fb = g_dw_fallback;
+    }
+    ReleaseSRWLockExclusive(&g_dw_lock);
+    return ok;
+}
+
+void ui_text_warm_up(void) {
+    (void)acquire_dw_shared(NULL, NULL, NULL);
+}
+
+static bool ensure_default_slot(UiText *t, uint32_t slot) {
+    if (!t || slot >= 8u) return false;
+    if (t->slots[slot].set) return true;
+    if (t->default_tried[slot]) return false;
+    t->default_tried[slot] = true;
+    static const DWRITE_FONT_WEIGHT sans_w[4] = {
+        DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_MEDIUM,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_WEIGHT_BOLD
+    };
+    if (slot < 4u) {
+        if (init_default_slot(t, slot, L"Segoe UI", L"Arial", sans_w[slot])) return true;
+        if (slot == 0u) {
+            UINT32 n = t->sys_col->lpVtbl->GetFontFamilyCount(t->sys_col);
+            if (n > 0u) {
+                IDWriteFontFamily *ff = NULL;
+                if (SUCCEEDED(t->sys_col->lpVtbl->GetFontFamily(t->sys_col, 0u, &ff)) && ff) {
+                    extract_family_name(ff, t->slots[0].family, FAMILY_CAP);
+                    IDWriteFont *f = NULL;
+                    if (SUCCEEDED(ff->lpVtbl->GetFirstMatchingFont(ff, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, &f)) && f) {
+                        IDWriteFontFace *face = NULL;
+                        if (SUCCEEDED(f->lpVtbl->CreateFontFace(f, &face)) && face) {
+                            t->slots[0].face = face;
+                            t->slots[0].weight = DWRITE_FONT_WEIGHT_REGULAR;
+                            face->lpVtbl->GetMetrics(face, &t->slots[0].metrics);
+                            t->slots[0].face_id = intern_face(t, face, NULL);
+                            t->slots[0].set = true;
+                        }
+                        DW_RELEASE(f);
+                    }
+                    DW_RELEASE(ff);
+                }
+            }
+        }
+        return t->slots[slot].set;
+    }
+    if (slot == UI_FACE_MONO || slot == UI_FACE_TABULAR_MONO) {
+        return init_default_slot(t, slot, L"Cascadia Mono", L"Consolas", DWRITE_FONT_WEIGHT_REGULAR);
+    }
+    if (slot == UI_FACE_LIGHT) {
+        return init_default_slot(t, slot, L"Segoe UI", L"Arial", DWRITE_FONT_WEIGHT_LIGHT);
+    }
+    if (slot == UI_FACE_ICON) {
+        return init_default_slot(t, slot, L"Segoe Fluent Icons", L"Segoe MDL2 Assets", DWRITE_FONT_WEIGHT_REGULAR);
+    }
+    return false;
+}
+
+static uint32_t resolve_slot_index(UiText *t, uint32_t face) {
+    if (face < 8u) (void)ensure_default_slot(t, face);
+    if (face < UI_FACE_SLOTS && t->slots[face].set) return face;
+    (void)ensure_default_slot(t, 0u);
+    return 0u;
+}
+
 UiText *ui_text_create(float scale) {
     UiText *t = calloc(1, sizeof(UiText));
     if (!t) return NULL;
@@ -786,69 +887,17 @@ UiText *ui_text_create(float scale) {
     t->scale = (isfinite(scale) && scale >= 0.5f) ? scale : 1.0f;
     t->next_face_id = 1u;
 
-    HRESULT hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, &UI_IID_IDWriteFactory3, (IUnknown **)&t->factory);
-    if (FAILED(hr) || !t->factory) {
-        fprintf(stderr, "ui text_win: DWriteCreateFactory(IDWriteFactory3) failed (0x%08lx)\n", (unsigned long)hr);
+    if (!acquire_dw_shared(&t->factory, &t->sys_col, &t->fallback)) {
+        fprintf(stderr, "ui text_win: DirectWrite factory initialization failed\n");
         ui_text_destroy(t);
         return NULL;
     }
-    hr = t->factory->lpVtbl->GetSystemFontCollection(t->factory, &t->sys_col, FALSE);
-    if (FAILED(hr) || !t->sys_col) {
-        ui_text_destroy(t);
-        return NULL;
-    }
-    hr = t->factory->lpVtbl->CreateTextAnalyzer(t->factory, &t->analyzer);
+    HRESULT hr = t->factory->lpVtbl->CreateTextAnalyzer(t->factory, &t->analyzer);
     if (FAILED(hr) || !t->analyzer) {
         ui_text_destroy(t);
         return NULL;
     }
-    hr = t->factory->lpVtbl->GetSystemFontFallback(t->factory, &t->fallback);
-    if (FAILED(hr) || !t->fallback) {
-        ui_text_destroy(t);
-        return NULL;
-    }
 
-    // Default system faces: Segoe UI (regular/medium/semibold/bold/light) + Cascadia Mono / Consolas.
-    static const DWRITE_FONT_WEIGHT sans_w[4] = {
-        DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_MEDIUM,
-        DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_WEIGHT_BOLD
-    };
-    for (uint32_t w = 0u; w < 4u; w++) {
-        init_default_slot(t, w, L"Segoe UI", L"Arial", sans_w[w]);
-    }
-    init_default_slot(t, UI_FACE_MONO, L"Cascadia Mono", L"Consolas", DWRITE_FONT_WEIGHT_REGULAR);
-    init_default_slot(t, UI_FACE_LIGHT, L"Segoe UI", L"Arial", DWRITE_FONT_WEIGHT_LIGHT);
-    init_default_slot(t, UI_FACE_TABULAR_MONO, L"Cascadia Mono", L"Consolas", DWRITE_FONT_WEIGHT_REGULAR);
-    init_default_slot(t, UI_FACE_ICON, L"Segoe Fluent Icons", L"Segoe MDL2 Assets", DWRITE_FONT_WEIGHT_REGULAR);
-
-    if (!t->slots[0].set) {
-        // Ultimate fallback: first family in system font collection.
-        UINT32 n = t->sys_col->lpVtbl->GetFontFamilyCount(t->sys_col);
-        if (n > 0u) {
-            IDWriteFontFamily *ff = NULL;
-            if (SUCCEEDED(t->sys_col->lpVtbl->GetFontFamily(t->sys_col, 0u, &ff)) && ff) {
-                extract_family_name(ff, t->slots[0].family, FAMILY_CAP);
-                IDWriteFont *f = NULL;
-                if (SUCCEEDED(ff->lpVtbl->GetFirstMatchingFont(ff, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, &f)) && f) {
-                    IDWriteFontFace *face = NULL;
-                    if (SUCCEEDED(f->lpVtbl->CreateFontFace(f, &face)) && face) {
-                        t->slots[0].face = face;
-                        t->slots[0].weight = DWRITE_FONT_WEIGHT_REGULAR;
-                        face->lpVtbl->GetMetrics(face, &t->slots[0].metrics);
-                        t->slots[0].face_id = intern_face(t, face, NULL);
-                        t->slots[0].set = true;
-                    }
-                    DW_RELEASE(f);
-                }
-                DW_RELEASE(ff);
-            }
-        }
-    }
-    if (!t->slots[0].set) {
-        fprintf(stderr, "ui text_win: no system font face found\n");
-        ui_text_destroy(t);
-        return NULL;
-    }
     forget_glyphs(t);
     return t;
 }
@@ -924,11 +973,13 @@ static bool spec_is_file_path(const uint8_t *spec, uint64_t len) {
 }
 
 bool ui_text_has_icon_face(const UiText *t) {
-    return t != NULL && t->slots[UI_FACE_ICON].set;
+    return t != NULL && ensure_default_slot((UiText *)t, UI_FACE_ICON);
 }
 
 uint32_t ui_text_face_style(const UiText *t, uint32_t face) {
-    if (!t || face >= UI_FACE_SLOTS || !t->slots[face].set) return UINT32_MAX;
+    if (!t || face >= UI_FACE_SLOTS) return UINT32_MAX;
+    if (face < 8u) (void)ensure_default_slot((UiText *)t, face);
+    if (!t->slots[face].set) return UINT32_MAX;
     return (uint32_t)t->slots[face].style;
 }
 
@@ -1829,8 +1880,7 @@ static uint32_t text_shape_impl(
             g->clip_ix = em.clip_ix & 0x3FFFFFFFu;
             continue;
         }
-        uint32_t fslot = tr->face;
-        if (fslot >= UI_FACE_SLOTS || !t->slots[fslot].set) fslot = 0u;
+        uint32_t fslot = resolve_slot_index(t, tr->face);
         if (!t->slots[fslot].set || !t->slots[fslot].face) continue;
 
         em.zoom = ui_run_scale(tr);
@@ -1908,8 +1958,8 @@ float ui_text_measure(
     FaceSlot temp_slot;
     memset(&temp_slot, 0, sizeof(temp_slot));
     weight = ui_win_sanitize_caller_face(weight);
-    const FaceSlot *use_slot = (weight < UI_FACE_SLOTS && t->slots[weight].set) ? &t->slots[weight] : &t->slots[0];
-    uint32_t fslot = (weight < UI_FACE_SLOTS && t->slots[weight].set) ? weight : 0u;
+    uint32_t fslot = resolve_slot_index(t, weight);
+    const FaceSlot *use_slot = &t->slots[fslot];
     bool release_temp = false;
 
     if (family && family_len > 0u && family_len < FAMILY_CAP && memchr(family, 0, (size_t)family_len) == NULL) {
@@ -1949,7 +1999,7 @@ bool ui_text_offsets(UiText *t, const uint8_t *text, uint32_t len, float size_pt
                      const uint64_t *bytes, uint64_t count, float *out) {
     if (!t || !text || len == 0u || len > 0x10000u || !(size_pt > 0.0f) || !isfinite(size_pt)) return false;
     face = ui_win_sanitize_caller_face(face);
-    uint32_t fslot = (face < UI_FACE_SLOTS && t->slots[face].set) ? face : 0u;
+    uint32_t fslot = resolve_slot_index(t, face);
     const ShapedGlyph *g = NULL;
     float width = 0.0f;
     float em_px = (size_pt < 6.0f ? 6.0f : size_pt) * t->scale;
@@ -2016,7 +2066,7 @@ bool ui_text_font_metrics(UiText *t, float size_pt, uint32_t face, float out[4])
     float pt = (float)sm / 16.0f;
     if (pt < 6.0f) pt = 6.0f;
     face = ui_win_sanitize_caller_face(face);
-    uint32_t fslot = (face < UI_FACE_SLOTS && t->slots[face].set) ? face : 0u;
+    uint32_t fslot = resolve_slot_index(t, face);
     if (!t->slots[fslot].set || !t->slots[fslot].face) return false;
     const DWRITE_FONT_METRICS *fm = &t->slots[fslot].metrics;
     float asc = 0.0f, desc = 0.0f, line = 0.0f;

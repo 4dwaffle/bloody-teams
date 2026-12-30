@@ -234,6 +234,9 @@ UiText  *ui_gpu_text(UiGpu *g);
 // The last frame as an 8-bit straight-alpha sRGB PNG. The first call for a window on screen only asks the next frame for a copy.
 bool     ui_gpu_save_png(UiGpu *g, const char *path);
 uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap);
+// While on, the frames of a window go into a target of their own for ui_gpu_read_pixels, and not to the screen.
+void     ui_gpu_draw_aside(UiGpu *g, bool on);
+void     ui_gpu_drop_offscreen(UiGpu *g);
 void     ui_gpu_destroy(UiGpu *g);
 
 #ifdef __cplusplus

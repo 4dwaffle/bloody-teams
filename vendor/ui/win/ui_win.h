@@ -94,6 +94,7 @@ typedef struct UiText UiText;
 int32_t ui_icon_find(const uint8_t *name, uint64_t len);
 bool    ui_icon_raster(uint32_t ix, uint32_t px, uint8_t *out);
 
+void           ui_text_warm_up(void);
 UiText        *ui_text_create(float scale);
 void           ui_text_destroy(UiText *t);
 void           ui_text_set_scale(UiText *t, float scale);
@@ -193,6 +194,8 @@ UiText  *ui_gpu_text(UiGpu *g);
 // (even on a live windowed surface before offscreen render); otherwise copies tight BGRA8 rows
 // (px_w * 4 bytes/row) and returns bytes written.
 uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap);
+// Frees what a picture of a window on screen needed; the next one makes it again.
+void     ui_gpu_drop_offscreen(UiGpu *g);
 bool     ui_gpu_save_png(UiGpu *g, const char *path);
 // DirectComposition hook: returns IDXGISwapChain3* (opaque void*) and monotonic generation.
 void    *ui_gpu_swapchain(UiGpu *g);

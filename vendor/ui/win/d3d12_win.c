@@ -273,13 +273,47 @@ static bool shared_create_pipelines(UiWinShared *s) {
     COM_RELEASE(blob);
     if (FAILED(hr) || !s->root_sig) return false;
 
+    // Build only the frame-1 PSOs eagerly; vibrancy, tri, and stroke are created on first use.
     s->quad_pso     = make_pso(s->device, s->root_sig, ui_dxil_quad_vs, sizeof(ui_dxil_quad_vs), ui_dxil_quad_fs, sizeof(ui_dxil_quad_fs), false, false);
-    s->vibrancy_pso = make_pso(s->device, s->root_sig, ui_dxil_quad_vs, sizeof(ui_dxil_quad_vs), ui_dxil_vibrancy_fs, sizeof(ui_dxil_vibrancy_fs), true, false);
-    s->tri_pso      = make_pso(s->device, s->root_sig, ui_dxil_tri_vs, sizeof(ui_dxil_tri_vs), ui_dxil_tri_fs, sizeof(ui_dxil_tri_fs), false, false);
     s->glyph_pso    = make_pso(s->device, s->root_sig, ui_dxil_glyph_vs, sizeof(ui_dxil_glyph_vs), ui_dxil_glyph_fs, sizeof(ui_dxil_glyph_fs), false, true);
-    s->stroke_pso   = make_pso(s->device, s->root_sig, ui_dxil_stroke_vs, sizeof(ui_dxil_stroke_vs), ui_dxil_stroke_fs, sizeof(ui_dxil_stroke_fs), false, false);
     s->image_pso    = make_pso(s->device, s->root_sig, ui_dxil_image_vs, sizeof(ui_dxil_image_vs), ui_dxil_image_fs, sizeof(ui_dxil_image_fs), false, false);
-    return s->quad_pso && s->vibrancy_pso && s->tri_pso && s->glyph_pso && s->stroke_pso && s->image_pso;
+    return s->quad_pso && s->glyph_pso && s->image_pso;
+}
+
+static ID3D12PipelineState *shared_vibrancy_pso(UiWinShared *s) {
+    ID3D12PipelineState *known = __atomic_load_n(&s->vibrancy_pso, __ATOMIC_ACQUIRE);
+    if (known) return known;
+    AcquireSRWLockExclusive(&g_dev_lock);
+    if (!s->vibrancy_pso) {
+        __atomic_store_n(&s->vibrancy_pso, make_pso(s->device, s->root_sig, ui_dxil_quad_vs, sizeof(ui_dxil_quad_vs), ui_dxil_vibrancy_fs, sizeof(ui_dxil_vibrancy_fs), true, false), __ATOMIC_RELEASE);
+    }
+    ID3D12PipelineState *p = s->vibrancy_pso;
+    ReleaseSRWLockExclusive(&g_dev_lock);
+    return p;
+}
+
+static ID3D12PipelineState *shared_tri_pso(UiWinShared *s) {
+    ID3D12PipelineState *known = __atomic_load_n(&s->tri_pso, __ATOMIC_ACQUIRE);
+    if (known) return known;
+    AcquireSRWLockExclusive(&g_dev_lock);
+    if (!s->tri_pso) {
+        __atomic_store_n(&s->tri_pso, make_pso(s->device, s->root_sig, ui_dxil_tri_vs, sizeof(ui_dxil_tri_vs), ui_dxil_tri_fs, sizeof(ui_dxil_tri_fs), false, false), __ATOMIC_RELEASE);
+    }
+    ID3D12PipelineState *p = s->tri_pso;
+    ReleaseSRWLockExclusive(&g_dev_lock);
+    return p;
+}
+
+static ID3D12PipelineState *shared_stroke_pso(UiWinShared *s) {
+    ID3D12PipelineState *known = __atomic_load_n(&s->stroke_pso, __ATOMIC_ACQUIRE);
+    if (known) return known;
+    AcquireSRWLockExclusive(&g_dev_lock);
+    if (!s->stroke_pso) {
+        __atomic_store_n(&s->stroke_pso, make_pso(s->device, s->root_sig, ui_dxil_stroke_vs, sizeof(ui_dxil_stroke_vs), ui_dxil_stroke_fs, sizeof(ui_dxil_stroke_fs), false, false), __ATOMIC_RELEASE);
+    }
+    ID3D12PipelineState *p = s->stroke_pso;
+    ReleaseSRWLockExclusive(&g_dev_lock);
+    return p;
 }
 
 static bool env_is_one(const char *name) {
@@ -427,9 +461,17 @@ static DWORD WINAPI warm_up_main(void *unused) {
     return 0;
 }
 
+static DWORD WINAPI text_warm_up_main(void *unused) {
+    (void)unused;
+    ui_text_warm_up();
+    return 0;
+}
+
 void blood_ui_warm_up(void) {
     HANDLE thread = CreateThread(NULL, 0, warm_up_main, NULL, 0, NULL);
     if (thread) CloseHandle(thread);
+    HANDLE text_thread = CreateThread(NULL, 0, text_warm_up_main, NULL, 0, NULL);
+    if (text_thread) CloseHandle(text_thread);
 }
 
 // Atomically acquires a shared generation strictly newer than 'stale_gen' (reusing one another
@@ -1412,7 +1454,13 @@ bool ui_gpu_start(UiGpu *g, UiWinSurfaceKind kind) {
     if (g->shared) release_gpu_objects(g, false);
     else g->shared = shared_acquire(g->surf.prefer_warp);
     g->surf.kind = kind;
-    return g->shared && create_gpu_objects(g);
+    if (!g->shared) return false;
+    if (create_gpu_objects(g)) return true;
+    // Half of the objects are no renderer: a resize would use what is not there.
+    release_gpu_objects(g, true);
+    shared_release(g->shared, g->surf.prefer_warp);
+    g->shared = NULL;
+    return false;
 }
 
 UiGpu *ui_gpu_create(const UiWinSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale) {
@@ -1558,9 +1606,12 @@ static void draw_quads(UiGpu *g, ID3D12GraphicsCommandList *cmd, uint32_t first,
         bool is_vib = (g->quads[i].kind == 1u);
         uint32_t j = i + 1u;
         while (j < end && (g->quads[j].kind == 1u) == is_vib) j++;
-        ID3D12GraphicsCommandList_SetPipelineState(cmd, is_vib ? g->shared->vibrancy_pso : g->shared->quad_pso);
-        set_draw_cb(cmd, i, clip_cnt, 0u);
-        ID3D12GraphicsCommandList_DrawInstanced(cmd, 6u, j - i, 0u, i);
+        ID3D12PipelineState *pso = is_vib ? shared_vibrancy_pso(g->shared) : g->shared->quad_pso;
+        if (pso) {
+            ID3D12GraphicsCommandList_SetPipelineState(cmd, pso);
+            set_draw_cb(cmd, i, clip_cnt, 0u);
+            ID3D12GraphicsCommandList_DrawInstanced(cmd, 6u, j - i, 0u, i);
+        }
         i = j;
     }
 }
@@ -1569,7 +1620,7 @@ static void draw_simple(
     ID3D12GraphicsCommandList *cmd, ID3D12PipelineState *pso,
     uint32_t first, uint32_t count, uint32_t clip_cnt
 ) {
-    if (count == 0u) return;
+    if (count == 0u || !pso) return;
     ID3D12GraphicsCommandList_SetPipelineState(cmd, pso);
     set_draw_cb(cmd, first, clip_cnt, 0u);
     ID3D12GraphicsCommandList_DrawInstanced(cmd, 6u, count, 0u, first);
@@ -1699,9 +1750,9 @@ static void draw_layer(
 ) {
     if (max_band == 0u) {
         draw_quads(g, cmd, q_first, q_count, clip_cnt);
-        draw_simple(cmd, g->shared->tri_pso, t_first, t_count, clip_cnt);
+        if (t_count > 0u) draw_simple(cmd, shared_tri_pso(g->shared), t_first, t_count, clip_cnt);
         draw_images(g, cmd, i_first, i_count, clip_cnt);
-        draw_simple(cmd, g->shared->stroke_pso, s_first, s_count, clip_cnt);
+        if (s_count > 0u) draw_simple(cmd, shared_stroke_pso(g->shared), s_first, s_count, clip_cnt);
         draw_simple(cmd, g->shared->glyph_pso, ig_first, ig_count, clip_cnt);
         draw_simple(cmd, g->shared->glyph_pso, g_first, g_count, clip_cnt);
         return;
@@ -1719,7 +1770,7 @@ static void draw_layer(
         }
         if (ti < te && ui_tri_band(&g->tris[ti]) == b) {
             uint32_t t_end = ui_tri_band_end(g->tris, ti, te, b);
-            draw_simple(cmd, g->shared->tri_pso, ti, t_end - ti, clip_cnt);
+            draw_simple(cmd, shared_tri_pso(g->shared), ti, t_end - ti, clip_cnt);
             ti = t_end;
         }
         if (ii < ie && ui_draw_band(g->imgs[ii].flags) == b) {
@@ -1729,7 +1780,7 @@ static void draw_layer(
         }
         if (si < se && ui_stroke_band(&s_src[si]) == b) {
             uint32_t s_end = ui_stroke_band_end(s_src, si, se, b);
-            draw_simple(cmd, g->shared->stroke_pso, si, s_end - si, clip_cnt);
+            draw_simple(cmd, shared_stroke_pso(g->shared), si, s_end - si, clip_cnt);
             si = s_end;
         }
         if (igi < ig_band_n && ig_bands[igi].band == b) {
@@ -2241,6 +2292,14 @@ bool ui_gpu_clear_external_texture(UiGpu *g, uint32_t slot) {
 // -----------------------------------------------------------------------------
 // Odd-width BGRA Readback (D3D12_TEXTURE_DATA_PITCH_ALIGNMENT = 256) & PNG
 // -----------------------------------------------------------------------------
+void ui_gpu_drop_offscreen(UiGpu *g) {
+    if (!g || g->headless || !g->shared) return;
+    wait_gpu_idle(g);
+    COM_RELEASE(g->target_tex);
+    COM_RELEASE(g->readback_buf);
+    g->readback_cap = 0uLL;
+}
+
 uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap) {
     if (!g || g->px_w == 0u || g->px_h == 0u) return 0uLL;
     if (dst == NULL || dst_cap == 0uLL) {

@@ -16,6 +16,7 @@
 #include "third_party/xdg-foreign-unstable-v2-client-protocol.h"
 #include "third_party/text-input-unstable-v3-client-protocol.h"
 #include "../ui_host_table.h"
+#include "../ui_first_picture.h"
 #include "../ui_shell_core.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -162,6 +163,7 @@ typedef struct LinuxShell {
     struct wl_compositor *wl_comp;
     uint32_t              wl_comp_ver;
     int32_t               wl_buffer_scale;
+    struct wl_buffer     *picture_buf;      // the first picture, until the compositor has read it for the last time
     bool                  wl_scale_pending; // a new buffer scale waits for a buffer that fits it
     struct xdg_wm_base   *xdg_base;
     struct zxdg_decoration_manager_v1 *deco_mgr;
@@ -369,6 +371,10 @@ UI_LINUX_INTERNAL void     ui_linux_ime_queue_commit_locked(LinuxShell *s, const
 UI_LINUX_INTERNAL void     sync_wayland_min_size(LinuxShell *s);
 UI_LINUX_INTERNAL void     teardown_wayland(LinuxShell *s);
 UI_LINUX_INTERNAL bool     open_wayland(LinuxShell *s);
+UI_LINUX_INTERNAL bool     wayland_attach_renderer(LinuxShell *s);
+UI_LINUX_INTERNAL bool     wayland_show_picture(LinuxShell *s, const UiPicture *p);
+// Set while a window opens for the first picture: it has no renderer then.
+extern const UiPicture    *g_opening_picture;
 UI_LINUX_INTERNAL bool     wayland_wait(LinuxShell *s, uint64_t host, int timeout);
 UI_LINUX_INTERNAL void     wayland_dispatch_pending(LinuxShell *s);
 UI_LINUX_INTERNAL void     wayland_request_frame(LinuxShell *s);

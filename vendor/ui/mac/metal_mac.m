@@ -5412,8 +5412,11 @@ static void *warm_up_main(void *started) {
             char diag[512] = { 0 };
             m->device = ui_default_device();
             if (m->device && open_ui_pipelines(m, diag, sizeof(diag))) {
+                // Only warm the pipelines frame 1 actually draws; frame_pipelines() builds the rest on first use.
+                static const UiPipeline frame1[] = { PIPE_GLYPH, PIPE_ICON, PIPE_IMAGE };
                 bool ok = true;
-                for (UiPipeline i = 0; i < PIPE_COUNT && ok; i++) {
+                for (size_t k = 0; k < sizeof(frame1) / sizeof(frame1[0]) && ok; k++) {
+                    UiPipeline i = frame1[k];
                     if (!m->pipelines.state[i]) ok = build_pipeline(&m->pipelines, i, diag, sizeof(diag));
                 }
                 if (ok) {
@@ -7095,6 +7098,8 @@ bool ui_metal_screenshot(UiMetal *m, const char *path) {
     release_windowed_offscreen(m, true);
     return ok;
 }
+
+void ui_metal_drop_offscreen(UiMetal *m) { release_windowed_offscreen(m, false); }
 
 uint64_t ui_metal_read_pixels(UiMetal *m, uint8_t *dst, uint64_t dst_cap) {
     if (!m) return 0uLL;

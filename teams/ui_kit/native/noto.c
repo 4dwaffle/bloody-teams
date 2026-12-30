@@ -35,3 +35,15 @@ uint64_t rt_ui_kit_noto(const uint32_t *codes, size_t n, uint8_t *out, size_t ou
     }
     return 0;
 }
+
+uint64_t rt_ui_kit_noto_count(void) { return number(4); }
+
+// Copies the code points of entry `ix` into `out` and returns their count, or 0 past the end.
+uint64_t rt_ui_kit_noto_codes(uint64_t ix, uint32_t *out, size_t out_cap) {
+    if (ix >= number(4)) return 0;
+    size_t row = 8 + 16 * (size_t)ix;
+    size_t n = number(row + 4);
+    size_t off = number(row);
+    for (size_t i = 0; i < n && i < out_cap; i++) out[i] = number(off + 4 * i);
+    return n;
+}

@@ -73,8 +73,20 @@ pub fn Session.connect() -> Session needs { Io } fails { Error } { Session.conne
 
 /// Connects with `config`.
 pub fn Session.connect_with(config: SessionConfig) -> Session needs { Io } fails { Error } {
-    if config.native_http { teams.net.Http.warm_up() }
-    Transport.check()?
+    let session = Session.begin(config)
+    session.check() catch { error => {
+        session.release()
+        fail error
+    } }
+    session
+}
+
+/// Whether the browser of the session is there.
+pub fn Session.check(_session: Session) needs { Io } fails { Error } { Transport.check()? }
+
+/// A session that has not looked for its browser yet: see `check`.
+pub fn Session.begin(config: SessionConfig) -> Session needs { Io } {
+    if config.native_http { teams.net.Http.warm_up(true) }
     let session = Session { config: config.clone(), pages: 0, cell: 0, root: 0 }
     State.with { mut d =>
         session.pages = d.id()
@@ -220,6 +232,7 @@ priv fn Session.batch_attempts(
     for attempt in 0..=session.config.max_throttle_retries {
         if pending.is_empty() { break }
         let batch = [requests[i].clone() for i in pending]
+        if !wait_for_services(batch) { fail .Cdp { reason: CANCELLED } }
         for request in batch { note_request(request.url) }
         if trace is .Some(kept) { kept.begin(attempt + 1) }
         let (answers, path) = session.run_reporting(batch, scope, trace)?
@@ -251,7 +264,11 @@ priv fn Session.batch_attempts(
         for answer in move answers {
             let index = pending[at]
             let status = answer.status
-            if status == 429 { throttled_any = true }
+            if status == 429 {
+                throttled_any = true
+                let asked = retry_wait(answer.retry_after, session.config.default_retry_wait)
+                quiet(requests[index].url, if asked.ns > session.config.max_retry_wait.ns { session.config.max_retry_wait } else { asked })
+            }
             results[index] = answer
             if status == 429 || (attempt == 0 && !requests[index].anonymous && status == 401) { retry.push(index) }
             at += 1
@@ -364,6 +381,9 @@ priv fn Session.find_token_and_run(session: Session, requests: Vec<Request>, sco
     fail .NoFreshToken { scope: "$scope", detail }
 }
 
+/// For so long a reload of the tabs also serves those who come after it.
+priv const RELOAD_SERVES: std.time.Duration = std.time.seconds(10)
+
 /// One caller per scope reloads and waits; the rest queue here, then see its result or the cooldown.
 priv fn Session.wait_for_token(
     session: Session, requests: Vec<Request>, scope: Scope, trace: Option<RequestTrace>, mut search: TokenSearch
@@ -390,7 +410,13 @@ priv fn Session.wait_for_token(
     session.change { mut cell => cooling_down = cell.no_token_until.get_view("$scope") is .Some(until) && now < until }
     if cooling_down { return .None }
     set_phase(trace, .TokenReload)
-    session.reload_all()
+    // The lists of a first start look for their tokens side by side. One reload serves all of them, and more would disturb a sign-in.
+    let reloads = false
+    session.change { mut cell =>
+        reloads = cell.reloaded_at is .None || cell.reloaded_at is .Some(at) && now - at >= RELOAD_SERVES.ns.to_u64()
+        if reloads { cell.reloaded_at = .Some(now) }
+    }
+    if reloads { session.reload_all() }
     if session.poll_for_token(requests, scope, mut search)? is .Some(results) {
         session.note_found()
         return .Some(results)
@@ -700,6 +726,29 @@ const AMBIGUOUS_PLACEHOLDER: str = "refused: a token placeholder must occur exac
 
 /// The first error, unless a later one is a refusal: that decides what the app does next.
 fn keep_refresh_error(mut kept: Option<str>, line: str) { if kept is .None || is_refusal(line) { kept = .Some(line.clone()) } }
+
+/// The part of a server that counts requests together: the host and the first two parts of the path.
+fn service_of(url: str) -> str {
+    let parts = url.split("?")[0].split("/")
+    std.text.join([parts[i].clone() for i in 2..std.num.min<u64>(parts.len(), 5)], "/")
+}
+
+/// A service said 429. Many reads go out side by side, and each of them would run into the same wall.
+priv fn quiet(url: str, wait: std.time.Duration) needs { State, std.sys.Clock } {
+    let until = std.sys.Clock.now() + wait.ns.to_u64()
+    State.with { mut d => if (d.quiet_until.get_cloned(service_of(url)) ?? 0) < until { d.quiet_until.insert(service_of(url), until) } }
+}
+
+/// Waits while a service of `batch` wants no requests. Only reads: what the user sends goes out at once. False when cancelled.
+priv fn wait_for_services(batch: Vec<Request>) -> bool needs { State, std.sys.Clock, std.tasks.Tasks } {
+    let until: u64 = 0
+    State.with { mut d =>
+        if d.quiet_until.is_empty() { return }
+        for request in batch { if request.method is .Get { until = std.num.max<u64>(until, d.quiet_until.get_cloned(service_of(request.url)) ?? 0) } }
+    }
+    let now = std.sys.Clock.now()
+    until <= now || pause(std.time.nanos(until - now))
+}
 
 fn retry_wait(header: Option<str>, default: std.time.Duration) -> std.time.Duration {
     let .Some(value) = header else { return default }

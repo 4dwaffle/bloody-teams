@@ -5710,8 +5710,8 @@ static CGImageRef picture_image(UiPicture *p) {
     CGDataProviderRef from = CGDataProviderCreateWithData(NULL, p->pixels, w * h * 4u, free_picture_pixels);
     if (!from) return NULL;
     p->pixels = NULL;
-    // The layer of the frames has no color space either, so both go to the screen as they are.
-    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    // As the layer of the frames, or the colors would change with the first one on a screen that shows more than sRGB.
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGImageRef image = CGImageCreate(w, h, 8, 32, w * 4u, space, kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaNoneSkipFirst,
                                      from, NULL, false, kCGRenderingIntentDefault);
     CGColorSpaceRelease(space);

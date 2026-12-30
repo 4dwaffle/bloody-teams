@@ -2784,13 +2784,18 @@ static uint64_t take_early_window(const uint8_t *title, uint64_t title_len, uint
     g_early_host = 0uLL;
     (void)blood_ui_set_title(host, title, title_len);
     (void)blood_ui_set_theme(host, (kind & UI_WINDOW_LIGHT) != 0uLL ? 1uLL : 0uLL);
-    BORROW_SHELL(s, host);
-    if (!s || !win_shell_alive(s)) return 0uLL;
-    // The program lays out for the size it asked for until it hears of the one there is.
-    (void)push_event_shell(s, (HostEvent){
-        .kind = EV_RESIZE, .a = (int32_t)(s->w_pt * 16u), .b = (int32_t)(s->h_pt * 16u), .t_ns = mono_ns(),
-    });
-    return host;
+    bool ok = false;
+    {
+        BORROW_SHELL(s, host);
+        ok = s && win_shell_alive(s);
+        // The program lays out for the size it asked for until it hears of the one there is.
+        if (ok) (void)push_event_shell(s, (HostEvent){
+            .kind = EV_RESIZE, .a = (int32_t)(s->w_pt * 16u), .b = (int32_t)(s->h_pt * 16u), .t_ns = mono_ns(),
+        });
+    }
+    if (ok) return host;
+    (void)blood_ui_close(host);
+    return 0uLL;
 }
 
 uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {

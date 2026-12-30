@@ -4656,9 +4656,10 @@ uint64_t blood_ui_first_picture_show(const uint8_t *path, uint64_t path_len, con
         ui_picture_free(p);
         return 0uLL;
     }
-    double es = (double)h.scale_milli * (double)h.ui_scale_milli / 1e6;
+    // The zoom comes after the window is open, and leaves its size alone.
+    double k = (double)h.scale_milli / 1000.0;
     g_opening_early = true;
-    uint64_t host = blood_ui_open((uint64_t)(h.px_w / es + 0.5), (uint64_t)(h.px_h / es + 0.5), title, title_len,
+    uint64_t host = blood_ui_open((uint64_t)(h.px_w / k + 0.5), (uint64_t)(h.px_h / k + 0.5), title, title_len,
                                   UI_WINDOW_STANDARD | UI_WINDOW_BORDERLESS | UI_WINDOW_START_HIDDEN);
     g_opening_early = false;
     if (host == 0uLL) {

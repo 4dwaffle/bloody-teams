@@ -4525,6 +4525,7 @@ uint64_t blood_ui_window_op(uint64_t host, uint64_t op) {
             s->hidden = false;
             ShowWindow(s->hwnd, IsIconic(s->hwnd) ? SW_RESTORE : SW_SHOW);
             (void)SetForegroundWindow(s->hwnd);
+            end_picture(s);
             return 1uLL;
         case UI_OP_FLASH:
         case UI_OP_STOP_FLASH: {

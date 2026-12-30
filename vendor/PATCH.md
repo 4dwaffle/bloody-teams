@@ -42,7 +42,7 @@ Batch and test paths say `vendor/` instead of `pkg/`. `ui` also compiles `win/ic
 | `ui.Waker`: any thread wakes the UI loop, also when it wakes it between two sleeps, and also without a window on screen | `shell_win.c`, `host/abi.blood` |
 | `ui.Waker.warm_up`: a thread opens the graphics device while the program loads, so the first window does not wait for it | `d3d12_win.c` (`warm_up_main`), `host/abi.blood` |
 | `ui.FirstPicture`: a window shows at once what it showed last, from a file, while the program starts. The next borderless window the program opens is this one, and its first frame takes the place of the picture. GDI paints it under the DirectComposition visual; a thread makes the swap chain meanwhile | `ui_first_picture.h` (new, for every host), `shell_win.c` (`blood_ui_first_picture_show`, `take_early_window`, `starter_main`), `host/abi.blood` |
-| `Runner.keep_picture` draws a window beside the screen, without hover, and keeps that for `ui.FirstPicture`; `hold_first_frame`, `has_drawn` | `app/runner.blood`, `step.blood` (`show_hover`), `routing/projection.blood` (`has_backdrop`) |
+| `Runner.keep_picture` draws a window beside the screen, without hover, and keeps that for `ui.FirstPicture`; `hold_first_frame`, `has_drawn` | `app/runner.blood`, `step.blood` (`swap_hover`), `routing/projection.blood` (`has_popup`) |
 | `set_ui_scale` from 0.5 to 4 zooms like a browser: the window keeps its size | `shell_win.c` |
 | Color emoji, bidi shaping and order, fonts from memory (`register_font`, `"mem:name"`), caret stops from the shaped line | `text_win.c`, `dwrite_c.h` |
 | SVG icons drawn as glyphs (`register_icon`) | `icon_svg.h` (new, for every host), `icon_win.c` (new), `text_win.c` |

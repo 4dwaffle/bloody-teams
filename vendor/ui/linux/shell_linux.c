@@ -1868,8 +1868,9 @@ static uint64_t present_scene(
     );
     linux_oob_filter_free(&oob_owned);
     // No frame, no commit: the compositor will never answer this request.
-    if (us == 0 && s->kind == UI_SURFACE_WAYLAND) wayland_drop_frame(s);
-    if (us > 0) s->wl_scale_pending = false;
+    // A frame beside the screen has asked for nothing and brings the surface nothing.
+    if (!offscreen_only && us == 0 && s->kind == UI_SURFACE_WAYLAND) wayland_drop_frame(s);
+    if (!offscreen_only && us > 0) s->wl_scale_pending = false;
     if (s->kind == UI_SURFACE_WAYLAND && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) {
         shell_die(s);
     }

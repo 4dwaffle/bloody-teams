@@ -179,7 +179,9 @@ static uint16_t ensure_sys_slot(UiText *t, uint32_t slot) {
         ok = fc_find(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, false, false, &file);
         if (ok) {
             uint16_t f = open_face(t, &file);
-            t->slots[UI_FACE_MONO] = t->slots[UI_FACE_TABULAR_MONO] = f;
+            // The program may have given one of the two a face of its own.
+            if (t->slots[UI_FACE_MONO] == NO_FACE) t->slots[UI_FACE_MONO] = f;
+            if (t->slots[UI_FACE_TABULAR_MONO] == NO_FACE) t->slots[UI_FACE_TABULAR_MONO] = f;
             t->sys_tried[UI_FACE_MONO] = t->sys_tried[UI_FACE_TABULAR_MONO] = true;
             return f;
         }

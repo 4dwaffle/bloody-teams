@@ -289,3 +289,8 @@
 // ui.Waker (bloody-teams patch): callable from any thread.
 extern uint64_t blood_ui_wake(void);
 extern void blood_ui_warm_up(void);
+
+// ui.FirstPicture (bloody-teams patch), see ui_first_picture.h.
+extern uint64_t blood_ui_first_picture_show(const uint8_t *path, uint64_t path_len, const uint8_t *key, uint64_t key_len, const uint8_t *title, uint64_t title_len);
+extern void blood_ui_first_picture_discard(void);
+extern uint64_t blood_ui_first_picture_keep(uint64_t host, const uint8_t *path, uint64_t path_len, const uint8_t *key, uint64_t key_len);

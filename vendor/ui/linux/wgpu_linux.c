@@ -97,7 +97,7 @@ struct UiGpu {
     WGPUInstance        instance;
     WGPUSurface         surface;
     Shared             *shared;
-    const Pipelines    *pso;
+    Pipelines          *pso;
     // Borrowed from `shared`.
     WGPUDevice          device;
     WGPUQueue           queue;
@@ -121,6 +121,7 @@ struct UiGpu {
     WGPUTextureView     target_view;
     uint32_t            target_w, target_h;
     bool                capture, can_capture;
+    bool                aside; // this frame goes into the target alone, and the window keeps what it shows
     WGPUBuffer          readback_buf;
     uint64_t            readback_cap;
     // Instances that fit each buffer and its CPU copy, and the largest storage buffer a shader may read.
@@ -445,7 +446,7 @@ static bool ensure_target(UiGpu *g) {
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
     td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst | WGPUTextureUsage_TextureBinding;
     td.size = (WGPUExtent3D){ g->px_w, g->px_h, 1 };
-    td.format = g->headless ? g->view_fmt : g->surface_fmt;
+    td.format = g->headless || g->aside ? g->view_fmt : g->surface_fmt;
     bool failed = false;
     push_scopes(g);
     g->target_tex = wgpuDeviceCreateTexture(g->device, &td);
@@ -470,6 +471,7 @@ static bool configure_targets(UiGpu *g) {
         g->px_w = pw; g->px_h = ph;
         return ensure_target(g);
     }
+    if (g->aside) return g->px_w == pw && g->px_h == ph && ensure_target(g);
     if (g->surface_ok && g->px_w == pw && g->px_h == ph) return true;
     if (probe_device_lost(g)) return false;
     WGPUSurfaceConfiguration cfg = WGPU_SURFACE_CONFIGURATION_INIT;
@@ -543,23 +545,59 @@ static bool make_layouts(Shared *d) {
     return d->frame_pl && d->image_pl && d->nearest && d->linear;
 }
 
+static pthread_mutex_t g_shared_mu = PTHREAD_MUTEX_INITIALIZER;
+
 // Caller holds g_shared_mu. NULL when they cannot be made or both places are taken by other formats.
-static const Pipelines *pipelines_for(Shared *d, WGPUTextureFormat fmt) {
+static Pipelines *pipelines_for(Shared *d, WGPUTextureFormat fmt) {
     Pipelines *p = NULL;
     for (uint32_t i = 0u; i < 2u && !p; i++) if (!d->pipelines[i].quad || d->pipelines[i].fmt == fmt) p = &d->pipelines[i];
     if (!p || p->quad) return p;
-    WGPUBlendState hole = {
-        .color = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_Zero, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
-        .alpha = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_Zero, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
-    };
     p->fmt = fmt;
+    // Build only frame-1 pipelines eagerly; vibrancy, tri, and stroke are compiled lazily on first draw.
     p->quad = make_pso(d, fmt, d->frame_pl, "quad_vs", "quad_fs");
-    p->vibrancy = make_pso_with_blend(d, fmt, d->frame_pl, "quad_vs", "vibrancy_fs", hole);
     p->glyph = make_pso(d, fmt, d->frame_pl, "glyph_vs", "glyph_fs");
-    p->tri = make_pso(d, fmt, d->frame_pl, "tri_vs", "tri_fs");
-    p->stroke = make_pso(d, fmt, d->frame_pl, "stroke_vs", "stroke_fs");
     p->image = make_pso(d, fmt, d->image_pl, "image_vs", "image_fs");
-    return p->quad && p->vibrancy && p->glyph && p->tri && p->stroke && p->image ? p : NULL;
+    return p->quad && p->glyph && p->image ? p : NULL;
+}
+
+static WGPURenderPipeline pso_vibrancy(UiGpu *g) {
+    WGPURenderPipeline known = __atomic_load_n(&g->pso->vibrancy, __ATOMIC_ACQUIRE);
+    if (known) return known;
+    pthread_mutex_lock(&g_shared_mu);
+    if (!g->pso->vibrancy) {
+        WGPUBlendState hole = {
+            .color = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_Zero, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
+            .alpha = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_Zero, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
+        };
+        __atomic_store_n(&g->pso->vibrancy, make_pso_with_blend(g->shared, g->pso->fmt, g->shared->frame_pl, "quad_vs", "vibrancy_fs", hole), __ATOMIC_RELEASE);
+    }
+    WGPURenderPipeline out = g->pso->vibrancy;
+    pthread_mutex_unlock(&g_shared_mu);
+    return out;
+}
+
+static WGPURenderPipeline pso_tri(UiGpu *g) {
+    WGPURenderPipeline known = __atomic_load_n(&g->pso->tri, __ATOMIC_ACQUIRE);
+    if (known) return known;
+    pthread_mutex_lock(&g_shared_mu);
+    if (!g->pso->tri) {
+        __atomic_store_n(&g->pso->tri, make_pso(g->shared, g->pso->fmt, g->shared->frame_pl, "tri_vs", "tri_fs"), __ATOMIC_RELEASE);
+    }
+    WGPURenderPipeline out = g->pso->tri;
+    pthread_mutex_unlock(&g_shared_mu);
+    return out;
+}
+
+static WGPURenderPipeline pso_stroke(UiGpu *g) {
+    WGPURenderPipeline known = __atomic_load_n(&g->pso->stroke, __ATOMIC_ACQUIRE);
+    if (known) return known;
+    pthread_mutex_lock(&g_shared_mu);
+    if (!g->pso->stroke) {
+        __atomic_store_n(&g->pso->stroke, make_pso(g->shared, g->pso->fmt, g->shared->frame_pl, "stroke_vs", "stroke_fs"), __ATOMIC_RELEASE);
+    }
+    WGPURenderPipeline out = g->pso->stroke;
+    pthread_mutex_unlock(&g_shared_mu);
+    return out;
 }
 
 static WGPUBindGroup make_frame_group(UiGpu *g) {
@@ -869,7 +907,6 @@ static Shared *create_shared(WGPUSurface surface) {
     return NULL;
 }
 
-static pthread_mutex_t g_shared_mu = PTHREAD_MUTEX_INITIALIZER;
 static Shared         *g_shared;
 // The device that blood_ui_warm_up opened waits with one reference, which the first window takes.
 static bool            g_shared_warm;
@@ -1174,8 +1211,11 @@ static void draw_quads(UiGpu *g, WGPURenderPassEncoder rp, uint32_t first, uint3
         bool is_vib = g->quads[i].kind == 1u;
         uint32_t j = i + 1;
         while (j < end && (g->quads[j].kind == 1u) == is_vib) j++;
-        wgpuRenderPassEncoderSetPipeline(rp, is_vib ? g->pso->vibrancy : g->pso->quad);
-        wgpuRenderPassEncoderDraw(rp, 6, j - i, 0, i);
+        WGPURenderPipeline p = is_vib ? pso_vibrancy(g) : g->pso->quad;
+        if (p) {
+            wgpuRenderPassEncoderSetPipeline(rp, p);
+            wgpuRenderPassEncoderDraw(rp, 6, j - i, 0, i);
+        }
         i = j;
     }
 }
@@ -1267,11 +1307,17 @@ static void draw_layer(
     if (max_band == 0u) {
         draw_quads(g, rp, q_start, q_count);
         if (t_count) {
-            wgpuRenderPassEncoderSetPipeline(rp, g->pso->tri);
-            wgpuRenderPassEncoderDraw(rp, 3, t_count, 0, t_start);
+            WGPURenderPipeline tp = pso_tri(g);
+            if (tp) {
+                wgpuRenderPassEncoderSetPipeline(rp, tp);
+                wgpuRenderPassEncoderDraw(rp, 3, t_count, 0, t_start);
+            }
         }
         draw_images(g, rp, i_start, i_count);
-        draw(rp, g->pso->stroke, s_start, s_count);
+        if (s_count) {
+            WGPURenderPipeline sp = pso_stroke(g);
+            if (sp) draw(rp, sp, s_start, s_count);
+        }
         draw(rp, g->pso->glyph, ig_start, ig_count);
         draw(rp, g->pso->glyph, g_start, g_count);
         return;
@@ -1289,8 +1335,11 @@ static void draw_layer(
         if (ti < te) {
             uint32_t t_end = ui_tri_band_end(g->tris, ti, te, b);
             if (t_end > ti) {
-                wgpuRenderPassEncoderSetPipeline(rp, g->pso->tri);
-                wgpuRenderPassEncoderDraw(rp, 3, t_end - ti, 0, ti);
+                WGPURenderPipeline tp = pso_tri(g);
+                if (tp) {
+                    wgpuRenderPassEncoderSetPipeline(rp, tp);
+                    wgpuRenderPassEncoderDraw(rp, 3, t_end - ti, 0, ti);
+                }
             }
             ti = t_end;
         }
@@ -1301,7 +1350,10 @@ static void draw_layer(
         }
         if (si < se) {
             uint32_t s_end = ui_stroke_band_end(s_src, si, se, b);
-            draw(rp, g->pso->stroke, si, s_end - si);
+            if (s_end > si) {
+                WGPURenderPipeline sp = pso_stroke(g);
+                if (sp) draw(rp, sp, si, s_end - si);
+            }
             si = s_end;
         }
         if (ig_first && ui_band_mask_has(ig_mask, b)) {
@@ -1321,7 +1373,7 @@ void ui_gpu_set_icon_run_prefix(UiGpu *g, uint32_t count) {
 // when the parent device is lost; release the view and skip the texture release once lost (the
 // intentionally abandoned handle is never called or dropped again, so its ErrorSink cannot fire).
 static void release_unpresented_frame(UiGpu *g, WGPUTextureView view, WGPUTexture frame_tex) {
-    if (g->headless) return;
+    if (g->headless || g->aside) return;
     if (view) wgpuTextureViewRelease(view);
     if (frame_tex && !probe_device_lost(g)) wgpuTextureRelease(frame_tex);
 }
@@ -1331,7 +1383,7 @@ static void release_unpresented_frame(UiGpu *g, WGPUTextureView view, WGPUTextur
 static WGPUTextureView acquire(UiGpu *g, WGPUTexture *frame_tex) {
     *frame_tex = NULL;
     if (is_device_lost(g)) return NULL;
-    if (g->headless) return g->target_view;
+    if (g->headless || g->aside) return g->target_view;
     for (int attempt = 0; attempt < 2; attempt++) {
         if (is_device_lost(g)) return NULL;
         WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
@@ -1651,7 +1703,7 @@ uint64_t ui_gpu_render_scene(
         ov_max_band ? ov_g_first : NULL, ov_max_band ? ov_g_count : NULL);
     wgpuRenderPassEncoderEnd(rp);
     wgpuRenderPassEncoderRelease(rp);
-    if (g->capture && !g->headless && !is_device_lost(g) && ensure_target(g)) {
+    if (g->capture && !g->headless && !g->aside && !is_device_lost(g) && ensure_target(g)) {
         WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT, to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
         from.texture = frame_tex;
         to.texture = g->target_tex;
@@ -1676,7 +1728,7 @@ uint64_t ui_gpu_render_scene(
     wgpuQueueSubmit(g->queue, 1, &cb);
     wgpuCommandBufferRelease(cb);
     bool presented = true;
-    if (!g->headless) {
+    if (!g->headless && !g->aside) {
         if (is_device_lost(g)) {
             presented = false;
             g->surface_ok = false;
@@ -2033,6 +2085,25 @@ static bool read_rows(UiGpu *g, uint8_t *dst, uint32_t y, uint32_t rows) {
     }
     wgpuBufferUnmap(g->readback_buf);
     return true;
+}
+
+static void drop_target(UiGpu *g) {
+    if (g->target_view) wgpuTextureViewRelease(g->target_view);
+    if (g->target_tex) wgpuTextureRelease(g->target_tex);
+    g->target_view = NULL;
+    g->target_tex = NULL;
+    g->target_w = g->target_h = 0u;
+}
+
+void ui_gpu_draw_aside(UiGpu *g, bool on) {
+    if (!g || g->headless || g->aside == on) return;
+    // A screenshot may have left one in the format of the surface.
+    if (on) drop_target(g);
+    g->aside = on;
+}
+
+void ui_gpu_drop_offscreen(UiGpu *g) {
+    if (g && !g->headless) drop_target(g);
 }
 
 uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap) {

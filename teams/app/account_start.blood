@@ -85,7 +85,35 @@ priv fn claim_and_open(a: Arguments, input: Vec<str>, ladder: Vec<teams.media.se
     // The window needs the graphics device, which takes longer to open than everything before the window. Not before this: a start that
     // only hands over its command must be able to end at once.
     ui.Waker.warm_up()
+    teams.net.Http.warm_up(true)
     teams.viewers.remove_opened_pictures(std.path.join(root, teams.viewers.PICTURE_FOLDER))
+    // A personal account has another tab and other tokens. The last run may have said that it is one.
+    let personal = a.personal || a.endpoint.is_some() && teams.state.load_or_assume_work_in(std.path.join(root, teams.state.CONTEXT_FILE)).context is .Personal
+    let browser: Option<str> = if personal || a.demo { .None } else { a.endpoint.clone() }
+    with_early_session(browser, teams.session.SessionConfig { read_only: a.read_only, ..teams.session.SessionConfig.for_app() }) { begun => open_and_run(a, input, ladder, trial, account, root, notice, begun) }
+}
+
+/// Runs `then` with a session on the browser at `endpoint`, whose first tokens are looked up beside it: nothing about them needs the store.
+/// `.None` without such a browser; the web views need the store before they can start.
+@inline
+pub fn with_early_session<T>(endpoint: Option<str>, config: teams.session.SessionConfig, then: |Option<teams.session.Session>| -> T) -> T needs { AccountIo } {
+    let with: teams.app_session.SignInWith = if endpoint is .Some(url) { .Endpoint { url: url.clone() } } else { .Nothing }
+    provide { teams.session.Transport = teams.app_session.AccountTransport(with) } {
+        let begun: Option<teams.session.Session> = if endpoint.is_some() { .Some(teams.session.Session.begin(config)) } else { .None }
+        let answer = scope {
+            let tokens = fork { if begun is .Some(session) { teams.state.look_up_early(session) } }
+            let got = then(begun.clone())
+            // The program is over, or never came to use them: a browser that does not answer must not hold the end.
+            std.tasks.Task.cancel(move tokens)
+            got
+        }
+        // The syncs release it at their end, unless they never began. The lookup may have kept something after that.
+        if begun is .Some(session) { teams.chatsvc.release_session(session) }
+        answer
+    }
+}
+
+priv fn open_and_run(a: Arguments, input: Vec<str>, ladder: Vec<teams.media.segmentation.Rung>, trial: bool, account: teams.store.account.Account, root: str, notice: Option<str>, begun: Option<teams.session.Session>) -> u8 needs { AccountIo } {
     let session = teams.app_session.AccountSession.open(account, session_arguments(a), root) catch { error => {
         complain("$error")
         return 1
@@ -104,7 +132,12 @@ priv fn claim_and_open(a: Arguments, input: Vec<str>, ladder: Vec<teams.media.se
     }
     // The web views would open Microsoft's page, which no guard here can stop.
     if trial && with is .WebView { .. } { with = .Nothing }
-    let run = AccountRun { startup: Startup.of(a), notice, no_sign_out: teams.app_session.sign_out_unavailable(false, input), window: Run { shot: a.shot.clone() ?? "", headless: false, keeps_place: true, follows_themes: true, hidden: starts_hidden(session.store, a.autostart), ends_late_tasks: true }, prepared }
+    let run = AccountRun { startup: Startup.of(a), notice: notice.clone(), no_sign_out: teams.app_session.sign_out_unavailable(false, input), window: Run { shot: a.shot.clone() ?? "", first_picture: if a.database.is_none() { first_picture_file(root, session.mode.context is .Personal) } else { "" }, headless: false, keeps_place: true, follows_themes: true, hidden: starts_hidden(session.store, a.autostart), ends_late_tasks: true }, prepared, shows_picture: starts_as_left(a) && picture_fits(session, notice) }
+    if begun.is_some() && session.mode.context is .Work {
+        let options = session.backend_options(.None)
+        options.begun = begun.clone()
+        run.options = .Some(options)
+    }
     // A run that only reads has no calls. Neither has a trial run: a call would open the devices of this computer and look for relays of Microsoft.
     if !a.read_only && !trial { run.calls = .Some(teams.state.CallOptionsOfApp.from_env(ladder)) }
     with_browser(session, with, run) { _s, mut _posts => false }
@@ -119,6 +152,8 @@ pub struct AccountRun {
     window: Run
     /// The question for the email is open, and the program goes on by itself after it (`AccountSession.prepare_sign_in`).
     prepared: bool = false
+    /// The start shows what the last one left, so its picture may come first.
+    shows_picture: bool = false
     /// What the syncs are told instead of what the environment says.
     options: Option<teams.state.BackendOptions> = .None
     /// The calls of the account, or none.
@@ -143,28 +178,64 @@ fn with_browser(session: teams.app_session.AccountSession, with: teams.app_sessi
     }
 }
 
-priv fn run_account_home(mut s: State, session: teams.app_session.AccountSession, run: AccountRun, home: Option<teams.state.BackendId>, options: teams.state.BackendOptions, guests: std.sync.Channel<teams.app_session.GuestRun>, stop: |State, mut Vec<Msg>| -> bool)
+/// Runs the window with the syncs beside it. They begin before the window has its state: their first answer takes longer than that, and their
+/// news waits until the window looks. `.None` when the window cannot start.
+priv fn run_account_home(session: teams.app_session.AccountSession, with: teams.app_session.SignInWith, run: AccountRun, options: teams.state.BackendOptions, stop: |State, mut Vec<Msg>| -> bool) -> Option<State>
     needs { Io, AccountIo, teams.state.BackendNeeds, teams.state.EnginesIo }
 {
-    let .Some(id) = home else {
-        run_app(mut s, session.store, run.window, guests, stop)
-        s.leave()
-        return
-    }
+    if with is .Nothing { return run_account_window(session, with, run, .None, stop) }
+    let id = if run.prepared { teams.state.open_home_later(true) } else { teams.state.open_home(true) }
+    if session.start_org.is_some() { teams.state.expect_guest(id) }
+    let left: Option<State> = .None
     scope {
         let syncs_ended = std.sync.Channel.unbounded<()>()
         let syncs = fork {
             if !run.prepared || teams.state.wait_for_begin(id) { teams.state.run_home(id, session.account, session.store, options) }
             let _ = syncs_ended.send(())
         }
-        run_app(mut s, session.store, run.window, guests, stop)
-        s.leave()
+        left = run_account_window(session, with, run, .Some(id), stop)
         // The syncs sign off at the server.
         teams.state.stop_backend(id)
         teams.desktop.serve_main_thread(syncs_ended)
         std.tasks.Task.join_ok(move syncs)
         syncs_ended.release()
     }
+    left
+}
+
+/// The window until the user leaves. Its state comes back, because the syncs use the stores in it until they end.
+priv fn run_account_window(session: teams.app_session.AccountSession, with: teams.app_session.SignInWith, run: AccountRun, home: Option<teams.state.BackendId>, stop: |State, mut Vec<Msg>| -> bool) -> Option<State>
+    needs { Io, AccountIo, teams.state.BackendNeeds, teams.state.EnginesIo }
+{
+    let window = run.window
+    // The first picture needs this thread, and to open a window takes as long as to read the state.
+    let reads: Option<FirstReads> = scope {
+        let reading = fork { let read: Option<FirstReads> = try FirstReads.of(session); read }
+        if run.shows_picture { window.pictured = show_first_picture(window.first_picture) }
+        std.tasks.Task.join_ok(move reading)
+    }
+    let built: Option<State> = match move reads {
+        .Some(read) => try State.of_reads(session, with, home, built_in(), teams.ui_kit.appearance.system_theme(), teams.ui_kit.theme.read_sources(), wall_ms(), move read)
+        .None => .None
+    }
+    let .Some(s) = move built else {
+        ui.FirstPicture.discard()
+        complain("the window cannot start: its pictures or its store do not open")
+        return .None
+    }
+    mark("state built")
+    s.root = session.root.clone()
+    s.start_org = session.start_org.clone()
+    s.no_sign_out = run.no_sign_out.clone()
+    if session.mode.needs_email_prompt { s.email = .Some(teams.app_session.EmailPrompt.new(email_id())) }
+    s.prepared = run.prepared
+    s.begin_with(run.startup)
+    if run.notice is .Some(key) { s.first_notice = .Some(key.clone()) }
+    let guests = std.sync.Channel.unbounded<teams.app_session.GuestRun>()
+    run_app(mut s, session.store, window, guests, stop)
+    s.leave()
+    guests.release()
+    .Some(move s)
 }
 
 priv fn run_account(session: teams.app_session.AccountSession, with: teams.app_session.SignInWith, run: AccountRun, stop: |State, mut Vec<Msg>| -> bool) -> u8
@@ -172,35 +243,21 @@ priv fn run_account(session: teams.app_session.AccountSession, with: teams.app_s
 {
     provide { teams.state.Backends = WakingBackends } {
         mark("session ready")
-        let home: Option<teams.state.BackendId> = if with is .Nothing { .None } else if run.prepared { .Some(teams.state.open_home_later(true)) } else { .Some(teams.state.open_home(true)) }
         let options = run.options.clone() ?? session.backend_options(.None)
-        let s = State.of_account(session, with, home, built_in(), teams.ui_kit.appearance.system_theme(), teams.ui_kit.theme.read_sources(), wall_ms()) catch { _ => {
-            complain("the window cannot start: its pictures or its store do not open")
-            return 1
-        } }
-        mark("state built")
-        s.root = session.root.clone()
-        s.start_org = session.start_org.clone()
-        if home is .Some(id) && session.start_org.is_some() { teams.state.expect_guest(id) }
-        s.no_sign_out = run.no_sign_out.clone()
-        if session.mode.needs_email_prompt { s.email = .Some(teams.app_session.EmailPrompt.new(email_id())) }
-        s.prepared = run.prepared
-        s.begin_with(run.startup)
-        if run.notice is .Some(key) { s.first_notice = .Some(key.clone()) }
-        let guests = std.sync.Channel.unbounded<teams.app_session.GuestRun>()
+        let left: Option<State> = .None
         if with is .WebView { .. } {
             scope {
                 let host = fork { teams.app_session.serve_browser(with) }
-                run_account_home(mut s, session, run, home, options, guests, stop)
+                left = run_account_home(session, with, run, options, stop)
                 std.tasks.Task.cancel(move host)
             }
         } else {
-            run_account_home(mut s, session, run, home, options, guests, stop)
+            left = run_account_home(session, with, run, options, stop)
         }
+        let .Some(s) = move left else { return 1 }
         // After the last call.
         teams.media.host.MediaHost.shut_down()
         s.close_stores()
-        guests.release()
         0
     }
 }

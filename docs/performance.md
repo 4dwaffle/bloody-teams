@@ -12,7 +12,8 @@ What a user has to wait for, how it is measured, and what keeps it short.
 | Click on a chat with cached messages until they are on screen | 100 ms |
 | Click on a chat without cached messages | 600 ms |
 | A turn of the window's loop, also while everything syncs | under 16 ms, never over 50 ms |
-| Program start to the first picture | 0.3 s |
+| Program start to the first picture, the first time | 0.3 s |
+| Program start to the first picture, any other time | 50 ms, on macOS 120 ms |
 
 ## How to measure
 
@@ -36,6 +37,18 @@ What a user has to wait for, how it is measured, and what keeps it short.
 | Click on a chat with cached messages | 33 | 14 | 23 | 17 |
 | Longest turn of the window's loop | 2091 | 27 | 131 | 44 |
 | Requests to services | 253 | 230 | 79 | 92 |
+
+Until 2026-12-30 the benchmark itself was slow: its window without a screen slept through wake-ups on Windows and macOS, up to 250 ms each time, its Teams
+started in the time that was measured, and its answers came later than `--pace` says. So these tables do not compare with later ones. With that corrected,
+150 ms for each answer and 30 ms for a token, first start until the first chats are on screen, middle of 12:
+
+| | f5ede348 | Now |
+|---|---|---|
+| MacBook Air | 766 ms | 198 ms |
+| Linux (x64) | 788 ms | 202 ms |
+| Windows (Ryzen 9 9950X) | 780 ms | 210 ms |
+
+In a real window on the MacBook, with answers that take no time (11 starts each): 708 ms before, 184 ms now.
 
 ## Compared with Rusty Teams
 
@@ -113,7 +126,11 @@ What keeps it so:
 - Until the window shows it cannot have the focus. What depends on the focus asks `State.main_comes` too, or a start behaves as if nobody looked.
 - A hidden window measures and lays out its text while the graphics device still opens, and waits for the device only when it draws (`start_renderer`).
 - What wakes the loop is remembered until the loop looks (`g_woken`, on Windows and macOS). A message alone gets lost between two sleeps, and an answer then waits up to 250 ms.
-- The splash of a first start stays 400 ms and goes in the turn in which it may (`Splash.next_look_ms`), not at the next look of the clock.
+- The splash of a first start goes in the turn that brings the first chats, and without fading when it was up for less than 400 ms (`Splash.hide`).
+- The syncs begin before the window has its state (`run_account_home`). With a browser that is there already, the first tokens and the places of the
+  services are looked up while the store opens (`with_early_session`).
+- Who waits for the same token or the same places goes on at once when they are there, not one after the other (`lock_until`, `endpoints_resolve`).
+- A layer around `teams.net.Http` hands `warm_up` on, or the first request pays for opening the network.
 - One task hands out the jobs of all lanes and starts the player, the previews, the watch of the themes and the agents when they are first needed
   (`serve_background`). A task that ends reports its own number, because tasks may start in another order than asked for.
 - `Task.cancel` cancels the whole scope. What signs off at the server when the app quits needs a scope in which nothing is cancelled (`run_org`).
@@ -152,6 +169,33 @@ Measured with `teams.picture_times` and with `--demo`, on a computer where five 
   release build too, `--dev` is the slow one: 2 to 4 times for what is written in Blood.
 - `--lto thin` made nothing measurably faster and the program 4 MB larger, so the package is built without it.
 - `package-info.txt` holds size, start time and memory. `tools/package-windows.ps1` warns when a new package is clearly worse than the one it replaces.
+
+## The first picture
+
+A start with a cache shows the window as the user left it, before anything of it is read (`teams/app/first_picture.blood`, `ui.FirstPicture`). The
+window is the real one: the program takes it over, and its first real frame has the same pixels. Until then clicks and keys wait in it.
+
+Real windows on 2026-12-30, 200 chats, no network, milliseconds since the process began, middle of 9 to 13 starts, with and without in turns:
+
+| | Windows | Linux (sway) | macOS (M4) |
+|---|---|---|---|
+| The picture is on screen | 34 | 38 | 114 |
+| The live window, with a picture | 174 | 201 | 235 |
+| The live window, without | 175 | 189 | 205 |
+
+- The live window comes up to 30 ms later with a picture, because it waits for the photos that are on it. Without one its first frame has initials.
+- On macOS AppKit alone takes 75 ms until a window is on screen, in this program as in an empty one (`sharedApplication`, the first `NSWindow`, the
+  first flush), so 50 ms are out of reach there.
+- "On screen" in the timeline is what the program believes. Look from outside: sway showed nothing for 200 ms until the window answered its configure.
+
+What keeps it so:
+
+- Nothing slow goes before `show_first_picture`, and what the state reads from the store goes into `FirstReads`, on a thread beside it.
+- `State.looks_as_after_start` says which windows may be kept. Whatever is new and lies over the main window without a backdrop belongs there.
+- None is kept with a dialog, a banner or a notice in the window, in full screen, or once the user signs out, and none is shown before a sign-in or
+  before a guest organization opens (`picture_fits`).
+- A picture belongs to one version, place, scale and look of the system. If any of them differs, there is none, and the start is an ordinary one.
+- The file shows messages, as the cache beside it does. A sign-out removes both (`ACCOUNT_ENTRIES`).
 
 ## Turns of the window's loop
 

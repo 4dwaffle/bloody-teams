@@ -86,7 +86,8 @@ typedef struct Conn {
 static SRWLOCK g_lock = SRWLOCK_INIT;
 static Conn *g_conns;
 static uint64_t g_next_id = 1;
-static INIT_ONCE g_once = INIT_ONCE_STATIC_INIT;
+// One with the proxy of Windows and one without. Each opens by itself: a request to this computer need not wait for the other.
+static INIT_ONCE g_system_once = INIT_ONCE_STATIC_INIT, g_direct_once = INIT_ONCE_STATIC_INIT;
 static HINTERNET g_system, g_direct;
 
 static void CALLBACK on_status(HINTERNET handle, DWORD_PTR context, DWORD status, void *info, DWORD len);
@@ -117,18 +118,33 @@ static HINTERNET open_session(DWORD access) {
     return s;
 }
 
-static BOOL CALLBACK init_sessions(INIT_ONCE *once, void *param, void **out) {
+static BOOL CALLBACK init_system(INIT_ONCE *once, void *param, void **out) {
     (void)once; (void)param; (void)out;
     g_system = open_session(WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY);
+    return TRUE;
+}
+
+static BOOL CALLBACK init_direct(INIT_ONCE *once, void *param, void **out) {
+    (void)once; (void)param; (void)out;
     g_direct = open_session(WINHTTP_ACCESS_TYPE_NO_PROXY);
     return TRUE;
 }
 
+static HINTERNET session_for(bool direct) {
+    if (direct) InitOnceExecuteOnce(&g_direct_once, init_direct, NULL, NULL);
+    else InitOnceExecuteOnce(&g_system_once, init_system, NULL, NULL);
+    return direct ? g_direct : g_system;
+}
+
+static void CALLBACK open_one(PTP_CALLBACK_INSTANCE instance, void *direct) {
+    (void)instance;
+    (void)session_for(direct != NULL);
+}
+
 static void CALLBACK find_proxy(PTP_CALLBACK_INSTANCE instance, void *context) {
     (void)instance; (void)context;
-    InitOnceExecuteOnce(&g_once, init_sessions, NULL, NULL);
     HINTERNET resolver = NULL;
-    if (!g_system || WinHttpCreateProxyResolver(g_system, &resolver)) return;
+    if (!session_for(false) || WinHttpCreateProxyResolver(g_system, &resolver)) return;
     WINHTTP_AUTOPROXY_OPTIONS how = {
         .dwFlags = WINHTTP_AUTOPROXY_AUTO_DETECT | WINHTTP_AUTOPROXY_ALLOW_AUTOCONFIG | WINHTTP_AUTOPROXY_ALLOW_STATIC | WINHTTP_AUTOPROXY_ALLOW_CM,
         .dwAutoDetectFlags = WINHTTP_AUTO_DETECT_TYPE_DHCP | WINHTTP_AUTO_DETECT_TYPE_DNS_A,
@@ -137,11 +153,12 @@ static void CALLBACK find_proxy(PTP_CALLBACK_INSTANCE instance, void *context) {
     if (WinHttpGetProxyForUrlEx(resolver, L"https://teams.microsoft.com/", &how, 0) != ERROR_IO_PENDING) WinHttpCloseHandle(resolver);
 }
 
-// Opens the sessions and lets Windows look for a proxy now, on a thread of its own. Windows keeps what it
+// Opens the session for this computer, and for `outside` the other one, and lets Windows look for a proxy now, on threads of their own. Windows keeps what it
 // finds, so the first request need not wait for it: in a network that answers no such question it takes seconds.
-void rt_net_warm_up(void) {
-    static volatile LONG begun;
-    if (!InterlockedExchange(&begun, 1)) TrySubmitThreadpoolCallback(find_proxy, NULL, NULL);
+void rt_net_warm_up(int32_t outside) {
+    static volatile LONG begun, looked;
+    if (!InterlockedExchange(&begun, 1)) TrySubmitThreadpoolCallback(open_one, &begun, NULL);
+    if (outside && !InterlockedExchange(&looked, 1)) TrySubmitThreadpoolCallback(find_proxy, NULL, NULL);
 }
 
 // ---- lifetime ----
@@ -546,8 +563,7 @@ int32_t rt_net_start(uint32_t flags, const uint8_t *method, size_t method_len, c
     uint64_t max_bytes, uint64_t *out_id) {
     *out_id = 0;
     if (body_len > 0x7FFFFFFF) return ERROR_INVALID_PARAMETER;
-    InitOnceExecuteOnce(&g_once, init_sessions, NULL, NULL);
-    HINTERNET session = (flags & 2) ? g_direct : g_system;
+    HINTERNET session = session_for((flags & 2) != 0);
     if (!session) return ERROR_WINHTTP_CANNOT_CONNECT;
     Conn *c = calloc(1, sizeof *c);
     if (!c) return ERROR_OUTOFMEMORY;

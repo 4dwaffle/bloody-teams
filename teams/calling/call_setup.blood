@@ -19,13 +19,7 @@ pub fn CallIdentity.participant(identity: CallIdentity, participant_id: str) -> 
 
 priv fn setup_limit() -> StepLimit { StepLimit { limit: .Some(SETUP_STEP_TIMEOUT) } }
 
-/// A half-open socket would swallow the media answer.
-priv fn check_socket(mut control: CallControl, signaling: Signaling) needs { StepIo } fails { Error } {
-    let started = clock_now()
-    // Links of the same call id differ only in the address of the socket.
-    let before_links = CallRoutes.refresh("check")
-    let checked = control.wait_step(signaling, .ConfirmSocket, StepLimit {})?
-    let .Confirmed(found) = checked else { return }
+priv fn record_socket_check(before_links: CallbackLinks, found: Confirmed, started: std.time.Instant) needs { CallRoutes, Timeline, std.sys.Clock } {
     let label = match found {
         .Alive => "answered",
         .Unsupported => "in-page socket, not checked",
@@ -33,6 +27,110 @@ priv fn check_socket(mut control: CallControl, signaling: Signaling) needs { Ste
         .Reconnected => if CallRoutes.refresh("check") == before_links { "silent, reconnected, address unchanged" } else { "silent, reconnected, new address" },
     }
     Timeline.record("Trouter checked", "$label in ${elapsed_ms(started, clock_now())} ms")
+}
+
+/// Runs socket check, relay host probe, relay token grant, and optional echo chat creation in parallel,
+/// interrupted immediately on hangup.
+priv struct Wave1Net {
+    confirmed: Option<Confirmed> = .None
+    selection: RelaySelection = RelaySelection { host: DEFAULT_RELAY_HOST, rtt_ms: .None, source: .Fallback }
+    grant: Result<RelayGrant, Error> = .Err(.Signaling("skipped"))
+    echo_thread: Result<Option<str>, Error> = .Ok(.None)
+}
+
+priv fn run_wave1_net(outgoing: bool, is_echo: bool, object_id: str, relay_host: str) -> Wave1Net needs { StepIo } fails { Error } {
+    scope {
+        let confirm_task = fork { if outgoing { Option<Confirmed>.Some(CallRoutes.confirm()) } else { Option<Confirmed>.None } }
+        let echo_task = fork {
+            if is_echo {
+                match (try ensure_echo_bot_thread(object_id.clone())) {
+                    .Ok(thread) => Result<Option<str>, Error>.Ok(.Some(thread)),
+                    .Err(error) => Result<Option<str>, Error>.Err(error),
+                }
+            } else { Result<Option<str>, Error>.Ok(.None) }
+        }
+        let host_task = fork { RelayCache.resolve_host(relay_host.clone()) }
+        let grant = try RelayCache.grant()
+        if grant is .Err(error) {
+            // There is no call without it, and a socket that does not answer would take long to say so.
+            std.tasks.Task.cancel(move confirm_task)
+            std.tasks.Task.cancel(move echo_task)
+            std.tasks.Task.cancel(move host_task)
+            fail error.clone()
+        }
+        let confirmed = std.tasks.Task.join_ok(move confirm_task)
+        let echo_thread = std.tasks.Task.join_ok(move echo_task)
+        let selection = std.tasks.Task.join_ok(move host_task)
+        Wave1Net { confirmed, selection, grant, echo_thread }
+    }
+}
+
+priv fn watch_setup_cancel() -> Wave1Net needs { CallPipe, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let ended = loop {
+        if CallPipe.terminal_sent(false) { break Error.Cancelled }
+        let slept = try std.tasks.sleep(TERMINAL_POLL)
+        if slept.is_err() { break Error.Cancelled }
+    }
+    fail ended
+}
+
+priv fn run_wave1_net_cancellable(outgoing: bool, is_echo: bool, object_id: str, relay_host: str) -> Result<Wave1Net, Error> needs { StepIo } {
+    try { race {
+        run_wave1_net(outgoing, is_echo, object_id, relay_host)?,
+        watch_setup_cancel()?,
+    } }
+}
+
+priv struct Wave1Audio {
+    started: AudioStarted
+    devices: DeviceLists
+    default_capture: Option<str>
+    default_render: Option<str>
+}
+
+priv fn run_wave1(outgoing: bool, is_echo: bool, object_id: str, relay_host: str, audio_req: AudioRequest) -> (Result<Wave1Net, Error>, Wave1Audio) needs { StepIo, MediaEngine } {
+    scope {
+        let net_task = fork { run_wave1_net_cancellable(outgoing, is_echo, object_id.clone(), relay_host.clone()) }
+        let started = MediaEngine.start_audio(audio_req)
+        let devices = MediaEngine.devices()
+        let default_capture = MediaEngine.system_default(.Capture)
+        let default_render = MediaEngine.system_default(.Render)
+        let net = std.tasks.Task.join_ok(move net_task)
+        (net, Wave1Audio { started, devices, default_capture, default_render })
+    }
+}
+
+priv fn subscribe_meeting_cancellable(signaling: Signaling, participant: Participant, links: CallbackLinks, meeting: MeetingTarget) -> Result<Conversation, Error> needs { CallIo } {
+    try { race {
+        signaling.subscribe_meeting(participant, links, meeting)?,
+        {
+            let _ = watch_setup_cancel()?
+            fail Error.Cancelled
+        },
+    } }
+}
+
+priv fn offer_and_subscribe(session: PeerSession, audio_track: u64, layout: Layout, direct_invite: bool, signaling: Signaling, participant: Participant, links: CallbackLinks, meeting: MeetingTarget) -> ((PeerSession, Result<OfferedMedia, Error>), Result<Conversation, Error>) needs { CallIo } {
+    scope {
+        let sub_task = fork { subscribe_meeting_cancellable(signaling, participant.clone(), links.clone(), meeting.clone()) }
+        let local = session.clone()
+        let offered = try create_offer(mut local, audio_track, layout, direct_invite)
+        let subscribed = std.tasks.Task.join_ok(move sub_task)
+        ((local, offered), subscribed)
+    }
+}
+
+priv fn finish_call_audio(mut control: CallControl, move audio: AudioStarted, options: CallOptions, warm: bool) -> (AudioStarted, MicStart) needs { MediaEngine, CallPipe, std.sys.Clock } {
+    MediaEngine.set_audio_sending(false)
+    let now = clock_now()
+    if !audio.microphone_pending { return (audio, MicStart.settled(now)) }
+    if warm { return (audio, MicStart.opening(now)) }
+    // The unmute of the join dialog can arrive during the requests above.
+    if control.unmute_waits() {
+        MediaEngine.warm_microphone(options.input)
+        return (audio, MicStart.opening(now))
+    }
+    (audio, MicStart.released(now))
 }
 
 /// The chat a call belongs to, which Teams needs when a bot or another person is added.
@@ -66,13 +164,13 @@ priv fn start_call_audio(mut control: CallControl, options: CallOptions, warm: b
     (audio, MicStart.released(now))
 }
 
-/// Fills in the devices and tells the app about them.
-priv fn announce_devices(mut s: CallLoop) needs { MediaEngine, CallPipe, Timeline } {
+/// Fills in the devices and tells the app about them, using the device lists gathered during wave 1.
+priv fn announce_devices_from(mut s: CallLoop, move devices: DeviceLists, default_capture: Option<str>, default_render: Option<str>) needs { CallPipe, Timeline } {
     tell(.ListenOnly(s.audio.listen_only))
-    s.device_lists = MediaEngine.devices()
-    s.applied_input = applied_device(s.device_lists.inputs, present_or_default(s.device_lists.inputs, s.input), MediaEngine.system_default(.Capture))
+    s.device_lists = devices
+    s.applied_input = applied_device(s.device_lists.inputs, present_or_default(s.device_lists.inputs, s.input), default_capture)
     record_missing_input(s.device_lists.inputs, .SystemDefault, s.input)
-    s.applied_output = applied_device(s.device_lists.outputs, s.output, MediaEngine.system_default(.Render))
+    s.applied_output = applied_device(s.device_lists.outputs, s.output, default_render)
     Timeline.record("audio setup", "listen only ${s.audio.listen_only}, ${s.device_lists.inputs.len()} input(s), ${s.device_lists.outputs.len()} output(s); ${s.audio.adm_state}")
     record_audio_devices(s.device_lists, s.applied_input, s.applied_output)
     tell(.Devices(s.device_lists.clone()))
@@ -96,8 +194,23 @@ priv fn place_call(mut s: CallLoop, signaling: Signaling, spec: CallSpec, mut le
     let direct_invite = target.is_one_to_one() && !s.options.concurrent
     let offer_started = clock_now()
     s.control.check_terminal(false)?
-    let media = create_offer(mut s.current, s.audio.track, s.layout, direct_invite)?
-    s.control.check_terminal(false)?
+    let subscribed_conv: Option<Conversation> = .None
+    let session = s.current.clone()
+    let media = if target is .Meeting(meeting) {
+        // Overlap meeting subscribe HTTP POST with local WebRTC offer creation.
+        let ((updated, offered), subscribed) = offer_and_subscribe(session, s.audio.track, s.layout, direct_invite, signaling, s.participant.clone(), s.links.clone(), meeting.clone())
+        s.current = updated
+        // The server counts us from here on, so whatever fails below has to leave.
+        if subscribed is .Ok(conversation) { leaving.remote = .Some(RemoteCall { conversation: conversation.clone(), participant: s.participant.clone(), threadless: false }) }
+        s.control.check_terminal(false)?
+        subscribed_conv = .Some(subscribed?)
+        offered?
+    } else {
+        let offered = create_offer(mut session, s.audio.track, s.layout, direct_invite)?
+        s.current = session
+        s.control.check_terminal(false)?
+        offered
+    }
     Timeline.record("offer created", "${elapsed_ms(offer_started, clock_now())} ms")
     s.layout_plan = media.plan.clone()
     if s.layout == .OneToOne { s.direct_video_mid = .Some(CAMERA_MID) }
@@ -115,11 +228,7 @@ priv fn place_call(mut s: CallLoop, signaling: Signaling, spec: CallSpec, mut le
         direct: !s.options.concurrent,
     }
     let threadless = invitation.is_direct()
-    let step: CallStep = .Create(invitation.clone())
-    if target is .Meeting(meeting) {
-        let subscribed = s.control.wait_step(signaling, .Subscribe { from: s.participant.clone(), links: s.links.clone(), meeting: meeting.clone() }, StepLimit {})?
-        if subscribed is .Talk(conversation) { step = .Join { subscribed: conversation.clone(), invitation } }
-    }
+    let step: CallStep = if subscribed_conv is .Some(conversation) { .Join { subscribed: conversation, invitation } } else { .Create(invitation) }
     let created = s.control.wait_step(signaling, step, setup_limit())?
     let .Talk(conversation) = created else { return }
     // People and the Echo test call share outgoing ringback while connecting.
@@ -212,8 +321,9 @@ priv fn bind_ring_lines(mut s: CallLoop, answered: AnsweredMedia, one_to_one: bo
     false
 }
 
-/// Mutes or opens the microphone the way the call starts, and tells the others.
-priv fn settle_first_mute(mut s: CallLoop, signaling: Signaling) needs { CallIo } fails { Error } {
+/// Mutes or opens the microphone the way the call starts, and tells the others asynchronously
+/// so the call loop enters `drive()` immediately without waiting a full HTTP roundtrip.
+priv fn settle_first_mute(mut s: CallLoop) needs { CallIo } fails { Error } {
     if s.mic.pending() {
         // Opens nothing yet. WebRTC clears a mute set in Windows on the selected device when the
         // track is enabled, so that has to be the user's device, not the default one.
@@ -224,11 +334,7 @@ priv fn settle_first_mute(mut s: CallLoop, signaling: Signaling) needs { CallIo 
     s.muted = initial.muted
     MediaEngine.set_audio_sending(initial.track_enabled && !silent)
     if s.muted { tell(.Muted(true)) }
-    let told = try s.control.wait_step(signaling, .EndpointState { conversation: s.remote.conversation.clone(), participant: s.participant.clone(), muted: initial.endpoint_is_muted }, setup_limit())
-    if told is .Err(error) {
-        if error == .Cancelled { fail .Cancelled }
-        Timeline.record("updateEndpointState failed", error.text())
-    }
+    CallJobs.start(.EndpointState { remote: s.remote.clone(), muted: initial.endpoint_is_muted })
 }
 
 /// Places the call or answers the ring. `leaving` collects what has to be undone, also when this fails.
@@ -242,6 +348,8 @@ pub fn prepare(identity: CallIdentity, options: CallOptions, plan: CallPlan, sig
     let accepts_video = false
     let starts_muted = false
     let is_echo = false
+    let outgoing = false
+    let is_meeting = false
     match plan {
         .Incoming(call) => {
             links = call.links.clone()
@@ -253,37 +361,44 @@ pub fn prepare(identity: CallIdentity, options: CallOptions, plan: CallPlan, sig
             Timeline.record("Trouter connected", "callback socket ready")
         },
         .Outgoing(spec) => {
-            check_socket(mut control, signaling)?
-            changes_seen = CallRoutes.changes()
-            links = CallRoutes.register()
-            participant = identity.participant(new_uuid())
-            leaving.route_id = .Some(links.call_id())
+            outgoing = true
+            is_meeting = spec.is_meeting()
             // A meeting starts muted, so it opens no microphone unless the user already asked to be heard.
-            starts_muted = spec.is_meeting() && !control.unmute_waits()
+            starts_muted = is_meeting && !control.unmute_waits()
             is_echo = spec == .Echo
         },
     }
+    control.check_terminal(false)?
     // The user has accepted or placed the call by now. Nothing below waits for this.
     let warm = options.audio == .Platform && !starts_muted
     if warm { MediaEngine.warm_microphone(options.input) }
-    let echo_thread: Option<str> = .None
-    if is_echo {
-        if control.wait_step(signaling, .EchoChat(identity.object_id.clone()), StepLimit {})? is .Text(thread) {
-            Timeline.record("echo bot chat", thread)
-            echo_thread = .Some(thread.clone())
-        }
-    }
-    let ice = IceServer { urls: [], username: "", password: "" }
-    if control.wait_step(signaling, .RelayHost(options.relay_host.clone()), StepLimit {})? is .Host(selection) {
-        Timeline.record("relay host", selection.describe())
-        if control.wait_step(signaling, .RelayGrant, StepLimit {})? is .Grant(grant) {
-            Timeline.record("GET trap/tokens", "relay grant, expires in ${grant.expires_in_seconds} s")
-            ice = grant.ice_server(selection.host)
-        }
-    }
-    let (audio, mic) = start_call_audio(mut control, options, warm)
+    let check_started = clock_now()
+    let before_links = if outgoing { CallRoutes.refresh("check") } else { CallbackLinks.new("", "") }
+    let audio_req = AudioRequest { mode: options.audio, tone_hz: options.tone_hz, input: options.input.clone(), output: options.output.clone(), mic: options.mic }
+    // Run socket check, relay host probe, relay token grant, echo chat setup, and audio/WebRTC + device enum in parallel.
+    let (net_res, wave_audio) = run_wave1(outgoing, is_echo, identity.object_id.clone(), options.relay_host.clone(), audio_req)
     leaving.has_audio = true
-    let is_meeting = if plan is .Outgoing(spec) { spec.is_meeting() } else { false }
+    let (audio, mic) = finish_call_audio(mut control, move wave_audio.started, options, warm)
+    let net = match net_res {
+        .Ok(found) => found,
+        .Err(error) => {
+            if error == .Cancelled { control.check_terminal(false)? }
+            fail error.clone()
+        },
+    }
+    if outgoing {
+        if net.confirmed is .Some(found) { record_socket_check(before_links, found, check_started) }
+        changes_seen = CallRoutes.changes()
+        links = CallRoutes.register()
+        participant = identity.participant(new_uuid())
+        leaving.route_id = .Some(links.call_id())
+    }
+    let echo_thread = net.echo_thread?
+    if echo_thread is .Some(thread) { Timeline.record("echo bot chat", thread) }
+    Timeline.record("relay host", net.selection.describe())
+    let grant = net.grant?
+    Timeline.record("GET trap/tokens", "relay grant, expires in ${grant.expires_in_seconds} s")
+    let ice = grant.ice_server(net.selection.host)
     let opened = try open_session(ice, options.data_channel && is_meeting)
     let session = match opened {
         .Ok(found) => found.clone(),
@@ -316,7 +431,7 @@ pub fn prepare(identity: CallIdentity, options: CallOptions, plan: CallPlan, sig
         echo_thread,
         roster: Roster.for_self(own_mri),
     }
-    announce_devices(mut s)
+    announce_devices_from(mut s, move wave_audio.devices, wave_audio.default_capture, wave_audio.default_render)
     start_preview(mut s, accepts_video)?
     let ring = AnsweredRing {}
     match plan {
@@ -337,7 +452,7 @@ pub fn prepare(identity: CallIdentity, options: CallOptions, plan: CallPlan, sig
         },
     }
     CallJobs.start(.Broker(s.remote.conversation.clone()))
-    settle_first_mute(mut s, signaling)?
+    settle_first_mute(mut s)?
     // Only the menus need these lists, so they wait until the voice is signaled.
     MediaEngine.refresh_cameras()
     tell(.SharePicker(MediaEngine.share_picker()))

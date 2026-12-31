@@ -103,6 +103,8 @@ typedef struct {
 struct UiText {
     FT_Library   ft;
     float        scale;
+    bool         fc_inited;
+    bool         sys_tried[7];
     Face        *faces;
     uint32_t     face_n;
     uint16_t     slots[UI_FACE_SLOTS];
@@ -148,13 +150,56 @@ static uint16_t open_face(UiText *t, const FaceFile *file) {
     return (uint16_t)t->face_n++;
 }
 
+#include <pthread.h>
+static pthread_once_t g_fc_once = PTHREAD_ONCE_INIT;
+static bool g_fc_ok = false;
+
+static void fc_init_once(void) {
+    g_fc_ok = FcInit() != 0;
+}
+
+static bool ensure_fc(UiText *t) {
+    if (!t->fc_inited) {
+        pthread_once(&g_fc_once, fc_init_once);
+        t->fc_inited = g_fc_ok;
+    }
+    return t->fc_inited;
+}
+
+static uint16_t ensure_sys_slot(UiText *t, uint32_t slot) {
+    if (slot >= 7u) return NO_FACE;
+    if (t->slots[slot] != NO_FACE || t->sys_tried[slot]) return t->slots[slot];
+    t->sys_tried[slot] = true;
+    if (!ensure_fc(t)) return NO_FACE;
+    FaceFile file;
+    bool ok = false;
+    if (slot < 4u) {
+        ok = fc_find(FC_FAMILY, "sans-serif", fc_weight(slot), false, false, &file);
+    } else if (slot == UI_FACE_MONO || slot == UI_FACE_TABULAR_MONO) {
+        ok = fc_find(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, false, false, &file);
+        if (ok) {
+            uint16_t f = open_face(t, &file);
+            // The program may have given one of the two a face of its own.
+            if (t->slots[UI_FACE_MONO] == NO_FACE) t->slots[UI_FACE_MONO] = f;
+            if (t->slots[UI_FACE_TABULAR_MONO] == NO_FACE) t->slots[UI_FACE_TABULAR_MONO] = f;
+            t->sys_tried[UI_FACE_MONO] = t->sys_tried[UI_FACE_TABULAR_MONO] = true;
+            return f;
+        }
+        return NO_FACE;
+    } else if (slot == UI_FACE_LIGHT) {
+        ok = fc_find(FC_FAMILY, "sans-serif", FC_WEIGHT_LIGHT, false, false, &file);
+    }
+    if (ok) t->slots[slot] = open_face(t, &file);
+    return t->slots[slot];
+}
+
 // The font that draws `cp` when the run's own does not, NO_FACE when none is installed.
 static uint16_t fallback_face(UiText *t, uint32_t cp, bool emoji, bool bold, bool mono) {
     uint32_t key = (cp << 3) | (emoji ? 1u : 0u) | (bold ? 2u : 0u) | (mono ? 4u : 0u);
     FallbackEntry *e = &t->fallbacks[(key * 0x9E3779B1u) >> (32u - FALLBACK_BITS)];
     if (e->used && e->key == key) return e->face;
     FaceFile file;
-    uint16_t face = fc_find_char(cp, emoji, bold, mono, &file) ? open_face(t, &file) : NO_FACE;
+    uint16_t face = ensure_fc(t) && fc_find_char(cp, emoji, bold, mono, &file) ? open_face(t, &file) : NO_FACE;
     if (face != NO_FACE && glyph_of(&t->faces[face], cp) == 0u) face = NO_FACE;
     *e = (FallbackEntry){ .key = key, .face = face, .used = true };
     return face;
@@ -181,28 +226,19 @@ UiText *ui_text_create(float scale) {
     t->atlas = calloc((size_t)UI_ATLAS_DIM * UI_ATLAS_DIM, 1);
     t->faces = calloc(FACE_CAP, sizeof(Face));
     t->buf = hb_buffer_create();
-    if (!t->atlas || !t->faces || !hb_buffer_allocation_successful(t->buf) || FT_Init_FreeType(&t->ft) != 0 || !FcInit()) {
+    if (!t->atlas || !t->faces || !hb_buffer_allocation_successful(t->buf) || FT_Init_FreeType(&t->ft) != 0) {
         ui_text_destroy(t);
         return NULL;
     }
     t->scale = (isfinite(scale) && scale >= 0.25f) ? scale : 1.0f;
     for (uint32_t i = 0u; i < UI_FACE_SLOTS; i++) t->slots[i] = NO_FACE;
-    FaceFile file;
-    for (uint32_t w = 0; w < 4; w++) if (fc_find(FC_FAMILY, "sans-serif", fc_weight(w), false, false, &file)) t->slots[w] = open_face(t, &file);
-    if (fc_find(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, false, false, &file)) t->slots[UI_FACE_MONO] = t->slots[UI_FACE_TABULAR_MONO] = open_face(t, &file);
-    if (fc_find(FC_FAMILY, "sans-serif", FC_WEIGHT_LIGHT, false, false, &file)) t->slots[UI_FACE_LIGHT] = open_face(t, &file);
-    if (t->slots[0] == NO_FACE) {
-        fprintf(stderr, "ui text: Fontconfig found no sans-serif face\n");
-        ui_text_destroy(t);
-        return NULL;
-    }
     forget_glyphs(t);
     return t;
 }
 
 void *ui_text_warm_up(void *unused) {
     (void)unused;
-    (void)FcInit();
+    pthread_once(&g_fc_once, fc_init_once);
     return NULL;
 }
 
@@ -256,7 +292,7 @@ bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64
         file.oblique = oblique;
         file.set = true;
         if (weight > 0u) snprintf(file.axes, sizeof(file.axes), "wght=%u", 400u + weight * 100u);
-    } else {
+    } else if (ensure_fc(t)) {
         int w = fc_weight(weight);
         if (!fc_find(FC_FAMILY, name, w, oblique, true, &file)) (void)fc_find(FC_POSTSCRIPT_NAME, name, w, oblique, true, &file);
     }
@@ -264,8 +300,13 @@ bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64
     return t->slots[face] != NO_FACE;
 }
 
-static uint16_t face_of_slot(const UiText *t, uint32_t slot) {
-    return slot < UI_FACE_SLOTS && t->slots[slot] != NO_FACE ? t->slots[slot] : t->slots[0];
+static uint16_t face_of_slot(UiText *t, uint32_t slot) {
+    if (slot < UI_FACE_SLOTS && t->slots[slot] != NO_FACE) return t->slots[slot];
+    if (slot < 7u) {
+        uint16_t f = ensure_sys_slot(t, slot);
+        if (f != NO_FACE) return f;
+    }
+    return ensure_sys_slot(t, 0u);
 }
 
 // Sizes are quarter pixels, and none is below 6 pt.
@@ -689,6 +730,7 @@ uint32_t ui_text_shape_band(
         }
         float size_pt = (float)tr->size_milli / 16.0f;
         uint16_t face = face_of_slot(t, tr->face);
+        if (face == NO_FACE) continue;
         uint32_t q4 = size_q4(size_pt, t->scale);
         if ((tr->align & UI_RUN_TRIM_CAP) == 0u && tr->rect[3] > size_pt * 2.2f) emit_wrapped(t, &em, face, q4, s, tr->byte_len, tr);
         else emit_line(t, &em, face, q4, s, tr->byte_len, tr);
@@ -730,7 +772,9 @@ static uint16_t size_milli_of(float size_pt) {
 bool ui_text_font_metrics(UiText *t, float size_pt, uint32_t face, float out[4]) {
     uint16_t sm = size_milli_of(size_pt);
     if (!t || !out || sm == 0u) return false;
-    const Face *f = &t->faces[face_of_slot(t, face)];
+    uint16_t fi = face_of_slot(t, face);
+    if (fi == NO_FACE) return false;
+    const Face *f = &t->faces[fi];
     float pt = (float)size_q4((float)sm / 16.0f, t->scale) / (4.0f * t->scale);
     float descent = fmaxf(f->descent, 0.0f);
     out[0] = f->ascent * pt;
@@ -752,7 +796,7 @@ static uint16_t family_face(UiText *t, const uint8_t *family, uint64_t len, uint
     bool generic = strcasecmp(name, "monospace") == 0 || strcasecmp(name, "sans-serif") == 0 || strcasecmp(name, "serif") == 0 || strcasecmp(name, "system-ui") == 0;
     int w = weight == UI_FACE_LIGHT ? FC_WEIGHT_LIGHT : fc_weight(weight <= 3u ? weight : 0u);
     FaceFile file;
-    uint16_t face = fc_find(FC_FAMILY, name, w, false, !generic, &file) ? open_face(t, &file) : NO_FACE;
+    uint16_t face = ensure_fc(t) && fc_find(FC_FAMILY, name, w, false, !generic, &file) ? open_face(t, &file) : NO_FACE;
     FamilyEntry *e = &t->families[t->family_n++ % FAMILY_CAP];
     memcpy(e->name, name, (size_t)len + 1u);
     e->weight = weight;
@@ -770,6 +814,7 @@ float ui_text_measure(
     float sc = (isfinite(scale) && scale >= 0.25f) ? scale : t->scale;
     uint16_t face = family_face(t, family, family_len, weight);
     if (face == NO_FACE) face = face_of_slot(t, weight);
+    if (face == NO_FACE) return 0.0f;
     float width = 0.0f;
     const Shaped *shaped = NULL;
     (void)shape(t, face, size_q4((float)sm / 16.0f, sc), text, (uint32_t)text_len, &width, &shaped);
@@ -783,9 +828,11 @@ bool ui_text_offsets(UiText *t, const uint8_t *text, uint32_t len, float size_pt
                      const uint64_t *bytes, uint64_t count, float *out) {
     uint16_t sm = size_milli_of(size_pt);
     if (!t || !text || len == 0u || sm == 0u) return false;
+    uint16_t face = face_of_slot(t, slot);
+    if (face == NO_FACE) return false;
     const Shaped *g = NULL;
     float width = 0.0f;
-    uint32_t n = shape(t, face_of_slot(t, slot), size_q4((float)sm / 16.0f, t->scale), text, len, &width, &g);
+    uint32_t n = shape(t, face, size_q4((float)sm / 16.0f, t->scale), text, len, &width, &g);
     if (n == 0u) return false;
     // For each byte the edges and level of its cluster, the characters [from, to) of the cluster and its own, `at`.
     typedef struct Cell { float lo, hi; uint32_t from, to, at; uint8_t level; bool own; } Cell;

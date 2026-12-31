@@ -39,8 +39,10 @@ Batch and test paths say `vendor/` instead of `pkg/`. `ui` also compiles `win/ic
 | Borderless window with its own title bar: `borderless: true`, `Style.window_area`, snap layouts on the maximize button | `shell_win.c`, `host/abi.blood`, `window/shell.blood`, `app/spec.blood` |
 | Files dragged in: `InputKind.Files` over, drop and leave | `shell_win.c`, `ui_inbox.h`, `step.blood` |
 | Window state, minimize, maximize, close, activate, flash, saved placement: `Window.state/op/placement/set_placement`, `Cmds.window(op)` | `shell_win.c`, `window/shell.blood`, `app.blood` |
-| `ui.Waker`: any thread wakes the UI loop, also when it wakes it between two sleeps | `shell_win.c`, `host/abi.blood` |
+| `ui.Waker`: any thread wakes the UI loop, also when it wakes it between two sleeps, and also without a window on screen | `shell_win.c`, `host/abi.blood` |
 | `ui.Waker.warm_up`: a thread opens the graphics device while the program loads, so the first window does not wait for it | `d3d12_win.c` (`warm_up_main`), `host/abi.blood` |
+| `ui.FirstPicture`: a window shows at once what it showed last, from a file, while the program starts. The next borderless window the program opens is this one, and its first frame takes the place of the picture. GDI paints it under the DirectComposition visual; a thread makes the swap chain meanwhile | `ui_first_picture.h` (new, for every host), `shell_win.c` (`blood_ui_first_picture_show`, `take_early_window`, `starter_main`), `host/abi.blood` |
+| `Runner.keep_picture` draws a window beside the screen, without hover, and keeps that for `ui.FirstPicture`; `hold_first_frame`, `has_drawn` | `app/runner.blood`, `step.blood` (`swap_hover`), `routing/projection.blood` (`has_popup`) |
 | `set_ui_scale` from 0.5 to 4 zooms like a browser: the window keeps its size | `shell_win.c` |
 | Color emoji, bidi shaping and order, fonts from memory (`register_font`, `"mem:name"`), caret stops from the shaped line | `text_win.c`, `dwrite_c.h` |
 | SVG icons drawn as glyphs (`register_icon`) | `icon_svg.h` (new, for every host), `icon_win.c` (new), `text_win.c` |
@@ -73,6 +75,7 @@ What the Windows table asks for is there too, unless this says otherwise. `shade
 | `Style.window_area: .Drag` moves a `FloatingPanel` | `shell_mac.m` |
 | Files dragged in | `shell_mac.m` (window delegate) |
 | Window state, operations and placement. macOS needs a second for full screen: the state says where the window is going, and the last wish wins. `.Flash` lets the icon in the Dock jump once. `WindowPlacement` counts in pixels of the window's screen from the top left of the first screen | `shell_mac.m` |
+| The first picture (see the Windows table) lies in a view over everything else; the renderer is attached when the program opens its window. No zoom of an opening window then, and the traffic lights stand where the title bar in the picture has them | `shell_mac.m` (`blood_ui_first_picture_show`, `take_early_window`) |
 | Origins of panels and `DisplayMetrics` count from the top left, not from the bottom left | `shell_mac.m` (`top_left`) |
 | `Window.native_window`: the CGWindowID. `[NSApp windowWithWindowNumber:]` finds the window, and a shared window of another program has a number of the same kind | `shell_mac.m` |
 | `ui.Waker` and `warm_up`: any thread wakes the loop, also when it wakes it between two sleeps; a thread opens the device and all pipelines, which every window then shares | `shell_mac.m`, `metal_mac.m` |
@@ -99,6 +102,7 @@ statically; `tools/fetch-linux-deps.sh` gets it, and without it the build stops.
 |---|---|
 | Text is new: bidi order, caret stops, color emoji, fallback fonts, fonts from memory, `FONT_OBLIQUE`; HarfBuzz, FriBidi, FreeType, Fontconfig, and Cairo for the emoji | `text_linux.c`, `text_shape.h`, `text_faces.h` |
 | SVG icons | `icon_linux.c` (new) |
+| The first picture (see the Windows table) goes to the compositor in shared memory, on Wayland only. A compositor that gives the window another size gets none. Frames beside the screen: `ui_gpu_draw_aside` | `shell_linux.c`, `wayland_linux.c` (`wayland_show_picture`), `wgpu_linux.c` |
 | One graphics device for all windows, opened by `ui.Waker.warm_up`; 1024 images, new pixels go into the texture there is; screenshots of a window on screen; `BLOOD_UI_NO_VSYNC` | `wgpu_linux.c` |
 | Colors mix as sRGB values; letters are gray, never for the stripes of the screen | `shaders.wgsl.inc`, `wgpu_linux.c` |
 | Right and middle button, the wheel as far as in a browser, touchpads by the pixel with a run-out | `wayland_linux.c`, `x11_linux.c` |

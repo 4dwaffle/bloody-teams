@@ -16,24 +16,39 @@ priv const SHOT_AFTER_MS: i64 = 2500
 
 /// Everything the loop needs from outside.
 pub bundle Io = {
-    ui.WindowHost, ui.Waker, std.tasks.Tasks, std.sys.Env, OnUi, Work, teams.agents_shell.ServeIo, teams.ui_kit.theme.FolderWatch, teams.desktop.Native, teams.call_shell.PreviewIo
+    ui.WindowHost, ui.Waker, ui.FirstPicture, std.tasks.Tasks, std.sys.Env, OnUi, Work, teams.agents_shell.ServeIo, teams.ui_kit.theme.FolderWatch, teams.desktop.Native, teams.call_shell.PreviewIo
+}
+
+/// What takes longest of the state, and needs no thread of its own: the tables of the emoji and what the store kept.
+pub struct FirstReads { emoji: teams.ui_kit.emoji.Emoji, library: teams.chat_pane.Library, app: teams.state.AppState }
+
+fn FirstReads.of(session: teams.app_session.AccountSession) -> FirstReads needs { teams.state.Ui, teams.ui_kit.assets.Embedded } fails { std.sys.IoError } {
+    let emoji = teams.ui_kit.emoji.Emoji.load()
+    mark("emoji")
+    let library = teams.chat_pane.Library.load()
+    mark("library")
+    let app = teams.state.AppState.new(session.store, session.mode, emoji.catalog.clone())?
+    mark("app state")
+    FirstReads { emoji: move emoji, library: move library, app: move app }
 }
 
 /// The state the app starts with: what the store of `session` kept. `home` is the sync of its home organization, when one runs.
 pub fn State.of_account(session: teams.app_session.AccountSession, with: teams.app_session.SignInWith, home: Option<teams.state.BackendId>, features: Features, system: teams.ui_kit.appearance.SystemTheme, move themes: Vec<teams.ui_kit.theme.ThemeSource>, now_ms: i64)
     -> State needs { OnUi, teams.ui_kit.assets.Embedded, std.sys.Net } fails { std.sys.IoError, teams.store.Error }
 {
+    let reads = FirstReads.of(session)?
+    State.of_reads(session, with, home, features, system, move themes, now_ms, move reads)?
+}
+
+fn State.of_reads(session: teams.app_session.AccountSession, with: teams.app_session.SignInWith, home: Option<teams.state.BackendId>, features: Features, system: teams.ui_kit.appearance.SystemTheme, move themes: Vec<teams.ui_kit.theme.ThemeSource>, now_ms: i64, move reads: FirstReads)
+    -> State needs { OnUi, std.sys.Net } fails { std.sys.IoError, teams.store.Error }
+{
     let store = session.store
     let saved = store.meta(teams.ui_kit.appearance.META_KEY) ?? Option<str>.None
-    let emoji = teams.ui_kit.emoji.Emoji.load()
-    mark("emoji")
-    let library = teams.chat_pane.Library.load()
-    mark("library")
+    let FirstReads { emoji, library, app } = move reads
     let pane = new_pane(store, library, "en", features)
-    mark("pane")
-    let app = teams.state.AppState.new(store, session.mode, emoji.catalog.clone())?
     session.connect(mut app, with)
-    mark("app state")
+    mark("pane")
     let first = teams.ui_kit.Fx.new<Msg, Job>()
     let asked = teams.ui_kit.Fx.new<teams.agents_shell.Msg, teams.agents_shell.Job>()
     let agents = open_agents(app, session, with is .WebView { .. }, mut asked)
@@ -125,6 +140,10 @@ pub struct Run {
     pub hidden: bool
     /// Ends the program when something still works a while after the window is gone. A test may not.
     pub ends_late_tasks: bool = false
+    /// The file that keeps the picture for the next start (`first_picture.blood`), or "" for none.
+    pub first_picture: str = ""
+    /// That picture is on screen now, and the window comes in its place.
+    pub pictured: bool = false
 }
 
 /// Does what a message handler cannot: starts the program again, signs out, ends the loop. Gives what did not work, for the state that asked.
@@ -273,10 +292,14 @@ pub fn run_app(mut s: State, store: teams.store.Store, opts: Run, guests: std.sy
     s.now_ms = start
     s.splash.started = start
     s.views.waits = opts.hidden
-    s.prepare(WINDOW_WIDTH)
-    if needs_no_splash(facts(s), s.strings) { s.splash = Splash.skipped(start) }
-    mark("prepared")
-    teams.ui_kit.register_assets()
+    let prepared_assets = scope {
+        let assets = fork { teams.ui_kit.prepare_assets_parallel() }
+        s.prepare(WINDOW_WIDTH)
+        if needs_no_splash(facts(s), s.strings) { s.splash = Splash.skipped(start) }
+        mark("prepared")
+        std.tasks.Task.join_ok(move assets)
+    }
+    teams.ui_kit.install_prepared_assets(move prepared_assets)
     mark("assets registered")
     let jobs = std.sync.Channel.unbounded<Job>()
     let work = std.sync.Channel.unbounded<Waiting>()
@@ -328,6 +351,8 @@ pub fn run_app(mut s: State, store: teams.store.Store, opts: Run, guests: std.sy
         let width = WINDOW_WIDTH
         let zoom: f32 = 0.0
         let active = true
+        let first_drawn: i64 = 0
+        let picture = PictureKeeper { file: opts.first_picture.clone(), kept_at: start }
         let placed = !opts.keeps_place
         let place: Option<Placement> = .None
         let moved_at: i64 = 0
@@ -346,7 +371,7 @@ pub fn run_app(mut s: State, store: teams.store.Store, opts: Run, guests: std.sy
                 draw_window(s, id, mut v)
                 let took = clock_ns() - since
                 drawn += took
-                if id == Win.Main { main_drawn += took }
+                if id == Win.Main { main_drawn += took; picture.drew() }
                 teams.base.start_trace.mark_long("drawing", since)
             },
             { mut s, move m, mut c =>
@@ -357,6 +382,7 @@ pub fn run_app(mut s: State, store: teams.store.Store, opts: Run, guests: std.sy
             },
         ) {
             let rest_from = clock_ns()
+            trace.window_shows(r.is_revealed(Win.Main) && r.has_drawn(Win.Main))
             trace.drawn(s)
             s.take_done(done)
             gate.look(s.is_settled(), wall_ms())
@@ -397,10 +423,12 @@ pub fn run_app(mut s: State, store: teams.store.Store, opts: Run, guests: std.sy
             if !s.asks.is_empty() {
                 let quit = false
                 let raise: Vec<u64> = []
+                // Nothing of the account is written any more once it signs out.
+                let signs_out = s.asks.any({ ask => ask is .SignOut { .. } })
                 if carry_out(std.mem.replace(mut s.asks, []), s.root, mut quit, mut raise) is .Some(failed) { r.post(failed) }
                 // The main one may be hidden behind the icon in the tray.
                 for n in raise { if n == 0 { s.notes.show_main() } else { let _ = r.with_window(Win.Chat { n }) { mut w => { let _ = w.op(.Activate) } } } }
-                if quit { r.request_quit() }
+                if quit { if !signs_out { picture.keep(s, mut r) }; r.request_quit() }
             }
             let new_plays = std.mem.replace(mut s.plays, [])
             if !new_plays.is_empty() {
@@ -442,6 +470,11 @@ pub fn run_app(mut s: State, store: teams.store.Store, opts: Run, guests: std.sy
             }
             if emoji_missing { r.post(Msg.Finished) }
             teams.base.start_trace.mark_long("  pictures", pictures_since)
+            if opts.pictured && !r.has_drawn(Win.Main) {
+                if first_drawn == 0 { first_drawn = s.now_ms }
+                hold_for_photos(s, first_drawn, mut r)
+                wait = std.num.min<u64>(wait, STILL_RECHECK_MS.to_u64())
+            }
             if s.tips.follow(r.slot_hint(0), s.now_ms, mut wait) { r.invalidate_all() }
             let focus: teams.widgets.shortcuts.Focus = if r.slot_typing(0) { .Field } else { .Shell }
             if focus != s.focus { r.post(Msg.Focus { at: focus }) }
@@ -457,9 +490,10 @@ pub fn run_app(mut s: State, store: teams.store.Store, opts: Run, guests: std.sy
                 }
                 // Without a window nobody can give the focus to anything.
                 active = info.focused || opts.headless || s.main_comes(r)
+                if picture.is_due(s.now_ms, active) { picture.keep(s, mut r) }
                 if s.pane.window_active != active { r.post(Msg.Active { on: active }) }
-                // Pixels per point without the zoom: the place of the window does not change with it.
-                let scale = info.scale / (if zoom > 0.0 { zoom } else { 1.0 })
+                // Pixels per point of the screen, which knows nothing of the zoom: the place of the window does not change with it.
+                let scale = info.scale
                 let restore: Option<Placement> = .None
                 if !placed {
                     placed = true
@@ -492,7 +526,7 @@ pub fn run_app(mut s: State, store: teams.store.Store, opts: Run, guests: std.sy
             }
             if opts.keeps_place && moved_at > 0 && s.now_ms - moved_at > SAVE_DELAY_MS { save_place(store, place); moved_at = 0 }
             hand_on(jobs, mut gate, work)
-            if s.splash.is_up() { wait = std.num.min<u64>(wait, s.splash.next_look_ms(s.now_ms).to_u64()) }
+            if s.splash.is_up() { wait = std.num.min<u64>(wait, STILL_RECHECK_MS.to_u64()) }
             r.set_idle_wait_ms(wait)
             if !opts.shot.is_empty() && s.now_ms - start > SHOT_AFTER_MS {
                 let saved = false
@@ -554,7 +588,7 @@ priv fn save_place(store: teams.store.Store, place: Option<Placement>) needs { t
 pub fn main() -> u8 {
     provide { teams.base.Native, std.sys.Host } { teams.base.start_log.begin() }
     provide {
-        ui.WindowHost, ui.Waker, std.tasks.PoolTasks, std.sys.Host
+        ui.WindowHost, ui.Waker, ui.FirstPicture, std.tasks.PoolTasks, std.sys.Host
         teams.ui_kit.assets.Embedded, teams.ui_kit.image_memory.Decoder, teams.ui_kit.theme.FolderWatch
         teams.base.Native, teams.base.diagnostics.AppLog, teams.image.Native, teams.base.Locale.Live, teams.store.Native, teams.core.LocalTime.Local, NoCalls, Desktop, teams.desktop.Native, teams.net.Sys, teams.webview.Sys, teams.chatsvc.OsNative
         teams.ui_kit.clipboard.Windows, teams.ui_kit.clipboard.SystemClipboard, teams.state.Backends.Live
@@ -575,7 +609,7 @@ pub fn main() -> u8 {
 
 /// What both kinds of a start have.
 pub bundle Common = {
-    ui.WindowHost, ui.Waker, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.Log, PartServices,
+    ui.WindowHost, ui.Waker, ui.FirstPicture, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.Log, PartServices,
     teams.ui_kit.assets.Embedded, teams.ui_kit.image_memory.Decoder, teams.ui_kit.theme.FolderWatch,
     teams.base.Native, teams.image.Native, teams.base.Locale, teams.store.Native, teams.core.LocalTime, teams.state.Calls, Desktop, teams.desktop.Native,
     teams.ui_kit.clipboard.Clipboard, teams.state.Backends, teams.net.Sys, teams.webview.Sys, teams.chatsvc.OsNative,

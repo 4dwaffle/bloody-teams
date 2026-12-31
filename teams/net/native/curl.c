@@ -438,7 +438,17 @@ static void init(void) {
     g_multi = NULL;
 }
 
-void rt_net_warm_up(void) { pthread_once(&g_once, init); }
+static void *run_init(void *with) {
+    pthread_once(&g_once, init);
+    return with;
+}
+
+// The proxy is in the settings of the computer, so there is nothing to ask the network for.
+void rt_net_warm_up(int32_t outside) {
+    (void)outside;
+    static atomic_int begun;
+    if (!atomic_exchange(&begun, 1)) start_thread(run_init, NULL);
+}
 
 // ---- the proxy ----
 
@@ -1004,7 +1014,7 @@ int32_t rt_net_start(uint32_t flags, const uint8_t *method, size_t method_len, c
                      const uint8_t *path, size_t path_len, const uint8_t *headers, size_t headers_len, const uint8_t *body, size_t body_len,
                      uint64_t max_bytes, uint64_t *out_id) {
     *out_id = 0;
-    rt_net_warm_up();
+    pthread_once(&g_once, init);
     if (!g_multi) return E_CONNECT;
     char name[256], verb[32], origin[300];
     if (host_len == 0 || host_len >= sizeof name || method_len == 0 || method_len >= sizeof verb || memchr(host, 0, host_len) ||

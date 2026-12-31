@@ -40,6 +40,7 @@
 #include <unistd.h>
 #include "ui_abi.h"
 #include "../ui_host_table.h"
+#include "../ui_first_picture.h"
 #include "../ui_shell_core.h"
 #include "../ui_ime.h"
 #include "../ui_inbox.h"
@@ -107,6 +108,9 @@ typedef struct MacShell {
     bool               unified_toolbar;
     // Custom title bar (bloody-teams patch): the content covers it, the traffic lights stay. The areas say what a press means.
     bool               borderless;
+    // Shows the first picture over everything else until the first frame is there.
+    NSView            *picture_view;
+    CGFloat            picture_bar; // the height of the title bar in it, until the program says its own
     ClipRect          *areas;
     uint32_t          *area_kinds;
     uint32_t           area_n;
@@ -1373,6 +1377,13 @@ static void apply_overlay_cursor_rects(NSView *view, uint64_t handle) {
     if (buf && buf != stack) free(buf);
 }
 
+// Shows the first picture. Clicks go to what lies below, as if it were not there.
+@interface UiPictureView : NSView
+@end
+@implementation UiPictureView
+- (NSView *)hitTest:(NSPoint)point { (void)point; return nil; }
+@end
+
 @implementation UiOverlayMetalView
 - (CALayer *)makeBackingLayer { return [CAMetalLayer layer]; }
 - (BOOL)isFlipped { return YES; }
@@ -2136,14 +2147,19 @@ static const NSWindowButton TRAFFIC_LIGHTS[3] = { NSWindowCloseButton, NSWindowM
 #define TRAFFIC_LIGHTS_LEFT 13.0
 #define TRAFFIC_LIGHTS_STEP 20.0
 
-// Centers the traffic lights in the title bar the app draws. AppKit puts them back with each layout of the frame.
-static void place_traffic_lights(MacShell *s) {
-    if (!s->borderless || !s->window || (s->window.styleMask & NSWindowStyleMaskFullScreen) != 0) return;
+static CGFloat title_bar_height(const MacShell *s) {
+    if (s->area_n == 0u) return s->picture_bar;
     float strip = 0.0f;
     for (uint32_t i = 0u; i < s->area_n; i++) {
         if (s->area_kinds[i] == UI_AREA_DRAG && s->areas[i].rect[1] <= 0.5f) strip = fmaxf(strip, s->areas[i].rect[1] + s->areas[i].rect[3]);
     }
-    CGFloat height = round((CGFloat)strip * (CGFloat)(s->ui_scale > 0.0f ? s->ui_scale : 1.0f));
+    return round((CGFloat)strip * (CGFloat)(s->ui_scale > 0.0f ? s->ui_scale : 1.0f));
+}
+
+// Centers the traffic lights in the title bar the app draws. AppKit puts them back with each layout of the frame.
+static void place_traffic_lights(MacShell *s) {
+    if (!s->borderless || !s->window || (s->window.styleMask & NSWindowStyleMaskFullScreen) != 0) return;
+    CGFloat height = title_bar_height(s);
     NSButton *close = [s->window standardWindowButton:NSWindowCloseButton];
     NSView *bar = close.superview, *container = bar.superview;
     if (height < close.frame.size.height || !container || !container.superview) return;
@@ -2484,6 +2500,7 @@ static void detach_appkit(MacShell *s) {
     s->window = nil;
     if (s->metal) ui_metal_set_overlay_layer(s->metal, NULL);
     s->overlay_metal_view = nil;
+    s->picture_view = nil;
     s->left_drag_sibling = nil;
     s->pointer_on_sibling = false;
     s->metal_view = nil;
@@ -2661,7 +2678,64 @@ static void print_percentiles(const char *label, uint64_t *arr, uint32_t n) {
     printf("%s: n=%u min=%llu us p50=%llu us p99=%llu us max=%llu us\n", label, n, mn, p50, p99, mx);
 }
 
+// The window that shows the first picture and waits for the program to open its own, which then is this one (bloody-teams patch, see
+// ui_first_picture.h). Only the main thread uses them.
+static uint64_t g_early_host = 0uLL;
+static bool g_opening_early = false;
+
+static bool attach_renderer(MacShell *s) {
+    s->metal = ui_metal_create((__bridge void *)s->metal_view.layer, s->w_pt, s->h_pt, s->scale, false);
+    if (!s->metal) return false;
+    s->metal_trace = ui_metal_trace_enabled(s->metal);
+    s->a11y = ui_mac_a11y_create((__bridge void *)s->metal_view, on_a11y_action, s);
+    ui_metal_set_icon_ready_cb(s->metal, on_icon_ready, s);
+    ui_metal_set_shader_ready_cb(s->metal, on_shader_ready, s);
+    return true;
+}
+
+// AppKit moves the traffic lights when it lays out the frame, as after a new title. Nobody should see that on the first picture.
+static void keep_picture_lights(uint64_t host) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->picture_view) return;
+    @autoreleasepool {
+        [s->window.contentView.superview layoutSubtreeIfNeeded];
+        place_traffic_lights(s);
+        [CATransaction flush];
+    }
+}
+
+static uint64_t take_early_window(const uint8_t *title, uint64_t title_len, uint64_t kind) {
+    uint64_t host = g_early_host;
+    if (host == 0uLL || (kind & UI_WINDOW_KIND_MASK) != UI_WINDOW_STANDARD || (kind & UI_WINDOW_HEADLESS_DAEMON) != 0uLL
+        || (kind & UI_WINDOW_BORDERLESS) == 0uLL) return 0uLL;
+    g_early_host = 0uLL;
+    bool ok = false;
+    {
+        BORROW_SHELL(s, host);
+        @autoreleasepool {
+            ok = s && s->window && attach_renderer(s);
+            if (ok) {
+                if (s->a11y) ui_mac_a11y_set_ui_scale(s->a11y, s->ui_scale);
+                // Tells the renderer and the program the size there is.
+                [s->metal_view setFrameSize:s->metal_view.frame.size];
+            }
+        }
+    }
+    if (!ok) {
+        (void)blood_ui_close(host);
+        return 0uLL;
+    }
+    (void)blood_ui_set_title(host, title, title_len);
+    (void)blood_ui_set_theme(host, (kind & UI_WINDOW_LIGHT) != 0uLL ? 1uLL : 0uLL);
+    keep_picture_lights(host);
+    return host;
+}
+
 uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
+    if (!g_opening_early) {
+        uint64_t early = take_early_window(title, title_len, kind);
+        if (early != 0uLL) return early;
+    }
     MacShell *s = calloc(1, sizeof(MacShell));
     if (!s) return 0;
     if (pthread_mutex_init(&s->mu, NULL) != 0) { free(s); return 0; }
@@ -2883,8 +2957,8 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         s->metal_view = mv;
         s->scale = (float)win.backingScaleFactor;
         if (s->scale < 1.0f) s->scale = 2.0f;
-        s->metal = ui_metal_create((__bridge void *)mv.layer, s->w_pt, s->h_pt, s->scale, false);
-        if (!s->metal) {
+        // With a first picture the device may still open: take_early_window does this then.
+        if (!g_opening_early && !attach_renderer(s)) {
             // No GPU pipeline means no frame can ever be drawn: put the window back and answer
             // failure, rather than hand the host a shell whose every present returns 0.
             detach_appkit(s);
@@ -2895,11 +2969,6 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
             free(s);
             return 0;
         }
-
-        s->metal_trace = ui_metal_trace_enabled(s->metal);
-        s->a11y = ui_mac_a11y_create((__bridge void *)mv, on_a11y_action, s);
-        ui_metal_set_icon_ready_cb(s->metal, on_icon_ready, s);
-        ui_metal_set_shader_ready_cb(s->metal, on_shader_ready, s);
 
         if (@available(macOS 14.0, *)) {
             if ([win respondsToSelector:@selector(displayLinkWithTarget:selector:)]) {
@@ -2951,6 +3020,13 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
         }
         if (visible && !s->no_key && s->metal_view) [s->window makeFirstResponder:s->metal_view];
         if (visible) follow_fullscreen(s);
+        if (visible && s->picture_view && s->metal) {
+            // The first frame is on its way to the screen, and looks the same. It needs up to three refreshes.
+            NSView *old = s->picture_view;
+            s->picture_view = nil;
+            s->window.animationBehavior = NSWindowAnimationBehaviorDefault;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ [old removeFromSuperview]; });
+        }
     }
     return 1;
 }
@@ -3185,9 +3261,12 @@ static uint64_t poll_headless_shell(
             return 1u;
         }
         if (wait_ms > 0 && !s->wake_pending) {
+            // blood_ui_wake ends this wait too, as it does for a window on screen. It knows no shell without one, so the wait looks itself.
             uint64_t cap_ms = wait_ms > 2000u ? 2000u : wait_ms;
-            struct timespec rel = { .tv_sec = (time_t)(cap_ms / 1000u), .tv_nsec = (long)((cap_ms % 1000u) * 1000000u) };
-            (void)pthread_cond_timedwait_relative_np(&s->cv, &s->mu, &rel);
+            const struct timespec slice = { .tv_sec = 0, .tv_nsec = 1000000 };
+            for (uint64_t i = 0u; i < cap_ms && !atomic_exchange(&g_woken, false); i++) {
+                if (pthread_cond_timedwait_relative_np(&s->cv, &s->mu, &slice) != ETIMEDOUT) break;
+            }
             waited = true;
         }
     }
@@ -3280,7 +3359,7 @@ static bool shell_has_sibling_above_metal(const MacShell *s) {
     if (metal_ix == NSNotFound) return false;
     for (NSUInteger i = metal_ix + 1; i < subs.count; i++) {
         NSView *sub = subs[i];
-        if (sub == s->overlay_metal_view || sub.isHidden) continue;
+        if (sub == s->overlay_metal_view || sub.isHidden || [sub isKindOfClass:[UiPictureView class]]) continue;
         return true;
     }
     return false;
@@ -3293,7 +3372,7 @@ static NSView *hosted_sibling_root(const MacShell *s, NSView *v) {
     if (metal_ix == NSNotFound) return nil;
     for (NSUInteger i = metal_ix + 1; i < subs.count; i++) {
         NSView *sub = subs[i];
-        if (sub == s->overlay_metal_view || sub.isHidden) continue;
+        if (sub == s->overlay_metal_view || sub.isHidden || [sub isKindOfClass:[UiPictureView class]]) continue;
         if (v == sub || [v isDescendantOf:sub]) return sub;
     }
     return nil;
@@ -4429,6 +4508,7 @@ uint64_t blood_ui_set_min_size(uint64_t host, float min_w_pt, float min_h_pt) {
     @autoreleasepool {
         apply_min_size(s);
     }
+    keep_picture_lights(host);
     return 1u;
 }
 
@@ -5602,11 +5682,130 @@ uint64_t blood_ui_set_window_placement(uint64_t host, int32_t x, int32_t y, int3
         NSRect want = top_left(NSMakeRect(x * k, y * k, w * k, h * k));
         // A monitor may be gone since the placement was saved.
         if (is_fullscreen(s) || !mac_frame_on_any_screen(want)) return 0uLL;
+        // The first picture stands at this place already, and moving the window would show. The program keeps places in whole points.
+        if (s->picture_view && s->window.isZoomed == (maximized != 0uLL)) {
+            NSRect at = s->has_restored_frame ? s->restored_frame : s->window.frame;
+            if (fabs(at.origin.x - want.origin.x) <= 1.0 && fabs(at.origin.y - want.origin.y) <= 1.0
+                && fabs(at.size.width - want.size.width) <= 1.0 && fabs(at.size.height - want.size.height) <= 1.0) return 1uLL;
+        }
         [s->window setFrame:want display:NO];
         remember_frame(s);
         if (maximized != 0uLL && !s->window.isZoomed) [s->window zoom:nil];
+        keep_picture_lights(host);
     }
     return 1uLL;
+}
+
+// -----------------------------------------------------------------------------
+// The first picture (bloody-teams patch, see ui_first_picture.h)
+// -----------------------------------------------------------------------------
+static void free_picture_pixels(void *info, const void *data, size_t size) {
+    (void)info; (void)size;
+    free((void *)(uintptr_t)data);
+}
+
+// Takes the pixels.
+static CGImageRef picture_image(UiPicture *p) {
+    size_t w = p->head.px_w, h = p->head.px_h;
+    CGDataProviderRef from = CGDataProviderCreateWithData(NULL, p->pixels, w * h * 4u, free_picture_pixels);
+    if (!from) return NULL;
+    p->pixels = NULL;
+    // As the layer of the frames, or the colors would change with the first one on a screen that shows more than sRGB.
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGImageRef image = CGImageCreate(w, h, 8, 32, w * 4u, space, kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaNoneSkipFirst,
+                                     from, NULL, false, kCGRenderingIntentDefault);
+    CGColorSpaceRelease(space);
+    CGDataProviderRelease(from);
+    return image;
+}
+
+uint64_t blood_ui_first_picture_show(const uint8_t *path, uint64_t path_len, const uint8_t *key, uint64_t key_len, const uint8_t *title, uint64_t title_len) {
+    if (g_early_host != 0uLL || ![NSThread isMainThread]) return 0uLL;
+    UiPicture *p = ui_picture_load(path, path_len, key, key_len);
+    if (!p) return 0uLL;
+    const UiPictureHead h = p->head;
+    uint64_t shown = 0uLL;
+    // The zoom comes after the window is open, and leaves its size alone.
+    double k = (double)h.scale_milli / 1000.0;
+    g_opening_early = true;
+    uint64_t host = blood_ui_open((uint64_t)(h.px_w / k + 0.5), (uint64_t)(h.px_h / k + 0.5), title, title_len,
+                                  UI_WINDOW_STANDARD | UI_WINDOW_BORDERLESS | UI_WINDOW_START_HIDDEN);
+    g_opening_early = false;
+    if (host != 0uLL) {
+        g_early_host = host;
+        {
+            // The place counts in pixels of the screen the window was on, and the new window still lies on the first one.
+            BORROW_SHELL(s, host);
+            if (s) s->scale = (float)h.scale_milli / 1000.0f;
+        }
+        uint64_t placed = blood_ui_set_window_placement(host, h.place[0], h.place[1], h.place[2], h.place[3], h.place[4] != 0 ? 1uLL : 0uLL);
+        (void)blood_ui_set_ui_scale(host, h.ui_scale_milli);
+        BORROW_SHELL(s, host);
+        @autoreleasepool {
+            NSView *root = s ? s->window.contentView : nil;
+            if (s) s->scale = (float)s->window.backingScaleFactor;
+            NSSize size = root.bounds.size;
+            // Anything else means that the screen has changed. The window stays hidden then and is an ordinary one from here on.
+            if (root && placed == 1uLL && (uint32_t)lroundf(s->scale * 1000.0f) == h.scale_milli
+                && (uint32_t)lround(size.width * s->scale) == h.px_w && (uint32_t)lround(size.height * s->scale) == h.px_h) {
+                CGImageRef image = picture_image(p);
+                if (image) {
+                    NSView *view = [[UiPictureView alloc] initWithFrame:root.bounds];
+                    view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+                    view.layer = [CALayer layer];
+                    view.wantsLayer = YES;
+                    view.layer.contentsScale = s->scale;
+                    view.layer.contentsGravity = kCAGravityTopLeft;
+                    view.layer.contents = (__bridge id)image;
+                    CGImageRelease(image);
+                    [root addSubview:view];
+                    s->picture_view = view;
+                    s->picture_bar = h.bar < 200u ? (CGFloat)h.bar : 0.0;
+                    place_traffic_lights(s);
+                    // Without the zoom of an opening window, which lasts longer than all of this.
+                    s->window.animationBehavior = NSWindowAnimationBehaviorNone;
+                    [s->window makeKeyAndOrderFront:nil];
+                    [NSApp activateIgnoringOtherApps:YES];
+                    [CATransaction flush];
+                    shown = 1uLL;
+                }
+            }
+        }
+    }
+    ui_picture_free(p);
+    return shown;
+}
+
+static uint64_t keep_picture(uint64_t host, const uint8_t *path, uint64_t path_len, const uint8_t *key, uint64_t key_len) {
+    UiPictureHead h = { 0 };
+    if (!ui_picture_key(h.key, key, key_len) || blood_ui_window_placement(host, h.place, 5uLL) != 1uLL) return 0uLL;
+    BORROW_SHELL(s, host);
+    if (!s || s->headless || !s->metal || is_fullscreen(s) || s->fullscreen_moving || s->window.isMiniaturized) return 0uLL;
+    uint64_t size = ui_metal_read_pixels(s->metal, NULL, 0uLL);
+    h.px_w = (uint32_t)(size >> 32);
+    h.px_h = (uint32_t)size;
+    h.bar = (uint32_t)title_bar_height(s);
+    h.scale_milli = (uint32_t)lroundf(s->scale * 1000.0f);
+    h.ui_scale_milli = (uint32_t)lroundf((s->ui_scale > 0.0f ? s->ui_scale : 1.0f) * 1000.0f);
+    uint64_t bytes = (uint64_t)h.px_w * h.px_h * 4u;
+    uint32_t *px = bytes ? malloc((size_t)bytes) : NULL;
+    bool ok = px && ui_metal_read_pixels(s->metal, (uint8_t *)px, bytes) == bytes && ui_picture_save(path, path_len, h, px);
+    free(px);
+    return ok ? 1uLL : 0uLL;
+}
+
+uint64_t blood_ui_first_picture_keep(uint64_t host, const uint8_t *path, uint64_t path_len, const uint8_t *key, uint64_t key_len) {
+    uint64_t kept = keep_picture(host, path, path_len, key, key_len);
+    // Also when it did not keep it: the frame beside the screen was drawn before anyone asked.
+    BORROW_SHELL(s, host);
+    if (s && s->metal && !s->headless) ui_metal_drop_offscreen(s->metal);
+    return kept;
+}
+
+void blood_ui_first_picture_discard(void) {
+    uint64_t host = g_early_host;
+    g_early_host = 0uLL;
+    if (host != 0uLL) (void)blood_ui_close(host);
 }
 
 #ifdef UI_METAL_TEST

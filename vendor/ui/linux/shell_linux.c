@@ -872,6 +872,8 @@ uint64_t blood_linux_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t
 
 // Opens the window; with UI_WINDOW_START_HIDDEN it stays unmapped (no buffer reaches a Wayland
 // surface, no map request an X11 one) until blood_linux_set_visible(host, 1).
+const UiPicture *g_opening_picture = NULL;
+
 uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
     LinuxShell *s = calloc(1, sizeof(LinuxShell));
     if (!s) return 0;
@@ -938,8 +940,8 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
         if (!s->no_key) compose_open(s);
         const char *wl = getenv("WAYLAND_DISPLAY");
         const char *x = getenv("DISPLAY");
-        ok = (wl && wl[0] && open_wayland(s)) || (x && x[0] && open_x11(s));
-        if (!ok) fprintf(stderr, "ui linux: no Wayland (WAYLAND_DISPLAY) or X11 (DISPLAY) display to open a window on\n");
+        ok = (wl && wl[0] && open_wayland(s)) || (!g_opening_picture && x && x[0] && open_x11(s));
+        if (!ok && !g_opening_picture) fprintf(stderr, "ui linux: no Wayland (WAYLAND_DISPLAY) or X11 (DISPLAY) display to open a window on\n");
     }
     if (!ok) {
         destroy_shell(s, false);
@@ -948,7 +950,7 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
     if (s->is_panel && (s->kind == UI_SURFACE_WAYLAND || s->x11_argb_colormap)) {
         ui_gpu_enable_transparency(s->gpu);
     }
-    ui_gpu_set_theme(s->gpu, s->theme_light);
+    if (s->gpu) ui_gpu_set_theme(s->gpu, s->theme_light);
     uint64_t handle = ui_host_table_alloc(&g_shells, s);
     if (handle == 0uLL) {
         destroy_shell(s, false);
@@ -1807,14 +1809,8 @@ static uint64_t present_scene(
     BORROW_SHELL(s, host);
     if (!s || !s->gpu || atomic_load_explicit(&s->dead, memory_order_acquire) || ui_shell_core_is_closing(&s->core)) return 0;
     bool offscreen_only = (flags & UI_PRESENT_OFFSCREEN) != 0uLL;
-    // On windowed surfaces wgpu_linux only owns a live swapchain until dedicated offscreen_tex
-    // support lands there; fail closed rather than presenting an offscreen frame to the screen.
-    if (offscreen_only && s->kind != UI_SURFACE_HEADLESS) {
-        errno = ENOSYS;
-        return 0;
-    }
     // A hidden window takes no frame: on Wayland the first buffer would map it.
-    if (!ui_shell_core_is_visible(&s->core) && s->kind != UI_SURFACE_HEADLESS) {
+    if (!offscreen_only && !ui_shell_core_is_visible(&s->core) && s->kind != UI_SURFACE_HEADLESS) {
         if (!offscreen_only && (flags & 1uLL) == 0uLL) s->animating = false;
         return 0;
     }
@@ -1830,7 +1826,7 @@ static uint64_t present_scene(
         if (active && !s->animating) s->next_tick_ns = mono_ns() + TICK_NS;
         s->animating = active;
     }
-    if (s->kind == UI_SURFACE_WAYLAND) {
+    if (s->kind == UI_SURFACE_WAYLAND && !offscreen_only) {
         // A resize that arrived during the wait is queued, and this scene is laid out for the old size.
         uint32_t w = s->w_pt, h = s->h_pt;
         // Measuring frames must not measure the screen.
@@ -1865,14 +1861,16 @@ static uint64_t present_scene(
         );
     }
     ui_gpu_set_icon_run_prefix(s->gpu, ic_prefix);
+    ui_gpu_draw_aside(s->gpu, offscreen_only);
     uint64_t us = ui_gpu_render_scene(
         s->gpu, eff_tris, eff_tn, eff_quads, eff_qn, eff_runs, eff_rn, eff_text, eff_tlen,
         eff_strokes, eff_sn, eff_images, eff_in, eff_clips, eff_cn, (float)sidebar_w_milli / 256.0f
     );
     linux_oob_filter_free(&oob_owned);
     // No frame, no commit: the compositor will never answer this request.
-    if (us == 0 && s->kind == UI_SURFACE_WAYLAND) wayland_drop_frame(s);
-    if (us > 0) s->wl_scale_pending = false;
+    // A frame beside the screen has asked for nothing and brings the surface nothing.
+    if (!offscreen_only && us == 0 && s->kind == UI_SURFACE_WAYLAND) wayland_drop_frame(s);
+    if (!offscreen_only && us > 0) s->wl_scale_pending = false;
     if (s->kind == UI_SURFACE_WAYLAND && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) {
         shell_die(s);
     }
@@ -2084,7 +2082,93 @@ uint64_t blood_ui_now_ns(void) {
     return ui_host_table_for_each(&g_shells, match_scripted_headless, NULL) ? 0uLL : mono_ns();
 }
 
+// The window that shows the first picture and waits for the program to open its own, which then is this one (bloody-teams patch, see
+// ui_first_picture.h). Only the thread of the windows uses it.
+static uint64_t g_early_host = 0uLL;
+
+static uint64_t take_early_window(const uint8_t *title, uint64_t title_len, uint64_t kind) {
+    uint64_t host = g_early_host;
+    if (host == 0uLL || (kind & UI_WINDOW_KIND_MASK) != UI_WINDOW_STANDARD || (kind & UI_WINDOW_HEADLESS_DAEMON) != 0uLL
+        || (kind & UI_WINDOW_BORDERLESS) == 0uLL) return 0uLL;
+    g_early_host = 0uLL;
+    bool ok = false;
+    {
+        BORROW_SHELL(s, host);
+        ok = s && !s->dead && wayland_attach_renderer(s);
+        if (ok) {
+            s->theme_light = (kind & UI_WINDOW_LIGHT) != 0uLL;
+            ui_gpu_set_theme(s->gpu, s->theme_light);
+            // The program lays out for the size it asked for until it hears of the one there is.
+            push(s, (HostEvent){ .kind = EV_RESIZE, .a = (int32_t)(s->w_pt * 16u), .b = (int32_t)(s->h_pt * 16u), .t_ns = mono_ns() });
+        }
+    }
+    if (!ok) {
+        (void)blood_linux_close(host);
+        return 0uLL;
+    }
+    (void)blood_ui_set_title(host, title, title_len);
+    return host;
+}
+
+uint64_t blood_ui_first_picture_show(const uint8_t *path, uint64_t path_len, const uint8_t *key, uint64_t key_len, const uint8_t *title, uint64_t title_len) {
+    const char *wl = getenv("WAYLAND_DISPLAY");
+    if (g_early_host != 0uLL || !wl || !wl[0]) return 0uLL;
+    UiPicture *p = ui_picture_load(path, path_len, key, key_len);
+    if (!p) return 0uLL;
+    double k = (double)p->head.scale_milli / 1000.0;
+    g_opening_picture = p;
+    uint64_t host = blood_linux_open_kind((uint64_t)(p->head.px_w / k + 0.5), (uint64_t)(p->head.px_h / k + 0.5), title, title_len,
+                                          UI_WINDOW_STANDARD | UI_WINDOW_BORDERLESS);
+    g_opening_picture = NULL;
+    uint64_t shown = 0uLL;
+    if (host != 0uLL) {
+        g_early_host = host;
+        (void)blood_ui_set_ui_scale(host, p->head.ui_scale_milli);
+        BORROW_SHELL(s, host);
+        // A compositor that gives the window another size means no picture. The window is not on screen yet and is an ordinary one then.
+        if (s && wayland_show_picture(s, p)) shown = 1uLL;
+    }
+    ui_picture_free(p);
+    return shown;
+}
+
+static uint64_t keep_picture(uint64_t host, const uint8_t *path, uint64_t path_len, const uint8_t *key, uint64_t key_len) {
+    UiPictureHead h = { 0 };
+    if (!ui_picture_key(h.key, key, key_len) || blood_ui_window_placement(host, h.place, 5uLL) != 1uLL) return 0uLL;
+    BORROW_SHELL(s, host);
+    if (!s || s->dead || !s->gpu || s->kind != UI_SURFACE_WAYLAND || s->fullscreen) return 0uLL;
+    uint64_t size = ui_gpu_read_pixels(s->gpu, NULL, 0uLL);
+    h.px_w = (uint32_t)(size >> 32);
+    h.px_h = (uint32_t)size;
+    h.scale_milli = (uint32_t)lroundf(s->scale * 1000.0f);
+    h.ui_scale_milli = (uint32_t)lroundf(ui_scale_of(s) * 1000.0f);
+    uint64_t bytes = (uint64_t)h.px_w * h.px_h * 4u;
+    uint32_t *px = bytes ? malloc((size_t)bytes) : NULL;
+    bool ok = px && ui_gpu_read_pixels(s->gpu, (uint8_t *)px, bytes) == bytes && ui_picture_save(path, path_len, h, px);
+    free(px);
+    return ok ? 1uLL : 0uLL;
+}
+
+uint64_t blood_ui_first_picture_keep(uint64_t host, const uint8_t *path, uint64_t path_len, const uint8_t *key, uint64_t key_len) {
+    uint64_t kept = keep_picture(host, path, path_len, key, key_len);
+    // Also when it did not keep it: the frame beside the screen was drawn before anyone asked.
+    BORROW_SHELL(s, host);
+    if (s && s->gpu && s->kind != UI_SURFACE_HEADLESS) {
+        ui_gpu_draw_aside(s->gpu, false);
+        ui_gpu_drop_offscreen(s->gpu);
+    }
+    return kept;
+}
+
+void blood_ui_first_picture_discard(void) {
+    uint64_t host = g_early_host;
+    g_early_host = 0uLL;
+    if (host != 0uLL) (void)blood_linux_close(host);
+}
+
 uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
+    uint64_t early = take_early_window(title, title_len, kind);
+    if (early != 0uLL) return early;
     return blood_linux_open_kind(w, h, title, title_len, kind);
 }
 uint64_t blood_ui_close(uint64_t host) { return blood_linux_close(host); }
